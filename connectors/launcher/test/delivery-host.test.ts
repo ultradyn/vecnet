@@ -11,7 +11,7 @@ import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { codexAuthority } from '../src/codex/connector.ts';
 import { openDeliveryLease, openStatusPublisher } from '../src/codex/connector-status.ts';
 import { claudeDeliveryCanaryAllowed } from '../src/delivery/claude-adapter.ts';
-import { createClaudeStatus, spawnClaudeSnapshot } from '../src/delivery/claude-status.ts';
+import { createClaudeStatus } from '../src/delivery/claude-status.ts';
 import { startDeliveryHost } from '../src/delivery/host.ts';
 import type { HostedAdapter } from '../src/delivery/host.ts';
 import { harness, until } from './daemon-harness.ts';
@@ -497,7 +497,7 @@ test('sidecar marks native canary only for the admitted generation',
     let admissions: () => ReadonlyMap<string, string> = () => new Map();
     const host = startDeliveryHost({
       ...s, env,
-      auxiliary: () => createClaudeStatus({ env, clock: s.clock, log: s.log, fetchSnapshot: spawnClaudeSnapshot(env),
+      auxiliary: (_native, fetchSnapshot) => createClaudeStatus({ env, clock: s.clock, log: s.log, fetchSnapshot,
         nativeAdmissions: () => admissions() }),
     });
     s.cleanup.push(() => host.stop());
@@ -528,6 +528,25 @@ test('sidecar marks native canary only for the admitted generation',
     await host.stop();
   });
 
+for (const canary of [true, false]) test(`an idle host runs one snapshot command for each interval, ${canary ? 'which both adapters use' : 'also with the kill switch'}`,
+  { skip: process.platform === 'win32' && 'Unix flock and CLI stub fixture', timeout: 30_000 }, async t => {
+    const s = fixture(t), stub = claudeCanaryStub(t, s.env.HOME, false), env = { ...s.env, VECNET_BIN: stub.bin };
+    const sidecar = s.authority + '.claude-status.json';
+    const published = () => { try { return JSON.parse(readFileSync(sidecar, 'utf8')).updated_at as string; } catch { return undefined; } };
+    const host = startDeliveryHost({
+      ...s, env, claudeDeliveryCanary: canary,
+      auxiliary: (nativeAdmissions, fetchSnapshot) => createClaudeStatus({ env, clock: s.clock, log: s.log, fetchSnapshot, nativeAdmissions }),
+    });
+    s.cleanup.push(() => host.stop());
+    for (let runs = 1; runs <= 5; runs++) {
+      await until(() => published() === new Date(s.clock.now()).toISOString(), `heartbeat ${runs}`);
+      await new Promise(resolve => setTimeout(resolve, 50)); // For one too many.
+      assert.deepEqual(stub.calls(), Array(runs).fill('claude runtime-snapshot'));
+      s.clock.advance(10_000);
+    }
+    await host.stop();
+  });
+
 test('the host hands the real delivery adapter admissions to the status adapter',
   { skip: process.platform === 'win32' && 'Unix flock and CLI stub fixture', timeout: 30_000 }, async t => {
     const s = fixture(t);
@@ -536,7 +555,7 @@ test('the host hands the real delivery adapter admissions to the status adapter'
     const sidecar = s.authority + '.claude-status.json';
     const host = startDeliveryHost({
       ...s, env, claudeDeliveryCanary: true,
-      auxiliary: nativeAdmissions => createClaudeStatus({ env, clock: s.clock, log: s.log, fetchSnapshot: spawnClaudeSnapshot(env), nativeAdmissions }),
+      auxiliary: (nativeAdmissions, fetchSnapshot) => createClaudeStatus({ env, clock: s.clock, log: s.log, fetchSnapshot, nativeAdmissions }),
     });
     s.cleanup.push(() => host.stop());
     await until(() => stub.calls().some(line => line.startsWith('claude deliver ')), 'the adapter admits the canary scope');

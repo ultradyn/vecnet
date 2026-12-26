@@ -1,5 +1,5 @@
 import { HubError } from '../../hub-client/src/errors.ts';
-import type { HubApi, Log } from '../../hub-client/src/ports.ts';
+import type { Clock, HubApi, Log } from '../../hub-client/src/ports.ts';
 import type { DirectoryEntry } from '../../hub-client/src/wire.ts';
 
 export interface Directory {
@@ -17,14 +17,22 @@ export interface Directory {
   onRefreshed?(fn: () => void): void;
 }
 
-export function createDirectory(deps: { hub: Pick<HubApi, 'peers'>; log: Log }): Directory {
+/** So long after a failed refresh for directory events it is asked for once more. */
+const AGAIN_MS = 5_000;
+
+export function createDirectory(deps: { hub: Pick<HubApi, 'peers'>; log: Log; clock: Pick<Clock, 'timer'> }): Directory {
   let entries = new Map<string, DirectoryEntry>();
   const listeners = new Set<(peerId: string) => void>();
   const refreshed = new Set<() => void>();
   // Serialize snapshots so a slow, older response cannot undo a retirement.
   let pending: Promise<void> = Promise.resolve();
-  function refresh(signal?: AbortSignal): Promise<void> {
+  // The refresh for directory events whose request has not begun. Events that come before that share it.
+  let queued: Promise<void> | undefined;
+  let unasked = false; // An event came after the last request for events had begun.
+  let again: { cancel(): void } | undefined;
+  function refresh(signal?: AbortSignal, begins?: () => void): Promise<void> {
     const update = pending.then(async () => {
+      begins?.();
       let peers: DirectoryEntry[];
       try { peers = await deps.hub.peers(signal); }
       catch (err) {
@@ -37,6 +45,7 @@ export function createDirectory(deps: { hub: Pick<HubApi, 'peers'>; log: Log }):
         .map(p => [p.peer_id, structuredClone(p)]));
       const removed = [...entries.keys()].filter(id => !next.has(id));
       entries = next;
+      again?.cancel();
       for (const id of removed) for (const fn of listeners) {
         try { fn(id); }
         catch { deps.log.warn('directory removal listener failed'); }
@@ -48,6 +57,15 @@ export function createDirectory(deps: { hub: Pick<HubApi, 'peers'>; log: Log }):
     pending = update.catch(() => {});
     return update;
   }
+  function refreshForEvents(): Promise<void> {
+    if (queued) return queued;
+    let event = false;
+    return queued = refresh(undefined, () => { queued = undefined; event = unasked; unasked = false; }).catch(err => {
+      // No later event may come, and a removed peer would stay known until the hourly refresh. Not without end: the hub may be down.
+      if (event && !queued) again = deps.clock.timer(AGAIN_MS, () => { void refreshForEvents().catch(() => { /* logged above */ }); });
+      throw err;
+    });
+  }
   return {
     get: id => entries.get(id),
     name: id => entries.get(id)?.name ?? id,
@@ -55,12 +73,12 @@ export function createDirectory(deps: { hub: Pick<HubApi, 'peers'>; log: Log }):
     createdBy: id => entries.get(id)?.created_by,
     operatorPeerId: () => [...entries.values()].find(p => p.kind === 'operator')?.peer_id,
     isOperator: id => entries.get(id)?.kind === 'operator',
-    refresh,
+    refresh: signal => refresh(signal),
     async ensureKnown(id, signal) {
       if (!entries.has(id)) await refresh(signal);
       return entries.has(id);
     },
-    async onDirectoryUpdated(_data) { await refresh(); },
+    onDirectoryUpdated(_data) { again?.cancel(); unasked = true; return refreshForEvents(); },
     onRemoved(fn) { listeners.add(fn); },
     onRefreshed(fn) { refreshed.add(fn); },
   };

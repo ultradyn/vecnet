@@ -101,9 +101,20 @@ test('packed npm installation runs both commands and exchanges messages through 
   const sent = JSON.parse(mustRun(cli, ['--net', sender.name, '--json', 'send', receiver.id, message, '--hold'], { env: sender.env }));
   const inbox = JSON.parse(mustRun(cli, ['--net', receiver.name, '--json', 'inbox'], { env: receiver.env }));
   assert.ok(inbox.events.some(event => event.data?.message?.message_id === sent.message_id && event.data.message.content.text === message));
-  const projects = JSON.parse(mustRun(cli, ['projects', 'list', '--json']));
+  // A command spends 200 ms at most on the registration, and on a slow machine git alone
+  // can take longer. The next command tries again, so go on using the CLI for a while.
   const projectRoot = await realpath(temporary);
-  const project = projects.find(entry => windows ? entry.root.toLowerCase() === projectRoot.toLowerCase() : entry.root === projectRoot);
+  const registered = () => JSON.parse(mustRun(cli, ['projects', 'list', '--json']))
+    .find(entry => windows ? entry.root.toLowerCase() === projectRoot.toLowerCase() : entry.root === projectRoot);
+  const more = [], until = performance.now() + 15_000;
+  let project = registered();
+  while (!project && performance.now() < until) {
+    const started = performance.now();
+    mustRun(cli, ['--net', receiver.name, '--json', 'inbox'], { env: receiver.env });
+    more.push(Math.round(performance.now() - started));
+    project = registered();
+  }
+  if (more.length) console.error(`packed commands: ${more.length} more until the project was registered, in ms: ${more.join(' ')}`);
   assert.ok(project, 'packed CLI ordinary use registers the disposable project');
   assert.equal(project.observed_version, manifest.version, 'installed native CLI records the npm release version');
   phase('messages');

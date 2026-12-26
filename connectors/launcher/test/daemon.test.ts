@@ -4,7 +4,7 @@ import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,9 @@ import { createHubClient } from '../../hub-client/src/client.ts';
 import type { HubApi } from '../../hub-client/src/ports.ts';
 import { cursorPurgedHook, DaemonError, RECOVERY_EXIT, startDaemon, startFailure } from '../src/daemon.ts';
 import { HubError } from '../../hub-client/src/errors.ts';
+import t3 from '../src/backends/t3/index.ts';
+import { openLedger } from '../src/ledger.ts';
+import { pluginContext } from '../src/plugins.ts';
 import { createFakeBackend } from './fake-backend.ts';
 import { failReads, failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, T0 } from './daemon-harness.ts';
 import type { Harness } from './daemon-harness.ts';
@@ -181,6 +184,230 @@ test('a backend whose capabilities() fails at restart: the lane keeps its last k
   for (const item of items) assert.ok(Buffer.byteLength(item.text) <= cap, `${Buffer.byteLength(item.text)} bytes exceeds the backend cap`);
 });
 
+const MARGIN = 5 * 60_000, DAY = 86_400_000;
+/** Lets ms pass. A periodic task runs once in it, however long it is, and is armed again for after it. */
+async function tick(h: Awaited<ReturnType<typeof harness>>, ms = 30_000, real = 20) { h.clock.advance(ms); await settle(real); }
+
+const twoBackends = {
+  backends: [{ id: 'fake', module: '../test/fake-backend-plugin.ts', config: {} }, { id: 'slow', module: '../test/fake-backend-plugin.ts', config: {} }],
+  policies: { default: { backends: ['fake', 'slow'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 5, max_open_sessions: 9, launches_per_hour: 30 } },
+};
+test('the start waits 10 s for all backends together: one that is not ready then is down until it answers, and holds up no other', async t => {
+  const h = await harness(t, { cfg: twoBackends });
+  const { jobId, thread } = await launched(h);
+  h.backend.finishTurn(jobId, 'while the launcher was down');
+  const slow = createFakeBackend({ id: 'slow' }), caps = slow.capabilities.bind(slow);
+  let asked = 0, answer!: () => void, started = false;
+  const ready = new Promise<void>(resolve => { answer = resolve; });
+  slow.capabilities = async () => { asked++; await ready; return caps(); };
+  const restart = h.restart({ backends: new Map([['slow', slow], ['fake', h.backend]]) }).then(() => { started = true; });
+  await until(() => asked === 1, 'the slow backend asked');
+  h.clock.advance(9_999); await settle();
+  assert.equal(started, false);
+  h.clock.advance(1); await restart;
+  await until(() => h.replies(thread).length === 1, 'the job of the other backend goes on');
+  await until(() => h.presence().some(p => JSON.stringify(p.quota).includes('"slow":"down"')), 'the slow backend reported down');
+  assert.match(h.log.text(), /backend not ready after 10 s.*"slow"/);
+  const refused = launch(h.clock.now(), { backend: 'slow' }), refusedId = refused.message.metadata['vecnet.job_id'] as string;
+  await h.push('delivery', refused);
+  await until(() => h.statuses(refusedId).length === 1, 'the refusal');
+  assert.deepEqual(h.statuses(refusedId)[0].output, { error: 'backend_unhealthy', reason: 'backend unavailable' });
+  answer();
+  await until(() => JSON.stringify(h.presence().at(-1)?.quota).includes('"slow":"ok"'), 'reported ok without a wait for the heartbeat');
+  assert.equal(asked, 1, 'the check of the start counts, no second one ran beside it');
+  const { jobId: taken } = await launched(h, { backend: 'slow' });
+  assert.equal(slow.sessions()[0].spec.jobId, taken);
+});
+
+/** Two jobs of a second backend, one that runs and one whose launch had not begun when the launcher ended. */
+async function twoWaiting(t: TestContext) {
+  const h = await harness(t, { cfg: twoBackends }), slow = createFakeBackend({ id: 'slow' }), both = new Map([['slow', slow], ['fake', h.backend]]);
+  await h.restart({ backends: both });
+  const { jobId: running } = await launched(h, { backend: 'slow' });
+  const caps = slow.capabilities.bind(slow); let asked = 0, hold = new Promise<void>(() => {});
+  slow.capabilities = async () => { asked++; await hold; return caps(); };
+  const d = launch(h.clock.now(), { backend: 'slow' }), accepted = d.message.metadata['vecnet.job_id'] as string;
+  await h.push('delivery', d);
+  await until(() => asked === 1, 'the capabilities asked for the launch');
+  await until(() => h.statuses(accepted).some(s => s.state === 'accepted'), 'accepted');
+  await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the post noted as sent');
+  /** Restarts the launcher, 10 s of its start included; the first check of the slow backend goes on when answer() is called. */
+  async function begin(): Promise<{ answer(): void; restarted: Promise<void> }> {
+    let answer!: () => void; hold = new Promise(resolve => { answer = resolve; }); asked = 0;
+    const restarted = h.restart({ backends: both });
+    await until(() => asked === 1, 'the slow backend asked'); h.clock.advance(10_000);
+    return { answer, restarted };
+  }
+  async function restart(): Promise<() => void> { const { answer, restarted } = await begin(); await restarted; return answer; }
+  const left = () => T0 + DAY - h.clock.now(), state = (id: string) => h.inspect(l => l.job(id)!);
+  return { h, slow, running, accepted, begin, restart, left, state };
+}
+test('a job of a backend that is not ready at the start waits for the end of its check, and does not hold up the start', async t => {
+  const { h, slow, running, accepted, restart, state } = await twoWaiting(t);
+  // All its other calls fail at once while the first check waits.
+  const { launch: start, reattach, findByTag } = slow; let up = false, launches = 0;
+  slow.launch = (...args) => { launches++; return up ? start(...args) : Promise.reject(new Error('not up')); };
+  slow.reattach = (...args) => up ? reattach(...args) : Promise.resolve({ found: 'none' });
+  slow.findByTag = tag => up ? findByTag(tag) : Promise.resolve(null);
+  const answer = await restart();
+  for (let n = 0; n < 4; n++) await tick(h);
+  for (const id of [running, accepted]) { assert.equal(state(id).reattachPending, true); assert.equal(state(id).terminal, null); }
+  assert.equal(launches, 0);
+  up = true; answer(); // Both go on at once: the clock stands still from here.
+  await until(() => h.statuses(accepted).some(s => s.state === 'running'), 'the waiting job launched');
+  await until(() => !state(running).reattachPending, 'the other one attached');
+  assert.equal(launches, 1); assert.equal(slow.sessions().length, 2);
+  assert.deepEqual(h.statuses(accepted).map(s => s.state), ['accepted', 'running']);
+});
+
+test('the jobs of a backend whose check never ends stay open until their deadline, and say truly why they end', async t => {
+  const { h, slow, running, accepted, restart, left, state } = await twoWaiting(t);
+  slow.reattach = async () => ({ found: 'none' }); let launches = 0;
+  slow.launch = async () => { launches++; throw new Error('not up'); };
+  await restart();
+  for (let n = 0; n < 50; n++) await tick(h, 30_000, 5); // The check is given up in this time, and another one begins.
+  await tick(h, left() - MARGIN - 30_000);
+  for (const id of [running, accepted]) assert.equal(state(id).terminal, null);
+  await tick(h); await tick(h);
+  for (const id of [running, accepted]) await until(() => h.statuses(id).some(s => s.state === 'failed'), 'the end');
+  assert.ok(left() > 120_000);
+  assert.deepEqual(h.statuses(running).at(-1)!.output, { error: 'outcome_unknown', reason: 'deadline' });
+  assert.deepEqual(h.statuses(accepted).at(-1)!.output, { error: 'backend_unhealthy', reason: 'deadline' }, 'nothing was started, so nothing about it is unknown');
+  assert.equal(launches, 0);
+});
+
+test('a job that has waited for over an hour goes on when the late first check ends, not ten minutes later', async t => {
+  const { h, slow, running, restart, state } = await twoWaiting(t), reattach = slow.reattach; let away = true;
+  slow.reattach = (...args) => away ? Promise.reject(new Error('away')) : reattach(...args);
+  (await restart())(); await until(() => state(running).reattachPending, 'pending');
+  await tick(h, 70 * 60_000); away = false;
+  const began = h.clock.now(), answer = await restart(); h.clock.advance(2000);
+  await settle(); assert.equal(state(running).reattachPending, true);
+  answer(); await until(() => !state(running).reattachPending, 'attached');
+  assert.equal(h.clock.now() - began, 12_000);
+});
+
+test('a late first check that ends during a reattach pass, or while the start is at another job, gets the next pass, never one beside it', async t => {
+  const { h, slow, running, begin, state } = await twoWaiting(t), { jobId: other } = await launched(h);
+  const asked: string[] = []; let letGo = () => {}, now = 0, most = 0;
+  for (const [name, b] of [['slow', slow], ['other', h.backend]] as const) {
+    const reattach = b.reattach.bind(b);
+    b.reattach = async (...args) => {
+      asked.push(name); most = Math.max(most, ++now);
+      try { if (name === 'other') await new Promise<void>(resolve => { letGo = resolve; }); return await reattach(...args); } finally { now--; }
+    };
+  }
+  let start = await begin(); await until(() => asked.length === 1, 'the start at the job of the other backend');
+  start.answer(); await settle(); assert.deepEqual(asked, ['other']);
+  letGo(); await start.restarted;
+  await until(() => !state(running).reattachPending, 'attached right after the start'); assert.deepEqual(asked, ['other', 'slow']);
+  // Again, and the check ends in a pass that has asked for the job of the slow backend already.
+  asked.length = 0; h.backend.failReattach(1); start = await begin(); await until(() => asked.length === 1, 'the second start');
+  letGo(); await start.restarted;
+  slow.failReattach(1); h.clock.advance(30_000); await until(() => asked.length === 3, 'both asked for');
+  start.answer(); await until(() => JSON.stringify(h.presence().at(-1)?.quota).includes('"slow":"ok"'), 'the check over'); await settle();
+  assert.deepEqual(asked, ['other', 'slow', 'other']); letGo();
+  await until(() => !state(running).reattachPending && !state(other).reattachPending, 'both attached');
+  assert.deepEqual(asked, ['other', 'slow', 'other', 'slow']); assert.equal(most, 1);
+});
+
+test('a T3 server that is up 80 s after the start gets the job that was accepted before it', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'launcher-t3-')); t.after(() => removeTree(dir));
+  const up = join(dir, 'up'), calls = join(dir, 'calls'), state = join(dir, 'state.json');
+  const fixture = new URL('./fixtures/fake-t3-bridge.mjs', import.meta.url).href;
+  // Like t3-bridge, it waits for a server that takes the connection and does not answer.
+  const bridge = join(dir, 'bridge.cjs'); writeFileSync(bridge, `const fs = require('node:fs'); fs.appendFileSync(${JSON.stringify(calls)}, 'x');
+    (function wait() { if (fs.existsSync(${JSON.stringify(up)})) import(${JSON.stringify(fixture)}); else if (fs.existsSync(${JSON.stringify(dir)})) setTimeout(wait, 10); })();`);
+  writeFileSync(state, JSON.stringify({ projects: [{ id: 'project', name: 'repo', cwd: '/repo' }], threads: [], models: [{ providerInstanceId: 'provider', enabled: true, source: 'live', stale: false,
+    runtimeModes: ['approval-required', 'auto'], models: [{ id: 'model', hidden: false, options: [] }] }] }));
+  const count = () => existsSync(calls) ? readFileSync(calls, 'utf8').length : 0;
+  const h = await harness(t, { cfg: { backends: [{ id: 'fake', module: '../test/fake-backend-plugin.ts', config: {} }, { id: 't3', module: './backends/t3/index.ts', config: {} }],
+    policies: { default: { backends: ['fake', 't3'], permission_modes: ['ask'], projects: ['repo'] } } } });
+  const ledger = openLedger(':memory:', h.clock); t.after(() => ledger.close());
+  const ctx = pluginContext({ host: 'test-host', log: h.log, ledger, id: 't3', clock: h.clock }), env = { FAKE_T3_STATE: state, FAKE_T3_LOG: join(dir, 'argv.jsonl') };
+  const backend = async () => await t3.create({ bridge_bin: 't3-bridge', caller: 'vecnet-launcher', projects: { repo: { project_id: 'project' } }, wait_ms: 10,
+    presets: { test: { instance: 'provider', model: 'model', options: [] } } }, { ...ctx, exec: (argv, opts) => ctx.exec([process.execPath, bridge, ...argv.slice(1)], { ...opts, env }) });
+  writeFileSync(up, ''); await h.restart({ backends: new Map([['fake', h.backend], ['t3', await backend()]]) });
+  rmSync(up); let seen = count();
+  const d = launch(h.clock.now(), { backend: 't3' }), jobId = d.message.metadata['vecnet.job_id'] as string;
+  await h.push('delivery', d);
+  await until(() => count() === seen + 1 && h.statuses(jobId).some(s => s.state === 'accepted'), 'accepted, and the launch waits for the server', 15_000);
+  await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the post noted as sent');
+  seen = count(); const began = h.clock.now();
+  const restart = h.restart({ backends: new Map([['fake', h.backend], ['t3', await backend()]]) });
+  // The three calls of a check have 30 s each.
+  await until(() => count() === seen + 1, 'the catalog asked for the capabilities', 15_000); h.clock.advance(10_000); await restart;
+  h.clock.advance(20_000); await until(() => count() === seen + 2, 'the catalog asked for the health', 15_000);
+  h.clock.advance(30_000); await until(() => count() === seen + 3, 'the projects asked', 15_000);
+  h.clock.advance(20_000); await settle();
+  assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted']); assert.equal(h.inspect(l => l.job(jobId)!.state), 'accepted');
+  writeFileSync(up, '');
+  await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'the job runs', 15_000);
+  assert.equal(h.clock.now() - began, 80_000);
+  assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'running']);
+});
+
+test('a backend check that never ends gets another one, and does not stop the checks of the others', async t => {
+  const h = await harness(t, { cfg: twoBackends }), slow = createFakeBackend({ id: 'slow' }), caps = slow.capabilities.bind(slow), other = h.backend.health.bind(h.backend);
+  let hung = 0, others = 0;
+  slow.capabilities = () => ++hung === 1 ? new Promise<BackendCapabilities>(() => {}) : caps();
+  h.backend.health = () => { others++; return other(); };
+  const restart = h.restart({ backends: new Map([['slow', slow], ['fake', h.backend]]) });
+  await until(() => others === 1, 'checked at the start'); h.clock.advance(10_000); await restart;
+  for (const [beat, asked] of [[2, 1], [3, 2]]) {
+    h.clock.advance(300_000);
+    await until(() => others === beat, `heartbeat ${beat}`); await settle(); h.clock.advance(10_000); await settle();
+    assert.equal(hung, asked);
+  }
+  await until(() => JSON.stringify(h.presence().at(-1)?.quota).includes('"slow":"ok"'), 'ready after the second check');
+});
+
+test('a check that was given up changes nothing when it fails after all, neither while the next one is out nor after its answer', async t => {
+  const { h, slow, running, accepted, state } = await twoWaiting(t), { launch: start, reattach } = slow, fresh = createFakeBackend({ id: 'slow' }), other = h.backend.health.bind(h.backend);
+  const fail: (() => void)[] = []; let up = false, asked = 0, launches = 0, beats = 0;
+  slow.capabilities = () => ++asked < 3 ? new Promise((_, reject) => { fail.push(() => reject(new Error('late'))); }) : fresh.capabilities();
+  slow.health = () => up ? fresh.health() : Promise.reject(new Error('not up'));
+  slow.launch = (...args) => { launches++; return start(...args); };
+  slow.reattach = (...args) => up ? reattach(...args) : Promise.resolve({ found: 'none' });
+  h.backend.health = () => { beats++; return other(); };
+  const shown = () => (h.presence().at(-1)!.quota as { backends: Record<string, string> }).backends.slow;
+  const heartbeat = async () => { const before = beats; h.clock.advance(300_000); await until(() => beats > before, 'the heartbeat'); h.clock.advance(10_000); await settle(); };
+  const restart = h.restart({ backends: new Map([['slow', slow], ['fake', h.backend]]) });
+  await until(() => beats === 1, 'checked at the start'); h.clock.advance(10_000); await restart;
+  await heartbeat(); assert.equal(asked, 1); await heartbeat(); assert.equal(asked, 2, 'the first check is given up');
+
+  fail[0](); await settle(); await tick(h);
+  for (const id of [running, accepted]) { assert.equal(state(id).reattachPending, true); assert.equal(state(id).terminal, null); }
+  assert.equal(launches, 0);
+  await heartbeat(); assert.equal(asked, 2, 'no third check beside the second'); assert.equal(shown(), 'down');
+
+  up = true; await heartbeat(); assert.equal(asked, 3, 'the second check is given up');
+  await until(() => shown() === 'ok', 'the answer of the third check'); await tick(h);
+  await until(() => h.statuses(accepted).some(s => s.state === 'running') && !state(running).reattachPending, 'both jobs go on');
+  assert.equal(launches, 1);
+  up = false; fail[1](); await settle(); assert.equal(shown(), 'ok');
+});
+
+test('the launcher starts on a ledger whose indexes cannot be made, and logs it', async t => {
+  const h = await harness(t), exec = DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec = function (sql) { if (/CREATE INDEX IF/.test(sql)) throw Object.assign(new Error('database or disk is full'), { errcode: 13 }); exec.call(this, sql); };
+  try { await h.restart(); } finally { DatabaseSync.prototype.exec = exec; }
+  assert.match(h.log.text(), /ledger opened without its indexes.*"disk full"/); await launched(h);
+});
+
+test('a requester that was removed is retired although the refresh for its directory event failed; a stop ends the wait for the second request', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h), failures = () => h.log.entries.filter(e => e.msg === 'directory refresh failed').length;
+  h.hub.setPeers([directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' })]);
+  h.hub.failNext('/v1/peers', 503); await h.push('directory_updated', {}); await until(() => failures() > 0, 'the failed refresh');
+  h.clock.advance(5000);
+  await until(() => h.replies(thread).some(r => /^The requester was retired/.test(r.content.text)), 'the note of the retirement');
+  assert.equal(h.backend.sessions().find(s => s.spec.jobId === jobId)!.interrupts, 1);
+  h.hub.failNext('/v1/peers', 503); const before = failures();
+  await h.push('directory_updated', {}); await until(() => failures() > before, 'another failed refresh');
+  const calls = h.peersCalls(); await h.daemon.stop();
+  h.clock.advance(5000); await settle(); assert.equal(h.peersCalls(), calls);
+});
+
 test('a fatal event stream end stops the daemon: stopped settles, exit code 1, offline presence', async t => {
   const h = await harness(t);
   await h.daemon.stop();
@@ -250,10 +477,6 @@ test('a reply over the hub\'s daily quota for long text holds its own job only; 
   await until(() => h.receipts().some(r => r.delivery_id === held.d.delivery_id), 'the held job\'s receipt');
   assert.deepEqual(h.replies(held.thread).map(r => r.content.text), ['long reply', 'long reply']);
 });
-
-const MARGIN = 5 * 60_000, DAY = 86_400_000;
-/** Lets ms pass. A periodic task runs once in it, however long it is, and is armed again for after it. */
-async function tick(h: Awaited<ReturnType<typeof harness>>, ms = 30_000, real = 20) { h.clock.advance(ms); await settle(real); }
 
 test('jobs that cannot be reattached end as outcome_unknown before their deadline and free their slots; a late session is still settled', async t => {
   const h = await harness(t);

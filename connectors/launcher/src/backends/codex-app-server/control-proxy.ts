@@ -71,12 +71,13 @@ export function connectControlProxy(home: string, env: NodeJS.ProcessEnv = proce
   childEnv.CODEX_HOME = home;
   const command = commandInvocation([binary, 'app-server', 'proxy', '--sock', socket], childEnv);
   const child = spawn(command.file, command.args, { ...command, env: childEnv, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  child.once('error', () => tunnel?.destroy(new Error('codex_proxy_failed')));
   // Proxy relays raw RFC6455 bytes, NOT JSONL. The same Upgrade, masked
   // frames, UTF-8 validation, ping/pong, limits and cancellation run on both OSes.
-  const tunnel = Duplex.from({ readable: child.stdout, writable: child.stdin });
+  const tunnel = child.stdout ? Duplex.from({ readable: child.stdout, writable: child.stdin }) : undefined;
+  if (!tunnel) return Promise.reject(new Error('codex_proxy_failed')); // No file descriptor was left for the pipes, and 'error' follows.
   child.stderr.resume();
   child.once('spawn', () => tunnel.emit('connect'));
-  child.once('error', () => tunnel.destroy(new Error('codex_proxy_failed')));
   child.once('exit', () => {
     tunnel.destroy();
     // Duplex destruction alone can leave the Windows stdout pipe open after

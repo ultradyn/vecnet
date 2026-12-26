@@ -114,9 +114,12 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	// a plain bind or --renew does not give it. So a hub that could not answer
 	// must say retry. Nothing is claimed or released yet.
 	retry := func() { _ = publish([]byte("{\"version\":1,\"deliveries\":[],\"retry\":true}\n")) }
+	// Without an answer the engine claims again, as after a lock that was held.
 	authority, unlock, ownerErr := a.lockCodexOwner()
 	if ownerErr != nil {
-		refuse()
+		if errors.As(ownerErr, new(codexOwnerChanged)) {
+			refuse()
+		}
 		return hookResult{}
 	}
 	defer unlock()
@@ -126,7 +129,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		// whose config or home is gone can get it back.
 		if _, e := a.codexOwner(o, hookNow(), true); e == nil || errors.As(e, new(codexRowError)) {
 			retry()
-		} else {
+		} else if errors.As(e, new(codexOwnerChanged)) {
 			refuse()
 		}
 		return hookResult{}

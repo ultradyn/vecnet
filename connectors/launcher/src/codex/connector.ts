@@ -264,7 +264,7 @@ export function startCodexConnector(o: {
   let markStopped!: (outcome: CodexConnectorOutcome) => void;
   const finished = new Promise<CodexConnectorOutcome>(resolve => { markStopped = resolve; });
   let lostCleanup: Promise<unknown> | undefined;
-  let publisher: StatusPublisher | undefined, duplicateLogged = false, lastFile = '';
+  let publisher: StatusPublisher | undefined, duplicateLogged = false, lastFile = '', fileOutage = false;
   const overLogged = new Set<string>();
 
   function serial(fn: () => Promise<void>): Promise<void> {
@@ -293,6 +293,9 @@ export function startCodexConnector(o: {
     if (s.state === 'absent' || s.state === 'unlocatable') log.info('codex_connector_disabled', { reason: s.state === 'absent' ? 'no_bindings_file' : 'invalid_authority_path' });
     else if (s.state === 'refused') log.warn('codex_bindings_refused', { reason: s.reason });
     else if (s.state === 'invalid') log.warn('codex_bindings_invalid', { reason: s.reason });
+    // Told here: the engines that saw the outage are retired, and the new ones know of none.
+    if (s.state === 'refused' || s.state === 'invalid') fileOutage = true;
+    else if (s.state === 'ok' && fileOutage) { fileOutage = false; log.warn('codex_bindings_recovered'); }
   }
   function onLeaseLost() {
     if (stopReason === 'status_lock_lost') return;

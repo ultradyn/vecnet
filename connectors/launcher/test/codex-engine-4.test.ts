@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import childProcess, { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
+import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, existsSync, renameSync, symlinkSync, unlinkSync } from 'node:fs';
+import fs, { chmodSync, writeFileSync, readFileSync, existsSync, renameSync, symlinkSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ownerOf } from '../src/codex/ownership.ts';
 import type { InflightRow } from '../src/codex/engine.ts';
@@ -11,6 +14,7 @@ import { CodexRpcError } from '../src/codex/rpc.ts';
 import { readInTurn } from '../src/backends/codex-app-server/rpc.ts';
 import type { CodexRpc } from '../src/codex/rpc.ts';
 import type { AllowedMethod } from '../src/codex/protocol.ts';
+import { createWatchPool } from '../src/delivery/watch-pool.ts';
 import { threadId, minute, hour, stub, eventually, harness, active, row, receiptSettles, claimReservations, deliveryGuards, ambiguousAfterAccept } from './codex-engine-harness.ts';
 import type { RecoveryHarness } from './codex-engine-harness.ts';
 
@@ -764,6 +768,41 @@ test('a push that a config change turns away is tried again', { skip: process.pl
   assert.equal(claims(), before, 'nothing is claimed once no wake waits');
 });
 
+test('a check for which no file descriptor is left fails like any other, and is made again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), { spawn } = childProcess; let none = true, bare = 0;
+  t.after(() => { childProcess.spawn = spawn; syncBuiltinESMExports(); });
+  childProcess.spawn = ((file: string, args: string[], options: object) => {
+    if (!none || !args.includes('verify')) return spawn(file, args, options);
+    bare++;
+    // What Node returns then: no pipes, no pid, and 'error' on the next tick.
+    const child = Object.assign(new EventEmitter(), { stdin: undefined, stdout: undefined, stderr: undefined, pid: undefined, exitCode: null as number | null, signalCode: null });
+    process.nextTick(() => { child.exitCode = -24; child.emit('error', new Error('spawn EMFILE')); child.emit('close', -24); });
+    return child;
+  }) as typeof spawn; syncBuiltinESMExports();
+  rewriteConfig(h); h.engine.setOverLimit(false); await h.tick(100);
+  assert.ok(bare); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'identity_unverified' });
+  none = false; await h.tick(1000); assert.deepEqual(h.engine.liveness(), { live: true });
+  await h.wake(); assert.equal(h.sends().length, 1);
+});
+
+// The npm command is a wrapper: what it started can outlive it, with the output still open.
+for (const end of ['by itself', 'at its time limit', 'with the engine'] as const) test(`a command that ends ${end} is not waited for when a process holds its output`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), pids = h.plan.trace + '.holders', bin = h.deps.vecnetBin, cli = readFileSync(bin, 'utf8');
+  const holders = () => existsSync(pids) ? readFileSync(pids, 'utf8').trim().split('\n').map(Number) : [];
+  const alive = () => holders().filter(pid => { try { process.kill(pid, 0); return true; } catch { return false; } });
+  t.after(() => { for (const pid of alive()) process.kill(pid, 'SIGKILL'); });
+  // Without an end of its own the command has given the whole answer, and that must not count.
+  writeFileSync(bin, cli.replace('exec', `case "$*" in *verify*) /bin/sleep 60 & echo $! >> '${pids}'; ${end === 'by itself' ? '' : `echo '{"verified":true}'; wait;;`} esac\nexec`));
+  const failed = () => h.log.entries.filter(e => e.msg === 'codex_binding_auth_unverified').length;
+  rewriteConfig(h); h.engine.setOverLimit(false); h.clock.advance(1);
+  await eventually(() => holders().length > 0, 'the check has started'); await delay(100); assert.equal(failed(), 0);
+  if (end === 'at its time limit') h.clock.advance(5000);
+  if (end === 'with the engine') await h.engine.stop();
+  else if (end === 'at its time limit') await eventually(() => failed() === 1, 'the check has failed');
+  else { await h.sync(); assert.deepEqual(h.engine.liveness(), { live: true }); assert.equal(failed(), 0); }
+  assert.ok(alive().includes(holders()[0]), 'it waited for the holder');
+});
+
 test('a watch that cannot be started is tried again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t), crash = h.plan.trace + '.crash', { spawn } = childProcess; let refused = 0;
   t.after(() => { childProcess.spawn = spawn; syncBuiltinESMExports(); });
@@ -776,7 +815,7 @@ test('a watch that cannot be started is tried again', { skip: process.platform =
   assert.equal(refused, 3); await h.wake(); assert.equal(h.sends().length, 1);
 });
 
-test('a watch that never starts is tried once a second, whatever else checks it', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+test('a watch that never starts is tried after a growing delay, whatever else checks it', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t), crash = h.plan.trace + '.crash', { spawn } = childProcess; let refused = 0;
   t.after(() => { childProcess.spawn = spawn; syncBuiltinESMExports(); });
   childProcess.spawn = ((file: string, args: string[], options: object) => {
@@ -786,8 +825,28 @@ test('a watch that never starts is tried once a second, whatever else checks it'
   h.plan.watchCrash = crash; h.save(); writeFileSync(crash, ''); await eventually(() => !existsSync(crash));
   for (let i = 0; i < 50 && !refused; i++) { await h.tick(1000); await delay(10); }
   for (let i = 0; i < 5; i++) await h.tick(minute); // Each heartbeat checks the watch too.
-  refused = 0; for (let i = 0; i < 20; i++) await h.tick(1000);
-  assert.ok(refused >= 15 && refused <= 25, `got ${refused} attempts in 20 seconds`);
+  refused = 0; for (let i = 0; i < 18; i++) { h.engine.setOverLimit(false); await h.tick(10_000); }
+  assert.ok(refused >= 2 && refused <= 4, `got ${refused} attempts in three minutes`);
+});
+
+test('a watch that ends at once is started less and less often, and at once after its config was repaired', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), { spawn } = childProcess; let ends = 0, pinned = true;
+  t.after(() => { childProcess.spawn = spawn; syncBuiltinESMExports(); });
+  childProcess.spawn = ((file: string, args: string[], options: object) => {
+    if (!pinned || !args.includes('watch')) return spawn(file, args, options);
+    ends++; const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), pid: undefined, exitCode: null as number | null, signalCode: null });
+    setImmediate(() => { child.exitCode = 1; child.emit('close', 1); });
+    return child;
+  }) as typeof spawn; syncBuiltinESMExports();
+  const told = () => h.log.entries.filter(e => /^codex_watch_(failing|recovered)$/.test(e.msg));
+  const pass = async (seconds: number) => { for (let i = 0; i < seconds; i++) { await h.tick(1000); await delay(1); } };
+  await endWatch(h); beside(h, {}); await pass(60);
+  assert.ok(ends >= 4 && ends <= 6, `got ${ends} starts in a minute`);
+  assert.deepEqual(told(), [{ level: 'warn', msg: 'codex_watch_failing', meta: { threadId, failures: 3, code: 1 } }]);
+  await pass(240); assert.ok(ends <= 11, `got ${ends} starts in five minutes`); assert.equal(told().length, 1);
+  pinned = false; const before = runsOf(h, 'watch'); rewriteConfig(h); await pass(3);
+  await watchStarted(h, before + 1); await quietWake(h); assert.deepEqual(sentIds(h), ['vecnet_w1']);
+  assert.deepEqual(told()[1], { level: 'warn', msg: 'codex_watch_recovered', meta: { threadId } }); assert.equal(told().length, 2);
 });
 
 for (const error of [new CodexRpcError(-32001, 'Server overloaded; retry later.'), new CodexRpcError(-1, 'response_timeout', true)]) test(`a wake is sent although thread/resume fails twice as the thread loads (${error.message})`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
@@ -1582,15 +1641,99 @@ test('unsent rows of an ended binding are dropped, and the new one sends their w
   assert.deepEqual(h.kv.keys().filter(key => /^(?:inflight|claiming|releasing):/.test(key)), []);
 });
 
-test('an authority file that cannot be read still quarantines the row of an earlier generation', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+const authorityOf = (h: RecoveryHarness) => join(dirname(h.plan.trace), '.local', 'state', 'vecnet', 'codex', 'bindings.json');
+/** No descriptor is left for the authority file, once, when `place` in the engine asks whose binding it is. */
+function shortageAt(t: TestContext, place: string) {
+  const { openSync } = fs, asks = new RegExp(`at ownsBinding .*\\n\\s+at (?:async )?(?:Object\\.)?${place} `), hit = { count: 0 };
+  t.after(() => { fs.openSync = openSync; syncBuiltinESMExports(); });
+  fs.openSync = ((path: string, ...rest: [number]) => {
+    if (!hit.count && String(path).endsWith('/bindings.json') && asks.test(new Error().stack!)) {
+      hit.count++; throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+    }
+    return openSync(path, ...rest);
+  }) as typeof openSync; syncBuiltinESMExports();
+  return hit;
+}
+const w1 = { items: [{ id: 'w1', priority: 'wake' }], events: [{ type: 'delivery', data: { delivery_id: 'w1', message: { priority: 'wake' } } }] };
+async function sentWithin(h: RecoveryHarness, seconds: number) {
+  for (let i = 0; i < seconds * 2 && !h.sends().length; i++) { await h.tick(500); await delay(5); }
+  await h.tick(minute); // Nothing sends it again.
+}
+
+for (const place of ['recallEarlierBindings', 'verifyAdmission', 'openWatch', 'startWatch', 'push', 'transmit']) test(`an authority file that cannot be opened once in ${place} does not end the binding`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t); await h.engine.stop();
+  const guard = place === 'transmit' ? { guardFailure: 'refuse' } : {}, hit = shortageAt(t, place);
+  beside(h, { ...w1, ...guard }); await h.relaunch();
+  for (let i = 0; i < 100 && !hit.count; i++) { await h.tick(100); await delay(10); }
+  assert.equal(hit.count, 1); beside(h, w1);
+  assert.notEqual((h.engine.liveness() as { reason?: string }).reason, 'ownership_changed'); assert.equal(h.sends().length, 0);
+  await sentWithin(h, 40);
+  assert.deepEqual(sentIds(h), ['vecnet_w1'], 'sent once'); assert.deepEqual(h.engine.liveness(), { live: true });
+  if (place === 'transmit') assert.ok(h.releases().length, 'the claim of the failed guard is released');
+});
+
+for (const fault of ['cannot be opened once', 'is not valid for a while', 'is not valid while the limit ends', 'is not valid while the engine stops and starts again'] as const) test(`the row of an earlier binding waits for an authority file that ${fault} at the start`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t, { status: active });
-  h.fake.withholdNextItem(); await h.wake(); const sent = h.rows()[0];
-  await rebind(h);
-  const path = join(dirname(h.plan.trace), '.local', 'state', 'vecnet', 'codex', 'bindings.json'), good = readFileSync(path, 'utf8');
-  writeFileSync(path, '{'); await h.relaunch(); await eventually(() => h.engine.state() === 'ready'); await h.sync();
-  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'ownership_changed' }); assert.ok(h.kv.get('inflight:' + sent.key));
-  await h.engine.stop(); writeFileSync(path, good); await h.restart();
-  assert.deepEqual(h.engine.liveness(), { live: true });
+  h.fake.withholdNextItem(); await h.wake(); const sent = h.rows()[0]; assert.equal(h.sends().length, 1);
+  await rebind(h); const path = authorityOf(h), good = readFileSync(path, 'utf8'), opens = h.opens;
+  const hit = fault === 'cannot be opened once' ? shortageAt(t, 'recallEarlierBindings') : undefined;
+  if (!hit) writeFileSync(path, '{');
+  const watchPool = createWatchPool({ log: h.log }); t.after(() => watchPool.close());
+  h.deps.watchPool = watchPool; // As in the connector. An engine closes a pool of its own when it stops.
+  await h.relaunch(); await h.sync();
+  if (hit) assert.equal(hit.count, 1);
+  // The connector does either at any time, and neither may judge the row.
+  if (fault === 'is not valid while the limit ends') h.engine.setOverLimit(false);
+  if (fault === 'is not valid while the engine stops and starts again') { await h.engine.stop(); h.engine.start(); }
+  if (!hit) { for (let i = 0; i < 20; i++) await h.tick(1000); }
+  assert.equal(h.opens, opens, 'nothing is started before the file has told whose the row is');
+  assert.equal(quarantines(h), 0); assert.ok(h.kv.get('inflight:' + sent.key));
+  if (!hit) writeFileSync(path, good);
+  for (let i = 0; i < 200 && h.engine.state() !== 'ready'; i++) { await h.tick(100); await delay(5); }
+  await connected(h, 3);
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.deepEqual(h.engine.setAside(), ['w1']); assert.equal(quarantines(h), 0);
+  await h.wake([{ id: 'w2', priority: 'wake' }]);
+  // wake() does not wait for the watch of an engine that was only started again.
+  await eventually(() => h.records().some(r => r.ack && r.watchRevision === h.plan.revision), 'the watch announces the wake');
+  for (let i = 0; i < 200 && h.sends().length < 2; i++) { await h.tick(100); await delay(5); }
+  await connected(h, 10); assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2'], 'each wake is sent once');
+});
+
+test('a binding that cannot be verified is told of once, and once when it can be again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), path = authorityOf(h), good = readFileSync(path, 'utf8');
+  const told = () => h.log.entries.filter(e => e.msg.startsWith('codex_binding_auth_')), one = (msg: string) => ({ level: 'warn', msg, meta: { threadId } });
+  const pair = [one('codex_binding_auth_unverified'), one('codex_binding_auth_recovered')];
+  const live = async () => { for (let i = 0; i < 40 && !h.engine.liveness().live; i++) await h.tick(1000); assert.deepEqual(h.engine.liveness(), { live: true }); };
+  writeFileSync(path, '{'); h.engine.setOverLimit(false); for (let i = 0; i < 90; i++) await h.tick(1000);
+  assert.deepEqual(told(), pair.slice(0, 1)); writeFileSync(path, good); await live(); assert.deepEqual(told(), pair);
+  await h.tick(minute); await h.tick(minute); assert.equal(told().length, 2, 'a check that goes well says nothing');
+  beside(h, { verifyFailure: true }); await h.tick(minute); for (let i = 0; i < 30; i++) await h.tick(1000);
+  assert.deepEqual(told(), [...pair, pair[0]]); beside(h, {}); await live(); assert.deepEqual(told(), [...pair, ...pair]);
+});
+
+test('a damaged row beside the release of an earlier binding still disables the binding', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active });
+  h.plan.releaseFailure = true; h.save(); h.fake.failNext('turn/steer', { code: -32603, message: 'internal error' }); await h.wake();
+  const sent = h.rows()[0]; assert.ok(h.kv.get('releasing:' + sent.claim)); await rebind(h);
+  h.kv.set('inflight:' + sent.key, '{'); await h.relaunch(); await h.sync();
+  for (let i = 0; i < 5; i++) await h.tick(1000);
+  assert.equal(quarantines(h), 1); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'ownership_changed' });
+});
+
+// The connector's reload retires such an engine, but only at its next look.
+for (const state of ['refused', 'not valid', 'gone', "another owner's"] as const) test(`a binding whose authority file is ${state} for a moment ${state === 'refused' || state === 'not valid' ? 'goes on after it' : 'has ended'}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), path = authorityOf(h), good = readFileSync(path, 'utf8'), watches = runsOf(h, 'watch');
+  if (state === 'refused') chmodSync(path, 0o644);
+  if (state === 'not valid') writeFileSync(path, '{');
+  if (state === 'gone') unlinkSync(path);
+  if (state === "another owner's") writeFileSync(path, good.replaceAll('a'.repeat(32), 'b'.repeat(32)));
+  beside(h, w1); for (let i = 0; i < 5; i++) await h.tick(1000);
+  h.engine.setOverLimit(false); await h.tick(1000);
+  const lasts = state === 'refused' || state === 'not valid';
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: lasts ? 'identity_unverified' : 'ownership_changed' }); assert.equal(h.sends().length, 0);
+  writeFileSync(path, good); chmodSync(path, 0o600); await sentWithin(h, 40);
+  assert.deepEqual(h.engine.liveness(), lasts ? { live: true } : { live: false, reason: 'ownership_changed' });
+  assert.deepEqual(sentIds(h), lasts ? ['vecnet_w1'] : []); if (!lasts) assert.equal(runsOf(h, 'watch'), watches);
 });
 
 // The connector reads the file every 10 s, so it does not see a path that is back
@@ -1664,6 +1807,18 @@ for (const cause of ['its config led elsewhere', 'the hub was away'] as const) t
   unlinkSync(lost); await connected(h, 15); // The heartbeat is more than 40 s away.
   assert.deepEqual(h.engine.liveness(), { live: true }); await watchStarted(h, before + 1);
   await quietWake(h); assert.deepEqual(sentIds(h), ['vecnet_w1']);
+});
+
+// The first check fails, so there is no watch that could announce what waits.
+for (const seconds of [4, 12]) test(`a wake that waits when the connector starts during an outage is sent within 10 s of a hub that returns after ${seconds} s`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), away = h.plan.trace + '.identity-lost', before = runsOf(h, 'watch');
+  await h.engine.stop(); writeFileSync(away, '');
+  beside(h, { items: [{ id: 'w1', priority: 'wake' }], events: [{ type: 'delivery', data: { delivery_id: 'w1', message: { priority: 'wake' } } }] });
+  await h.relaunch(); await eventually(() => h.engine.state() === 'ready'); await connected(h, seconds);
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'identity_unverified' }); assert.equal(runsOf(h, 'watch'), before);
+  unlinkSync(away); await connected(h, 8); await watchStarted(h, before + 1);
+  for (let i = 0; i < 20 && !h.sends().length; i++) { await h.tick(100); await delay(10); }
+  assert.deepEqual(h.engine.liveness(), { live: true }); assert.deepEqual(sentIds(h), ['vecnet_w1']);
 });
 
 // Not the retry of a failed check, but the next event finds the binding in order.

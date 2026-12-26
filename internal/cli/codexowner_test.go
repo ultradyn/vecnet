@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,92 @@ func TestCodexAppServerTransferDuringPollFailsClosed(t *testing.T) {
 	_, out, _ := f.run(t, "c1", "wake")
 	if strings.Contains(out, "private") || !bytes.Equal(before, f.bytes(t)) {
 		t.Fatalf("stale poll committed: %s", out)
+	}
+}
+
+// The engine keeps a refusal for as long as the binding has its generation, so a
+// bindings file that says nothing about its owner must give no answer at all.
+func TestCodexAppServerRefusesOnlyAChangedOwner(t *testing.T) {
+	mode := func(mode os.FileMode) func(*testing.T, *appHookFixture, string) {
+		return func(t *testing.T, _ *appHookFixture, path string) {
+			if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+				t.Skip("needs file permissions that bind this user")
+			}
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	content := func(change func(string) string) func(*testing.T, *appHookFixture, string) {
+		return func(t *testing.T, _ *appHookFixture, path string) {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cliFixtureWriteFile(path, []byte(change(string(raw))), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	owner := func(change func(*codexBinding)) func(*testing.T, *appHookFixture, string) {
+		return func(t *testing.T, f *appHookFixture, _ string) { f.updateOwner(t, change) }
+	}
+	const refused = "{\"version\":1,\"deliveries\":[],\"refused\":\"identity_changed\"}\n"
+	for _, tc := range []struct {
+		name  string
+		spoil func(*testing.T, *appHookFixture, string)
+		want  string
+	}{
+		{"cannot be opened", mode(0), ""},
+		{"writable for others", mode(0666), ""},
+		{"readable for others", mode(0644), ""},
+		{"not a file", func(t *testing.T, _ *appHookFixture, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}, ""},
+		{"cut", content(func(raw string) string { return raw[:len(raw)/2] }), ""},
+		{"empty", content(func(string) string { return "" }), ""},
+		{"a row that is not valid", content(func(raw string) string { return strings.Replace(raw, bindT1, "x", 1) }), ""},
+		{"gone", func(t *testing.T, _ *appHookFixture, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}, refused},
+		{"no owner", content(func(string) string { return `{"version":1,"bindings":[]}` }), refused},
+		{"another generation", owner(func(b *codexBinding) { b.Generation = strings.Repeat("b", 32) }), refused},
+		{"another thread", owner(func(b *codexBinding) { b.ThreadID = bindT2 }), refused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAppHookFixture(t)
+			f.add(t, "wake", "one", "")
+			path := f.env["VECNET_CODEX_BINDINGS"]
+			good, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := f.bytes(t)
+			tc.spoil(t, f, path)
+			out, _ := runHookFormatting(t, f.env, "hook", "--event", "app-server", "--claim", "c1", "--priorities", "wake", "--expect-hub", f.hub, "--expect-caller", "peer_test", "--thread", bindT1, "--codex-home", f.env["CODEX_HOME"], "--expect-generation", appHookGeneration)
+			if out != tc.want || !bytes.Equal(before, f.bytes(t)) {
+				t.Fatalf("claim answered %q, want %q; state changed=%v", out, tc.want, !bytes.Equal(before, f.bytes(t)))
+			}
+			if out, _ := f.releaseOutput(t, "c1"); out != tc.want {
+				t.Fatalf("release answered %q, want %q", out, tc.want)
+			}
+			if tc.want != "" {
+				return
+			}
+			_ = os.Remove(path) // Its mode may keep it from being written.
+			if err := cliFixtureWriteFile(path, good, 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, _, _ := f.run(t, "c2", "wake")
+			appHookIDs(t, got, "dly_1")
+		})
 	}
 }
 
