@@ -1,7 +1,7 @@
 export interface RouteCheckDeps {
   fetch?: typeof fetch;
   readFile(path: string): Promise<string | Uint8Array>;
-  /** How long the whole check may take, the body of the reply included. */
+  /** How long the request may take, the body of the reply included. The key file has as long before that. */
   timeoutMs?: number;
 }
 export interface Route { base_url: string; key_file?: string }
@@ -11,6 +11,18 @@ const TIMEOUT_MS = 5_000;
 // capabilities() and health() ask for the same routes, one right after the other.
 const SHARED_MS = 5_000;
 const AT_ONCE = 4;
+
+/**
+ * Calls end after ms in which the event loop ran. Each of the ten steps counts
+ * once, however long the loop stands still in it: on Windows the reading of a
+ * key file blocks it, also for the requests of other checks. Returns the cancel.
+ */
+function limit(ms: number, end: () => void): () => void {
+  let steps = 10, timer: ReturnType<typeof setTimeout>;
+  const next = () => { if (steps-- > 0) timer = setTimeout(next, ms / 10); else end(); };
+  next();
+  return () => clearTimeout(timer);
+}
 
 export async function checkRoute(route: Route, deps: RouteCheckDeps, signal?: AbortSignal): Promise<RouteResult> {
   let url: URL;
@@ -24,26 +36,30 @@ export async function checkRoute(route: Route, deps: RouteCheckDeps, signal?: Ab
   const controller = new AbortController();
   let end!: () => void;
   const ended = new Promise<never>((_resolve, reject) => { end = () => { reject(new Error('route check ended')); controller.abort(); }; });
-  const timer = setTimeout(end, deps.timeoutMs ?? TIMEOUT_MS);
+  const timed = () => limit(deps.timeoutMs ?? TIMEOUT_MS, end);
+  let cancel = timed();
   signal?.addEventListener('abort', end, { once: true });
   // Not the abort alone: it does not always end a fetch whose reply stalls after the headers.
-  try { return await Promise.race([ask(url, route, deps, controller.signal), ended]); }
+  try { return await Promise.race([ask(url, route, deps, controller.signal, () => { cancel(); cancel = timed(); }), ended]); }
   catch { return { ok: false, models: [], detail: signal?.aborted ? 'aborted' : 'route_unavailable' }; }
-  finally { clearTimeout(timer); signal?.removeEventListener('abort', end); }
+  finally { cancel(); signal?.removeEventListener('abort', end); }
 }
 
-async function ask(url: URL, route: Route, deps: RouteCheckDeps, signal: AbortSignal): Promise<RouteResult> {
-  const headers = new Headers();
+async function ask(url: URL, route: Route, deps: RouteCheckDeps, signal: AbortSignal, begins: () => void): Promise<RouteResult> {
+  // A connection of its own: the server can drop one that is kept while the launcher stands still, and the next request on it fails.
+  const headers = new Headers({ connection: 'close' });
   if (route.key_file) {
     const key = Buffer.from(await deps.readFile(route.key_file)).toString('utf8').trim();
+    if (signal.aborted) throw new Error('route check ended'); // Its limits are over, and must not begin again.
     if (!key || /[\r\n]/.test(key)) return { ok: false, models: [], detail: 'invalid_key' };
     headers.set('authorization', `Bearer ${key}`);
   }
   url.pathname = `${url.pathname.replace(/\/+$/, '')}/models`;
   url.search = ''; url.hash = '';
+  begins();
   const response = await (deps.fetch ?? fetch)(url, { method: 'GET', headers, redirect: 'error', signal });
-  if (!response.ok) return { ok: false, models: [], detail: 'route_unavailable' };
-  const body: unknown = await response.json();
+  if (!response.ok) { void response.body?.cancel().catch(() => {}); return { ok: false, models: [], detail: 'route_unavailable' }; }
+  const body: unknown = JSON.parse(await text(response, signal));
   if (!body || typeof body !== 'object' || !('data' in body) || !Array.isArray(body.data) || body.data.length === 0 ||
       !body.data.every(x => x && typeof x === 'object' && typeof x.id === 'string' && x.id.length > 0)) {
     return { ok: false, models: [], detail: 'invalid_models' };
@@ -53,6 +69,18 @@ async function ask(url: URL, route: Route, deps: RouteCheckDeps, signal: AbortSi
   const auth = headers.get('authorization')?.slice(7);
   if (auth && models.some(x => x.includes(auth))) return { ok: false, models: [], detail: 'invalid_models' };
   return { ok: true, models };
+}
+
+/** The body, read here because an abort does not always end response.json(), and its connection then stays open for minutes. */
+async function text(response: Response, signal: AbortSignal): Promise<string> {
+  if (!response.body) return '';
+  const reader = response.body.getReader(), chunks: Uint8Array[] = [];
+  signal.addEventListener('abort', () => { void reader.cancel().catch(() => {}); }, { once: true });
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return new TextDecoder().decode(Buffer.concat(chunks));
+    chunks.push(value);
+  }
 }
 
 /**
