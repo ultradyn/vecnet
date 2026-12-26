@@ -407,6 +407,15 @@ case "$4" in list-sessions) echo "no server running on $2" >&2; exit 1;; esac
         self.assertFalse(self.tmux_dir.exists())
         self.assertTrue(self.harness.results['teardown']['private_server_stopped'])
 
+    def test_the_teardown_says_first_that_it_runs_and_what_it_would_leave(self):
+        self.harness.evidence.mkdir()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.harness.teardown(keep_evidence=False)
+        first = out.getvalue().splitlines()[0]
+        for part in ('teardown', 'Ctrl-C', str(self.harness.run), str(self.tmux_dir)):
+            self.assertIn(part, first)
+
     def test_teardown_waits_for_the_last_process_of_the_sandbox(self):
         self.harness.evidence.mkdir()
         late = self.harness.run / 'late'
@@ -451,8 +460,10 @@ case "$4" in list-sessions) echo "no server running on $2" >&2; exit 1;; esac
 
 
 class ReportTests(unittest.TestCase):
+    stops = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
     def report(self, out=None, **steps):
-        for number in (signal.SIGTERM, signal.SIGHUP):
+        for number in self.stops:
             self.addCleanup(signal.signal, number, signal.getsignal(number))
         run = mock.MagicMock(**steps)
         run.finish.return_value = dict(run_dir='/run', results={})
@@ -481,32 +492,35 @@ class ReportTests(unittest.TestCase):
     def test_a_stopped_run_ends_its_teardown(self):
         def unhandled(*_):
             raise AssertionError('the signal has its default effect')
-        for number in (signal.SIGTERM, signal.SIGHUP):
+        for number in self.stops:
             ended = []
 
             def teardown(_):  # a closed terminal can send it twice: from the kernel and from the shell
-                for again in (signal.SIGHUP, signal.SIGTERM):
+                for again in self.stops:
                     signal.raise_signal(again)
+                # Ctrl-C also reaches the commands that the teardown runs.
+                self.assertEqual(subprocess.run(['sh', '-c', 'kill -INT $$; echo on'], capture_output=True).stdout, b'on\n')
                 ended.append(True)
             for at in ('hold_control', 'finalize_proof'):
                 with self.subTest(signal=number, at=at):
-                    for each in (signal.SIGTERM, signal.SIGHUP):
+                    for each in self.stops:
                         signal.signal(each, unhandled)
                     code, reported = self.report(**{f'{at}.side_effect': lambda: signal.raise_signal(number),
                                                     'teardown.side_effect': teardown})
                     self.assertEqual((code, reported), (128 + number, 1))
                     self.assertTrue(ended.pop())
-        with self.subTest('a second signal while the stopped step cleans up'):
-            def step():
-                try:
-                    signal.raise_signal(signal.SIGHUP)
-                finally:
-                    signal.raise_signal(signal.SIGTERM)
-            for each in (signal.SIGTERM, signal.SIGHUP):
-                signal.signal(each, unhandled)
-            self.assertEqual(self.report(**{'hold_control.side_effect': step}), (128 + signal.SIGHUP, 1))
+        for first, second in ((signal.SIGHUP, signal.SIGTERM), (signal.SIGINT, signal.SIGINT)):
+            with self.subTest('a second signal while the stopped step cleans up', first=first):
+                def step():
+                    try:
+                        signal.raise_signal(first)
+                    finally:
+                        signal.raise_signal(second)
+                for each in self.stops:
+                    signal.signal(each, unhandled)
+                self.assertEqual(self.report(**{'hold_control.side_effect': step}), (128 + first, 1))
         with self.subTest('a signal that comes during the teardown'):
-            for each in (signal.SIGTERM, signal.SIGHUP):
+            for each in self.stops:
                 signal.signal(each, unhandled)
             self.assertEqual(self.report(**{'teardown.side_effect': teardown}), (0, 0))
 

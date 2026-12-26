@@ -118,10 +118,11 @@ def must(cmd: str, what: str) -> str:
     return out
 
 
-STOPS = (signal.SIGTERM, signal.SIGHUP)
+STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 def ignore_stops() -> None:
+    """From here on, also for the commands that are started: Ctrl-C reaches them too."""
     for number in STOPS:
         signal.signal(number, signal.SIG_IGN)
 
@@ -129,10 +130,10 @@ def ignore_stops() -> None:
 def stop_through_teardown() -> None:
     """A run that is told to stop, or whose terminal is closed, still tears down."""
     def stop(number, _):
-        ignore_stops()  # a closed terminal can send its signal twice
+        ignore_stops()  # a closed terminal can send its signal twice, and a person presses Ctrl-C again
         sys.exit(128 + number)
     for number in STOPS:
-        if signal.getsignal(number) != signal.SIG_IGN:  # as nohup sets it
+        if signal.getsignal(number) != signal.SIG_IGN:  # as nohup sets it, or a shell for a job in the background
             signal.signal(number, stop)
 
 
@@ -2068,7 +2069,8 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
     # ------------------------------------------------------------ teardown --
 
     def teardown(self, keep_evidence) -> None:
-        log("phase 13: verified teardown")
+        log(f"phase 13: verified teardown; it ends by itself, and Ctrl-C does not stop it. "
+            f"If it is killed, delete {self.run} and {self.tmux_dir} by hand")
         errors = []
         gone = ""
         # Stop only this run's tracked daemon; never sweep host processes.
