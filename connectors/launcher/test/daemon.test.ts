@@ -181,6 +181,74 @@ test('a backend whose capabilities() fails at restart: the lane keeps its last k
   for (const item of items) assert.ok(Buffer.byteLength(item.text) <= cap, `${Buffer.byteLength(item.text)} bytes exceeds the backend cap`);
 });
 
+const twoBackends = {
+  backends: [{ id: 'fake', module: '../test/fake-backend-plugin.ts', config: {} }, { id: 'slow', module: '../test/fake-backend-plugin.ts', config: {} }],
+  policies: { default: { backends: ['fake', 'slow'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 5, max_open_sessions: 9, launches_per_hour: 30 } },
+};
+test('the start waits 10 s for all backends together: one that is not ready then is down until it answers, and holds up no other', async t => {
+  const h = await harness(t, { cfg: twoBackends });
+  const { jobId, thread } = await launched(h);
+  h.backend.finishTurn(jobId, 'while the launcher was down');
+  const slow = createFakeBackend({ id: 'slow' }), caps = slow.capabilities.bind(slow);
+  let asked = 0, answer!: () => void, started = false;
+  const ready = new Promise<void>(resolve => { answer = resolve; });
+  slow.capabilities = async () => { asked++; await ready; return caps(); };
+  const restart = h.restart({ backends: new Map([['slow', slow], ['fake', h.backend]]) }).then(() => { started = true; });
+  await until(() => asked === 1, 'the slow backend asked');
+  h.clock.advance(9_999); await settle();
+  assert.equal(started, false);
+  h.clock.advance(1); await restart;
+  await until(() => h.replies(thread).length === 1, 'the job of the other backend goes on');
+  await until(() => h.presence().some(p => JSON.stringify(p.quota).includes('"slow":"down"')), 'the slow backend reported down');
+  assert.match(h.log.text(), /backend not ready after 10 s.*"slow"/);
+  const refused = launch(h.clock.now(), { backend: 'slow' }), refusedId = refused.message.metadata['vecnet.job_id'] as string;
+  await h.push('delivery', refused);
+  await until(() => h.statuses(refusedId).length === 1, 'the refusal');
+  assert.deepEqual(h.statuses(refusedId)[0].output, { error: 'backend_unhealthy', reason: 'backend unavailable' });
+  answer();
+  await until(() => JSON.stringify(h.presence().at(-1)?.quota).includes('"slow":"ok"'), 'reported ok without a wait for the heartbeat');
+  assert.equal(asked, 1, 'the check of the start counts, no second one ran beside it');
+  const { jobId: taken } = await launched(h, { backend: 'slow' });
+  assert.equal(slow.sessions()[0].spec.jobId, taken);
+});
+
+test('a job of a backend that is not ready at the start waits for it, and does not hold up the start', async t => {
+  const h = await harness(t, { cfg: twoBackends }), slow = createFakeBackend({ id: 'slow' }), both = new Map([['slow', slow], ['fake', h.backend]]);
+  await h.restart({ backends: both });
+  const { jobId } = await launched(h, { backend: 'slow' });
+  // One job runs already, and the launch of the other had not begun when the launcher ended.
+  const caps = slow.capabilities.bind(slow), reattach = slow.reattach.bind(slow);
+  let hangs = true, reattached = 0;
+  slow.capabilities = () => hangs ? new Promise<BackendCapabilities>(() => {}) : caps();
+  slow.reattach = (...args) => { reattached++; return hangs ? new Promise(() => {}) : reattach(...args); };
+  const d = launch(h.clock.now(), { backend: 'slow' }), waiting = d.message.metadata['vecnet.job_id'] as string;
+  await h.push('delivery', d);
+  await until(() => h.statuses(waiting).some(s => s.state === 'accepted'), 'accepted');
+  const restart = h.restart({ backends: both });
+  await settle(); h.clock.advance(10_000); await restart;
+  assert.equal(reattached, 0);
+  h.inspect(l => { for (const id of [jobId, waiting]) { assert.equal(l.job(id)!.reattachPending, true); assert.equal(l.job(id)!.terminal, null); } });
+  hangs = false; h.clock.advance(30_000);
+  await until(() => h.statuses(waiting).some(s => s.state === 'running'), 'the waiting job launched');
+  await until(() => h.inspect(l => [jobId, waiting].every(id => !l.job(id)!.reattachPending)), 'both attached');
+  assert.equal(reattached, 1); assert.equal(slow.sessions().length, 2);
+});
+
+test('a backend check that never ends gets another one, and does not stop the checks of the others', async t => {
+  const h = await harness(t, { cfg: twoBackends }), slow = createFakeBackend({ id: 'slow' }), caps = slow.capabilities.bind(slow), other = h.backend.health.bind(h.backend);
+  let hung = 0, others = 0;
+  slow.capabilities = () => ++hung === 1 ? new Promise<BackendCapabilities>(() => {}) : caps();
+  h.backend.health = () => { others++; return other(); };
+  const restart = h.restart({ backends: new Map([['slow', slow], ['fake', h.backend]]) });
+  await until(() => others === 1, 'checked at the start'); h.clock.advance(10_000); await restart;
+  for (const [beat, asked] of [[2, 1], [3, 2]]) {
+    h.clock.advance(300_000);
+    await until(() => others === beat, `heartbeat ${beat}`); await settle(); h.clock.advance(10_000); await settle();
+    assert.equal(hung, asked);
+  }
+  await until(() => JSON.stringify(h.presence().at(-1)?.quota).includes('"slow":"ok"'), 'ready after the second check');
+});
+
 test('a fatal event stream end stops the daemon: stopped settles, exit code 1, offline presence', async t => {
   const h = await harness(t);
   await h.daemon.stop();

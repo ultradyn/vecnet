@@ -37,10 +37,14 @@ class PaseoBackend implements Backend {
   async capabilities(): Promise<BackendCapabilities> {
     const available = await this.bridge.json<Preset[]>(['preset', 'list']);
     if (!Array.isArray(available)) throw new Error('invalid_paseo_presets');
-    const presets = [];
-    for (const [id, config] of Object.entries(this.config.presets)) {
+    // All at once: checkRoute itself lets only a few of them run at a time.
+    const checked = await Promise.all(Object.entries(this.config.presets).map(async ([id, config]) => {
       const preset = available.find(p => p.name === config.preset && p.mode !== null && fullAccessModes.has(p.mode));
-      if (!preset || (config.route && !(await this.ctx.checkRoute(config.route)).ok)) continue;
+      return { id, preset: preset && (!config.route || (await this.ctx.checkRoute(config.route)).ok) ? preset : undefined };
+    }));
+    const presets = [];
+    for (const { id, preset } of checked) {
+      if (!preset) continue;
       const slash = preset.provider_model.indexOf('/');
       presets.push({ id, provider: slash < 0 ? 'paseo' : preset.provider_model.slice(0, slash), model: slash < 0 ? preset.provider_model : preset.provider_model.slice(slash + 1), effort: preset.thinking, note: preset.description });
     }
@@ -65,7 +69,8 @@ class PaseoBackend implements Backend {
       const bot = await this.ctx.exec(['systemctl', '--user', 'is-active', 'paseo-bot.service'], { timeoutMs: 90_000, signal });
       if (bot.code !== 0 || bot.stdout.trim() !== 'active') degraded.push('paseo-bot.service inactive');
     } catch { if (signal?.aborted) throw signal.reason; degraded.push('systemd unavailable'); }
-    for (const preset of Object.values(this.config.presets)) if (preset.route && !(await this.ctx.checkRoute(preset.route, signal)).ok) degraded.push('preset route unavailable');
+    const routes = Object.values(this.config.presets).flatMap(preset => preset.route ? [this.ctx.checkRoute(preset.route, signal)] : []);
+    for (const route of await Promise.all(routes)) if (!route.ok) degraded.push('preset route unavailable');
     return { ok: degraded.length === 0, degraded, version };
   }
   async launch(spec: LaunchSpec, hooks: SessionHooks, signal?: AbortSignal): Promise<SessionHandle> {

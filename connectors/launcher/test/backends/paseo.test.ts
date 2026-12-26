@@ -138,6 +138,17 @@ test('health: doctor exit 1 is parsed; a failed paseo-bridge-watch unit shows in
   assert.equal((await h.entries()).find(x=>x.args[1]==='doctor')?.cwd,h.ws); assert.ok(h.calls.find(x=>x.argv.includes('doctor'))!.timeoutMs>=300_000);
   h.state.doctor={ok:true,checks:[]}; await h.save(); h.healthUnits([],false); assert.equal((await b.health()).ok,process.platform !== 'linux'); h.healthUnits([]); assert.equal((await b.health()).ok,true);
 });
+test('capabilities and health check the routes of all presets at the same time, and keep the order of the presets', async t => {
+  const h=await harness(t), presets=h.config.presets as Record<string,{preset:string; service_tier:string; route?:{base_url:string}}>;
+  for (const [i,name] of ['sol','claude','muse'].entries()) presets[name].route={base_url:`http://127.0.0.1:${1001+i}/v1`};
+  const open=new Map<string,(ok:boolean)=>void>(); h.ctx.checkRoute=route=>new Promise(resolve=>open.set(route.base_url.slice(17,21),ok=>resolve({ok,models:[]})));
+  const b=await h.create(), answer=async()=>{
+    while(open.size<3) await new Promise(resolve=>setTimeout(resolve,5));
+    open.get('1003')!(true); open.get('1002')!(false); open.get('1001')!(true); open.clear();
+  };
+  const [caps]=await Promise.all([b.capabilities(),answer()]); assert.deepEqual(caps.presets.map(x=>x.id),['sol','muse','cursor']);
+  const [health]=await Promise.all([b.health(),answer()]); assert.deepEqual(health.degraded,['preset route unavailable']);
+});
 test('turns: a wait with inner idle yields one turn_finished with the best-effort final block and launch.final_text best_effort; timeout waits again; error → failed turn', async t => {
   const h=await harness(t); h.state.waits=[{agentId:'a1',status:'timeout'},{agentId:'a1',status:'permission'},{agentId:'a1',status:'permission'},{agentId:'a1',status:'idle'},{agentId:'a1',status:'error',message:'SECRET failure'}]; h.state.reads=[['[User] question','thinking','[Thought] hidden','[Tool] command','final answer','second line']]; const b=await h.create(), s=await b.launch(h.spec,h.hooks); const rows=await take(s,3);
   assert.equal(rows[0].event.type,'progress'); assert.match(JSON.stringify(rows[0].event),/waiting for permission in Paseo/);

@@ -71,9 +71,9 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
 }
 /** The job with the nearest deadline has the least time to wait for the others. */
 const byDeadline = (jobs: JobRow[]) => jobs.sort((a,b) => a.deadlineAt - b.deadlineAt);
-export async function reattachAll(deps: LaunchDeps): Promise<ReattachOutcome[]> {
+export async function reattachAll(deps: LaunchDeps, ready: (job: JobRow) => boolean = () => true): Promise<ReattachOutcome[]> {
   const results: ReattachOutcome[] = [];
-  for (const job of byDeadline(deps.ledger.openJobs())) results.push(await reattach(job,deps));
+  for (const job of byDeadline(deps.ledger.openJobs())) if (ready(job)) results.push(await reattach(job,deps));
   return results;
 }
 /** `each` gets every outcome at once: a later reattach of the same pass can take long, or hang. */

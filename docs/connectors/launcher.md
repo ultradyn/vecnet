@@ -139,7 +139,7 @@ Use the `peer_id` that `peer add` printed.
     } } }
 ```
 
-  A preset names a T3 provider instance, a model and its option values exactly as `t3-bridge models --json` lists them. `runtime_modes` (optional) narrows the modes it offers; `route` (optional, `{base_url, key_file}`) makes `health()` probe a model route. `projects` (optional, `alias → {project_id}`) pins T3 project ids; otherwise the plugin resolves the project by `repo_root`.
+  A preset names a T3 provider instance, a model and its option values exactly as `t3-bridge models --json` lists them. `runtime_modes` (optional) narrows the modes it offers; `route` (optional, `{base_url, key_file}`) makes `health()` probe a model route; a route that has not answered in full after 5 s counts as unavailable. `projects` (optional, `alias → {project_id}`) pins T3 project ids; otherwise the plugin resolves the project by `repo_root`.
 
 **4. Check, install and start.**
 
@@ -407,6 +407,7 @@ Record the evidence (job ids, link, screenshots of the T3 thread) in the build's
 | `Event stream refused`, then nothing arrives | The hub or a proxy in front of it answered `GET /v1/events` with that status. The launcher keeps trying, and logs this once for each outage |
 | Unit exits 3 and stays stopped, `cursor_purged` | The hub no longer holds events the launcher missed while it was down, so launches, controls or inputs in that gap were never admitted. Check the open job threads and any launches sent to it meanwhile, then run once with `--accept-cursor-gap` (`node … main.ts run --config PATH --accept-cursor-gap`), which resumes from the hub's oldest retained event; then start the unit again |
 | Every launch `backend_unhealthy`; presence `blocked` | `just ln-run check` shows which backend is down and why |
+| `backend not ready after 10 s` | The launcher starts without waiting longer for this backend. It refuses the backend's launches with `backend_unhealthy` until the check that is still running ends, and tries to reattach its open jobs every 30 s. `just ln-run check` shows what is wrong if it stays down |
 | `policy_denied` / `project` | The alias is not in the requester's `projects` ceiling (the default allows none) |
 | `backend_error` on `full-access` (T3) | `vecnet-launcher` is not in `full_access.callers`; see [T3 prerequisites](#t3-prerequisites) |
 | A requester's replies get 422 `expired` | It replied to an old reply; reply to the launch message |
