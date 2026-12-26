@@ -10,6 +10,9 @@ const HINT_MIN = 250; // a hub may ask for 0, and still be stopping
 // time more tries than when each doubles its own wait from FIRST to MAX.
 const GAPS = [1000, 1600, 1600, 1600, 1600, 1600, 6000, 8000, 8000, 15000];
 const QUIET_TRIES = 3; // where GAPS goes on after the tries that a hint allowed
+// After a hint both take turns at an even pace for about a minute, then at the
+// last of GAPS. That is fewer tries than one a second from each for GRACE_MS.
+const EVEN = 1600, EVEN_TRIES = 38;
 
 function retryDelay(ms, random) {
   return Math.min(MAX, Math.round(ms * (0.8 + 0.4 * random())));
@@ -20,7 +23,7 @@ function retryDelay(ms, random) {
 // other. A stream that is down alone doubles its own wait.
 export function createOutage(now = Date.now) {
   const down = new Set(), sleepers = new Set();
-  let tries = 0, last = 0, quietUntil = 0, woken = false; // last: when the latest planned try is due
+  let tries = 0, last = 0, quietUntil = 0, even = 0, woken = false; // last: when the latest planned try is due; even: tries left at that pace
   return {
     // For waitFor: ends a wait when tab does, or when the other stream is back.
     or: (tab = SHOWN) => ({ onChange(fn) { const off = tab.onChange(fn); sleepers.add(fn); return () => { off(); sleepers.delete(fn); }; } }),
@@ -34,7 +37,7 @@ export function createOutage(now = Date.now) {
           me.wait = FIRST;
           woken = false;
           tries = down.size;
-          if (!tries) last = 0;
+          if (!tries) last = quietUntil = even = 0;
         }
         lost = true;
         down.add(me);
@@ -48,7 +51,9 @@ export function createOutage(now = Date.now) {
         pause() {
           down.delete(me);
           lost = true;
-          last = 0; // hiding the tab cut both waits short: no planned try is due any more
+          // Hiding the tab cut both waits short: no planned try is due any more. The
+          // even pace ends too: once shown both ask at once, on top of its count.
+          last = even = 0;
           for (const other of down) other.wait = Math.max(other.wait, Math.min(FIRST * 2 ** Math.ceil(tries / 2), MAX));
         },
         // up: the hub answered. Only a sure answer starts the waits afresh, and
@@ -74,6 +79,7 @@ export function createOutage(now = Date.now) {
           const again = now() < quietUntil, at = fall();
           const due = at + Math.round(Math.max(HINT_MIN, ms) * (0.8 + 0.4 * random()));
           quietUntil = at + ms + GRACE_MS;
+          even = EVEN_TRIES;
           me.wait = FIRST;
           last = again && last > at ? Math.min(last, due) : due;
           return due - at;
@@ -87,8 +93,10 @@ export function createOutage(now = Date.now) {
             last = at + Math.min(own, FIRST);
             return own;
           }
-          if (quiet) tries = QUIET_TRIES;
-          const gap = retryDelay(quiet ? FIRST : GAPS[Math.min(tries++, GAPS.length - 1)], random);
+          // A tab that was hidden when the hint came may have tries left long after it.
+          const paced = even > 0 && at < quietUntil + GRACE_MS;
+          if (paced) { even--; tries = GAPS.length - 1; } else if (quiet) tries = QUIET_TRIES;
+          const gap = retryDelay(paced ? EVEN : quiet ? FIRST : GAPS[Math.min(tries++, GAPS.length - 1)], random);
           // Never from a time further ahead than the longest hint (72 s with its
           // random part), which a clock set back leaves.
           last = (last > at && last - at <= 3 * MAX ? last : at) + gap;

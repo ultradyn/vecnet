@@ -85,7 +85,7 @@ for (const announced of [false, true]) {
   test(`the page is live within 2 s after the hub answers again: ${how}`, { timeout: 20000 }, async t => {
     for (const random of [() => 0, () => 0.5, () => 1]) {
       // The hub asks for 5 s before the first try; without a word the first tries start at once.
-      for (const away of announced ? [6000, 8000, 20000, 34000] : [100, 1000, 2500, 5000, 7000]) {
+      for (const away of announced ? [6000, 8000, 20000, 34000, 42000, 50000] : [100, 1000, 2500, 5000, 7000]) {
         const w = page(t, random);
         await w.pass(1000);
         assert.equal(w.state(), 'live');
@@ -187,6 +187,47 @@ test('a tab that is left for a moment while the hub is away goes on asking', { t
   }
 });
 
+test('a stop soon after an announced restart, without a notice of its own, is tried as any other', { timeout: 20000 }, async t => {
+  const w = page(t);
+  await w.pass(1000);
+  await w.go(HINT);
+  await w.pass(8000);
+  await w.back();
+  await w.pass(3000);
+  await w.go(0);
+  await w.pass(60000);
+  assert.ok(w.asked.length > 8 && w.asked.length <= doubling(60000), `${w.asked.length} requests in a minute, ${doubling(60000)} before`);
+  await w.close();
+});
+
+test('a tab that is left again and again after a restart notice asks no more often than before', { timeout: 20000 }, async t => {
+  const tab = fakeTab(), w = page(t, undefined, tab);
+  await w.pass(1000);
+  await w.go(HINT);
+  await w.pass(3000);
+  for (let i = 0; i < 5; i++) { await w.pass(5000); tab.set(true); await w.pass(5000); tab.set(false); }
+  await w.pass(67000);
+  // Two streams with waits of their own asked 33 times on average in these two minutes.
+  assert.ok(w.asked.length > 20 && w.asked.length <= 33, `${w.asked.length} requests in two minutes`);
+  await w.close();
+});
+
+test('a tab that is shown long after an announced restart does not make up for its tries', { timeout: 30000 }, async t => {
+  for (const heard of [2000, 8000]) {
+    const tab = fakeTab(), w = page(t, undefined, tab);
+    await w.pass(1000);
+    await w.go(HINT);
+    await w.pass(heard);
+    tab.set(true);
+    await w.pass(120000);
+    w.asked = [];
+    tab.set(false);
+    await w.pass(60000);
+    assert.ok(w.asked.length > 2 && w.asked.length <= 11, `hidden after ${heard} ms: ${w.asked.length} requests in the first minute in view`);
+    await w.close();
+  }
+});
+
 test('a stream that has ended for good leaves the other one its own long waits', { timeout: 30000 }, async t => {
   for (const ends of ['activity', 'events']) {
     for (const status of [403, 204]) {
@@ -241,7 +282,7 @@ test('on average the page tries an absent hub no more often than before', () => 
   const RUNS = 4000, marks = [3, 8, 20, 34, 40, 50, 60, 90, 120, 200].map(s => s * 1000);
   const count = (tries, sum) => { for (const at of tries) marks.forEach((m, k) => { if (at <= m) sum[k]++; }); };
   const end = marks[marks.length - 1];
-  for (const hint of [0, HINT]) {
+  for (const hint of [0, HINT, 60000]) {
     const page = marks.map(() => 0), before = marks.map(() => 0);
     for (let run = 0; run < RUNS; run++) {
       let at = 0;
@@ -291,15 +332,28 @@ test('a stream that missed the restart notice waits as the notice says too', () 
   let at = 1e12;
   const outage = createOutage(() => at), [a, b] = [outage.stream(() => 0.5), outage.stream(() => 0.5)];
   assert.equal(a.hint(HINT), 5000);
-  assert.equal(b.lost(), 6000);
+  assert.equal(b.lost(), 6600);
   at += 5000;
-  assert.equal(a.lost(), 2000);
+  assert.equal(a.lost(), 3200);
   // The longest notice that the hub gives, at the end of its random part.
   for (const random of [() => 0, () => 0.5, () => 1]) {
     const outage = createOutage(() => at), [a, b] = [outage.stream(random), outage.stream(random)];
     const heard = a.hint(60000), missed = b.lost();
     assert.ok(missed > heard && missed <= heard + 2000, `heard ${heard} ms, missed ${missed} ms`);
   }
+});
+
+test('a restart notice from long ago does not quicken the tries', () => {
+  // The poll of a hidden tab hears the notice alone; the tab is shown two minutes later.
+  let at = 1e12;
+  const outage = createOutage(() => at), [pump, feed] = [outage.stream(() => 0.5), outage.stream(() => 0.5)];
+  feed.pause();
+  pump.hint(HINT);
+  at += 120000;
+  feed.lost();
+  pump.lost();
+  for (let i = 0; i < 20; i++) at += Math.max(feed.lost(), pump.lost()) / 2;
+  assert.ok(at - 1e12 - 120000 > 100000, `20 rounds of tries in ${at - 1e12 - 120000} ms`);
 });
 
 test('an answer that a busy stream gets while the hub stops does not cut the announced wait short', () => {
