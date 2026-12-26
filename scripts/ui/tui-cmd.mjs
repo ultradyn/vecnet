@@ -21,7 +21,7 @@ try {
     await waitFor(':retry all');
     await shot('22-tui-cmd-initial');
 
-    // Any key closes help, and tmux keeps keys in order, so no wait is needed.
+    // Any key closes a help that shows whole, and tmux keeps keys in order, so no wait is needed.
     // Not Escape: a key right behind it would be read as alt+key. COMMAND shows
     // help has gone, because the overlay also holds the text waited on next.
     await keys('x');

@@ -184,7 +184,7 @@ func (m *Model) render() string {
 	case small:
 		body = tooSmall
 	case m.Help:
-		body = Pane(m.th, "help", w, bodyH, true, viewHelp(m))
+		body = viewHelp(m, w, bodyH)
 	case m.firstLoading():
 		body = m.viewFirstLoad(w, bodyH)
 	default:

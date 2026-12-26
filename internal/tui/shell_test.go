@@ -856,7 +856,7 @@ func TestStubScreens(t *testing.T) {
 	if len(m.screens) != 4 {
 		t.Fatalf("%d screens", len(m.screens))
 	}
-	if viewHelp(m) == "" {
+	if viewHelp(m, 80, 24) == "" {
 		t.Fatal("empty help")
 	}
 }
