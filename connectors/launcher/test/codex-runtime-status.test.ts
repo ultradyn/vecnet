@@ -128,7 +128,9 @@ const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { 
 writeFileSync(${JSON.stringify(file + '.new')}, String(holder.pid)); renameSync(${JSON.stringify(file + '.new')}, ${JSON.stringify(file)}); holder.unref(); ${tail}`);
     const env = { ...Object.fromEntries(Object.entries(process.env).filter((v): v is [string,string] => v[1] !== undefined)), HOME: dir, PATH: process.env.PATH || '' };
     const e = entry(1), controller = new AbortController(), pending = runtimeStatusPost(bin, env)(e.binding, e.engine.runtimeStatus(), controller.signal);
-    while (!holder()) await new Promise(resolve => setTimeout(resolve, 10));
+    let ended = false; void pending.finally(() => { ended = true; });
+    while (!holder() && !ended) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(holder(), 'the command ended before it started the holder');
     if (!want) controller.abort();
     assert.equal(await pending, want);
     // taskkill ends the whole tree while the command still runs.
