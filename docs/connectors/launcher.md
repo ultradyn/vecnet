@@ -214,7 +214,7 @@ These limits are accepted:
 - In a worktree a commit that is on no branch is not looked for. Git deletes it some time after the worktree has gone.
 - What a tool keeps in the Git directory of a worktree or in the `.git` of a temporary Codex workspace goes with it. So do commits in a temporary workspace that only `FETCH_HEAD` names. When the project's repository has lost the object of a committed file, the copy in the worktree goes all the same.
 - Something that is written between the check and the removal can be lost.
-- On a system without `/proc/self/mountinfo` another directory of the same file system that is mounted in a workspace is not found, nor is any mount in the Git directory of a worktree, and the files there go too. A mount that no longer answers, for example a network file system whose server is gone, holds up the hourly look for every workspace until it answers or is unmounted. On Linux only a mount at the Git directory of a worktree itself still does that. There the look goes on only when the server of the mount answers or its process ends; after a lazy unmount (`umount -l`, `fusermount -uz`) alone, restart the launcher.
+- On a system without `/proc/self/mountinfo` another directory of the same file system that is mounted in a workspace is not found, nor is any mount in the Git directory of a worktree, and the files there go too. A mount that no longer answers, for example a network file system whose server is gone, holds up the hourly look for every workspace until it answers or is unmounted. On Linux a mount at the Git directory of a worktree itself, or one that holds the project's repository or a part of it that Git reads, still does that. There the look goes on only when the server of the mount answers or its process ends; after a lazy unmount (`umount -l`, `fusermount -uz`) alone, restart the launcher.
 - When committed files are not normalised as `.gitattributes` says, for example after a change of its line ending rules, they can differ from their own commit. The worktree then stays.
 
 For a workspace that a person has to look at, the launcher's log has one line for each reason, with the job and, unless the launch failed, the path. To remove one by hand, look at what is in it first: `git status` alone does not show all that `worktree remove` can delete without a question. In a worktree:
@@ -348,7 +348,7 @@ An `output` over 8 KiB is replaced by `{output_truncated: true, summary}`.
 | `directory_unavailable` | The launcher does not know you yet and could not read the peer directory from the hub, although it tried for up to 10 minutes. Nothing was started; send a new launch later |
 | `invalid_input` | `input` failed the schema, or the `job_request` is malformed |
 | `unsupported` | Another `operation`, `continue_job`, or a second job in a thread |
-| `session_exited` | A non-resumable agent process ended. `reason` is there when the launcher stopped it: `acp_permission_mode_changed` means that the agent left the permission mode of its preset |
+| `session_exited` | A non-resumable agent process ended. `reason` is `acp_permission_mode_changed` when the launcher stopped it because the agent left the permission mode of its preset |
 | `expired` | A post into the job thread was refused 422 `expired`; the session ended |
 | `outcome_unknown` | A session was lost across a restart; the launcher never relaunches. With `reason: "deadline"` its backend could not be reached again before the job's deadline, so its slot was freed |
 

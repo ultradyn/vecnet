@@ -185,6 +185,13 @@ test('the web UI tests run in the Linux Node job and nowhere else',()=>{
 
 test('every system runs each Node group exactly once',()=>{
  const jobs=jobsOf(workflowText('release.yml')),shared=stepsOf(jobs.get('test-node-linux')),e2e=stepsOf(jobs.get('test-e2e'));
+ // The loop below reads the steps once for all three systems: these jobs must run them, each on its own system, and nothing may switch one off.
+ for(const [job,runner,steps] of [['test-node-linux','ubuntu-24.04','&node-steps'],['test-node-windows-x64','windows-2025','*node-steps'],['test-node-windows-arm','windows-11-arm','*node-steps']]){
+  const text=jobs.get(job),head=text.slice(0,text.indexOf('\n    steps:'));
+  assert.equal(field(head,'runs-on'),runner,job);assert.equal(field(text,'steps'),steps,job);assert.equal(field(head,'if'),undefined,job);
+ }
+ assert.equal(field(jobs.get('test-e2e'),'runner'),'[ubuntu-24.04, windows-2025, windows-11-arm]');
+ for(const step of [...shared,...e2e])assert.equal(field(step,'continue-on-error'),undefined);
  for(const [os,arch] of [['Linux','X64'],['Windows','X64'],['Windows','ARM64']]){
   const ran=[...shared,...e2e].filter(step=>condition(field(step,'if')??'true',{runner:{os,arch}}))
    .map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs node 0 (\d)$/)?.[1]]).filter(([,group])=>group!==undefined);
