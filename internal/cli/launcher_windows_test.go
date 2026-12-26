@@ -453,6 +453,31 @@ func TestLauncherWindowsRepairLeavesAStoppedLauncherStopped(t *testing.T) {
 	}
 }
 
+// The same holds when a repair sees that release between two of its ends, and waits
+// because it does not say how many sessions it has.
+func TestLauncherWindowsRepairStartsAReleaseThatWasSeenRunning(t *testing.T) {
+	localPolicyVersion(t, "0.2.8")
+	_, a, manager, project, art := launcherWindowsRepairFixture(t, true, false)
+	localVersion = "0.2.9"
+	launcherTestBinary(t, []byte("the program of 0.2.9"))
+	manager.ends = true
+	if _, err := a.repairLauncherArtifact(project, art); err == nil {
+		t.Fatal("not interrupted")
+	}
+	manager.ends, manager.state.Active = false, true
+	localVersion = "0.3.0"
+	launcherTestBinary(t, []byte("the program of 0.3.0"))
+	var deferred *launcherDeferredError
+	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+		t.Fatalf("not deferred: %v", err)
+	}
+	manager.state.Active = false
+	done, err := a.repairLauncherArtifactFor(project, art, true)
+	if err != nil || done.Version != "0.3.0" || !manager.state.Active {
+		t.Fatalf("not started: %+v %v", done, err)
+	}
+}
+
 // The launcher and this CLI read each other's file, and each refuses one that
 // another user could have written. Only a real Node on Windows shows who owns the
 // files that it writes.

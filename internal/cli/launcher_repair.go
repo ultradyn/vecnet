@@ -36,7 +36,8 @@ type launcherRepairIntent struct {
 	Enabled     string `json:"enabled"`
 	// RestartAt is when a repair last began to restart the launcher. Restarting is set
 	// until the launcher has started: without it, one that is stopped now was stopped
-	// by its user.
+	// by its user. Task Scheduler shows a launcher that ended by itself as stopped
+	// too, so there it stays set, or nothing would start the release that repairs it.
 	RestartAt  time.Time `json:"restart_at,omitzero"`
 	Restarting bool      `json:"restarting,omitempty"`
 	Checksum   string    `json:"checksum"`
@@ -1078,7 +1079,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		}
 		// A release that does not stay up is often turned off, which holds for the next.
 		intent.Enabled = state.Enabled
-		if intent.Restarting && state.Active != "inactive" && state.Active != "failed" {
+		if intent.Restarting && state.Active != "inactive" && state.Active != "failed" && runtime.GOOS != "windows" {
 			// That restart has started the launcher, or had not stopped it yet.
 			intent.Restarting = false
 			if err = save(); err != nil {
@@ -1126,7 +1127,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		return done, err
 	}
 	if intent.WasActive && !started {
-		// The same can have happened since, and then already with the new files.
+		// The manager may have started it since, and then already with the new files.
 		if state, err = a.launcherManagerInspect(meta, true); err != nil {
 			return done, err
 		}
@@ -1155,8 +1156,6 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			if err = a.launcherManagerRestart(target.Meta); err != nil {
 				return done, err
 			}
-			// Task Scheduler shows a launcher that ended by itself as stopped too. The
-			// note stays there, or nothing would start the release that repairs it.
 			if intent.Restarting = runtime.GOOS == "windows"; !intent.Restarting {
 				if err = save(); err != nil {
 					return done, err
