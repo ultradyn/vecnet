@@ -258,6 +258,7 @@ def verify_proof(run):
         require(unread["unreadable_seconds"] >= 14 and all(e in events for e in unread["events"]))
         checked = harness.check_unread_config(unread["events"], unread["transcript_rows"], scope, unread["acked"], unread["waiting"])
         require(all(result[key] == value for key, value in checked.items()))
+        harness.check_unread_sends(events, unread["acked"], unread["waiting"])
         ack, = read_json("110-unread-acks.json")
         require(ack["owner"] == recipient and f"e{ack['epoch']}.{ack['seq']}" == unread["acked_cursor"])
         harness.verify_control_frames(paths, unread["acked"]["message_id"], unread["acked"]["marker"])

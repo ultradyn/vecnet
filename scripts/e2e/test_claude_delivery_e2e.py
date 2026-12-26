@@ -959,6 +959,42 @@ class PageTests(unittest.TestCase):
         path.write_text(path.read_text() + '\nVecnet message available.\nFind msg_acked in thread thr_1')
         self.assert_failed_build('unreadable config')
 
+    def test_a_wake_sent_after_its_control_withholds_proof(self):
+        good = (self.evidence / '50-daemon.log').read_text()
+        for wake in ('dly_waiting', 'dly_acked'):
+            with self.subTest(wake=wake):
+                (self.evidence / '50-daemon.log').write_text(good + json.dumps(self.sent(wake)) + '\n')
+                self.assert_failed_build('unreadable config')
+
+    def test_a_wake_sent_after_its_control_fails_the_run(self):
+        self.finalize()
+        for wake in ('dly_waiting', 'dly_acked'):
+            with self.subTest(wake=wake), self.assertRaisesRegex(harness.Fail, wake):
+                self.finalize(self.sent(wake))
+
+    def sent(self, delivery_id):
+        return dict(msg='claude_delivery_claim_attempting', scope='test-scope', deliveryId=delivery_id)
+
+    def finalize(self, *late):
+        """The last step of the run itself, on the same evidence and with more lines at the end of the daemon's log."""
+        results = json.loads((self.evidence / '98-summary.json').read_text())['results']
+        run = harness.Harness(Path('/repo'), self.run, Path('/nonexistent'), Path('/claude'), Path('/node'))
+        run.logs.mkdir(exist_ok=True)
+        (run.logs / 'daemon.log').write_text(''.join(
+            json.dumps(row | dict(at='2026-11-19T00:00:00Z')) + '\n' for row in (*self.log_rows, *late)))
+        run.transcript = run.logs / 'transcript'
+        run.transcript.write_text(''.join(json.dumps(row) + '\n' for row in json.loads(
+            (self.evidence / '60-transcript-rows.json').read_text())))
+        run.results, run.unread_frame = results, 2
+        run.frame_index = json.loads((self.frames / 'index.json').read_text())
+        run.binding_key, run.generation = 'test-scope', 'test-gen'
+        run.delivery_id, run.message_id, run.marker = 'dly_positive', 'msg_positive', 'WAKE-E2E-test'
+        run.backlog_delivery, run.backlog_message = 'dly_backlog', 'msg_backlog'
+        for name in ('hold', 'crash', 'cap', 'off', 'kill'):
+            setattr(run, name + '_marker', name.upper() + '-E2E-test')
+        with contextlib.redirect_stdout(io.StringIO()):
+            run.finalize_proof()
+
     def test_skipped_prompts_gate(self):
         path = self.evidence / '121-bypass-accept.json'
         good = path.read_text()

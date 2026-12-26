@@ -559,6 +559,14 @@ def check_unread_config(events, rows, scope, acked, waiting):
     return {"unread": own[unread].get("unread"), "pointers": {"acked": 0, "waiting": 1}}
 
 
+def check_unread_sends(events, acked, waiting):
+    """The same two wakes in the whole log of the daemon, which runs on after their control."""
+    for wake, expected in ((waiting, 1), (acked, 0)):
+        sent = sum(e.get("deliveryId") == wake["delivery_id"] and e.get("msg") == "claude_delivery_claim_attempting" for e in events)
+        if sent != expected:
+            raise Fail(f"{wake['delivery_id']} was sent {sent} times in the whole run, expected {expected}")
+
+
 def check_previews(frames, later):
     """The screen never shows a second preview of one wake. From frame `later`
     on there is a second wake, whose preview comes below the session's own ack;
@@ -1588,7 +1596,8 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
                    for row in rows):
                 raise Fail(f"control {message_id} reached the transcript")
             control["pointer_frames"] = 0
-        acked = self.results["unread_config"]["acked"]
+        acked, waiting = (self.results["unread_config"][name] for name in ("acked", "waiting"))
+        check_unread_sends(events, acked, waiting)
         verify_control_frames(frames, acked["message_id"], acked["marker"])
         self.results["positive"].update(enqueues=1, fetch_pairs=1, tool_use_id=tool_id,
                                         lifecycle=[r["msg"] for r in lifecycle])
