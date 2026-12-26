@@ -241,10 +241,13 @@ Most Windows timing hints still come from the system disk and are about three
 times too high. Placement mostly compares hints with each other, so this matters
 little. Do not reset them from a few runs: see the last refresh above.
 
-Node file discovery remains exhaustive. R6 measured file costs place whole files
-across four groups with two workers and positive unknown fallback. One measured
-indivisible file, backends/paseo.test.ts (x6446s, ARM incomplete at50s), has four
-registration shards. The CI-only loader wraps actual node:test registration,
+Node file discovery remains exhaustive. Measured file costs place whole files
+across four groups with a positive fallback for unknown files. A hosted Linux or
+Windows group runs three files at once, every other place two (`nodeWorkers`).
+Files too long for one group have up to four registration shards; the `split` map
+in node-schedule.test.mjs lists them. In node-timings.json `seconds` is the cost
+of the whole file, spread evenly over its `shards`, or a list with one cost for
+each shard, for files whose shards differ much. The CI-only loader wraps actual node:test registration,
 including parameterized/new roots; ordinal modulo selects each root once, while
 nested assertions and hooks stay with the selected root. No source-name parser,
 case allowlist, connector edits or suite timeout changes. A future suite-shaped

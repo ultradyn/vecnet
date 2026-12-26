@@ -24,7 +24,16 @@ test('weighted dynamic files and case shards conserve new files without duplicat
  assert.throws(()=>planNode(['a'],{a:{seconds:1,shards:5}}),/invalid/);
 });
 
-test('a hosted Linux group runs three files at once, every other place two',()=>{
+test('shards with costs of their own are placed by them, not by their mean',()=>{
+ const profile={a:{seconds:[10,10,10,40]},b:{seconds:[10,10,10,40]},c:{seconds:20}};
+ const plan=planNode(['a','b','c'],profile);
+ assert.deepEqual(plan.flat().filter(t=>t.file==='a').map(t=>[t.shard,t.shards,t.seconds]).sort(),[[0,4,10],[1,4,10],[2,4,10],[3,4,40]]);
+ assert.deepEqual(plan.map(tasks=>tasks.reduce((n,t)=>n+t.seconds,0)).sort(),[20,40,50,50],'the two long shards are in two groups');
+ for(const seconds of [[],[1,0],[1,Number.NaN],[1,'2'],[1,1,1,1,1]])assert.throws(()=>planNode(['a'],{a:{seconds}}),/invalid/,JSON.stringify(seconds));
+ assert.throws(()=>planNode(['a'],{a:{seconds:[1,1],shards:4}}),/invalid/,'a list says the number of shards itself');
+});
+
+test('a hosted Linux or Windows group runs three files at once, every other place two',()=>{
  assert.deepEqual(['linux','win32','darwin'].map(p=>nodeWorkers(p,{GITHUB_ACTIONS:'true'})),[3,3,2]);
  assert.equal(nodeWorkers('linux',{}),2);
 });

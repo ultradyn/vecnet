@@ -4,9 +4,10 @@ export function planNode(files, profile = {}) {
  if(new Set(files).size!==files.length)throw new Error('duplicate Node inventory');
  const work=files.flatMap(file=>{
   const row=profile[file.replaceAll('\\','/')]??{seconds:5};
-  const shards=row.shards??1;
-  if(!Number.isFinite(row.seconds)||row.seconds<=0||!Number.isInteger(shards)||shards<1||shards>4)throw new Error('invalid Node cost/shards');
-  return Array.from({length:shards},(_,shard)=>({file,shard,shards,seconds:row.seconds/shards}));
+  // One cost for the whole file, spread evenly over its shards, or a list with one for each.
+  const each=Array.isArray(row.seconds)?row.seconds:undefined,shards=each?.length??row.shards??1;
+  if(!Number.isInteger(shards)||shards<1||shards>4||(each&&row.shards!==undefined)||!(each??[row.seconds]).every(n=>Number.isFinite(n)&&n>0))throw new Error('invalid Node cost/shards');
+  return Array.from({length:shards},(_,shard)=>({file,shard,shards,seconds:each?each[shard]:row.seconds/shards}));
  }).sort((a,b)=>b.seconds-a.seconds||a.file.localeCompare(b.file)||a.shard-b.shard);
  const groups=Array.from({length:4},()=>({load:0,tasks:[]}));
  for(const task of work){
