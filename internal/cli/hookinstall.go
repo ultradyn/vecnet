@@ -385,10 +385,12 @@ func (a *app) cmdHookInstall(args []string) error {
 			a.warn("%s", warning)
 		}
 	}
-	if client == "pi" {
+	if client != "codex" { // installCodexHooksExpected does it: a repair begins there.
 		if bin, err = a.hookBin(bin); err != nil {
 			return err
 		}
+	}
+	if client == "pi" {
 		return a.installPiHooks(o, bin, profile)
 	}
 	path := o.str("settings")
@@ -1188,7 +1190,13 @@ func oursHook(handler *jsonNode, bin, profile, event string) bool {
 		return false
 	}
 	base := filepath.Base(word)
-	return base == "vecnet" || base == "vecnet.exe" || word == bin
+	return base == "vecnet" || base == "vecnet.exe" || word == bin || hookBareName(word, bin)
+}
+
+// hookBareName reports whether word is the bare name that vecnet up to 0.3.0
+// wrote on Windows where it now writes the path bin.
+func hookBareName(word, bin string) bool {
+	return hookInstallOS == "windows" && !strings.ContainsAny(word, `/\:`) && strings.EqualFold(hookProgramName(word), hookProgramName(filepath.Base(bin)))
 }
 
 func mergeHookSettings(existing []byte, bin, profile string, autoAck bool, mcp string) (out []byte, changed bool, err error) {
@@ -1437,6 +1445,19 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 	target, err := hookTarget(path)
 	if err != nil {
 		return err
+	}
+	if !o.has("rollback") { // which restores a file and names no program
+		program, err := a.hookBin(bin)
+		if err != nil {
+			// Hooks that are left alone need no program either.
+			if check != nil {
+				if left := check(); left != nil {
+					return left
+				}
+			}
+			return err
+		}
+		bin = program
 	}
 	if o.has("write") {
 		unlock, err := a.lockCodexTarget(target)

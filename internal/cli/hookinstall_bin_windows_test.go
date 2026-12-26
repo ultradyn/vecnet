@@ -20,16 +20,10 @@ func TestWindowsPiExtensionDoesNotStartAPlantedProgram(t *testing.T) {
 	if err != nil {
 		t.Fatal("the extension needs Node:", err)
 	}
-	// Made before the test changes TEMP: all tests share it.
-	if _, err := cliFixtureSnapshot(); err != nil {
-		t.Fatal(err)
-	}
 	root, project := windowsHookProject(t)
 	installed, marker, log := filepath.Join(root, "installed"), filepath.Join(root, "planted ran"), filepath.Join(root, "argv.json")
-	for _, dir := range []string{installed, filepath.Join(root, "temp")} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.Mkdir(installed, 0700); err != nil {
+		t.Fatal(err)
 	}
 	for _, name := range []string{"vecnet.exe", "vecnet.com"} {
 		if err := os.Remove(filepath.Join(project, name)); err != nil {

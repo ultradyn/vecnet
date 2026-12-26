@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // hookInstallOSProduct is the system vecnet installs hooks for, read before
@@ -34,6 +36,11 @@ func TestHooksAreInstalledForThisSystem(t *testing.T) {
 // with planted programs. Only root/temp is a temporary directory for it.
 func windowsHookProject(t *testing.T) (root, project string) {
 	t.Helper()
+	if runtime.GOOS == "windows" { // All tests share it, so it is made before this one changes TEMP.
+		if _, err := cliFixtureSnapshot(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	root, err := localRegistryCanonical(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -42,8 +49,12 @@ func windowsHookProject(t *testing.T) (root, project string) {
 	for _, name := range []string{"vecnet", "vecnet.exe", "vecnet.com", "vecnet.cmd", "tools/vecnet.exe", "node_modules/.bin/vecnet.exe"} {
 		hookBinFile(t, filepath.Join(project, filepath.FromSlash(name)))
 	}
+	temp := filepath.Join(root, "temp")
+	if err := os.Mkdir(temp, 0700); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
-		t.Setenv(name, filepath.Join(root, "temp"))
+		t.Setenv(name, temp)
 	}
 	cliFixtureChdir(t, project)
 	setHookInstallOS(t, "windows")
@@ -235,5 +246,238 @@ func TestWindowsPiExtensionNamesAnAbsoluteProgram(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(path); err != nil || !bytes.Contains(raw, []byte(want)) {
 		t.Fatalf("the extension does not name %s: %v\n%s", native, err, raw)
+	}
+}
+
+// hookPrograms are the programs of all vecnet handlers in a settings file.
+func hookPrograms(t *testing.T, raw []byte) []string {
+	t.Helper()
+	var file struct{ Hooks map[string][]hookGroup }
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatalf("%v\n%s", err, raw)
+	}
+	var programs []string
+	for _, groups := range file.Hooks {
+		for _, group := range groups {
+			for _, handler := range group.Hooks {
+				programs = append(programs, codexHookBinary(handler.Command))
+			}
+		}
+	}
+	return programs
+}
+
+func TestWindowsSettingsNameAnAbsoluteProgram(t *testing.T) {
+	root, _ := windowsHookProject(t)
+	npm, renamed, empty := filepath.Join(root, "npm"), filepath.Join(root, "renamed"), filepath.Join(root, "empty")
+	native, dev := npmVecnet(t, npm), filepath.Join(renamed, "vecnet-dev.exe")
+	hookBinFile(t, dev)
+	for _, client := range []string{"claude", "codex"} {
+		for _, tc := range []struct{ bin, old, search, want string }{
+			{"", "vecnet", npm, native},
+			{"vecnet", "vecnet.exe", npm, native},
+			{"vecnet", "vecnet.cmd", npm, native},
+			{"vecnet-dev", "vecnet-dev", renamed, dev},
+			{"vecnet-dev.exe", "vecnet-dev", renamed, dev},
+			{dev, "vecnet-dev.exe", empty, dev},
+		} {
+			t.Run(client+" "+filepath.Base(tc.bin)+" over "+tc.old, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "sub", "hooks.json")
+				args := []string{"--client", client, "--settings", path}
+				if client == "claude" {
+					args = append(args, "--profile", "p")
+				}
+				if tc.bin != "" {
+					args = append(args, "--bin", tc.bin)
+				}
+				if tc.search != empty {
+					_, preview := windowsHookInstall(root, []string{empty}, args...)
+					requireHookRefusal(t, preview, path, nil)
+					_, write := windowsHookInstall(root, []string{empty}, append(args, "--write")...)
+					requireHookRefusal(t, write, path, nil)
+					if preview.Error() != write.Error() {
+						t.Errorf("the preview says %q, --write says %q", preview, write)
+					}
+					if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+						t.Errorf("a refused installation made %s", filepath.Dir(path))
+					}
+				}
+				// What an earlier version wrote.
+				old, _, err := mergeHooks(nil, tc.old, "p", false, "", claudeHookEvents)
+				if client == "codex" {
+					old, _, err = mergeCodexHooks(nil, tc.old)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				hookBinFile(t, path)
+				if err := os.WriteFile(path, old, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if said, err := windowsHookInstall(root, []string{tc.search}, args...); err != nil || !strings.Contains(said, filepath.Base(tc.want)) {
+					t.Fatalf("preview: %v\n%s", err, said)
+				}
+				if said, err := windowsHookInstall(root, []string{tc.search}, append(args, "--write")...); err != nil {
+					t.Fatalf("%v\n%s", err, said)
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := hookPrograms(t, raw); !slices.Equal(got, []string{tc.want, tc.want, tc.want}) {
+					t.Fatalf("hooks call %q, want only %s", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// A file with hooks of a program of another name keeps them.
+func TestWindowsSettingsKeepOtherPrograms(t *testing.T) {
+	setHookInstallOS(t, "windows")
+	old, _, err := mergeHooks(nil, "other", "p", false, "", claudeHookEvents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, err := filepath.Abs("vecnet.exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := mergeHooks(old, bin, "p", false, "", claudeHookEvents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hookPrograms(t, raw); len(got) != 6 || !slices.Contains(got, "other") {
+		t.Fatalf("hooks call %q", got)
+	}
+}
+
+func TestWindowsMCPServerIsAnAbsoluteProgram(t *testing.T) {
+	root, _ := windowsHookProject(t)
+	npm, empty, tools, log := filepath.Join(root, "npm"), filepath.Join(root, "empty"), filepath.Join(root, "tools"), filepath.Join(root, "claude.log")
+	native := npmVecnet(t, npm)
+	if err := os.MkdirAll(tools, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cliFixtureProgram(t, tools, "claude", "#!/bin/sh\nprintf 'argv=%s\\n' \"$*\" >> '"+log+"'\n", cliFixtureProgramSpec{Kind: "claude", Log: log})
+	t.Setenv("PATH", tools)
+	path := filepath.Join(root, "settings.json")
+	args := []string{"--profile", "p", "--mcp", "--settings", path}
+	_, err := windowsHookInstall(root, []string{empty}, append(args, "--write")...)
+	requireHookRefusal(t, err, path, nil)
+	if raw, err := os.ReadFile(log); !os.IsNotExist(err) {
+		t.Fatalf("a refused installation ran claude: %s %v", raw, err)
+	}
+	if said, err := windowsHookInstall(root, []string{npm}, args...); err != nil || !strings.Contains(said, " vecnet-p -- "+hookShellWord(native)+" --net p mcp\n") {
+		t.Fatalf("preview: %v\n%s", err, said)
+	}
+	if said, err := windowsHookInstall(root, []string{npm}, append(args, "--write")...); err != nil {
+		t.Fatalf("%v\n%s", err, said)
+	}
+	if raw, err := os.ReadFile(log); err != nil || !strings.Contains(string(raw), "argv=mcp add --scope local vecnet-p -- "+native+" --net p mcp\n") {
+		t.Fatalf("claude ran with %s %v", raw, err)
+	}
+}
+
+// Repair calls the installer below `hook install`. The test binary is not called
+// vecnet, so it asks for the bare name.
+func TestWindowsRepairNamesAnAbsoluteProgram(t *testing.T) {
+	root, _ := windowsHookProject(t)
+	native := npmVecnet(t, filepath.Join(root, "npm"))
+	a, project, _ := localRegistryFixture(t)
+	search, getenv := filepath.Join(root, "empty"), a.getenv
+	a.getenv = func(k string) string {
+		if k == "PATH" {
+			return search
+		}
+		return getenv(k)
+	}
+	path := localPolicyHook(t, a, project, "0.2.9")
+	if err := a.repairLocalProjects(); err == nil || !strings.Contains(err.Error(), "npm install -g vecnet") {
+		t.Fatalf("repair without an installed vecnet: %v", err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != localPolicyHooks {
+		t.Fatalf("a refused repair changed the hooks: %s %v", raw, err)
+	}
+	if _, err := os.Stat(path + ".vecnet.lock"); !os.IsNotExist(err) {
+		t.Errorf("a refused repair left a lock: %v", err)
+	}
+	search = filepath.Join(root, "npm")
+	if err := a.repairLocalProjects(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hookPrograms(t, raw); !slices.Equal(got, []string{native, native, native}) {
+		t.Fatalf("hooks call %q, want only %s", got, native)
+	}
+}
+
+// A rollback names no program, so it needs none.
+func TestWindowsHookRollbackNeedsNoProgram(t *testing.T) {
+	root, _ := windowsHookProject(t)
+	npm, path := filepath.Join(root, "npm"), filepath.Join(root, "hooks.json")
+	npmVecnet(t, npm)
+	before := []byte("{\"mine\": true}\n")
+	if err := os.WriteFile(path, before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	said, err := windowsHookInstall(root, []string{npm}, "--client", "codex", "--settings", path, "--write")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, said)
+	}
+	_, rest, _ := strings.Cut(said, "backup ")
+	backup, _, found := strings.Cut(rest, "; rollback: ")
+	if !found {
+		t.Fatalf("no backup in %s", said)
+	}
+	if said, err := windowsHookInstall(root, nil, "--client", "codex", "--settings", path, "--rollback", backup, "--write"); err != nil {
+		t.Fatalf("%v\n%s", err, said)
+	}
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, before) {
+		t.Fatalf("rolled back to %s %v", raw, err)
+	}
+}
+
+// Saved setup leaves working or rolled back hooks alone, and needs no program for that.
+func TestWindowsSavedSetupLeavesHooksWithoutAProgram(t *testing.T) {
+	for _, rolledBack := range []bool{false, true} {
+		root, _ := windowsHookProject(t)
+		path, installed := filepath.Join(root, "hooks.json"), filepath.Join(root, "installed", "vecnet.exe")
+		hookBinFile(t, installed)
+		if said, err := windowsHookInstall(root, nil, "--client", "codex", "--bin", installed, "--settings", path, "--write"); err != nil {
+			t.Fatalf("%v\n%s", err, said)
+		}
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var said bytes.Buffer
+		home := filepath.Join(root, "home")
+		a := &app{ctx: context.Background(), stdout: &said, stderr: &said, localEnrollmentRetry: true, getenv: func(k string) string {
+			return map[string]string{"HOME": home}[k]
+		}}
+		if rolledBack {
+			target, err := hookTarget(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.markCodexHookRollback(target); err != nil {
+				t.Fatal(err)
+			}
+		}
+		previous := localExecutable
+		localExecutable = func() (string, error) { return filepath.Join(root, "temp", platform.Exe("vecnet")), nil }
+		for _, write := range [][]string{nil, {"--write"}} {
+			if err := a.cmdHookInstall(append([]string{"--client", "codex", "--settings", path}, write...)); err != nil {
+				t.Errorf("rolled back %t, %q: %v\n%s", rolledBack, write, err, said.String())
+			}
+		}
+		localExecutable = previous
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, before) {
+			t.Errorf("rolled back %t: hooks changed: %s %v", rolledBack, after, err)
+		}
 	}
 }
