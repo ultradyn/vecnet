@@ -4,7 +4,8 @@ import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1322,6 +1323,45 @@ test('a drain file holds back a new job, at most 60 s, and only one for this pro
   const other = await waits();
   await until(() => h.statuses(other.jobId).some(s => s.state === 'running'), 'a drain for another process');
 });
+
+/** Returns the numbers of sessions that status files name from now on. */
+function writtenNumbers(t: TestContext, h: Harness): number[] {
+  const numbers: number[] = [], rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === join(h.dir, 'status.json')) numbers.push(JSON.parse(readFileSync(from, 'utf8')).sessions);
+    rename(from, to);
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fs.renameSync = rename; syncBuiltinESMExports(); });
+  return numbers;
+}
+
+for (const drained of [false, true]) {
+  test(`200 launches at a cap of 3 ${drained ? 'while a drain is asked for' : 'at once'}: the number never holds one that is refused`, async t => {
+    const h = await harness(t, { backend: endsWithLauncher(), cfg: {
+      policies: { default: { backends: ['fake'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 3, launches_per_hour: 1000 } } } });
+    const numbers = writtenNumbers(t, h), drain = join(h.dir, 'drain.json');
+    if (drained) writePrivate(drain, JSON.stringify({ schema: 1, pid: process.pid, written_at: h.clock.now() }));
+    const requests = Array.from({ length: 200 }, () => launch(h.clock.now()));
+    await Promise.all(requests.map(d => h.push('delivery', d)));
+    if (drained) {
+      await settle();
+      assert.equal(h.sends().length, 0);
+      for (let n = 0; n < 5; n++) { h.clock.advance(1000); await settle(0); }
+      assert.deepEqual(numbers, [], 'the jobs that wait are not announced');
+      rmSync(drain);
+      for (let n = 0; n < 2; n++) { h.clock.advance(1000); await settle(0); }
+    }
+    const ids = requests.map(d => d.message.metadata['vecnet.job_id'] as string);
+    const reports = () => { const by = new Map<string, string[]>(); for (const s of h.statuses()) by.set(s.job_id, [...by.get(s.job_id) ?? [], s.state]); return by; };
+    await until(() => { const by = reports(); return ids.every(id => ['running', 'failed'].includes(by.get(id)?.at(-1) ?? '')); }, 'an answer to each request', 60_000);
+    const answers = [...reports().values()].map(states => states.join());
+    assert.equal(answers.filter(a => a === 'accepted,running').length, 3);
+    assert.equal(answers.filter(a => a === 'failed').length, 197);
+    assert.equal(h.launches(), 3);
+    assert.deepEqual([...new Set(numbers)], [1, 2, 3], 'each session is announced once, and nothing else');
+  });
+}
 
 test('a job that a drain held back is accepted by the launcher that starts next', async t => {
   const h = await harness(t, { backend: endsWithLauncher() });

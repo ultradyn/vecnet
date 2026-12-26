@@ -19,8 +19,8 @@ function processStart(): string {
 export interface RestartFiles {
   /** Writes the number of sessions that a restart ends, if it changed or `always` is set. */
   publish(always?: boolean): void;
-  /** Waits while a repair is about to restart the launcher. Rejects when the signal is aborted. */
-  mayStart(jobId: string, backend: string, signal: AbortSignal): Promise<void>;
+  /** Runs `commit`, which puts the job into the ledger. False, without that, while a repair is about to restart the launcher. */
+  accept(jobId: string, backend: string, commit: () => void): boolean;
   /** Whether a repair is about to restart this process. */
   draining(): boolean;
 }
@@ -29,13 +29,13 @@ export interface RestartFiles {
 export function createRestartFiles(o: { dir: string; clock: Clock; log: Log; sessions(): string[]; ends(backend: string): boolean }): RestartFiles {
   const { dir, clock, log } = o;
   const status = join(dir, STATUS_FILE), drain = join(dir, DRAIN_FILE), started = clock.now(), start = processStart();
-  const coming = new Set<string>();
+  let coming: string | undefined, held = 0;
   // One for the process before this one is over: that was the restart.
   try { rmSync(drain, { force: true }); } catch { /* it names that process */ }
   let written: number | undefined, failed = false;
   function publish(always = false): void {
     let sessions: number;
-    try { sessions = new Set([...o.sessions(), ...coming]).size; } catch { return; } // The ledger; the file goes stale.
+    try { sessions = new Set([...o.sessions(), ...coming === undefined ? [] : [coming]]).size; } catch { return; } // The ledger; the file goes stale.
     if (sessions === written && !always) return;
     const next = `${status}.${process.pid}.tmp`;
     try {
@@ -51,28 +51,32 @@ export function createRestartFiles(o: { dir: string; clock: Clock; log: Log; ses
     }
   }
   function draining(): boolean {
+    // Many jobs can wait at once, and on Windows each look starts a process.
+    const left = held - clock.now();
+    if (left > 0 && left <= 1000) return true;
     try {
       lstatSync(drain);
       const asked = JSON.parse(readPrivateFileSync(drain, { exactMode: 0o600 })) as { schema?: unknown; pid?: unknown; written_at?: unknown };
       if (asked.schema !== 1 || asked.pid !== process.pid || typeof asked.written_at !== 'number') return false;
       const age = clock.now() - asked.written_at;
-      return age < DRAIN_MS && age > -5000;
+      if (age >= DRAIN_MS || age <= -5000) return false;
+      held = clock.now() + 1000;
+      return true;
     } catch { return false; }
   }
   return {
     publish, draining,
-    async mayStart(jobId, backend, signal) {
-      for (;;) {
-        // First the number, then the look at the drain file. A repair does it the
-        // other way round, so that one of the two always sees the other.
-        if (o.ends(backend)) coming.add(jobId);
-        publish();
-        if (!draining()) break;
-        coming.delete(jobId); publish();
-        await clock.sleep(1000, signal);
-      }
-      // By then the caller has put the job into the ledger, or refused it.
-      setImmediate(() => { coming.delete(jobId); publish(); });
+    accept(jobId, backend, commit) {
+      if (draining()) return false;
+      if (!o.ends(backend)) { commit(); return true; }
+      // The number goes out before this look at the drain file. A repair does it the
+      // other way round, so that one of the two always sees the other.
+      coming = jobId; publish();
+      try {
+        if (draining()) return false;
+        commit();
+        return true;
+      } finally { coming = undefined; publish(); }
     },
   };
 }

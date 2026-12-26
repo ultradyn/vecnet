@@ -297,7 +297,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const restartFiles = createRestartFiles({ dir: cfg.state_dir, clock, log, ends: endsWithLauncher,
       // Any other pending job has lost its session already, or was not started yet.
       sessions: () => ledger.openJobs().filter(j => endsWithLauncher(j.backend) && (!j.reattachPending || started.has(j.jobId))).map(j => j.jobId) });
-    /** The number goes out before the look at the drain file, as in mayStart. A job that is not pending is counted since it was accepted. */
+    /** The number goes out before the look at the drain file, as in accept. A job that is not pending is counted since it was accepted. */
     function mayLaunch(job: JobRow): boolean {
       started.add(job.jobId);
       if (!up) return true;
@@ -573,7 +573,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     up = true; restartFiles.publish(true);
     const dispatcher = createDispatcher({
       ledger, outbox, jobs, dir, cfg, clock, log, host: cfg.host, self, bridge,
-      backends: () => info, lane: laneFor, changed, mayStart: restartFiles.mayStart,
+      backends: () => info, lane: laneFor, changed, accept: restartFiles.accept,
       accepted: jobId => detach(startJob(jobId), 'launch', jobId),
     });
     const ingress = createIngress({ ledger, hub, log, self, clock, onDirectory: data => { detach(dir.onDirectoryUpdated(data), 'directory refresh'); } });
