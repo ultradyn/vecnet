@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, realpath, rm, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve, isAbsolute, relative } from 'node:path';
-import { cleanupGit, definePlugin, hasMount, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, removeWorktree, SettleUnfinished, unsavedInTemporary, unsavedWork, userHome } from '../../backend.ts';
+import { cleanupGit, definePlugin, hasMount, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, removeWorktree, SessionRefused, SettleUnfinished, unsavedInTemporary, unsavedWork, userHome } from '../../backend.ts';
 import type { Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks, SessionRef, SessionState, TurnInput, SendMode, TurnCursor, TurnEvent, PermissionMode, PermissionDraft, WorkspaceMode } from '../../backend.ts';
 import { openCodexRpc, readInTurn, CodexRpcError } from './rpc.ts';
 import type { CodexRpc } from './rpc.ts';
@@ -16,7 +16,7 @@ export interface CodexConfig {
 type Obj = Record<string, any>;
 const obj = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray(v) ? v as Obj : {};
 const modes: PermissionMode[] = ['read-only', 'ask', 'auto', 'full-access'];
-class EffectivePolicyRefusal extends Error {}
+class EffectivePolicyRefusal extends SessionRefused {}
 /** Codex never took a launch prompt that got no answer: it has no record of the thread, or no turn in it. The message is for the requester. */
 class PromptNeverTaken extends Error {}
 const noRollout = (e: unknown, id: string) => e instanceof CodexRpcError && !e.ambiguous && e.code === -32600 && e.message === `no rollout found for thread id ${id}`;
@@ -75,6 +75,8 @@ export function spawnPolicy(mode: PermissionMode): Obj {
     approvalPolicy: mode === 'ask' || mode === 'auto' ? 'on-request' : 'never',
     approvalsReviewer: mode === 'auto' ? 'auto_review' : 'user' };
 }
+/** What a workspace-write sandbox leaves out. Codex keeps the mode of a sandbox with the thread, but not this, so each resume sends it again. */
+const workspaceWrite = { sandbox_workspace_write: { writable_roots: [], network_access: false, exclude_slash_tmp: true, exclude_tmpdir_env_var: true } };
 
 export default definePlugin<CodexConfig>({
   id: 'codex-app-server', configSchema: schema,
@@ -331,7 +333,8 @@ export default definePlugin<CodexConfig>({
         if (this.check?.on === r && !this.check.ended) return this.check.done;
         const run = async () => {
           this.verified = false;
-          const result = started ?? await r.call<Obj>('thread/resume', { threadId: this.ref.id, excludeTurns: true }, 15000);
+          const result = started ?? await r.call<Obj>('thread/resume', { threadId: this.ref.id, excludeTurns: true,
+            ...(spawnPolicy(this.o.mode).sandbox === 'workspace-write' ? { config: workspaceWrite } : {}) }, 15000);
           await validateEffective(this.o, result);
           if (connection === r) { this.verified = true; this.subscribedTo = r; }
           // A new thread has not been asked anything yet: ensure() subscribes again.
@@ -515,8 +518,8 @@ export default definePlugin<CodexConfig>({
         if (mode === 'queue') throw new Error('Codex queue belongs to launcher');
         const deliveries = input.items.map(i => i.deliveryId), clientId = 'vl-' + createHash('sha256').update(JSON.stringify(deliveries)).digest('hex').slice(0, 24);
         const old = ctx.store.get('sent:' + clientId), unsure = !old && ctx.store.get('sending:' + clientId);
-        if (!unsure) await this.ensure();
         if (old) return { mode, backendInputId: clientId, turnId: old };
+        if (!unsure) await this.ensure();
         const text = input.items.map(i => ({ delivery: i.deliveryId, message: i.messageId, from: i.from, text: i.text }));
         const value = JSON.stringify(text);
         if (Buffer.byteLength(value) > MAX_TURN_INPUT_BYTES) throw new Error('input_too_large');
@@ -681,7 +684,7 @@ export default definePlugin<CodexConfig>({
         o.phase = 'start-dispatched'; o.startAt = ctx.now().getTime(); save(o);
         let result: Obj, r: CodexRpc;
         try { r = await rpc(); unanswered.add(o.tag); result = await r.call<Obj>('thread/start', { cwd: workspace, threadSource: o.threadSource, ...policy, ...(preset.model ? { model: preset.model } : {}),
-          config: { ...(preset.effort ? { model_reasoning_effort: preset.effort } : {}), sandbox_workspace_write: { writable_roots: [], network_access: false, exclude_slash_tmp: true, exclude_tmpdir_env_var: true } },
+          config: { ...(preset.effort ? { model_reasoning_effort: preset.effort } : {}), ...workspaceWrite },
           ephemeral: false, runtimeWorkspaceRoots: [workspace] }, 15000); }
         catch (e) { if (e instanceof CodexRpcError && !e.ambiguous) { unanswered.delete(o.tag); o.phase = 'allocated'; save(o); } throw e; }
         unanswered.delete(o.tag);

@@ -1,4 +1,4 @@
-import { OWNED_LAUNCH_REFUSAL } from './backend.ts';
+import { OWNED_LAUNCH_REFUSAL, SessionRefused } from './backend.ts';
 import type { OwnedLaunchRefusal, SessionHandle } from './backend.ts';
 import type { JobRow } from './ledger.ts';
 import type { LaunchDeps } from './launch.ts';
@@ -9,7 +9,8 @@ export type ReattachOutcome =
   | { job: JobRow; outcome: 'live' | 'parked' | 'adopted'; handle: SessionHandle }
   | { job: JobRow; outcome: 'launch_started'; result: Awaited<ReturnType<typeof startLaunch>> }
   | { job: JobRow; outcome: 'lost' }
-  | { job: JobRow; outcome: 'unreachable' };
+  /** Refused: the backend has the session, but not with the permissions of the job. */
+  | { job: JobRow; outcome: 'unreachable'; refused?: string };
 
 // Task 17 owns the event pump and its exactly-once posting transaction. Supply
 // its handle with a default persisted cursor, without a competing iterator here.
@@ -91,7 +92,7 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
       const outcome = await recoverFailedLaunch(current,backend,deps,false);
       return {job:deps.ledger.job(job.jobId)!,outcome};
     }
-    return unreachable(job,deps);
+    return {...unreachable(job,deps),...(!wait && error instanceof SessionRefused ? {refused:error.message} : {})};
   }
 }
 /** The job with the nearest deadline has the least time to wait for the others. */

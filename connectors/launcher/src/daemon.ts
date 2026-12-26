@@ -425,6 +425,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     function outcome(r: ReattachOutcome) {
       if (r.outcome === 'live' || r.outcome === 'parked' || r.outcome === 'adopted') attach(r.job.jobId, r.handle, true);
       else if (r.outcome === 'launch_started' && r.result.ok) attach(r.job.jobId, r.result.handle);
+      else if (r.outcome === 'unreachable' && r.refused) detach(laneFor(r.job.jobId)?.refuse(r.refused) ?? Promise.resolve(), 'session refusal', r.job.jobId);
       const job = ledger.job(r.job.jobId);
       if (job?.state === 'ended' && lanes.has(job.jobId)) ended(job.jobId);
     }

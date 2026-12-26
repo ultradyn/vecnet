@@ -3,7 +3,7 @@ import { HubError } from '../../hub-client/src/errors.ts';
 import { retryHub } from '../../hub-client/src/retry.ts';
 import type { Clock, HubApi, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, SendRequest } from '../../hub-client/src/wire.ts';
-import { MAX_TURN_INPUT_BYTES, SettleUnfinished } from './backend.ts';
+import { MAX_TURN_INPUT_BYTES, SessionRefused, SettleUnfinished } from './backend.ts';
 import type { ActivityReport, BackendCapabilities, SessionHandle, SettleMode, SettleResult, SendMode, SendResult, TurnEvent, TurnInput } from './backend.ts';
 import type { Directory } from './directory.ts';
 import type { Ledger, JobRow, InputRow } from './ledger.ts';
@@ -30,6 +30,8 @@ export interface LaneDeps {
 export interface SessionLane {
   readonly jobId: string;
   attach(handle: SessionHandle): void;
+  /** The backend does not give the session back with the permissions of the job. Until it does, messages are refused. */
+  refuse(reason: string): Promise<void>;
   handleMessage(d: Delivery): Promise<'relayed' | 'buffered' | 'not_relayed' | 'refused'>;
   control(c: 'interrupt' | 'settle' | 'extend', from: string): Promise<void>;
   cancel(by: string): Promise<void>;
@@ -156,6 +158,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   let promptOpen = false, promptHere = false;
   // The lane has read what the job was doing when its session came. Nothing is sent before that.
   let adopted = false, jobOver = false; // And: this lane has recorded the end of the job.
+  let refused: string | undefined; // Why there is no session yet.
   // The text of a finished turn on its way to the hub. One signal ends its wait
   // for a place and the upload itself: a stop, a cancel, the deadline. The wait is
   // not part of the serial chain, so messages and controls go on; whatever runs in
@@ -246,6 +249,17 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     ledger.markInputs(rows.map(r => r.deliveryId), { state: 'failed' });
     log.warn('session input stayed unconfirmed', { jobId, inputs: rows.length });
   }
+  /** Nothing goes to a session that has lost the permissions of its job. What waits for it would wait until the deadline. */
+  function refuseInputs(reason: string, sending: InputRow[] = []) {
+    const rows = [...sending, ...ledger.inputs(jobId, ['buffered'])], awaiting = awaitingNow();
+    if (!rows.length) return;
+    ledger.tx(() => {
+      for (const row of rows) receipt(row.deliveryId, 'failed', `the session no longer has the permissions of its job (${reason}), so nothing is sent to it; settle or cancel the job, and launch again if the work is still needed`);
+      ledger.markInputs(rows.map(r => r.deliveryId), { state: 'failed' });
+      if (sending.length) store.set('awaitingTurn', awaiting);
+    });
+    log.warn('session input refused: the session has other permissions', { jobId, inputs: rows.length });
+  }
   const awaitingNow = () => ['turn_running', 'waiting_approval', 'starting'].includes(job().sessionKind ?? '') ? '1' : '0';
   const cap = Math.min(MAX_TURN_INPUT_BYTES, deps.caps.maxInputBytes ?? Infinity);
   // Each continuation must fit its quote prefix plus one four-byte UTF-8 character.
@@ -306,6 +320,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       // A deterministic pre-dispatch refusal is not uncertain backend I/O:
       // retrying the same batch would block the lane forever.
       if (error instanceof Error && error.message === 'input_too_large') { await rejectTooLarge(rows, mode, replay); return; }
+      if (error instanceof SessionRefused) { refuseInputs(error.message, rows); return; }
       if (waitedOut(batchId, error)) {
         ledger.tx(() => { failUnconfirmed(batchId, rows, `Message ${rows.map(r => r.messageId).join(', ')}`); store.set('awaitingTurn', awaitingNow()); });
         // After a restart the lane may wait for the turn of this input. None comes.
@@ -411,7 +426,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (unrecorded) return false;
     const orderly = ended === 'settled' || ended === 'deadline' || ended === 'idle_wrapup';
     // Until its session is back nobody can say whether the last turn has ended. A cancel does not wait for that.
-    if (!handle) return orderly && deps.caps.resume !== 'none' && job().sessionRef !== null && store.get('awaitingTurn') === '1';
+    if (!handle) return orderly && refused === undefined && deps.caps.resume !== 'none' && job().sessionRef !== null && store.get('awaitingTurn') === '1';
     if (promptOpen) {
       // The turn of a launch prompt whose answer was lost. The stream would send the prompt again, so it stays off until this is known.
       if (!orderly || !handle.promptTaken || unreadUntil !== undefined && clock.now() >= unreadUntil) return false;
@@ -778,6 +793,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       failed = true;
       if (!streamBroken) log.warn('session turn stream failed; retrying', { jobId });
       streamBroken = true; // One line until an event is handled again: it can fail every second for hours.
+      if (error instanceof SessionRefused) await serial(() => refuseInputs(error.message)).catch(() => {}); // The end of a turn, for which input waits, does not come.
       if (waitedOut('launch', error) && unresolved(error) && error.cursor) await serial(() => skipLaunchPrompt(error.cursor!)).catch(() => {});
     }).finally(() => {
       pump = undefined;
@@ -905,7 +921,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     // A cancel ahead of this in the queue ended the job without the handle.
     if (jobOver || current?.state === 'ended') { await settleUnattached(jobId, next, deps); return; }
     if (stopped) return;
-    handle = next;
+    handle = next; refused = undefined;
     controller = new AbortController();
     if (!current) throw new Error('job not read');
     adopt();
@@ -929,6 +945,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       });
       attempt();
     },
+    refuse: reason => serial(() => { if (!handle && !stopped && job().state !== 'ended') { refused = reason; refuseInputs(reason); } }),
     handleMessage(d) {
       return serial(async () => {
         const m = d.message;
@@ -999,6 +1016,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           ledger.updateJob(jobId, { lastActivityAt: clock.now() });
         });
         deps.onActivity(jobId);
+        if (refused !== undefined) { refuseInputs(refused); return 'refused'; }
         if (plan === 'start' || plan === 'steer') {
           // The input is stored, so the lane sends it, also when a ledger write failed and not the send.
           try { await flush(plan); } catch (error) { scheduleRecovery(); throw error; }

@@ -28,7 +28,7 @@ import { createUploadGate } from '../../src/uploads.ts';
 import { parseQuestion } from '../../src/contract/metadata.ts';
 import { routeApproval } from '../../src/policy.ts';
 import type { Directory } from '../../src/directory.ts';
-import { OWNED_LAUNCH_REFUSAL, SettleUnfinished } from '../../src/backend.ts';
+import { OWNED_LAUNCH_REFUSAL, SessionRefused, SettleUnfinished } from '../../src/backend.ts';
 import type { LaunchPermission } from '../../src/backend.ts';
 import type { SessionRef, SettleMode } from '../../src/backend.ts';
 import type { SendRequest } from '../../../hub-client/src/wire.ts';
@@ -44,6 +44,9 @@ const input = (ids = ['delivery-1', 'delivery-2']): TurnInput => ({ items: ids.m
   deliveryId, messageId: `message-${i}`, from: 'peer-requester', text: `Follow-up ${i}`, attachments: [],
 })) });
 const final = (text: string) => ({ type: 'agentMessage', phase: 'final_answer', text });
+/** All that a resume may send: never a model, an effort, an approval policy or a sandbox mode. */
+const resumeParams = (threadId: string, mode: PermissionMode = 'ask') => ({ threadId, excludeTurns: true, ...(mode === 'ask' || mode === 'auto' ?
+  { config: { sandbox_workspace_write: { writable_roots: [], network_access: false, exclude_slash_tmp: true, exclude_tmpdir_env_var: true } } } : {}) });
 /** Codex announces a change with its files. The approval request names only the item. */
 const fileChange = (id: string, path: string) => ({ id, type: 'fileChange', status: 'inProgress', changes: [{ path, kind: { type: 'update' }, diff: '+x' }] });
 
@@ -770,7 +773,7 @@ test('restart and reconnect resume owned threads without overriding model or per
   assert.equal(f.methods('thread/resume').length, beforeActivity);
   await resumed.handle.send(input(['unpark-reconnect']), 'start');
   assert.ok(f.methods('thread/resume').length >= 2);
-  for (const r of f.methods('thread/resume')) assert.deepEqual(r.params, { threadId: handle.ref.id, excludeTurns: true });
+  for (const r of f.methods('thread/resume')) assert.deepEqual(r.params, resumeParams(handle.ref.id));
   assert.ok(f.methods('thread/read').every(r => r.params.includeTurns === false));
   assert.deepEqual(await resumed.backend.reattach({ ...handle.ref, host: 'foreign-host' }, f.hooks), { found: 'none' });
   assert.deepEqual(await resumed.backend.reattach({ ...handle.ref, extra: { ...handle.ref.extra, tag: 'vl-job_foreign' } }, f.hooks), { found: 'none' });
@@ -797,7 +800,7 @@ test('effective model, provider and effort from native spawn survive restart and
   assert.deepEqual((await restarted.findByTag(spec.tag))?.extra, expected);
   assert.deepEqual((await restarted.listOwned())[0].extra, expected);
   assert.equal(f.methods('thread/start').length, 1);
-  for (const request of f.methods('thread/resume')) assert.deepEqual(request.params, { threadId: handle.ref.id, excludeTurns: true });
+  for (const request of f.methods('thread/resume')) assert.deepEqual(request.params, resumeParams(handle.ref.id));
 });
 
 test('duplicate job launch after restart never creates another thread, worktree or initial input', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
@@ -1135,6 +1138,37 @@ for (const lost of ['before Codex took it', 'after Codex took it', 'without an a
     assert.equal(turns.length, lost === 'without an answer on a live connection' ? 1 : 2);
   });
 }
+
+const REFUSED = 'the session no longer has the permissions of its job (Codex effective policy mismatch), so nothing is sent to it; settle or cancel the job, and launch again if the work is still needed';
+for (const [why, how] of [['Codex started again', 'settle'], ['Codex started again', 'cancel'], ['the launcher and Codex started again', 'settle'], ['the launcher and Codex started again', 'cancel']] as const) {
+  test(`a message to a session that has other permissions than its job since ${why} fails within 30 s and says why, and a ${how} still ends the job`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input);
+    f.daemon.complete(s.thread().turns[0].id, [final('initial')]); await until(() => h.replies(job.thread).length === 1, 'the reply');
+    await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the posts noted as sent');
+    s.thread().effective!.approvalPolicy = 'never'; f.daemon.startAgain(); if (why !== 'Codex started again') await s.restart();
+    await until(() => f.daemon.peers() === 0 || why !== 'Codex started again', 'the end of the connection');
+    for (const [text, priority] of [['one', 'wake'], ['two', 'wake_idle']] as const) {
+      const d = message(job.thread, REQUESTER, text); d.message.priority = priority; await h.push('delivery', d);
+      for (let n = 0; n < 30 && !s.receipts(d.delivery_id).length; n++) { h.clock.advance(1000); await settle(10); }
+      assert.deepEqual(s.receipts(d.delivery_id), [{ delivery_id: d.delivery_id, state: 'failed', note: REFUSED }]);
+    }
+    assert.equal(s.thread().turns.length, 1); assert.equal(h.statuses(job.jobId).length, 2, 'the job goes on');
+    const end = await askEnd(s, how, job); for (let n = 0; n < 40 && h.statuses(job.jobId).length < 3; n++) { h.clock.advance(1000); await settle(10); }
+    assert.deepEqual(h.statuses(job.jobId).slice(2).map(x => x.state), [end.state]); await until(() => s.receipts(end.d!.delivery_id).length > 0, 'the receipt');
+    assert.deepEqual(s.receipts(end.d!.delivery_id).map(r => r.state), ['processed']); assert.equal(s.thread().turns.length, 1);
+  });
+}
+test('a message that waits for the end of a turn fails when Codex starts again and the session has other permissions than its job', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input), d = message(job.thread, REQUESTER, 'next'); d.message.priority = 'wake_idle'; await h.push('delivery', d);
+  await until(() => h.inspect(l => l.inputs(job.jobId, ['buffered'])).length === 1, 'the message that waits'); s.thread().effective!.approvalPolicy = 'never'; f.daemon.startAgain();
+  for (let n = 0; n < 60 && !s.receipts(d.delivery_id).length; n++) { h.clock.advance(1000); await settle(10); }
+  assert.deepEqual(s.receipts(d.delivery_id), [{ delivery_id: d.delivery_id, state: 'failed', note: REFUSED }]); assert.equal(s.thread().turns.length, 1);
+});
+test('an input that Codex has taken is not refused when its answer is asked for again behind a change of the permissions', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), thread = f.daemon.threads.get(handle.ref.id)!; f.daemon.complete(thread.turns[0].id, [final('initial')]);
+  const sent = await handle.send(input(['one']), 'start'); thread.effective!.approvalPolicy = 'never'; f.daemon.startAgain(); await until(() => f.daemon.peers() === 0, 'the end of the connection');
+  assert.deepEqual(await handle.send(input(['one']), 'start'), sent); await assert.rejects(handle.send(input(['two']), 'start'), SessionRefused); assert.equal(thread.turns.length, 2);
+});
 
 /** Asks for the end of a job whose session is idle. Returns what the end must be, and the message that asked for it. */
 async function askEnd(s: Awaited<ReturnType<typeof daemonHarness>>, how: 'settle' | 'cancel' | 'idle', job: { jobId: string; thread: string }) {
@@ -1876,6 +1910,28 @@ const invalidEffectivePolicies: Array<{ name: string; mode: PermissionMode; alte
   { name: 'different effective cwd', mode: 'ask', alter(r) { r.cwd = '/outside-authorized-job'; } },
 ];
 
+for (const mode of ['ask', 'auto', 'read-only', 'full-access'] as const) for (const why of ['it was parked', 'Codex started again', 'the launcher and Codex started again'] as const) {
+  test(`a ${mode} session that Codex loads again because ${why} takes the next message`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const f = await fixture(t), backend = await f.create(), spec = f.spec('again', { permissionMode: mode });
+    let handle = await backend.launch(spec, f.hooks); const thread = f.daemon.threads.get(handle.ref.id)!, before = structuredClone(thread.effective);
+    f.daemon.complete(thread.turns[0].id, [final('initial')]);
+    if (why === 'it was parked') await handle.park!(); else f.daemon.startAgain();
+    assert.equal(thread.status.type, 'notLoaded');
+    if (why === 'the launcher and Codex started again') handle = (await f.restart(handle)).handle;
+    else await until(() => f.daemon.peers() === 0 || why === 'it was parked', 'the end of the connection');
+    let sent = false;
+    for (let i = 0; i < 5 && !sent; i++) await handle.send(input(['next']), 'start').then(() => { sent = true; }, e => { if (!(e instanceof CodexRpcError)) throw e; });
+    assert.equal(thread.turns.length, 2); assert.deepEqual(thread.effective, before);
+    for (const r of f.methods('thread/resume')) assert.deepEqual(r.params, resumeParams(handle.ref.id, mode));
+  });
+}
+test('a resume does not change the settings of a thread that is loaded, and one with wider rights is still refused', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), thread = f.daemon.threads.get(handle.ref.id)!;
+  f.daemon.complete(thread.turns[0].id, [final('initial')]); thread.effective!.sandbox.excludeSlashTmp = false;
+  await assert.rejects(f.restart(handle), /effective sandbox mismatch/); assert.equal(thread.effective!.sandbox.excludeSlashTmp, false);
+  assert.deepEqual(f.methods('thread/resume').at(-1)!.params, resumeParams(handle.ref.id)); assert.equal(thread.turns.length, 1);
+});
+
 for (const scenario of invalidEffectivePolicies) {
   test(`effective start policy blocks initial instructions: ${scenario.name}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
     const f = await fixture(t), backend = await f.create(), spec = f.spec('policy', { permissionMode: scenario.mode });
@@ -1905,7 +1961,7 @@ for (const scenario of invalidEffectivePolicies) {
       assert.equal(f.methods('thread/resume').length, 1);
       assert.equal(f.methods('turn/start').length, 1, 'no instructions after a resume policy mismatch');
       assert.equal(f.methods('turn/steer').length, 0); assert.equal(f.methods('thread/archive').length, 0);
-      assert.deepEqual(f.methods('thread/resume')[0].params, { threadId: handle.ref.id, excludeTurns: true });
+      assert.deepEqual(f.methods('thread/resume')[0].params, resumeParams(handle.ref.id, scenario.mode));
     });
   }
 }

@@ -147,7 +147,13 @@ export async function startFakeNativeCodex(dir: string) {
         error(-32600, `no rollout found for thread id ${t.id}`); return;
       }
       if (method === 'thread/resume') acceptedResumes.push(t.id);
-      if (method === 'thread/resume' && t.status.type === 'notLoaded') t.status = { type: 'idle' };
+      if (method === 'thread/resume' && t.status.type === 'notLoaded') {
+        // Codex keeps the mode of a sandbox with the thread and takes the rest from its config, which this request can change.
+        // The config of a request for a loaded thread changes nothing.
+        const sandbox = t.effective?.sandbox, wanted = params.config?.sandbox_workspace_write;
+        if (sandbox?.type === 'workspaceWrite') Object.assign(sandbox, { excludeSlashTmp: wanted?.exclude_slash_tmp === true, excludeTmpdirEnvVar: wanted?.exclude_tmpdir_env_var === true });
+        t.status = { type: 'idle' };
+      }
       respond({ ...(method === 'thread/resume' ? effective(t) : {}),
         thread: snapshot(t, method === 'thread/read' ? params.includeTurns === true : params.excludeTurns !== true) }); return;
     }
@@ -272,6 +278,11 @@ export async function startFakeNativeCodex(dir: string) {
     connections: () => connection,
     peers: () => peers.size,
     disconnect() { for (const p of peers) p.socket.destroy(); },
+    /** Codex starts again: it has no thread loaded, and no turn runs. */
+    startAgain() {
+      for (const t of threads.values()) { for (const turn of t.turns) if (turn.status === 'inProgress') turn.status = 'interrupted'; t.status = { type: 'notLoaded' }; }
+      for (const p of peers) p.socket.destroy();
+    },
     serverRequest(method: string, params: Params, reusedId?: number | string) {
       const id = reusedId ?? ++requestId;
       serverRequests.push({ id, method, params: structuredClone(params) });
