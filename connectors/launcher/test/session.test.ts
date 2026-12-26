@@ -437,14 +437,17 @@ test('after a restart that finds a long turn unread, a settle that fails ends it
   s.clock.advance(1000); await tick(); assert.deepEqual(s.sends.map(x => [x.mode, x.input.items.map(i => i.deliveryId)]), [['start', [d.delivery_id]]]);
 });
 test('a turn that cannot be recorded when its long text gets its place gives the place back, and is tried again', async t => {
-  const s = await waitingUpload(t), record = s.ledger.recordTurn, inputs = s.ledger.inputs; let fail = true;
+  const s = await waitingUpload(t), record = s.ledger.recordTurn; let fail = true;
   s.ledger.recordTurn = (...args) => { if (fail) throw new Error('disk full'); return record(...args); };
   await s.emit(s.event('long')); s.others[0].leave(); await tick(); assert.deepEqual(s.turns(), []);
-  const next = s.deps.uploads.enter(); assert.equal(next.open, true); s.clock.advance(1000); await tick(); assert.deepEqual(s.turns(), []);
-  // The ledger can also fail before the turn is looked at.
-  s.ledger.inputs = (...args) => { if (fail) throw new Error('disk full'); return inputs(...args); };
-  next.leave(); await tick(); assert.equal(s.deps.uploads.enter().open, true);
-  fail = false; s.others[1].leave(); s.clock.advance(60_000); await tick(); assert.equal(s.turns().length, 1); assert.equal(s.turns()[0].attachments!.length, 1);
+  assert.equal(s.deps.uploads.enter().open, true); s.clock.advance(1000); await tick(); assert.deepEqual(s.turns(), []);
+  fail = false; s.clock.advance(60_000); await tick(); assert.equal(s.turns().length, 1); assert.equal(s.turns()[0].attachments!.length, 1);
+});
+test('a long text whose place opens while the ledger cannot be read gives the place back, and is tried again', async t => {
+  const s = await waitingUpload(t), job = s.ledger.job; await s.emit(s.event('long'));
+  s.ledger.job = () => { s.ledger.job = job; throw new Error('disk I/O error'); };
+  s.others[0].leave(); await tick(); assert.equal(s.blobs.length, 0); assert.equal(s.deps.uploads.enter().open, true);
+  s.others[1].leave(); s.clock.advance(1000); await tick(); assert.equal(s.turns().length, 1); assert.equal(s.turns()[0].attachments!.length, 1);
 });
 for (const opens of [false, true]) {
   test(`a long text that ${opens ? 'gets its place just before' : 'has no place'} 5 s before the job is settled for its deadline ${opens ? 'still has 3 s for its upload' : 'goes out without its file'}`, async t => {
