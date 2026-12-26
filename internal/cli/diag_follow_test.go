@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -109,20 +110,66 @@ func TestDiagFollowSurvivesRestart(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		fresh int // records of the new hub when it is first asked
-	}{{"fewer than before", 3}, {"as many", 5}, {"more than before", 8}, {"none yet", 0}} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := &diagHub{ring: &mcpdiag.Buffer{}}
-			h.emit(5, "old")
-			events, errs, err := runDiag(t, h, url.Values{}, 4,
-				func() { h.restart(); h.emit(tc.fresh, "new") },
-				func() { h.emit(1, "late") })
-			// The first page is the last --limit records; then nothing is lost.
-			want := append(append([]string{"old2", "old3", "old4", "old5"}, diagLabels(tc.fresh, "new")...), "late1")
-			if err != nil || errs != "" || fmt.Sprint(events) != fmt.Sprint(want) {
-				t.Fatalf("events %v, want %v (stderr %q, err %v)", events, want, errs, err)
+	}{{"fewer than before", 3}, {"one fewer", 4}, {"as many", 5}, {"more than before", 8}, {"none yet", 0}} {
+		for _, old := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s old=%v", tc.name, old), func(t *testing.T) {
+				h := &diagHub{ring: &mcpdiag.Buffer{}, old: old}
+				h.emit(5, "old")
+				events, errs, err := runDiag(t, h, url.Values{}, 4,
+					func() { h.restart(); h.emit(tc.fresh, "new") },
+					func() { h.emit(1, "late") })
+				// The first page is the last --limit records; then nothing is lost.
+				want := append(append([]string{"old2", "old3", "old4", "old5"}, diagLabels(tc.fresh, "new")...), "late1")
+				if err != nil || errs != "" || fmt.Sprint(events) != fmt.Sprint(want) {
+					t.Fatalf("events %v, want %v (stderr %q, err %v)", events, want, errs, err)
+				}
+			})
+		}
+	}
+}
+
+// Whatever happens between two polls of an older hub, no record is lost or
+// printed twice.
+func TestDiagFollowOlderHub(t *testing.T) {
+	stay := func() {}
+	for _, limit := range []int{1, 2, 3, 1000} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			h := &diagHub{ring: &mcpdiag.Buffer{}, old: true}
+			h.emit(1, "a")
+			events, _, err := runDiag(t, h, url.Values{}, limit,
+				func() { h.answer = diagAnswer(502, "") },
+				func() { h.answer = nil }, // the hub was there all the time
+				func() { h.emit(5, "b") }, stay,
+				func() { h.answer = diagRefused },
+				func() { h.restart(); h.emit(9, "c") }, stay,
+				func() { h.restart(); h.emit(2, "d") })
+			want := slices.Concat(diagLabels(1, "a"), diagLabels(5, "b"), diagLabels(9, "c"), diagLabels(2, "d"))
+			if err != nil || !slices.Equal(events, want) {
+				t.Fatalf("events %v, want %v (err %v)", events, want, err)
+			}
+			if h.polls > 40 {
+				t.Fatalf("%d polls", h.polls)
 			}
 		})
 	}
+	t.Run("the last record has left the ring", func(t *testing.T) {
+		h := &diagHub{ring: &mcpdiag.Buffer{}, old: true}
+		h.emit(3, "a")
+		events, _, err := runDiag(t, h, url.Values{}, 100, func() { h.emit(mcpdiag.Capacity, "b") }, stay)
+		if want := slices.Concat(diagLabels(3, "a"), diagLabels(mcpdiag.Capacity, "b")); err != nil || !slices.Equal(events, want) {
+			t.Fatalf("%d events, want %d (err %v)", len(events), len(want), err)
+		}
+	})
+	t.Run("idle", func(t *testing.T) {
+		for _, old := range []bool{false, true} {
+			h := &diagHub{ring: &mcpdiag.Buffer{}, old: old}
+			h.emit(1, "a")
+			// The first page is full, so one poll follows it at once.
+			if events, _, err := runDiag(t, h, url.Values{}, 1, stay, stay, stay); err != nil || len(events) != 1 || h.polls != 5 {
+				t.Fatalf("old=%v: events %v after %d polls, err %v", old, events, h.polls, err)
+			}
+		}
+	})
 }
 
 // A filter that matches nothing leaves the follower's place far behind the
