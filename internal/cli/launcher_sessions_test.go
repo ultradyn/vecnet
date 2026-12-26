@@ -94,15 +94,7 @@ func TestLauncherAutomaticRepairWaitsForSessions(t *testing.T) {
 			if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
 				t.Fatalf("asked again at once: %v", err)
 			}
-			path := filepath.Join(filepath.Dir(art.Path), launcherDeferredFile)
-			var d launcherDeferred
-			if err := json.Unmarshal(launcherTestRead(t, path), &d); err != nil {
-				t.Fatal(err)
-			}
-			d.At = d.At.Add(-10 * time.Minute)
-			if err := os.WriteFile(path, launcherManagedJSON(d), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			launcherTestDeferralOver(t, art)
 			if _, err := a.repairLauncherArtifactFor(project, art, true); err != nil {
 				t.Fatalf("after ten minutes: %v", err)
 			}
@@ -133,6 +125,66 @@ func TestLauncherAutomaticRepairWaitsForSessionsOnResume(t *testing.T) {
 	}
 	if strings.Contains(launcherTestCommands(t, state), "restart") {
 		t.Fatal("restarted a launcher with a session")
+	}
+}
+
+// A job can still arrive after the first check, for example in a launcher that knows
+// no requests. The last check finds it when the files are published already. They
+// stay as they are then, and the next pass goes on from there.
+func TestLauncherAutomaticRepairWaitsForALateSession(t *testing.T) {
+	f, a, project, art, state := launcherUpgradeFixture(t, true)
+	status := filepath.Join(f.paths.State, launcherStatusFile)
+	launcherTestSessions(t, f, 1)
+	one := launcherTestRead(t, status)
+	launcherTestSessions(t, f, 0)
+	if err := os.WriteFile(filepath.Join(state, "one"), one, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launcherTestOnRestart(t, state, "on-reload", `/bin/cp -p "$state/one" "$status"`)
+	record := launcherTestRead(t, art.Path)
+	var deferred *launcherDeferredError
+	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) || deferred.sessions != 1 {
+		t.Fatalf("not deferred: %v", err)
+	}
+	pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+	var intent launcherRepairIntent
+	if err := json.Unmarshal(launcherTestRead(t, pending), &intent); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(record, launcherTestRead(t, art.Path)) || !bytes.Equal(intent.NewUnit, launcherTestRead(t, f.paths.Unit)) || !bytes.Equal(intent.NewManifest, launcherTestRead(t, f.paths.Manifest)) || !intent.WasActive {
+		t.Fatal("the files are not those of an upgrade that waits for its restart")
+	}
+	if strings.Contains(launcherTestCommands(t, state), "restart") {
+		t.Fatal("restarted a launcher with a session")
+	}
+	if _, err := os.Stat(filepath.Join(f.paths.State, launcherDrainFile)); !os.IsNotExist(err) {
+		t.Fatalf("the launcher still takes no job: %v", err)
+	}
+	if err := os.Remove(filepath.Join(state, "on-reload")); err != nil {
+		t.Fatal(err)
+	}
+	launcherTestSessions(t, f, 0)
+	launcherTestDeferralOver(t, art)
+	done, err := a.repairLauncherArtifactFor(project, art, true)
+	if err != nil || done.Version != "0.3.0" || strings.Count(launcherTestCommands(t, state), "--user restart ") != 1 {
+		t.Fatalf("not finished: %+v %v", done, err)
+	}
+	if _, err := os.Stat(pending); !os.IsNotExist(err) {
+		t.Fatalf("still pending: %v", err)
+	}
+}
+
+// launcherTestDeferralOver has the last deferral be ten minutes old.
+func launcherTestDeferralOver(t *testing.T, art localArtifact) {
+	t.Helper()
+	path := filepath.Join(filepath.Dir(art.Path), launcherDeferredFile)
+	var d launcherDeferred
+	if err := json.Unmarshal(launcherTestRead(t, path), &d); err != nil {
+		t.Fatal(err)
+	}
+	d.At = d.At.Add(-10 * time.Minute)
+	if err := os.WriteFile(path, launcherManagedJSON(d), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
