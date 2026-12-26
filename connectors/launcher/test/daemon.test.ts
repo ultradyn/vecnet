@@ -1335,6 +1335,17 @@ for (const what of ['settle', 'cancel'] as const) for (const fault of ['one writ
     assert.equal(h.inspect(l => l.queued(9).length), 0);
   });
 }
+for (const when of ['before the ledger works again', 'before the exit'] as const) {
+  test(`a session that exited for good ends its job by itself, with its last result, also when a message came ${when}`, async t => {
+    const h = await harness(t), { d, jobId, thread } = await launched(h), heal = failWrites(h, 'INSERT ON turns'), late = message(thread, REQUESTER, 'go on');
+    h.backend.finishTurn(jobId, 'the result'); await settle(); if (when === 'before the exit') await h.push('delivery', late);
+    h.backend.exitProcess(jobId, false); await settle(); if (when !== 'before the exit') await h.push('delivery', late); await settle(); const sent = h.backend.sessions()[0].sent.length; heal();
+    for (let n = 0; n < 60 && h.statuses(jobId).length < 3; n++) { h.clock.advance(1000); await settle(10); }
+    assert.deepEqual(h.statuses(jobId).slice(2).map(x => [x.state, (x.output as Record<string, unknown>).error]), [['failed', 'session_exited']]);
+    assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the result']); await until(() => finals(h, late).length > 0, 'the receipt'); h.clock.advance(120_000); await settle();
+    assert.deepEqual([finals(h, d), finals(h, late)], [['processed undefined'], ['failed session_ended']]); assert.equal(h.backend.sessions()[0].sent.length, sent);
+  });
+}
 test('a cancel that is stored has no failed receipt when the write of its receipt fails', async t => {
   const backend = createFakeBackend({ clock: fakeClock(T0) }), launchIt = backend.launch.bind(backend); let refused = 0;
   backend.launch = async (...args) => { const x = await launchIt(...args), end = x.settle.bind(x); x.settle = async mode => { if (!refused++) throw new Error('busy'); return end(mode); }; return x; };

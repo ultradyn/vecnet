@@ -1539,6 +1539,23 @@ test('a settle waits for the text of a turn that ended a moment before, for 10 s
   for (let n = 0; n < 9; n++) { late.clock.advance(1000); await tick(); } assert.deepEqual(late.statuses(), []);
   late.clock.advance(1000); await tick(); assert.deepEqual(results(late), []); assert.deepEqual(late.statuses().map(x => x.state), ['succeeded']);
 });
+for (const [state, goes] of [[{ kind: 'ended', reason: 'exited', resumable: false }, false], [{ kind: 'ended', reason: 'lost', resumable: false }, false],
+  [{ kind: 'ended', reason: 'exited', resumable: true }, true], [{ kind: 'ended', reason: 'settled', resumable: true }, true], [{ kind: 'ended', reason: 'settled', resumable: false }, true]] as Array<[SessionState, boolean]>) {
+  const name = state.kind === 'ended' ? `${state.reason}, ${state.resumable ? '' : 'not '}resumable` : '';
+  test(`a message for a session that has ended (${name}) ${goes ? 'is sent' : 'is not sent, and fails once when the exit is read'}`, async t => {
+    // T3 reports a thread that somebody settled there as ended, but no exit: nothing would answer a message that is kept.
+    const s = await setup(t), d = s.message('go on'); s.handle.state = () => state; await s.lane.handleMessage(d);
+    for (let n = 0; n < 40; n++) { s.clock.advance(1000); await tick(); } assert.equal(s.sends.length, goes ? 1 : 0); assert.deepEqual(s.receipts(), []);
+    if (!goes) { await s.emit({ type: 'process_exited', at: 'now', code: 1, resumable: false }); assert.deepEqual(s.receipts(), [{ delivery_id: d.delivery_id, state: 'failed', note: 'session_ended' }]); }
+  });
+}
+test('a message whose send failed is not sent again to a session that has exited, and its turn is not held for it', async t => {
+  const s = await setup(t, { kind: 'turn_running' }), d = s.message('go on'); let state: SessionState = { kind: 'turn_running', turnId: 'one', since: '' } as SessionState, tries = 0;
+  s.handle.state = () => state; s.handle.send = async () => { tries++; state = { kind: 'ended', reason: 'lost', resumable: false }; throw new Error('session is not live'); };
+  await assert.rejects(s.lane.handleMessage(d)); for (let n = 0; n < 40; n++) { s.clock.advance(1000); await tick(); } assert.equal(tries, 1);
+  await s.emit(finished('one', 'the result')); assert.deepEqual(results(s), ['the result']); await s.emit({ type: 'process_exited', at: 'now', code: 1, resumable: false });
+  assert.deepEqual(s.statuses().map(x => x.state), ['failed']); assert.deepEqual(s.receipts(), [{ delivery_id: d.delivery_id, state: 'failed', note: 'session_ended' }]);
+});
 test('a cancel does not wait for the text of a turn that ended a moment before', async t => {
   const s = await slowRead(t, 1500); await s.lane.cancel('req'); await tick(); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
 });

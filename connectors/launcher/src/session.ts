@@ -209,6 +209,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   /** Nothing goes to the agent any more: the job is cancelled, or its end has begun. */
   const closing = () => !!store.get('cancel') || begun() !== undefined;
+  /** The process has exited for good, and the stream has yet to say so. Not for a session that somebody settled: T3 reports no exit
+   * for one, so a message kept for it would wait until the deadline. */
+  const exited = () => { const s = handle?.state(); return s?.kind === 'ended' && !s.resumable && s.reason !== 'settled'; };
   function cancelRetries() {
     recovery?.cancel(); recovery = undefined;
     cancelRetry?.cancel(); cancelRetry = undefined;
@@ -361,7 +364,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   async function flush(mode: SendMode) {
     // While the launcher stops nothing new goes to the backend: the input stays for the next start.
-    if (recovering || blocked(mode) || deps.stopping?.aborted || closing()) return;
+    if (recovering || blocked(mode) || deps.stopping?.aborted || closing() || exited()) return;
     const buffered = ledger.inputs(jobId, ['buffered']).filter(row => {
       if (mode === 'start') return true;
       // Holds join the next non-hold turn batch, including a native queue,
@@ -635,7 +638,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (stopped || job().state === 'ended') return;
     if (ev.type === 'turn_finished') {
       // What was sent while the text waited is for a later turn. Once nothing is sent any more, nobody asks what became of the batch.
-      if (!upload && uncertain() && !store.get(`turn:${hash(ev.turnId)}`) && !closing()) {
+      if (!upload && uncertain() && !store.get(`turn:${hash(ev.turnId)}`) && !closing() && !exited()) {
         // The completion may have consumed the uncertain batch. Hold it,
         // unprocessed, until reconcile restores that batch to `sent`.
         held = true;
@@ -846,7 +849,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       const key = row.batchId!;
       batches.set(key, [...(batches.get(key) ?? []), row]);
     }
-    if (!closing()) for (const rows of batches.values()) await sendBatch(rows, rows[0].mode!, true);
+    if (!closing() && !exited()) for (const rows of batches.values()) await sendBatch(rows, rows[0].mode!, true);
     const waiting = fence; fence = undefined; waiting?.release();
     // At attach the pump starts only once every uncertain send is restored;
     // the recovery fence then reconciles unread turns before new dispatch.
