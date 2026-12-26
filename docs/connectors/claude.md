@@ -84,7 +84,9 @@ prints `credentials saved; automatic setup unsupported: …` — the profile is
 enrolled, but session registration stays on the legacy hook path until a
 session hook registers the root. `hook install` writes three hooks. The
 silent SessionStart one performs the passive registration when a session
-starts (no hub request, no output); the first verified user prompt can also
+starts (no hub request, no output). It tries once, and Claude Code sometimes
+runs it before the session's own registry row is written; that session is then
+not registered until its first prompt. The first verified user prompt can also
 register or renew it before the ordinary legacy delivery path,
 byte-identically. An install made before the SessionStart hook existed
 registers on the first prompt until `hook install` is run again. Vecnet
