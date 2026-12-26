@@ -1257,6 +1257,33 @@ test('a transient interrupt failure during a requester cancel retries on the Clo
   s.clock.advance(2000);await tick();
   assert.deepEqual(s.statuses().map(x=>x.state),['cancelled']);assert.deepEqual(s.calls,['interrupt','settle:cancel']);
 });
+test('a cancel whose next try cannot read the ledger is tried again', async t => {
+  const s = await setup(t), interrupt = s.handle.interrupt, job = s.ledger.job;
+  s.handle.interrupt = async () => { throw new Error('unreachable'); }; await s.lane.cancel('req'); s.handle.interrupt = interrupt;
+  let reads = 0; s.ledger.job = () => { reads++; throw new Error('disk I/O error'); };
+  s.clock.advance(1000); await tick(); assert.ok(reads > 0); s.ledger.job = job; assert.deepEqual(s.statuses(), []);
+  s.clock.advance(30_000); await tick(); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
+});
+for (const waits of [true, false]) {
+  test(`a wake message that could not be sent ${waits ? 'behind a long text ' : ''}is not sent again behind a cancel whose interrupt fails`, async t => {
+    const s = await waitingUpload(t, { kind: 'turn_running' }), send = s.handle.send.bind(s.handle), interrupt = s.handle.interrupt;
+    if (waits) { await s.emit(s.event('long')); s.handle.state = () => ({ kind: 'turn_running', turnId: 'next', since: '' }) as SessionState; }
+    let tries = 0; s.handle.send = async () => { tries++; throw new Error('unreachable'); }; s.handle.interrupt = async () => { throw new Error('unreachable'); };
+    const d = s.message('go on'); await assert.rejects(s.lane.handleMessage(d)); assert.equal(tries, 1); await s.lane.cancel('req'); s.handle.send = send;
+    for (let n = 0; n < 6; n++) { s.clock.advance(1000); await tick(); }
+    assert.equal(s.sends.length, 0); s.handle.interrupt = interrupt; s.clock.advance(30_000); await tick();
+    assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']); assert.equal(s.sends.length, 0);
+    assert.deepEqual(s.receipts().map(r => [r.delivery_id, r.state]), [[d.delivery_id, 'failed']]);
+  });
+}
+test('a turn that is held for a message whose answer was lost is still reported behind a cancel whose interrupt fails', async t => {
+  const s = await setup(t, { kind: 'turn_running' }), send = s.handle.send.bind(s.handle), interrupt = s.handle.interrupt;
+  s.handle.send = async (...args) => { await send(...args); throw new Error('answer lost'); }; s.handle.interrupt = async () => { throw new Error('unreachable'); };
+  await assert.rejects(s.lane.handleMessage(s.message('go on'))); s.handle.send = send; await s.lane.cancel('req'); void s.emit(finished('T', 'the result')); await tick();
+  for (let n = 0; n < 6; n++) { s.clock.advance(1000); await tick(); }
+  s.handle.interrupt = interrupt; s.clock.advance(30_000); await tick();
+  assert.deepEqual(s.replies().filter(r => r.metadata?.['launch.turn_id']).map(r => r.content.text), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
+});
 test('a cancel whose backend I/O failed before a restart is resumed when the next lane attaches',async t=>{
   const s=await setup(t);
   s.handle.interrupt=async()=>{throw new Error('backend unreachable');};

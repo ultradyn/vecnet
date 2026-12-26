@@ -461,7 +461,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   async function event(ev: TurnEvent, cursor: string): Promise<{ released: Promise<void> } | undefined> {
     if (stopped || job().state === 'ended') return;
     if (ev.type === 'turn_finished') {
-      if (!upload && uncertain()) { // What was sent while the text waited is for a later turn.
+      if (!upload && uncertain() && !store.get(`turn:${hash(ev.turnId)}`)) { // What was sent while the text waited is for a later turn.
         // The completion may have consumed the uncertain batch. Hold it,
         // unprocessed, until reconcile restores that batch to `sent`.
         held = true;
@@ -630,9 +630,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     ledger.tx(() => { store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed'); });
   }
   async function cancelNow() {
-    if (stopped || job().state === 'ended' || !store.get('cancel')) return;
+    if (stopped) return;
     cancelRetry?.cancel(); cancelRetry = undefined;
     try {
+      if (job().state === 'ended' || !store.get('cancel')) return;
       await endWait(); // The reply does not wait for a backend that cannot be reached.
       await handle?.interrupt('cancel');
       await end('cancel', 'cancel');
@@ -654,7 +655,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       const key = row.batchId!;
       batches.set(key, [...(batches.get(key) ?? []), row]);
     }
-    for (const rows of batches.values()) await sendBatch(rows, rows[0].mode!, true);
+    // Behind a cancel that is tried again only a finished turn that is held needs the answer.
+    if (held || !store.get('cancel')) for (const rows of batches.values()) await sendBatch(rows, rows[0].mode!, true);
     const waiting = fence; fence = undefined; waiting?.release();
     // At attach the pump starts only once every uncertain send is restored;
     // the recovery fence then reconciles unread turns before new dispatch.
