@@ -66,3 +66,24 @@ func TestLauncherUnitKeepsADollarInTheNodePath(t *testing.T) {
 		t.Fatalf("want %s in\n%s", want, unit)
 	}
 }
+
+func TestLauncherSetupSaysWhyItRefusesTheACPCommand(t *testing.T) {
+	f := newLauncherFixture(t, "launcher")
+	dir := filepath.Join(t.TempDir(), "agent")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	agent := filepath.Join(dir, "agent-acp")
+	if err := os.WriteFile(agent, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	launcherTestChmod(t, dir, 0o775)
+	args := append(append([]string{}, f.setup[:len(f.setup)-2]...), "--backend", "acp", "--acp-command", agent)
+	if code, _, errs := f.run(t, args...); code == 0 || !strings.Contains(errs, "--acp-command") || !strings.Contains(errs, "chmod go-w '"+dir+"'") {
+		t.Fatalf("%d %s", code, errs)
+	}
+	launcherTestChmod(t, dir, 0o755)
+	if code, _, errs := f.run(t, args...); code != 0 {
+		t.Fatalf("after the chmod: %s", errs)
+	}
+}

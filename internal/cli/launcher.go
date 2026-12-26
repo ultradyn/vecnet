@@ -179,7 +179,10 @@ func (a *app) launcherSetup(p launcherPaths, o opts) error {
 		}
 		command, err := launcherExecutable(command, a.getenv("PATH"))
 		if err != nil {
-			return usageErr("--acp-command must name an installed executable")
+			if _, missing := err.(*usageError); missing {
+				return usageErr("--acp-command must name an installed executable")
+			}
+			return usageErr("--acp-command: " + err.Error())
 		}
 		if strings.Contains(strings.ToLower(filepath.Base(command)), "codex") {
 			return usageErr("ACP must not use a Codex executable")
