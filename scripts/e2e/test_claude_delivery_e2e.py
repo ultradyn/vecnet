@@ -579,6 +579,17 @@ class ClientTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(harness.Fail, r'2\.1\.322 or 2\.1\.357.*--claude'):
                 harness.client_version(text)
 
+    def test_the_client_is_not_started_in_a_sandbox_that_does_not_hold(self):
+        run = harness.Harness(Path('/repo'), Path('/nonexistent'), Path('/nonexistent'), Path('/claude'), Path('/node'))
+        for answer in ((1, 'it has /run'), (0, 'it has /run'), (1, '')):
+            calls = []
+            run.in_netns = lambda snippet, **_: calls.append(snippet) or answer
+            with self.subTest(answer=answer):
+                with self.assertRaisesRegex(harness.Fail, 'the client was not started'):
+                    run.client_check()
+                self.assertEqual(len(calls), 1)
+                self.assertNotIn(harness.LAB_CLAUDE, calls[0])
+
     def test_a_session_skips_prompts_only_when_told_to(self):
         self.assertEqual(harness.claude_command('/s'), ['/lab/claude', '--messaging-socket-path', '/s/claude.sock'])
         self.assertEqual(harness.claude_command('/s', bypass=True),
