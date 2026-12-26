@@ -158,3 +158,16 @@ func launcherProcessTexts(ctx context.Context, data string, note func([]byte)) b
 	}
 	return self
 }
+
+// launcherRuns reports whether pid is a launcher that was started with the files
+// and the program of meta. Only then is its environment read, which alone names
+// the program.
+func launcherRuns(pid int, meta launcherManaged) bool {
+	dir := filepath.Join("/proc", strconv.Itoa(pid))
+	command, err := os.ReadFile(filepath.Join(dir, "cmdline"))
+	if err != nil || !bytes.Contains(command, []byte("\x00"+strings.Join([]string{meta.Runtime.Entry, "run", "--config", meta.ConfigPath}, "\x00")+"\x00")) {
+		return false
+	}
+	environment, err := os.ReadFile(filepath.Join(dir, "environ"))
+	return err == nil && bytes.Contains(append([]byte{0}, environment...), []byte("\x00VECNET_BIN="+meta.Runtime.VecnetBin+"\x00"))
+}

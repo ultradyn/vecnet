@@ -15,8 +15,11 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/selfupdate"
 )
 
 // Only these exact publications may be adopted after an interrupted repair.
@@ -39,10 +42,21 @@ func (p launcherRepairIntent) checksum() string {
 	return launcherHash(launcherManagedJSON(p))
 }
 
-type launcherManagerState struct{ Active, Enabled, Fragment, Dropins, Exec string }
+type launcherManagerState struct {
+	Active, Enabled, Fragment, Dropins, Exec string
+	PID                                      int // of the running launcher; 0 where the manager does not say
+}
+
+// launcherStopLimit is for a call that waits until the launcher has stopped, for
+// which systemd gives it 90 s.
+var launcherStopLimit = 100 * time.Second
 
 func (a *app) launcherManager(args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(a.localRegistryContext(), 15*time.Second)
+	limit := 15 * time.Second
+	if args[0] == "restart" || args[0] == "stop" {
+		limit = launcherStopLimit
+	}
+	ctx, cancel := context.WithTimeout(a.localRegistryContext(), limit)
 	defer cancel()
 	bin, err := launcherExecutable("systemctl", a.getenv("PATH"))
 	if err != nil {
@@ -68,7 +82,7 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 	if runtime.GOOS == "windows" {
 		return a.launcherWindowsManagerInspect(meta, recoveringActive)
 	}
-	raw, err := a.launcherManager("show", filepath.Base(meta.UnitPath), "--property=LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,ExecStart")
+	raw, err := a.launcherManager("show", filepath.Base(meta.UnitPath), "--property=LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,ExecStart,MainPID")
 	if err != nil {
 		return launcherManagerState{}, err
 	}
@@ -80,20 +94,24 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 		}
 		values[key] = value
 	}
-	for _, key := range []string{"LoadState", "ActiveState", "SubState", "UnitFileState", "FragmentPath", "DropInPaths", "ExecStart"} {
+	for _, key := range []string{"LoadState", "ActiveState", "SubState", "UnitFileState", "FragmentPath", "DropInPaths", "ExecStart", "MainPID"} {
 		if _, ok := values[key]; !ok {
 			return launcherManagerState{}, fmt.Errorf("service manager omitted %s", key)
 		}
 	}
-	state := launcherManagerState{values["ActiveState"], values["UnitFileState"], values["FragmentPath"], values["DropInPaths"], values["ExecStart"]}
+	pid, err := strconv.Atoi(values["MainPID"])
+	if err != nil {
+		return launcherManagerState{}, errors.New("uncertain service manager response")
+	}
+	state := launcherManagerState{values["ActiveState"], values["UnitFileState"], values["FragmentPath"], values["DropInPaths"], values["ExecStart"], pid}
 	if values["LoadState"] != "loaded" || state.Fragment != meta.UnitPath || state.Dropins != "" {
 		return state, errors.New("service fragment changed or has drop-ins; review launcher unit")
 	}
-	// A failed start may have stopped the old process. Only the caller's
-	// validated durable previously-active intent authorizes retrying that state;
-	// initial inspection and final readiness never enable this exception.
-	// A release that ends right after its start is started again every 10 s.
-	down := state.Active == "failed" && values["SubState"] == "failed" || state.Active == "activating" && values["SubState"] == "auto-restart"
+	// A failed start may have stopped the old process, and a release that ends
+	// right after its start is started again every 10 s. Only a validated intent of
+	// a launcher that was active, or the upgrade to a newer version, goes on from
+	// there; the final check never does.
+	down := state.Active == "failed" && values["SubState"] == "failed" || state.Active == "activating" && strings.HasPrefix(values["SubState"], "auto-restart")
 	if down && !recoveringActive {
 		return state, fmt.Errorf("the launcher service does not stay up; look at its journal, then run %s", launcherInstallCommand(meta, true))
 	}
@@ -943,10 +961,15 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	// Identity, intent checksum, exact old/new publications and original
 	// software have been validated above. Enablement and command checks below
 	// remain mandatory before resuming even a formerly-active failed service.
-	state, err := a.launcherManagerInspect(meta, intent != nil && intent.WasActive)
+	// A release that does not stay up must not keep out the one that repairs it,
+	// also when an earlier version recorded that release as done.
+	recovering := intent != nil && intent.WasActive || intent == nil && selfupdate.Newer(localSoftwareVersion(), meta.Version)
+	state, err := a.launcherManagerInspect(meta, recovering)
 	if err != nil {
 		return done, err
 	}
+	// The restart of an earlier pass has already brought the target.
+	started := false
 	if intent == nil {
 		if !launcherManagerExec(state, meta) {
 			return done, errors.New("service executable differs from managed launcher")
@@ -955,13 +978,14 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			return done, err
 		}
 		// Staging may take time; do not capture stale service intent.
-		again, e := a.launcherManagerInspect(meta, false)
+		again, e := a.launcherManagerInspect(meta, recovering)
 		if e != nil {
 			return done, e
 		}
-		if again != state {
+		if again.Enabled != state.Enabled || (again.Active == "inactive") != (state.Active == "inactive") || !launcherManagerExec(again, meta) {
 			return done, errors.New("launcher manager state changed during staging")
 		}
+		state = again
 		// A config edit or cooperating publication during staging is drift, not
 		// permission to regenerate a customized installation.
 		configNow, e := launcherManagedRead(root, filepath.Base(meta.ConfigPath))
@@ -991,7 +1015,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if err = ctx.Err(); err != nil {
 			return done, err
 		}
-		intent = &launcherRepairIntent{Schema: 1, OldMetadata: baseline, NewMetadata: target.Raw, OldManifest: manifest, NewManifest: target.Manifest, OldUnit: unit, NewUnit: target.Unit, WasActive: state.Active == "active", Enabled: state.Enabled}
+		intent = &launcherRepairIntent{Schema: 1, OldMetadata: baseline, NewMetadata: target.Raw, OldManifest: manifest, NewManifest: target.Manifest, OldUnit: unit, NewUnit: target.Unit, WasActive: state.Active != "inactive", Enabled: state.Enabled}
 		intent.Checksum = intent.checksum()
 		if err = launcherDurableWrite(root, "repair-pending.json", launcherManagedJSON(intent), 0o600); err != nil {
 			return done, err
@@ -1009,7 +1033,8 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if err = launcherStage(target); err != nil {
 			return done, err
 		}
-		if state.Active == "active" {
+		started = !superseded && state.Active == "active" && launcherRuns(state.PID, target.Meta)
+		if state.Active == "active" && !started {
 			if err = mayRestart(); err != nil {
 				return done, err
 			}
@@ -1050,13 +1075,22 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		return done, err
 	}
 	if intent.WasActive {
-		if state.Active == "active" {
+		if state.Active == "active" && !started {
 			// A job may have come in after all, when the steps above took long.
 			if err = mayRestart(); err != nil {
 				return done, err
 			}
 		}
-		if err = a.launcherManagerRestart(target.Meta); err != nil {
+		since := time.Now()
+		if !started {
+			if err = a.launcherManagerRestart(target.Meta); err != nil {
+				return done, err
+			}
+		} else if info, e := root.Lstat("repair-pending.json"); e == nil {
+			since = info.ModTime()
+		}
+		// The service manager is content as soon as the process exists.
+		if err = a.launcherAwaitUp(target.Meta, config, since, started); err != nil {
 			return done, err
 		}
 	}

@@ -670,6 +670,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 	}
 	installed := map[string]string{}
 	reported := map[string]bool{} // hook files whose failure names the command that fixes them
+	down := map[string]error{}    // launchers that this pass has restarted in vain
 	named := map[string]bool{}
 	keep := func(art localArtifact, version string) {
 		if !named[art.Path] {
@@ -739,7 +740,13 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 					worker := *a
 					worker.localProjectRoot = p.Root
 					worker.stdout, worker.stderr = io.Discard, io.Discard
-					done, e := worker.repairLauncherArtifactFor(p.Root, art, automatic)
+					done, e := art, down[art.Path]
+					if e == nil {
+						done, e = worker.repairLauncherArtifactFor(p.Root, art, automatic)
+					}
+					if notUp := (*launcherDownError)(nil); errors.As(e, &notUp) {
+						down[art.Path] = e
+					}
 					if e == errLauncherLeft {
 						failures = append(failures, a.dropLocalLauncher(p.Root, art))
 						continue

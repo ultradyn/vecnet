@@ -65,6 +65,7 @@ func launcherUseFakeTasks(t *testing.T) *launcherFakeTasks {
 	original := newLauncherTaskController
 	newLauncherTaskController = func(*app) (launcherTaskController, error) { return manager, nil }
 	t.Cleanup(func() { newLauncherTaskController = original })
+	launcherTestWatch(t, 0, 0)
 	return manager
 }
 func launcherWindowsFixture(t *testing.T, nodeMode launcherFixtureNodeMode) (launcherFixture, *app, *launcherFakeTasks, []string) {

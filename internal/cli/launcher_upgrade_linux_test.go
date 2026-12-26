@@ -318,3 +318,112 @@ func TestLauncherUpgradeRemovesOldPrivateCopies(t *testing.T) {
 		t.Fatalf("left\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// launcherTestProcess starts a process that looks like the launcher which a repair
+// by the running version starts, and returns its id. It waits for input.
+func launcherTestProcess(t *testing.T, f launcherFixture) int {
+	t.Helper()
+	target, err := launcherDesired(launcherTestMeta(t, f))
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command("/bin/sh", "-c", "read line", "node", target.Meta.Runtime.Entry, "run", "--config", target.Meta.ConfigPath)
+	child.Env = []string{"HOME=/", "VECNET_BIN=" + target.Meta.Runtime.VecnetBin}
+	if _, err := child.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	return child.Process.Pid
+}
+
+// A start that takes long is no failure: the next pass finds the launcher up, and
+// does not start it a second time.
+func TestLauncherRepairLooksAgainAtASlowStart(t *testing.T) {
+	for _, automatic := range []bool{true, false} {
+		t.Run(fmt.Sprintf("automatic=%t", automatic), func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, true)
+			launcherTestWatch(t, 200*time.Millisecond, 600*time.Millisecond)
+			before := launcherTestRead(t, art.Path)
+			pid := launcherTestProcess(t, f)
+			launcherTestOnRestart(t, state, "on-restart", fmt.Sprintf(`echo %d > "$state/pid"`, pid))
+			pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+			for look := range 2 {
+				_, err := a.repairLauncherArtifactFor(project, art, automatic)
+				if err == nil || !strings.Contains(err.Error(), "is not up yet") || !strings.Contains(err.Error(), "journalctl") {
+					t.Fatalf("look %d: %v", look, err)
+				}
+				if _, err := os.Stat(pending); err != nil || !bytes.Equal(before, launcherTestRead(t, art.Path)) {
+					t.Fatalf("look %d recorded a launcher that is not up: %v", look, err)
+				}
+			}
+			if automatic {
+				status := launcherSessions{Schema: 1, PID: pid, ProcessStart: procStart(pid), WrittenAt: time.Now().UnixMilli(), Sessions: 2}
+				if err := os.WriteFile(filepath.Join(f.paths.State, launcherStatusFile), launcherManagedJSON(status), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// It cannot write one, but it runs on.
+				at := time.Now().Add(-launcherUpLate)
+				if err := os.Chtimes(pending, at, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done, err := a.repairLauncherArtifactFor(project, art, automatic)
+			if err != nil || done.Version != "0.3.0" {
+				t.Fatalf("up, with sessions of its own: %+v %v", done, err)
+			}
+			if _, err := os.Stat(pending); !os.IsNotExist(err) {
+				t.Fatalf("still pending: %v", err)
+			}
+			if n := strings.Count(launcherTestCommands(t, state), "--user restart "); n != 1 {
+				t.Fatalf("%d restarts", n)
+			}
+		})
+	}
+}
+
+// systemd goes on with a restart when the call that asked for it has given up.
+func TestLauncherRepairAcceptsASlowRestart(t *testing.T) {
+	f, a, project, art, state := launcherUpgradeFixture(t, true)
+	previous := launcherStopLimit
+	launcherStopLimit = 500 * time.Millisecond
+	t.Cleanup(func() { launcherStopLimit = previous })
+	pid := launcherTestProcess(t, f)
+	launcherTestOnRestart(t, state, "on-restart", fmt.Sprintf(`umask 077; echo %d > "$state/pid"; printf '{"schema":1,"pid":%d,"process_start":"","started_at":1,"written_at":1,"sessions":0}\n' > "$status"; exec /bin/sleep 20`, pid, pid))
+	done, err := a.repairLauncherArtifactFor(project, art, true)
+	if err != nil || done.Version != "0.3.0" {
+		t.Fatalf("%+v %v", done, err)
+	}
+	if n := strings.Count(launcherTestCommands(t, state), "--user restart "); n != 1 {
+		t.Fatalf("%d restarts", n)
+	}
+}
+
+func TestLauncherRunsOnlyWithItsOwnFilesAndProgram(t *testing.T) {
+	f, _, _, _, _ := launcherRepairFixture(t, true)
+	pid := launcherTestProcess(t, f)
+	target, err := launcherDesired(launcherTestMeta(t, f))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !launcherRuns(pid, target.Meta) {
+		t.Fatal("not recognized")
+	}
+	for name, change := range map[string]func(*launcherManaged){
+		"other files":   func(m *launcherManaged) { m.Runtime.Entry += "x" },
+		"other program": func(m *launcherManaged) { m.Runtime.VecnetBin += "x" },
+		"other profile": func(m *launcherManaged) { m.ConfigPath += "x" },
+	} {
+		meta := target.Meta
+		change(&meta)
+		if launcherRuns(pid, meta) {
+			t.Errorf("%s counted as the same", name)
+		}
+	}
+	if launcherRuns(os.Getpid(), target.Meta) || launcherRuns(0, target.Meta) {
+		t.Error("another process counted as the launcher")
+	}
+}

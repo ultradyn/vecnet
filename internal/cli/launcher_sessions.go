@@ -70,6 +70,25 @@ func launcherStateDir(config []byte) (string, error) {
 	return c.State, nil
 }
 
+// launcherReadStatus returns what the last launcher process wrote, whether it
+// still runs or not.
+func launcherReadStatus(config []byte) (status launcherSessions, err error) {
+	dir, err := launcherStateDir(config)
+	if err != nil {
+		return status, err
+	}
+	root, err := launcherOpenDir(dir, dir, false)
+	if err != nil {
+		return status, err
+	}
+	defer root.Close()
+	raw, err := launcherManagedRead(root, launcherStatusFile)
+	if err != nil {
+		return status, err
+	}
+	return status, launcherDecode(raw, &status)
+}
+
 // launcherReadSessions returns the status of the launcher that runs now. ok is
 // false without a current one: an older launcher writes none.
 func launcherReadSessions(root *launcherRoot) (status launcherSessions, ok bool) {
