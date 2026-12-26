@@ -77,7 +77,7 @@ case "$2" in
   if [ -f "$state/uncertain" ]; then exit 1; fi
   active=$(/bin/cat "$state/active")
   printf 'LoadState=loaded\nActiveState=%%s\n' "$active"
-  if [ "$active" = active ]; then echo SubState=running; elif [ "$active" = failed ]; then echo SubState=failed; else echo SubState=dead; fi
+  if [ "$active" = active ]; then echo SubState=running; elif [ "$active" = failed ]; then echo SubState=failed; elif [ "$active" = activating ]; then echo SubState=auto-restart; else echo SubState=dead; fi
   printf 'UnitFileState=%%s\nFragmentPath=%%s\nDropInPaths=%%s\n' "$(/bin/cat "$state/enabled")" "$(/bin/cat "$state/fragment")" "$(/bin/cat "$state/dropins")"
   command=$(/bin/sed -n 's/^ExecStart=//p' "$unit" | /bin/sed 's/"//g')
   node=${command%%%% *}
@@ -463,6 +463,10 @@ func TestLauncherInstallEndsAPendingRepairOfAnotherVersion(t *testing.T) {
 			if active {
 				command = append(command, "--start")
 			}
+			unit := launcherTestRead(t, f.paths.Unit)
+			if err := os.WriteFile(f.paths.Unit, append(unit, "# by hand\n"...), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			_, err := a.repairLauncherArtifact(project, art)
 			if err == nil || !strings.Contains(err.Error(), "run vecnet --net 'launcher/test' launcher "+strings.Join(command, " ")) || strings.Contains(err.Error(), "--start") != active {
 				t.Fatalf("no way out named: %v", err)
@@ -485,6 +489,240 @@ func TestLauncherInstallEndsAPendingRepairOfAnotherVersion(t *testing.T) {
 			}
 		})
 	}
+}
+
+// launcherFailedUpgrade leaves an upgrade to 0.2.9 whose restart failed, of a
+// launcher that 0.2.8 installed, and runs 0.3.0 from then on. The unit of 0.2.9
+// differs from both others, as with a real program of its own.
+func launcherFailedUpgrade(t *testing.T, active bool) (launcherFixture, *app, string, localArtifact, string, launcherRepairIntent) {
+	t.Helper()
+	localPolicyVersion(t, "0.2.8")
+	f, a, project, art, state := launcherRepairFixture(t, active)
+	failure := filepath.Join(state, map[bool]string{true: "fail-restart", false: "fail-reload"}[active])
+	if err := os.WriteFile(failure, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launcherTestBinary(t, []byte("the program of 0.2.9"))
+	localVersion = "0.2.9"
+	if _, err := a.repairLauncherArtifact(project, art); err == nil {
+		t.Fatal("a failed service manager counted as done")
+	}
+	if err := os.Remove(failure); err != nil {
+		t.Fatal(err)
+	}
+	launcherTestBinary(t, []byte("the program of 0.3.0"))
+	localVersion = "0.3.0"
+	var intent launcherRepairIntent
+	if err := json.Unmarshal(launcherTestRead(t, filepath.Join(filepath.Dir(art.Path), "repair-pending.json")), &intent); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(intent.NewUnit, intent.OldUnit) || !bytes.Equal(intent.NewUnit, launcherTestRead(t, f.paths.Unit)) {
+		t.Fatal("the failed upgrade published no unit of its own")
+	}
+	return f, a, project, art, state, intent
+}
+
+// launcherTestBinary has the running CLI be a program with these bytes.
+func launcherTestBinary(t *testing.T, raw []byte) {
+	t.Helper()
+	previous := launcherCurrentBinary
+	launcherCurrentBinary = func() ([]byte, error) { return raw, nil }
+	t.Cleanup(func() { launcherCurrentBinary = previous })
+}
+
+// The release that repairs a broken one must not be kept out by it.
+func TestLauncherRepairSupersedesAFailedUpgrade(t *testing.T) {
+	for _, active := range []bool{true, false} {
+		for _, automatic := range []bool{true, false} {
+			t.Run(fmt.Sprintf("active=%t automatic=%t", active, automatic), func(t *testing.T) {
+				f, a, project, art, state, _ := launcherFailedUpgrade(t, active)
+				original := launcherTestRead(t, art.Path)
+				done, err := a.repairLauncherArtifactFor(project, art, automatic)
+				if err != nil {
+					t.Fatal(err)
+				}
+				meta := launcherTestMetaAt(t, art.Path)
+				if meta.Version != "0.3.0" || done.Version != "0.3.0" || done.Hash != launcherHash(launcherTestRead(t, art.Path)) {
+					t.Fatalf("not upgraded: %s %+v", meta.Version, done)
+				}
+				if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != map[bool]string{true: "active", false: "inactive"}[active] {
+					t.Fatalf("the launcher is %s", got)
+				}
+				if launcherHash(launcherTestRead(t, f.paths.Unit)) != meta.UnitSHA256 || launcherHash(launcherTestRead(t, f.paths.Manifest)) != meta.ManifestSHA256 {
+					t.Fatal("the published files are not those of the record")
+				}
+				dir := filepath.Dir(art.Path)
+				if _, err := os.Stat(filepath.Join(dir, "repair-pending.json")); !os.IsNotExist(err) {
+					t.Fatalf("the failed upgrade is still pending: %v", err)
+				}
+				if !bytes.Equal(original, launcherTestRead(t, filepath.Join(dir, "repair-history", launcherHash(original)+".json"))) {
+					t.Fatal("no receipt of the generation that was replaced")
+				}
+				if _, err := a.repairLauncherArtifact(project, done); err != nil {
+					t.Fatalf("the next repair: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// systemd starts a release that ends at its start again and again, which is no
+// failed state: that release must not keep the next one out either.
+func TestLauncherRepairSupersedesAReleaseThatKeepsEnding(t *testing.T) {
+	_, a, project, art, state, _ := launcherFailedUpgrade(t, true)
+	active := filepath.Join(state, "active")
+	if err := os.WriteFile(active, []byte("activating"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done, err := a.repairLauncherArtifactFor(project, art, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if launcherTestMetaAt(t, art.Path).Version != "0.3.0" || string(launcherTestRead(t, active)) != "active" {
+		t.Fatal("not upgraded")
+	}
+	// Without a pending repair nobody asked for a start.
+	localVersion = "0.3.1"
+	for _, down := range []string{"activating", "failed"} {
+		if err := os.WriteFile(active, []byte(down), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.repairLauncherArtifact(project, done); err == nil || !strings.Contains(err.Error(), "launcher install --write --start") {
+			t.Fatalf("%s: no way out named: %v", down, err)
+		}
+	}
+}
+
+// Whatever a crash leaves on the way back to the original, the next repair
+// finishes it.
+func TestLauncherRepairSupersedesAfterACrash(t *testing.T) {
+	for _, step := range []string{"unit back", "unit and manifest back", "new intent written", "new unit published", "record published"} {
+		t.Run(step, func(t *testing.T) {
+			f, a, project, art, state, intent := launcherFailedUpgrade(t, true)
+			write := func(path string, raw []byte) {
+				t.Helper()
+				if err := os.WriteFile(path, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+			switch step {
+			case "unit back":
+				write(f.paths.Unit, intent.OldUnit)
+			case "unit and manifest back":
+				write(f.paths.Unit, intent.OldUnit)
+				write(f.paths.Manifest, intent.OldManifest)
+			case "record published":
+				// Then the process ended before it removed the intent.
+				history := filepath.Join(filepath.Dir(art.Path), "repair-history")
+				if err := os.Mkdir(history, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				write(filepath.Join(history, launcherHash(intent.OldMetadata)+".json"), intent.OldMetadata)
+				write(art.Path, intent.NewMetadata)
+				write(filepath.Join(state, "active"), []byte("active"))
+			default:
+				old := launcherTestMetaAt(t, art.Path)
+				target, err := launcherDesired(old)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(f.paths.Unit, intent.OldUnit)
+				write(f.paths.Manifest, intent.OldManifest)
+				next := launcherRepairIntent{Schema: 1, OldMetadata: intent.OldMetadata, NewMetadata: target.Raw, OldManifest: intent.OldManifest, NewManifest: target.Manifest, OldUnit: intent.OldUnit, NewUnit: target.Unit, WasActive: true, Enabled: intent.Enabled}
+				next.Checksum = next.checksum()
+				write(pending, launcherManagedJSON(next))
+				if step == "new unit published" {
+					write(f.paths.Unit, target.Unit)
+				}
+			}
+			done, err := a.repairLauncherArtifact(project, art)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done.Version != "0.3.0" || launcherTestMetaAt(t, art.Path).Version != "0.3.0" || string(launcherTestRead(t, filepath.Join(state, "active"))) != "active" {
+				t.Fatalf("not finished: %+v", done)
+			}
+			if _, err := os.Stat(pending); !os.IsNotExist(err) {
+				t.Fatalf("still pending: %v", err)
+			}
+		})
+	}
+}
+
+// Only what the failed upgrade itself wrote may be taken back.
+func TestLauncherRepairSupersedesNothingThatWasChanged(t *testing.T) {
+	for _, kind := range []string{"unit", "manifest", "record", "config", "saved unit", "saved manifest", "original software"} {
+		t.Run(kind, func(t *testing.T) {
+			f, a, project, art, state, intent := launcherFailedUpgrade(t, true)
+			pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+			custom := []byte("changed by hand\n")
+			switch kind {
+			case "unit":
+				os.WriteFile(f.paths.Unit, custom, 0o600)
+			case "manifest":
+				os.WriteFile(f.paths.Manifest, custom, 0o600)
+			case "record":
+				meta := launcherTestMetaAt(t, art.Path)
+				meta.Path += ":/opt/bin"
+				os.WriteFile(art.Path, launcherManagedJSON(meta), 0o600)
+			case "config":
+				os.WriteFile(f.paths.Config, append(launcherTestRead(t, f.paths.Config), ' '), 0o600)
+			case "original software":
+				os.WriteFile(launcherTestMetaAt(t, art.Path).Runtime.Entry, custom, 0o600)
+			default:
+				if kind == "saved unit" {
+					intent.OldUnit = custom
+				} else {
+					intent.OldManifest = custom
+				}
+				intent.Checksum = intent.checksum()
+				os.WriteFile(pending, launcherManagedJSON(intent), 0o600)
+			}
+			paths := []string{f.paths.Unit, f.paths.Manifest, art.Path, pending}
+			var before [][]byte
+			for _, path := range paths {
+				before = append(before, launcherTestRead(t, path))
+			}
+			os.WriteFile(filepath.Join(state, "commands"), nil, 0o600)
+			_, err := a.repairLauncherArtifact(project, art)
+			if err == nil {
+				t.Fatal("went over a change")
+			}
+			for i, path := range paths {
+				if !bytes.Equal(before[i], launcherTestRead(t, path)) {
+					t.Errorf("the refusal changed %s", path)
+				}
+			}
+			if log := string(launcherTestRead(t, filepath.Join(state, "commands"))); strings.Contains(log, "restart") || strings.Contains(log, "daemon-reload") {
+				t.Fatalf("the refusal went to the service manager: %s", log)
+			}
+		})
+	}
+}
+
+// An older copy of vecnet that maintains the machine by itself does not take back
+// the upgrade that a newer one has begun.
+func TestLauncherAutomaticRepairKeepsANewerUnfinishedUpgrade(t *testing.T) {
+	f, a, project, art, _, _ := launcherFailedUpgrade(t, true)
+	pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+	unit, intent := launcherTestRead(t, f.paths.Unit), launcherTestRead(t, pending)
+	localVersion = "0.2.8"
+	if _, err := a.repairLauncherArtifactFor(project, art, true); err != errLauncherKept {
+		t.Fatalf("automatic repair by an older release: %v", err)
+	}
+	if !bytes.Equal(unit, launcherTestRead(t, f.paths.Unit)) || !bytes.Equal(intent, launcherTestRead(t, pending)) {
+		t.Fatal("an older release took the upgrade back")
+	}
+}
+
+func launcherTestMetaAt(t *testing.T, path string) launcherManaged {
+	t.Helper()
+	var meta launcherManaged
+	if err := json.Unmarshal(launcherTestRead(t, path), &meta); err != nil {
+		t.Fatal(err)
+	}
+	return meta
 }
 
 // One deleted project must not stop the reinstall after it has replaced the unit.

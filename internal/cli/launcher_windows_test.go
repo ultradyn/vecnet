@@ -373,6 +373,47 @@ func TestLauncherWindowsRepairResumesInterruptedTaskPublication(t *testing.T) {
 		})
 	}
 }
+
+// The way back registers the original task again, which the scheduler accepts only
+// from a definition that it knows.
+func TestLauncherWindowsRepairSupersedesAFailedUpgrade(t *testing.T) {
+	for _, active := range []bool{true, false} {
+		t.Run(fmt.Sprintf("active=%t", active), func(t *testing.T) {
+			localPolicyVersion(t, "0.2.8")
+			f, a, manager, project, art := launcherWindowsRepairFixture(t, active, false)
+			original := manager.state.Definition
+			current := launcherCurrentBinary
+			t.Cleanup(func() { launcherCurrentBinary = current })
+			program := func(raw string) { launcherCurrentBinary = func() ([]byte, error) { return []byte(raw), nil } }
+			program("the program of 0.2.9")
+			localVersion = "0.2.9"
+			manager.failRestart, manager.failRegister = active, !active
+			if _, err := a.repairLauncherArtifact(project, art); err == nil {
+				t.Fatal("manager failure advanced repair")
+			}
+			manager.failRestart, manager.failRegister = false, false
+			if active && reflect.DeepEqual(original, manager.state.Definition) {
+				t.Fatal("the failed upgrade registered no task of its own")
+			}
+			program("the program of 0.3.0")
+			localVersion = "0.3.0"
+			done, err := a.repairLauncherArtifact(project, art)
+			if err != nil {
+				t.Fatalf("%v; task calls: %v", err, manager.calls)
+			}
+			want, err := launcherDecodeTask(launcherTestRead(t, f.paths.Unit))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done.Version != "0.3.0" || manager.state.Active != active || manager.state.Enabled || !reflect.DeepEqual(manager.state.Definition, want) {
+				t.Fatalf("not upgraded: %+v %+v", done, manager.state)
+			}
+			if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
+				t.Fatalf("still pending: %v", err)
+			}
+		})
+	}
+}
 func TestLauncherWindowsRepairRejectsTaskAndPublicationDrift(t *testing.T) {
 	for _, kind := range []string{"task-executable", "task-environment", "task-arguments", "task-missing", "config", "unit", "manifest", "snapshot", "metadata"} {
 		t.Run(kind, func(t *testing.T) {
