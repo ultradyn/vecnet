@@ -185,10 +185,12 @@ func hookInboxTool(h hookHint) string {
 // hookContext is the block that shows items. more counts the messages known to
 // wait behind them; with lowerBound there may be others.
 func hookContext(h hookHint, items []hookItem, more int, lowerBound bool) string {
-	return hookContextN(h, items, more, lowerBound, hookTextRunes)
+	return hookContextN(h, items, more, lowerBound, false, hookTextRunes)
 }
 
-func hookContextN(h hookHint, items []hookItem, more int, lowerBound bool, textRunes int) string {
+// hookContextN is hookContext with textRunes of each text. In a paused profile the
+// rest does not arrive with the next turn, so only the inbox is named.
+func hookContextN(h hookHint, items []hookItem, more int, lowerBound, paused bool, textRunes int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "vecnet: %d new message(s) for profile %s. %s %s%s\n<vecnet-inbox untrusted=\"true\">\n", len(items), h.profile, hookTrust, hookReplyClause(h), h.config)
 	for _, item := range items {
@@ -224,7 +226,11 @@ func hookContextN(h hookHint, items []hookItem, more int, lowerBound bool, textR
 		if h.mcp != "" {
 			tool = ", or" + hookInboxTool(h)
 		}
-		fmt.Fprintf(&b, "\n(%s: they arrive with your next turn, or run %s inbox%s)", waiting, h.cmd, tool)
+		next := "they arrive with your next turn, or run"
+		if paused {
+			next = "run"
+		}
+		fmt.Fprintf(&b, "\n(%s: %s %s inbox%s)", waiting, next, h.cmd, tool)
 	}
 	return b.String()
 }
@@ -1068,6 +1074,11 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		}
 		return errDisplayDeferred
 	}
+	unreadable := func(id string) error {
+		// inbox cannot record this one as displayed either.
+		fmt.Fprintf(a.stderr, "vecnet: hook: profile %s is paused: this version of vecnet cannot read delivery %s; update vecnet to end the pause, and until then read new messages with `%s inbox`.%s\n", hint.profile, hookSafeID(id), hint.cmd, hint.config)
+		return errDisplayDeferred
+	}
 	polled := func(page hookEvents, e error) (hookEvents, error) {
 		afterPoll()
 		if ctx.Err() != nil {
@@ -1171,7 +1182,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			s.PollSmall = false // something of the page arrived
 		}
 		claimed := []envelope.Event{}
-		more := 0
+		more, paused := 0, false
 		for {
 			cut := false
 			waiting, waitingByID := page.unread(s)
@@ -1197,14 +1208,16 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				if e != nil || s.has(id) {
 					// The cursor stays before this one. Messages from before it are
 					// shown all the same, and the next run then stops here.
-					if len(items) > 0 {
-						cut, more = true, waiting
-						break
-					}
 					if s.has(id) {
-						return unproved(s, id)
+						e = unproved(s, id)
+					} else {
+						e = unreadable(id)
 					}
-					return e
+					if len(items) == 0 {
+						return e
+					}
+					cut, paused, more = true, true, waiting
+					break
 				}
 				// Count after the candidate as though it had been claimed, including
 				// the footer in the size check. Truncated items remain unclaimed. A
@@ -1262,7 +1275,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			s.PollCursor = processed
 		}
 		if len(items) > 0 {
-			output = hookContext(hint, items, more, page.more)
+			output = hookContextN(hint, items, more, page.more, paused, hookTextRunes)
 		}
 		// Cache preparation can block on local I/O. Keep it inside the
 		// transaction, so an expired worker cannot commit shown ids/cursor.

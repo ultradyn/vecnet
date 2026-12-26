@@ -78,7 +78,7 @@ func appServerStub(h hookHint, out appServerOut) string {
 }
 func appServerRender(h hookHint, item hookItem) (appServerEntry, bool) {
 	for _, n := range []int{300, 200, 120, 60, 0} {
-		value := hookContextN(h, []hookItem{item}, 0, false, n)
+		value := hookContextN(h, []hookItem{item}, 0, false, false, n)
 		if len(value) <= appServerEntryBytes {
 			return appServerEntry{Key: "vecnet_" + hookSafeID(item.Delivery), Value: value}, true
 		}

@@ -171,7 +171,7 @@ The first-run count uses `at least ` when 500 events or more follow the last ack
 (+2 more not shown yet: they arrive with your next turn, or run vecnet --net P inbox)
 ```
 
-When the hook stopped before the end of the log and knows of no message left over, the footer says `further messages may wait` in place of a number.
+When the hook stopped before the end of the log and knows of no message left over, the footer says `further messages may wait` in place of a number. In a [paused profile](#paused-profile) the rest does not arrive with the next turn, so the footer only names the inbox command.
 
 Every command in the hook's text names its profile (`--net P`, plus `--as <peer>` under `--as`), so an agent on a non-default profile acts as the hook's identity. When `VECNET_CONFIG` is set explicitly, the header adds `Commands need the same VECNET_CONFIG (<file>).` with only the file's basename (§13.9).
 
@@ -216,7 +216,7 @@ If the line comes back with another delivery, carry on from the last cursor prin
 
 If the hub answers `cursor_purged` to `e1.0`, it has dropped its oldest events. `vecnet --net P watch --since e1.0` names the oldest cursor it still keeps (`cursor_purged: resuming from …`). Stop the watch and start `inbox --since` from that cursor. If the delivery does not appear by the end of the log, the hub no longer keeps it. In that case, and if the profile is not used with Codex, move `state/P.json` out of the directory that holds the CLI config file. The next run starts afresh with the first-run summary.
 
-If the line says that the delivery is still claimed for Codex, follow [Ownership and recovery](codex.md#ownership-and-recovery) in the Codex guide instead.
+If the line says that the delivery is still claimed for Codex, follow [Ownership and recovery](codex.md#ownership-and-recovery) in the Codex guide instead. If it says that this version of vecnet cannot read the delivery, a newer hub has probably sent it: update vecnet.
 
 ### Budget, state and lock
 

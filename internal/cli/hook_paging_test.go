@@ -636,13 +636,22 @@ func TestHookShowsWhatComesBeforeAnEventThatStopsIt(t *testing.T) {
 				h.deliveries(1, "behind it")
 				env, path := hookFixture(t, h.serve)
 				seedState(t, path, hookState{PollCursor: "e1.0", Shown: []string{}, Claims: claims})
-				out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+				out, errs := runHook(t, env, "--event", "user-prompt", "--auto-ack")
 				left := 2 // the event itself and the one behind it
 				if claims != nil {
 					left = 1
 				}
-				if ctx := contextOf(t, out); strings.Count(ctx, "delivery=dly_") != 1 || !strings.Contains(ctx, "delivery=dly_1 ") || !strings.Contains(ctx, fmt.Sprintf("(+%d more not shown yet:", left)) {
-					t.Fatalf("context=%q", ctx)
+				// The rest does not arrive with the next turn, and stderr says why.
+				footer := fmt.Sprintf("\n(+%d more not shown yet: run vecnet --net p inbox)", left)
+				if ctx := contextOf(t, out); strings.Count(ctx, "delivery=dly_") != 1 || !strings.Contains(ctx, "delivery=dly_1 ") || !strings.HasSuffix(ctx, footer) {
+					t.Fatalf("context=%q, want %q", ctx, footer)
+				}
+				paused := "profile p is paused: this version of vecnet cannot read delivery dly_bad;"
+				if claims != nil {
+					paused = fmt.Sprintf("profile p is paused: delivery %s is still claimed for Codex", claims[0].ID)
+				}
+				if !strings.Contains(errs, paused) {
+					t.Fatalf("stderr=%q, want %q", errs, paused)
 				}
 				place := fmt.Sprintf("e1.%d", between+1)
 				if s := readHookState(t, path); s.PollCursor != place || !slices.Equal(s.Displayed, []string{"dly_1"}) {
@@ -651,8 +660,8 @@ func TestHookShowsWhatComesBeforeAnEventThatStopsIt(t *testing.T) {
 				if claims != nil && len(h.acks) != 0 {
 					t.Fatalf("acks=%q", h.acks)
 				}
-				out, errs := runHook(t, env, "--event", "user-prompt")
-				if s := readHookState(t, path); out != "" || s.PollCursor != place || claims != nil && !strings.Contains(errs, "is paused") {
+				out, errs = runHook(t, env, "--event", "user-prompt")
+				if s := readHookState(t, path); out != "" || s.PollCursor != place || !strings.Contains(errs, paused) {
 					t.Fatalf("next run: out=%q stderr=%q state=%+v", out, errs, s)
 				}
 			})
