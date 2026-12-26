@@ -183,11 +183,11 @@ test('a ledger from before the indexes gets them when it is opened, keeps its ro
 for (const [why, before] of [
   ['another process is writing', 'PRAGMA busy_timeout = 50'], ['the disk is full', 'PRAGMA max_page_count = 1'],
 ] as const) test(`a ledger from before the indexes opens without them when ${why}, says so once, and gets them the next time`, t => {
-  const d = disk(), clock = fakeClock(100), log = memoryLog(); t.after(d.cleanup);
+  const d = disk(), clock = fakeClock(100), log = memoryLog();
   const row = { deliveryId: 'dly_one', cursor: 'e1.1', threadId: 'thr_one', messageId: 'msg_one', sender: 'peer_one', delivery: delivery(), receivedAt: 100 };
   let l = openLedger(d.path, clock); l.admit(row); l.close();
   const other = new DatabaseSync(d.path), indexes = () => other.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().filter(r => INDEXES.includes(r.name as string)).length;
-  t.after(() => other.close());
+  t.after(() => { other.close(); d.cleanup(); }); // In one hook: they run in the order they were added, and Windows removes no open file.
   for (const name of INDEXES) other.exec(`DROP INDEX ${name}`);
   other.exec('VACUUM'); // Otherwise the new ones take the pages of the old ones, and need no space.
   // SQLite itself gives the error, on the connection of the ledger.
