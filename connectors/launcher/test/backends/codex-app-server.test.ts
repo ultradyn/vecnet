@@ -1200,6 +1200,23 @@ for (const how of ['settle', 'cancel', 'idle'] as const) for (const lost of ['th
   });
 }
 
+for (const what of ['nothing', 'cancel'] as const) {
+  test(`a launch whose Codex starts again between the start of the thread and its name ends within minutes${what === 'cancel' ? ', also with a cancel behind it' : ''}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s, d = launch(h.clock.now(), s.input), jobId = d.message.metadata['vecnet.job_id'] as string; f.daemon.failNext('thread/name/set', 'drop');
+    await h.push('delivery', d); await until(() => f.methods('thread/name/set').length === 1, 'the name'); const gone = { code: -32600, message: `no rollout found for thread id ${s.thread().id}` };
+    for (const method of ['thread/resume', 'thread/archive', 'thread/name/set']) f.daemon.setMethodUnavailable(method, gone); // It has no rollout before the first turn.
+    if (what === 'cancel') { const stop = message(d.message.thread_id, REQUESTER, 'stop'); Object.assign(stop.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } }); await h.push('delivery', stop); }
+    const ends = () => h.statuses(jobId).filter(x => ['succeeded', 'failed', 'cancelled'].includes(x.state)), settled = () => f.owned(`vl-${jobId}`).settled === true; for (let n = 0; n < 60 && !(ends().length && settled()); n++) { h.clock.advance(5000); await settle(5); }
+    assert.deepEqual([ends().length, settled()], [1, true]); assert.equal(f.methods('turn/start').length, 0); const tries = f.methods('thread/archive').length; for (let n = 0; n < 20; n++) { h.clock.advance(60_000); await settle(5); }
+    assert.equal(f.methods('thread/archive').length, tries, 'nothing is left to archive'); assert.equal(ends().length, 1); assert.equal(h.inspect(l => l.counts().open), 0);
+  });
+}
+test('a thread whose prompt may be on its way is not taken for archived when Codex has no record of it', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(); f.daemon.failNext('turn/start', 'drop'); const handle = await backend.launch(f.spec(), f.hooks); assert.equal(f.owned().initialSending, true);
+  f.daemon.setMethodUnavailable('thread/archive', { code: -32600, message: `no rollout found for thread id ${handle.ref.id}` });
+  await assert.rejects(backend.settleOwned!(handle.ref, 'lost'), CodexRpcError); assert.notEqual(f.owned().settled, true);
+});
+
 for (const how of ['settle', 'cancel'] as const) for (const seconds of [14, 40]) {
   test(`the result of a turn that ended while the launcher was down is posted before a ${how} ends the job, although Codex cannot read its history for ${seconds} s`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
     const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input); h.daemon.crash();

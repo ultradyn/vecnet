@@ -738,7 +738,9 @@ export default definePlugin<CodexConfig>({
             const active = await activeTurn(o.id);
             if (active) await call('turn/interrupt', { threadId: o.id, turnId: active.id });
           }
-          await archive(o);
+          try { await archive(o); }
+          // A Codex that starts again forgets a thread that never got an input: nothing is left to archive.
+          catch (e) { if (o.initialSent || o.initialSending || !noRollout(e, o.id)) throw e; }
           save({ ...o, settled: true, phase: 'settled' });
           const h = handles.get(o.id); h?.disconnected(); h?.close();
         });
