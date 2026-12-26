@@ -90,6 +90,7 @@ case "$2" in
   node=${command%%%% *}
   printf 'ExecStart={ path=%%s ; argv[]=%%s ; ignore_errors=no ; }\n' "$node" "$command"
   if [ "$active" = active ]; then echo "MainPID=$(/bin/cat "$state/pid")"; else echo MainPID=0; fi
+  if [ -f "$state/result" ]; then echo "Result=$(/bin/cat "$state/result")"; else echo Result=success; fi
   if [ -f "$state/on-show" ]; then . "$state/on-show"; fi
   ;;
  daemon-reload) if [ -f "$state/on-reload" ]; then . "$state/on-reload"; fi; if [ -f "$state/fail-reload" ]; then exit 1; fi ;;
@@ -1421,6 +1422,35 @@ func TestLauncherRepairLeavesAFailedLauncherDown(t *testing.T) {
 			}
 			if !tc.cut && !strings.Contains(said, "journalctl --user -u "+filepath.Base(f.paths.Unit)) {
 				t.Fatalf("does not say where to look: %s", said)
+			}
+		})
+	}
+}
+
+// systemd refuses the sixth start in 10 s, and shows the launcher as failed. Whoever
+// asked for that start wants it to run, unless it was turned off since.
+func TestLauncherRepairStartsALauncherAtTheStartLimit(t *testing.T) {
+	for _, tc := range []struct {
+		result, enabled, want string
+	}{
+		{"start-limit-hit", "enabled", "active"},
+		{"start-limit-hit", "disabled", "inactive"},
+		{"exit-code", "enabled", "inactive"},
+		{"timeout", "enabled", "inactive"},
+	} {
+		t.Run(tc.result+" "+tc.enabled, func(t *testing.T) {
+			_, a, project, art, state := launcherUpgradeFixture(t, true)
+			for name, value := range map[string]string{"active": "failed", "result": tc.result, "enabled": tc.enabled} {
+				if err := os.WriteFile(filepath.Join(state, name), []byte(value), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if err != nil || done.Version != "0.3.0" {
+				t.Fatalf("not upgraded: %+v %v", done, err)
+			}
+			if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != tc.want {
+				t.Fatalf("the launcher is %s", got)
 			}
 		})
 	}

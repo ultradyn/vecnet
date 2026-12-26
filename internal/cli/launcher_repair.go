@@ -87,7 +87,7 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 	if runtime.GOOS == "windows" {
 		return a.launcherWindowsManagerInspect(meta, recoveringActive)
 	}
-	raw, err := a.launcherManager("show", filepath.Base(meta.UnitPath), "--property=LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,ExecStart,MainPID")
+	raw, err := a.launcherManager("show", filepath.Base(meta.UnitPath), "--property=LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,ExecStart,MainPID,Result")
 	if err != nil {
 		return launcherManagerState{}, err
 	}
@@ -99,7 +99,7 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 		}
 		values[key] = value
 	}
-	for _, key := range []string{"LoadState", "ActiveState", "SubState", "UnitFileState", "FragmentPath", "DropInPaths", "ExecStart", "MainPID"} {
+	for _, key := range []string{"LoadState", "ActiveState", "SubState", "UnitFileState", "FragmentPath", "DropInPaths", "ExecStart", "MainPID", "Result"} {
 		if _, ok := values[key]; !ok {
 			return launcherManagerState{}, fmt.Errorf("service manager omitted %s", key)
 		}
@@ -124,6 +124,11 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 	}
 	if state.Enabled != "enabled" && state.Enabled != "disabled" {
 		return state, errors.New("launcher enablement is uncertain; require enabled or disabled")
+	}
+	if state.Active == "failed" && values["Result"] == "start-limit-hit" && state.Enabled == "enabled" {
+		// It was started too often within 10 s, so it is to run. The limit is never
+		// reached by the 10 s between the starts of a launcher that keeps ending.
+		state.Active = "activating"
 	}
 	return state, nil
 }
