@@ -1375,6 +1375,58 @@ func TestLauncherRepairSaysThatALauncherStaysStopped(t *testing.T) {
 	}
 }
 
+// A release that ends at its start is turned off with "disable --now". The version
+// that repairs it is installed all the same, and stays off.
+func TestLauncherRepairTakesOverWhetherTheLauncherIsEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		was, now, active string
+		later            bool
+	}{
+		{"enabled", "disabled", "inactive", true},
+		{"enabled", "disabled", "inactive", false},
+		{"disabled", "enabled", "inactive", true},
+		{"enabled", "disabled", "activating", true}, // without --now it goes on
+	} {
+		t.Run(fmt.Sprintf("%s then %s %s later=%t", tc.was, tc.now, tc.active, tc.later), func(t *testing.T) {
+			_, a, project, art, state := launcherUpgradeFixture(t, true)
+			write := func(name, value string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(state, name), []byte(value), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("enabled", tc.was)
+			launcherTestWatch(t, 400*time.Millisecond, 20*time.Second)
+			launcherTestOnRestart(t, state, "on-restart", `printf activating > "$state/active"`)
+			if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil || !strings.Contains(err.Error(), "does not stay up") {
+				t.Fatalf("not pending: %v", err)
+			}
+			os.Remove(filepath.Join(state, "on-restart"))
+			write("active", tc.active)
+			write("enabled", tc.now)
+			if tc.later {
+				localVersion = "0.3.1"
+				launcherTestBinary(t, []byte("the program of 0.3.1"))
+			}
+			before := strings.Count(launcherTestCommands(t, state), "--user restart ")
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if err != nil || done.Version != localVersion {
+				t.Fatalf("kept out: %+v %v", done, err)
+			}
+			log := launcherTestCommands(t, state)
+			if starts := strings.Count(log, "--user restart ") - before; starts != map[string]int{"activating": 1}[tc.active] {
+				t.Fatalf("started %d times", starts)
+			}
+			if got := string(launcherTestRead(t, filepath.Join(state, "enabled"))); got != tc.now || strings.Contains(log, "able ") {
+				t.Fatalf("%s now: %s", got, log)
+			}
+			if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
+				t.Fatalf("still pending: %v", err)
+			}
+		})
+	}
+}
+
 func TestLauncherManagedRepairCancellation(t *testing.T) {
 	f, a, project, art, _ := launcherRepairFixture(t, false)
 	before := launcherTestRead(t, f.paths.Manifest)
@@ -1816,7 +1868,7 @@ func TestLauncherManagedRepairResumesFailedRestart(t *testing.T) {
 }
 
 func TestLauncherManagedRepairRefusesUnrelatedFailedState(t *testing.T) {
-	for _, scenario := range []string{"no-intent", "originally-stopped", "changed-enable", "dropins", "fragment", "publication"} {
+	for _, scenario := range []string{"no-intent", "originally-stopped", "dropins", "fragment", "publication"} {
 		t.Run(scenario, func(t *testing.T) {
 			f, a, project, art, state := launcherRepairFixture(t, scenario != "originally-stopped")
 			if scenario != "no-intent" {
@@ -1834,8 +1886,6 @@ func TestLauncherManagedRepairRefusesUnrelatedFailedState(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch scenario {
-			case "changed-enable":
-				os.WriteFile(filepath.Join(state, "enabled"), []byte("enabled"), 0o600)
 			case "dropins":
 				os.WriteFile(filepath.Join(state, "dropins"), []byte("/custom.conf"), 0o600)
 			case "fragment":

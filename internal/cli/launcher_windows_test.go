@@ -733,8 +733,19 @@ func TestLauncherWindowsTaskControllerRejectsConcurrentChanges(t *testing.T) {
 
 // Each drift case is an independent root so native whole-root scheduling can
 // place it without a seven-fixture indivisible straggler. Assertions stay shared.
-func TestLauncherWindowsRepairPendingDriftEnabled(t *testing.T) {
-	launcherWindowsRepairPendingDrift(t, "enabled")
+func TestLauncherWindowsRepairTakesOverWhetherTheTaskIsEnabled(t *testing.T) {
+	_, a, manager, project, art := launcherWindowsRepairFixture(t, false, true)
+	manager.failRegister = true
+	if _, err := a.repairLauncherArtifact(project, art); err == nil {
+		t.Fatal("did not leave pending repair")
+	}
+	manager.failRegister, manager.state.Enabled = false, false
+	if _, err := a.repairLauncherArtifact(project, art); err != nil {
+		t.Fatal(err)
+	}
+	if manager.state.Enabled || manager.state.Active {
+		t.Fatalf("turned on again: %+v", manager.state)
+	}
 }
 func TestLauncherWindowsRepairPendingDriftActive(t *testing.T) {
 	launcherWindowsRepairPendingDrift(t, "active")
@@ -764,8 +775,6 @@ func launcherWindowsRepairPendingDrift(t *testing.T, kind string) {
 	manager.failRegister = false
 	manager.calls = nil
 	switch kind {
-	case "enabled":
-		manager.state.Enabled = true
 	case "active":
 		manager.state.Active = true
 	case "task":

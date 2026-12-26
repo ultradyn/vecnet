@@ -1054,12 +1054,14 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if intent.Enabled != "enabled" && intent.Enabled != "disabled" {
 			return done, errors.New("corrupt original enablement intent")
 		}
-		if state.Enabled != intent.Enabled || (!intent.WasActive && state.Active != "inactive") {
-			return done, fmt.Errorf("the launcher was started, stopped, enabled or disabled during a pending repair; review the launcher, then run %s", launcherInstallCommand(installed, state.Active != "inactive"))
+		if !intent.WasActive && state.Active != "inactive" {
+			return done, fmt.Errorf("the launcher was started during a pending repair; review the launcher, then run %s", launcherInstallCommand(installed, true))
 		}
 		if !launcherManagerExec(state, old) && !launcherManagerExec(state, next) {
 			return done, fmt.Errorf("the launcher service runs another program than the pending repair knows; review the launcher, then run %s", launcherInstallCommand(installed, intent.WasActive))
 		}
+		// A release that does not stay up is often turned off, which holds for the next.
+		intent.Enabled = state.Enabled
 		if err = launcherStage(target); err != nil {
 			return done, err
 		}
