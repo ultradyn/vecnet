@@ -14,7 +14,8 @@ import (
 )
 
 func TestStorageMaintenanceOptInAndStatus(t *testing.T) {
-	// The slice must reach its end: one that runs out of time has no After yet.
+	// A new hub has free pages, left by migrations that rebuild a table. The slice
+	// must have time to reclaim them, or it ends before it can report After.
 	env := testhub.StartFull(t, func(c *hub.Config) {
 		c.StorageMaintenance = store.MaintenanceOptions{ReclaimPages: 8, Target: time.Minute}
 	})

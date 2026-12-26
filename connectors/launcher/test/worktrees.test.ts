@@ -19,7 +19,9 @@ async function lab(t: TestContext) {
   const first = await (made ??= make()), f = await place(); t.after(() => removeTree(f.dir));
   await cp(first.dir, f.dir, { recursive: true, preserveTimestamps: true });
   const record = join(f.repo, '.git', 'worktrees', 'job_one'), slashes = (path: string) => path.replaceAll('\\', '/');
-  await writeFile(join(record, 'gitdir'), slashes(join(f.job, '.git')) + '\n'); await writeFile(join(f.job, '.git'), `gitdir: ${slashes(record)}\n`);
+  await writeFile(join(record, 'gitdir'), slashes(join(f.job, '.git')) + '\n');
+  await rm(join(f.job, '.git')); // Git hides this file on Windows, and Node cannot open a hidden file with 'w' there.
+  await writeFile(join(f.job, '.git'), `gitdir: ${slashes(record)}\n`);
   await f.git('-C', f.job, 'update-index', '--refresh'); // The copies are new files to the index, and a sparse checkout leaves such files alone.
   return f;
 }

@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import type { Clock, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, Priority, SendRequest, ReceiptBody } from '../../hub-client/src/wire.ts';
-import type { PermissionMode, SessionRef, SessionState, SendMode, Grant, LaunchPermission, AgentQuestion, KeyValue } from './backend.ts';
+import type { PermissionMode, SessionRef, SessionState, SendMode, Grant, LaunchPermission, AgentQuestion, QuestionAnswer, KeyValue } from './backend.ts';
 import type { LaunchInput } from './contract/launch-input.ts';
 
 export type JobState = "accepted" | "launching" | "running" | "settling" | "ended";
@@ -29,6 +29,8 @@ export interface ApprovalRow { approvalId: string; jobId: string; route: "reques
   createdAt: number; expiresAt: number; decidedAt: number | null }
 export interface QuestionRow { questionId: string; jobId: string; messageId: string | null; blocking: boolean;
   questions: AgentQuestion["questions"]; state: "open" | "answered" | "timed_out" | "abandoned";
+  /** Kept for a replay: the connection can take the reply to the agent with it. */
+  answers?: QuestionAnswer["answers"];
   answeredBy: string | null; createdAt: number; expiresAt: number }
 export type OutboxKind = "send" | "receipt";
 export interface OutboxRow { id: number; kind: OutboxKind; key: string; payload: SendRequest | ReceiptBody; tag: string;

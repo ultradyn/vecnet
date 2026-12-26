@@ -82,7 +82,9 @@ export type TurnEvent =
   | { type: "progress"; turnId: string; summary: string }                               // tool use, plan step; not posted by default
   | { type: "turn_finished"; turnId: string; at: string;
       outcome: "completed" | "interrupted" | "failed" | "refused" | "max_tokens";
-      finalText: string; consumed: string[]; usage?: Record<string, number> }
+      finalText: string; consumed: string[];
+      textBytes?: number;                                  // UTF-8 size of finalText, when each read of finalText makes the string anew
+      usage?: Record<string, number> }
   | { type: "state"; state: SessionState }
   | { type: "process_exited"; at: string; code: number | null; resumable: boolean;
       reason?: string };                        // a fixed code when the backend ended the process itself; reported to the requester
@@ -148,6 +150,9 @@ export interface SessionHandle {
   activity(): Promise<ActivityReport>;
   park?(): Promise<void>;                      // release the process, keep the transcript
   settle(mode: SettleMode): Promise<SettleResult>;
+  /** Only while a restart left it open whether the agent has its launch prompt:
+   * resolves when it has. Input that is sent before would overtake the prompt. */
+  promptArrival?(): Promise<void> | undefined;
 }
 
 export type ReattachResult =

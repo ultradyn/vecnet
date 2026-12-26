@@ -3,7 +3,6 @@ package hub_test
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -213,14 +212,8 @@ func TestRecipientWarningUnarchivedNeverConnectedDeliveryAndReplay(t *testing.T)
 					t.Fatal(err)
 				}
 			}
-			var lastSeen sql.NullString
-			var enrolled string
-			if err := env.Hub.DB.QueryRow(`SELECT last_seen,enrolled_at FROM peers WHERE peer_id=?`, b).Scan(&lastSeen, &enrolled); err != nil {
-				t.Fatal(err)
-			}
-			if lastSeen.Valid || enrolled != "" {
-				t.Fatalf("lifecycle did not produce unknown age: last_seen=%+v enrolled=%q", lastSeen, enrolled)
-			}
+			// An older hub's unarchive blanked the date; the audit log may not have it.
+			archiveExec(t, env, `UPDATE peers SET enrolled_at='' WHERE peer_id=?`, b)
 			recipient := b
 			wantPeers := []string{b}
 			if group {

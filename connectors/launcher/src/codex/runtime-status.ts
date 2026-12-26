@@ -49,6 +49,9 @@ export function runtimeStatusPost(bin: string, sourceEnv: Record<string, string>
     };
     child.once('error', () => finish(false));
     child.stdout.setEncoding('utf8').on('data', (part: string) => { if (output.length < 1024) output += part; });
+    // A process that the command started can outlive it and hold the output, and 'close' would wait for that one. What the
+    // command wrote is in the pipe by now; after a standstill the pipe is read between the timer and the immediate.
+    child.once('exit', () => setTimeout(() => setImmediate(() => child.stdout.destroy()), 200).unref());
     child.once('close', code => finish(code === 0 || (refusedReason(output) && 'reason_refused')));
     child.stdin.on('error', () => {});
     signal.addEventListener('abort', kill, { once: true });

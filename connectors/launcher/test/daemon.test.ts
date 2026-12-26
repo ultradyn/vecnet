@@ -926,6 +926,36 @@ for (const when of ['before the turn ends', 'during the upload'] as const) {
   });
 }
 
+test('ten sessions with long results: two upload at once, and those that wait hold up no short reply, message, approval or cancel', async t => {
+  let uploading = 0, most = 0, release!: () => void; const held = new Promise<void>(resolve => { release = resolve; }), send = globalThis.fetch;
+  t.after(() => release()); // Before the harness stops its daemon, which waits for the uploads.
+  t.mock.method(globalThis, 'fetch', async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (init?.method !== 'PUT') return send(url, init);
+    most = Math.max(most, ++uploading); try { await held; return await send(url, init); } finally { uploading--; }
+  });
+  const h = await harness(t, { cfg: { limits: { max_sessions: 12, max_open_sessions: 12 }, policies: { default: { backends: ['fake'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 12, max_open_sessions: 12, launches_per_hour: 60 } } } });
+  const jobs: Awaited<ReturnType<typeof launched>>[] = []; for (let n = 0; n < 10; n++) jobs.push(await launched(h));
+  await settle(); const text = 'x'.repeat(1024 * 1024 + 1), turns = (n: number) => h.replies(jobs[n].thread).filter(r => r.metadata?.['launch.turn_id']);
+  for (const { jobId } of jobs.slice(0, 9)) h.backend.finishTurn(jobId, text);
+  await until(() => uploading === 2, 'two uploads'); h.backend.finishTurn(jobs[9].jobId, 'short');
+  await until(() => turns(9).length === 1, 'the short reply'); assert.equal(turns(9)[0].content.text, 'short');
+  // A waiting session takes its messages, asks for an approval, and is cancelled.
+  const waiting = [0, 1, 2, 3, 4, 5, 6, 7, 8].filter(n => h.inspect(l => l.job(jobs[n].jobId)!.turns) === 0).slice(-2), [a, b] = waiting;
+  const d = message(jobs[a].thread, REQUESTER, 'go on'); await h.push('delivery', d);
+  await until(() => h.inspect(l => l.inputs(jobs[a].jobId, ['buffered']).length === 1), 'the stored message');
+  const options = [{ id: 'allow', label: 'Allow once', grants: 'once' as const }, { id: 'deny', label: 'Deny', grants: 'deny' as const }];
+  void h.backend.requestPermission(jobs[a].jobId, { requestId: 'p1', summary: 'Run', options, defaultOnExpiry: 'deny', permission: { kind: 'exec', backend_method: 'exec', scope: 'once', options, command: { line: 'make' },
+    fidelity: { kind: 'enforced', command: 'line', paths: 'none', host: 'none' }, backend_raw: {} } });
+  await until(() => h.sends().some(s => s.kind === 'approval_request' && s.thread_id === jobs[a].thread), 'the approval request');
+  const cancel = message(jobs[b].thread, REQUESTER, 'stop'); cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: jobs[b].jobId, sequence: 1, state: 'cancelled' };
+  await h.push('delivery', cancel); await until(() => h.statuses(jobs[b].jobId).some(s => s.state === 'cancelled'), 'the cancelled job');
+  await until(() => turns(b).length === 1, 'the reply of the cancelled job'); assert.match(turns(b)[0].content.text, /the full text could not be attached\]$/);
+  assert.equal(uploading, 2); release();
+  await until(() => jobs.every((_, n) => turns(n).length === 1), 'every reply'); assert.equal(most, 2);
+  for (let n = 0; n < 9; n++) if (n !== b) assert.equal(turns(n)[0].attachments?.length, 1);
+  await until(() => h.backend.sessions().find(s => s.spec.jobId === jobs[a].jobId)!.sent.length === 1, 'the message that waited');
+});
+
 test('a stop while the outbox waits after a failed write ends at once, and the next start sends the post', async t => {
   const h = await harness(t), { d, jobId, thread } = await launched(h);
   await until(() => h.inspect(l => l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'running status acknowledged');
