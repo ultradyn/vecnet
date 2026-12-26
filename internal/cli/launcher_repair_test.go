@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1248,17 +1249,129 @@ func TestLauncherManagedRepairResume(t *testing.T) {
 				t.Fatal(err)
 			}
 			os.Remove(filepath.Join(state, failure))
-			// A failed restart may leave the service stopped; the durable original
-			// intent, not this new observation, must decide whether to restart.
+			// A failed restart may leave the service stopped; that it was begun, not
+			// this new observation, must decide whether to restart. Before a restart
+			// only the user can have stopped it.
 			os.WriteFile(filepath.Join(state, "active"), []byte("inactive"), 0o600)
 			if _, err := a.repairLauncherArtifact(project, art); err != nil {
 				t.Fatal(err)
 			}
-			if string(launcherTestRead(t, filepath.Join(state, "active"))) != "active" {
-				t.Fatal("lost original active intent")
+			want := map[string]string{"fail-reload": "inactive", "fail-restart": "active"}[failure]
+			if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != want {
+				t.Fatalf("the launcher is %s, want %s", got, want)
 			}
 			_ = f
 		})
+	}
+}
+
+// A launcher that is stopped while its upgrade is pending was stopped by the user,
+// unless a restart by the repair itself was under way.
+func TestLauncherRepairLeavesAStoppedLauncherStopped(t *testing.T) {
+	broken := func(t *testing.T, _ launcherFixture, state string) {
+		launcherTestWatch(t, 400*time.Millisecond, 20*time.Second)
+		launcherTestOnRestart(t, state, "on-restart", `printf activating > "$state/active"`)
+	}
+	for name, tc := range map[string]struct {
+		prepare func(t *testing.T, f launcherFixture, state string)
+		says    string
+		starts  bool
+	}{
+		"a release that ends at its start": {broken, "does not stay up", false},
+		"a late session": {func(t *testing.T, f launcherFixture, state string) {
+			launcherTestSessions(t, f, 1)
+			one := launcherTestRead(t, filepath.Join(f.paths.State, launcherStatusFile))
+			launcherTestSessions(t, f, 0)
+			if err := os.WriteFile(filepath.Join(state, "one"), one, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			launcherTestOnRestart(t, state, "on-reload", `/bin/cp -p "$state/one" "$status"`)
+		}, "pending: 1 active session", false},
+		"a restart that failed": {func(t *testing.T, _ launcherFixture, state string) {
+			launcherTestOnRestart(t, state, "fail-restart", "")
+		}, "restart", true},
+		// The process ends between the stop and the start of the restart.
+		"a repair that was killed": {func(t *testing.T, _ launcherFixture, state string) {
+			launcherTestOnRestart(t, state, "on-restart", `printf inactive > "$state/active"; kill -9 $$`)
+		}, "killed", true},
+	} {
+		for _, later := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s later=%t", name, later), func(t *testing.T) {
+				f, a, project, art, state := launcherUpgradeFixture(t, true)
+				var notes []string
+				a.repairNote = func(note string) { notes = append(notes, note) }
+				tc.prepare(t, f, state)
+				if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil || !strings.Contains(err.Error(), tc.says) {
+					t.Fatalf("not interrupted as expected: %v", err)
+				}
+				for _, name := range []string{"on-restart", "on-reload", "fail-restart"} {
+					os.Remove(filepath.Join(state, name))
+				}
+				if err := os.WriteFile(filepath.Join(state, "active"), []byte("inactive"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if later {
+					localVersion = "0.3.1"
+					launcherTestBinary(t, []byte("the program of 0.3.1"))
+				}
+				before := strings.Count(launcherTestCommands(t, state), "--user restart ")
+				done, err := a.repairLauncherArtifactFor(project, art, true)
+				if err != nil || done.Version != localVersion || launcherTestMetaAt(t, art.Path).Version != localVersion {
+					t.Fatalf("not upgraded: %+v %v", done, err)
+				}
+				if starts := strings.Count(launcherTestCommands(t, state), "--user restart ") - before; starts != map[bool]int{true: 1}[tc.starts] {
+					t.Fatalf("started %d times", starts)
+				}
+				if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != map[bool]string{true: "active", false: "inactive"}[tc.starts] {
+					t.Fatalf("the launcher is %s", got)
+				}
+				if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
+					t.Fatalf("still pending: %v", err)
+				}
+				if said := strings.Contains(strings.Join(notes, "\n"), "stays stopped") && strings.Contains(strings.Join(notes, "\n"), "launcher install --write --start"); said == tc.starts {
+					t.Fatalf("notes: %q", notes)
+				}
+			})
+		}
+	}
+}
+
+// The project says it too, until the next repair, and counts as repaired.
+func TestLauncherRepairSaysThatALauncherStaysStopped(t *testing.T) {
+	_, a, _, art, state := launcherUpgradeFixture(t, true)
+	failure := filepath.Join(state, "fail-reload")
+	if err := os.WriteFile(failure, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.repairRegisteredProjects(nil, true); err == nil {
+		t.Fatal("a failed service manager counted as done")
+	}
+	if err := os.Remove(failure); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "active"), []byte("inactive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for pass, said := range []bool{true, false} {
+		if _, _, err := a.repairRegisteredProjects(nil, true); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		projects, err := a.localProjects()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range projects {
+			if !slices.ContainsFunc(p.Artifacts, func(v localArtifact) bool { return v.Path == art.Path && v.Version == "0.3.0" }) {
+				continue
+			}
+			if p.Status != "ready" || strings.Contains(p.Error, "stays stopped") != said || !said && p.Error != "" {
+				t.Fatalf("pass %d: %s: %s", pass, p.Status, p.Error)
+			}
+			art.Version = p.Artifacts[0].Version
+		}
+		if art.Version != "0.3.0" {
+			t.Fatalf("pass %d: no project has the new launcher", pass)
+		}
 	}
 }
 

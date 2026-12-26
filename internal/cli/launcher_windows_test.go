@@ -25,6 +25,7 @@ type launcherFakeTasks struct {
 	state                     launcherTaskState
 	calls                     []string
 	failRegister, failRestart bool
+	ends                      bool // the launcher ends right after its start
 }
 
 func (m *launcherFakeTasks) Inspect(ctx context.Context, name string) (launcherTaskState, error) {
@@ -56,7 +57,7 @@ func (m *launcherFakeTasks) Restart(ctx context.Context, name string) error {
 	if m.failRestart {
 		return errors.New("injected restart failure")
 	}
-	m.state.Active = true
+	m.state.Active = !m.ends
 	return nil
 }
 func launcherUseFakeTasks(t *testing.T) *launcherFakeTasks {
@@ -411,6 +412,41 @@ func TestLauncherWindowsRepairSupersedesAFailedUpgrade(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
 				t.Fatalf("still pending: %v", err)
+			}
+		})
+	}
+}
+
+// Task Scheduler shows a launcher that ended by itself as it shows one that was
+// stopped. Only before a restart by the repair it must have been the user.
+func TestLauncherWindowsRepairLeavesAStoppedLauncherStopped(t *testing.T) {
+	for name, tc := range map[string]struct {
+		prepare func(*launcherFakeTasks)
+		starts  bool
+	}{
+		"stopped before the restart":       {func(m *launcherFakeTasks) { m.failRegister = true }, false},
+		"killed within the restart":        {func(m *launcherFakeTasks) { m.failRestart = true }, true},
+		"a release that ends at its start": {func(m *launcherFakeTasks) { m.ends = true }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			localPolicyVersion(t, "0.2.8")
+			_, a, manager, project, art := launcherWindowsRepairFixture(t, true, false)
+			localVersion = "0.2.9"
+			launcherTestBinary(t, []byte("the program of 0.2.9"))
+			tc.prepare(manager)
+			if _, err := a.repairLauncherArtifact(project, art); err == nil {
+				t.Fatal("not interrupted")
+			}
+			manager.failRegister, manager.failRestart, manager.ends = false, false, false
+			manager.state.Active = false
+			localVersion = "0.3.0"
+			launcherTestBinary(t, []byte("the program of 0.3.0"))
+			done, err := a.repairLauncherArtifact(project, art)
+			if err != nil || done.Version != "0.3.0" {
+				t.Fatalf("not upgraded: %+v %v", done, err)
+			}
+			if manager.state.Active != tc.starts {
+				t.Fatalf("started: %t", manager.state.Active)
 			}
 		})
 	}

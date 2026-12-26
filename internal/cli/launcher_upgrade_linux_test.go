@@ -511,6 +511,9 @@ func TestLauncherRepairLooksAgainAtASlowStart(t *testing.T) {
 			pid := launcherTestProcess(t, f)
 			launcherTestOnRestart(t, state, "on-restart", fmt.Sprintf(`echo %d > "$state/pid"`, pid))
 			pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+			// The upgrade can have waited for its restart much longer than the launcher
+			// has had for its start.
+			launcherTestOnRestart(t, state, "on-reload", `/bin/touch -d '1 hour ago' '`+pending+`'`)
 			for look := range 2 {
 				_, err := a.repairLauncherArtifactFor(project, art, automatic)
 				if err == nil || !strings.Contains(err.Error(), "is not up yet") || !strings.Contains(err.Error(), "journalctl") {
@@ -527,8 +530,13 @@ func TestLauncherRepairLooksAgainAtASlowStart(t *testing.T) {
 				}
 			} else {
 				// It cannot write one, but it runs on.
-				at := time.Now().Add(-launcherUpLate)
-				if err := os.Chtimes(pending, at, at); err != nil {
+				var intent launcherRepairIntent
+				if err := json.Unmarshal(launcherTestRead(t, pending), &intent); err != nil {
+					t.Fatal(err)
+				}
+				intent.RestartAt = intent.RestartAt.Add(-launcherUpLate)
+				intent.Checksum = intent.checksum()
+				if err := os.WriteFile(pending, launcherManagedJSON(intent), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}

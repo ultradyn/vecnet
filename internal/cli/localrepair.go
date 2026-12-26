@@ -718,7 +718,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 			}
 			continue
 		}
-		status, why := "ready", ""
+		status, why, said := "ready", "", ""
 		completed := map[string]localArtifactRepair{}
 		if missing {
 			status = "deferred"
@@ -742,6 +742,12 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 					worker := *a
 					worker.localProjectRoot = p.Root
 					worker.stdout, worker.stderr = io.Discard, io.Discard
+					worker.repairNote = func(note string) {
+						said = joinLocalReasons(said, note)
+						if a.repairNote != nil {
+							a.repairNote(note)
+						}
+					}
 					done, e := art, down[art.Path]
 					if e == nil {
 						done, e = worker.repairLauncherArtifactFor(p.Root, art, automatic)
@@ -797,13 +803,16 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 			status = "pending"
 			why = runtimePending(runtimeErr)
 		}
+		if status == "ready" {
+			why = said
+		}
 		why, err = a.finishLocalProjectRepair(p.Root, completed, status, why, runtimeErr)
 		if err != nil {
 			return deferred, kept, err
 		}
 		if missing {
 			deferred = append(deferred, localRepairDeferred{Root: p.Root, Reason: why})
-		} else if why != "" {
+		} else if why != "" && why != said {
 			// The caller tells the failure of the runtime, once for all projects.
 			if runtimeErr == nil || why != runtimePending(runtimeErr) {
 				failures = append(failures, fmt.Errorf("%s: %s", p.Root, why))

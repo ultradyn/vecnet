@@ -34,7 +34,12 @@ type launcherRepairIntent struct {
 	NewUnit     []byte `json:"new_unit"`
 	WasActive   bool   `json:"was_active"`
 	Enabled     string `json:"enabled"`
-	Checksum    string `json:"checksum"`
+	// RestartAt is when a repair last began to restart the launcher. Restarting is set
+	// until the launcher has started: without it, one that is stopped now was stopped
+	// by its user.
+	RestartAt  time.Time `json:"restart_at,omitzero"`
+	Restarting bool      `json:"restarting,omitempty"`
+	Checksum   string    `json:"checksum"`
 }
 
 func (p launcherRepairIntent) checksum() string {
@@ -922,6 +927,10 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			}
 		}
 	}
+	save := func() error {
+		intent.Checksum = intent.checksum()
+		return launcherDurableWrite(root, "repair-pending.json", launcherManagedJSON(intent), 0o600)
+	}
 	// Each reload can take a good part of the time for which one request holds.
 	reload := func(intent *launcherRepairIntent) error {
 		drain.renew()
@@ -1038,8 +1047,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			return done, err
 		}
 		intent = &launcherRepairIntent{Schema: 1, OldMetadata: baseline, NewMetadata: target.Raw, OldManifest: manifest, NewManifest: target.Manifest, OldUnit: unit, NewUnit: target.Unit, WasActive: state.Active != "inactive", Enabled: state.Enabled}
-		intent.Checksum = intent.checksum()
-		if err = launcherDurableWrite(root, "repair-pending.json", launcherManagedJSON(intent), 0o600); err != nil {
+		if err = save(); err != nil {
 			return done, err
 		}
 	} else {
@@ -1054,6 +1062,13 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		}
 		if err = launcherStage(target); err != nil {
 			return done, err
+		}
+		if intent.Restarting && state.Active != "inactive" && state.Active != "failed" {
+			// That restart has started the launcher, or had not stopped it yet.
+			intent.Restarting = false
+			if err = save(); err != nil {
+				return done, err
+			}
 		}
 		started = !superseded && state.Active == "active" && launcherRuns(state.PID, target.Meta)
 		if state.Active == "active" && !started {
@@ -1077,9 +1092,8 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			if err = reload(&back); err != nil {
 				return done, err
 			}
-			intent = &launcherRepairIntent{Schema: 1, OldMetadata: oldRaw, NewMetadata: target.Raw, OldManifest: intent.OldManifest, NewManifest: target.Manifest, OldUnit: intent.OldUnit, NewUnit: target.Unit, WasActive: intent.WasActive, Enabled: intent.Enabled}
-			intent.Checksum = intent.checksum()
-			if err = launcherDurableWrite(root, "repair-pending.json", launcherManagedJSON(intent), 0o600); err != nil {
+			intent = &launcherRepairIntent{Schema: 1, OldMetadata: oldRaw, NewMetadata: target.Raw, OldManifest: intent.OldManifest, NewManifest: target.Manifest, OldUnit: intent.OldUnit, NewUnit: target.Unit, WasActive: intent.WasActive, Enabled: intent.Enabled, Restarting: intent.Restarting}
+			if err = save(); err != nil {
 				return done, err
 			}
 		}
@@ -1096,23 +1110,34 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if err = reload(intent); err != nil {
 		return done, err
 	}
-	if intent.WasActive {
+	stopped := state.Active == "inactive" && !intent.Restarting
+	if intent.WasActive && !stopped {
 		if state.Active == "active" && !started {
 			// A job may have come in after all, when the steps above took long.
 			if err = mayRestart(); err != nil {
 				return done, err
 			}
 		}
-		since := time.Now()
+		if !started || intent.RestartAt.IsZero() {
+			intent.RestartAt, intent.Restarting = time.Now().UTC(), !started
+			if err = save(); err != nil {
+				return done, err
+			}
+		}
 		if !started {
 			if err = a.launcherManagerRestart(target.Meta); err != nil {
 				return done, err
 			}
-		} else if info, e := root.Lstat("repair-pending.json"); e == nil {
-			since = info.ModTime()
+			// Task Scheduler shows a launcher that ended by itself as stopped too. The
+			// note stays there, or nothing would start the release that repairs it.
+			if intent.Restarting = runtime.GOOS == "windows"; !intent.Restarting {
+				if err = save(); err != nil {
+					return done, err
+				}
+			}
 		}
 		// The service manager is content as soon as the process exists.
-		if err = a.launcherAwaitUp(target.Meta, config, since, started); err != nil {
+		if err = a.launcherAwaitUp(target.Meta, config, intent.RestartAt, started); err != nil {
 			return done, err
 		}
 	}
@@ -1120,9 +1145,9 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if err != nil {
 		return done, err
 	}
-	wantActive := "inactive"
-	if intent.WasActive {
-		wantActive = "active"
+	wantActive := "active"
+	if !intent.WasActive || stopped {
+		wantActive = "inactive"
 	}
 	if final.Active != wantActive || final.Enabled != intent.Enabled || !launcherManagerExec(final, target.Meta) {
 		return done, errors.New("launcher final service/software verification failed")
@@ -1174,6 +1199,9 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		return done, err
 	}
 	_ = root.Remove(launcherDeferredFile)
+	if intent.WasActive && stopped && a.repairNote != nil {
+		a.repairNote(fmt.Sprintf("launcher %s was stopped while its upgrade to %s was pending, so it stays stopped; to start it, run %s", meta.Profile, target.Meta.Version, launcherInstallCommand(target.Meta, true)))
+	}
 	launcherPruneBinaries(ctx, target.Meta, old.BinarySHA256)
 	done.Hash = launcherHash(target.Raw)
 	done.Version = target.Meta.Version
