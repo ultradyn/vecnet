@@ -5,8 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { installPackage, root, windows } from './package-fixture.mjs';
 
-// In a file of its own so that it runs beside package.test.mjs. Together they
-// came too close to the step's 60 seconds on a slow Windows ARM runner.
+// In a file of its own so that CI can give it a step of its own. In one step with
+// package.test.mjs it came too close to the 60 seconds on a slow Windows ARM runner.
 test('packed npm installation installs a launcher from its own files', { timeout: 180_000 }, async t => {
   const { temporary, env, installedRoot, cli, native, state, phase, run, mustRun, diagnose, startHub } = await installPackage(t, 'packed launcher');
   const { base, operatorConfig } = await startHub(native.hub);
