@@ -83,10 +83,14 @@ type codexCallerMismatch struct{ error }
 
 func (e codexCallerMismatch) Unwrap() error { return e.error }
 
+// codexHubBudget bounds each question about a Codex binding to the hub. A
+// variable for the same reason as localGitProbeBudget.
+var codexHubBudget = 2 * time.Second
+
 // codexBindCaller preserves hub errors so dispatch can verify and follow a
 // relocation. Transport failures and unusable identities still exit 1 for bind.
 func (a *app) codexBindCaller(c *client) (string, error) {
-	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
+	ctx, cancel := context.WithTimeout(a.ctx, codexHubBudget)
 	defer cancel()
 	var me struct {
 		Kind        string `json:"kind"`
@@ -613,7 +617,7 @@ func (a *app) codexStartCursor(c *client, b codexBinding, authority string, rows
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
+	ctx, cancel := context.WithTimeout(a.ctx, codexHubBudget)
 	defer cancel()
 	worker := *a
 	worker.ctx = ctx
@@ -628,7 +632,7 @@ func (a *app) codexStartCursor(c *client, b codexBinding, authority string, rows
 		if s.AppCursor != "" {
 			return nil
 		}
-		head, err := worker.poll(c, "head", 0)
+		head, err := worker.poll(c, "head", 0, 0)
 		if err != nil {
 			var he *hubError
 			if errors.As(err, &he) {

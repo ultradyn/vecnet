@@ -54,6 +54,9 @@ const (
 var (
 	errClaudeUnsupported = errors.New("claude session ownership requires a qualified platform; this build stays on the legacy path")
 	errClaudeOptOut      = errors.New("claude registration disabled by a durable opt-out; explicit claude enable is required to clear it")
+	// errClaudeRowMissing is also what a new session gives for a moment: Claude
+	// Code writes the row while its first hooks run.
+	errClaudeRowMissing = usageErr("claude session registry has no row for this process under its config root")
 	// errClaudeHubUnpinned is the fixed pending reason for a profile with no
 	// canonical pinned hub identity: an endpoint string is never a hub
 	// identity, so registration waits for the first ordinary command's pin.
@@ -864,6 +867,23 @@ func claudeRegisterTransition(doc *claudeBindingsFile, scope claudeScope, root c
 	return b, "replaced", nil
 }
 
+// claudeOptedOut refuses a scope with a durable opt-out. The global-disable
+// refusal fails closed on an unreadable or invalid settings document, exactly
+// as readClaudeStatus treats it: unknown policy state never registers.
+func (a *app) claudeOptedOut(doc claudeBindingsFile, scope claudeScope) error {
+	settings, err := a.claudeSettings()
+	if err != nil {
+		return err
+	}
+	if settings.Disabled {
+		return errClaudeDisabledGlobal
+	}
+	if slices.ContainsFunc(doc.OptOuts, func(s claudeScope) bool { return claudeSameRecipient(s, scope) }) {
+		return errClaudeOptOut
+	}
+	return nil
+}
+
 // registerClaudeRoot passively records that one exact Claude process and
 // conversation owns deliveries for one recipient scope. It performs no hub
 // request and no socket write; every refusal leaves the registry, and the
@@ -908,18 +928,8 @@ func (a *app) registerClaudeRoot(ctx context.Context, scope claudeScope, root cl
 	if err != nil {
 		return none, err
 	}
-	// The global-disable refusal fails closed on an unreadable or invalid
-	// settings document, exactly as readClaudeStatus treats it: unknown
-	// policy state never registers.
-	settings, err := a.claudeSettings()
-	if err != nil {
+	if err := a.claudeOptedOut(doc, scope); err != nil {
 		return none, err
-	}
-	if settings.Disabled {
-		return none, errClaudeDisabledGlobal
-	}
-	if slices.ContainsFunc(doc.OptOuts, func(s claudeScope) bool { return claudeSameRecipient(s, scope) }) {
-		return none, errClaudeOptOut
 	}
 	binding, transition, err := claudeRegisterTransition(&doc, scope, root, time.Now().UTC())
 	if err != nil {

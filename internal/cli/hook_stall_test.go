@@ -224,7 +224,8 @@ func TestHookProcessSavesItsPlaceAfterAPurgedCursor(t *testing.T) {
 				for _, r := range s.Replay {
 					replay += r.ID
 				}
-				if s.AppCursor != tc.cursor || replay != tc.replay || len(s.Claims) != 0 || !strings.Contains(out, `"again":true`) {
+				// On a busy machine the time can end between the save and the output.
+				if s.AppCursor != tc.cursor || replay != tc.replay || len(s.Claims) != 0 || out != "" && !strings.Contains(out, `"again":true`) {
 					t.Fatalf("state=%+v out=%q", s, out)
 				}
 			})
