@@ -2456,10 +2456,10 @@ func (a *app) principalRotate(id string, confirm bool) error {
 		word, _ := shellQuote(id)
 		next := fmt.Sprintf("`vecnet%s principal rotate %s` makes another one%s", selection, word, missing)
 		if own {
-			next = "nobody can administer the hub now, and no command makes another operator secret; " +
+			next = "without it nobody can administer the hub, and no command makes another operator secret; " +
 				"a backup of the hub's database from before the rotation still takes the old one"
 		}
-		return fmt.Errorf("the new secret could not be written (%w): the old secret has already ended and the new one is lost; %s", err, next)
+		return fmt.Errorf("the new secret could not be written (%w): the old secret has already ended, and the new one is lost unless the output holds all of it; %s", err, next)
 	}
 	if own {
 		where := "the config"

@@ -187,7 +187,7 @@ func TestPrincipalRotateUnwrittenSecret(t *testing.T) {
 
 func wantUnwrittenNote(t *testing.T, tc rotateCase, errs string) {
 	t.Helper()
-	wantAll(t, "stderr", errs, "could not be written", "secret has already ended and the new one is lost")
+	wantAll(t, "stderr", errs, "could not be written", "the old secret has already ended, and the new one is lost unless the output holds all of it")
 	if tc.own {
 		wantAll(t, "stderr", errs, "no command makes another", "backup")
 	} else {
@@ -327,7 +327,9 @@ func TestUnwrittenResultFails(t *testing.T) {
 	}
 	var out firstLine
 	var errb bytes.Buffer
-	if code := cli.Run([]string{"whoami"}, strings.NewReader(""), &out, &errb, op.getenv); code != 0 || !strings.HasPrefix(out.got.String(), "kind operator\n") {
+	_, secret := env.NewPeer("session", "two lines")
+	reader := profileUser(t, env.URL, secret)
+	if code := cli.Run([]string{"whoami"}, strings.NewReader(""), &out, &errb, reader.getenv); code != 0 || !strings.HasPrefix(out.got.String(), "kind peer\npeer_id ") {
 		t.Errorf("whoami to a reader of one line: exit %d %q %q", code, out.got.String(), errb.String())
 	}
 }
