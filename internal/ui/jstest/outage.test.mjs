@@ -474,3 +474,38 @@ test('the waits of the page keep their random part', { timeout: 20000 }, async t
   }
   for (let k = 0; k < 3; k++) assert.equal(new Set(first.map(row => row[k])).size, 4, `try ${k + 1}: ${first.map(row => row[k])}`);
 });
+
+test('a notice that a stream has answered since does not hold it back after the tab was left', () => {
+  let at = 1e12;
+  const outage = createOutage(() => at), [pump, feed] = [outage.stream(() => 0.5), outage.stream(() => 0.5)];
+  // Both are back after a stop, and the feed's answer woke the poll.
+  pump.lost(); feed.lost();
+  const off = outage.or().onChange(() => {});
+  at += 3000; feed.up(true); off(); pump.up(false);
+  // Within a second the hub stops again, and the poll alone hears for how long.
+  at += 800; pump.hint(60000); feed.lost();
+  feed.pause(); at += 3000;
+  feed.up(true); at += 20000;
+  assert.equal(feed.lost(), 1000);
+});
+
+test('a stream that is left alone during the even pace goes on with its own long wait', () => {
+  let at = 1e12;
+  const outage = createOutage(() => at), [pump, feed] = [outage.stream(() => 0.5), outage.stream(() => 0.5)];
+  pump.hint(5000); feed.hint(5000);
+  at += 5000;
+  while (at < 1e12 + 45000) at += Math.min(pump.lost(), feed.lost());
+  feed.pause();
+  assert.equal(pump.lost(), 30000);
+});
+
+test('a tab switch long after a restart hint does not start the short waits again', () => {
+  let at = 1e12;
+  const outage = createOutage(() => at), [pump, feed] = [outage.stream(() => 0.5), outage.stream(() => 0.5)];
+  pump.hint(5000); feed.hint(5000);
+  // The tab is hidden before the even pace has used up its tries.
+  at += 5000; pump.lost(); feed.lost();
+  at += 300000; feed.pause(); at += 3000;
+  pump.lost();
+  assert.ok(feed.lost() >= 6000);
+});

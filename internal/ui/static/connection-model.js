@@ -53,13 +53,13 @@ export function createOutage(now = () => Math.round(performance.now())) {
         pause() {
           down.delete(me);
           lost = true;
+          for (const other of down) other.wait = Math.max(other.wait, Math.min(FIRST * 2 ** Math.ceil(tries / 2), MAX));
           // Hiding the tab cut both waits short: no planned try is due any more, but a
           // hint still holds. The even pace ends too: once shown both ask at once, on
           // top of its count, and go on where GAPS does after a hint.
-          if (even) tries = QUIET_TRIES;
+          if (even && now() < quietUntil + GRACE_MS) tries = QUIET_TRIES;
           last = heard;
           even = 0;
-          for (const other of down) other.wait = Math.max(other.wait, Math.min(FIRST * 2 ** Math.ceil(tries / 2), MAX));
         },
         // up: the hub answered. Only a sure answer starts the waits afresh, and
         // an outage wakes the other stream once, or a hub that hangs up after
@@ -69,6 +69,7 @@ export function createOutage(now = () => Math.round(performance.now())) {
           if (!lost) return;
           lost = false;
           down.delete(me);
+          if (last === heard) last = 0; // the hub has answered since that hint
           heard = 0;
           since = now();
           if (woken) return;

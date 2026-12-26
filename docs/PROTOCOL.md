@@ -672,13 +672,15 @@ There is no activity replay cursor. The web nav shows a subtle amber
 is recovering, and returns to `live` once both recover. While both are down
 they take turns, 1 s, then five times 1.6 s, then 6 to 15 s apart (±20%), and
 the first that gets through wakes the other. After a restart hint (§21.3) they
-take turns every 1.6 s for 38 tries, about a minute, then every 15 s; hiding the
-tab ends that pace, and once shown they go on about as without a hint. A stream
-that is down alone, also because the other has stopped for good, doubles its own
-wait from 0.8–1.2 s up to 30 s. A stream that lasted 1 s (up to 5 s while the
-hub keeps cutting it) starts the waits afresh, and the first events page after an
+take turns every 1.6 s for 38 tries, about a minute, then every 15 s. Hiding the
+tab ends that pace: once shown they wait out what is left of the hint, ask about
+once a second until 30 s after it, then go on 1.6 to 15 s apart. A stream that is
+down alone, also because the other has stopped for good, doubles its own wait
+from 0.8–1.2 s up to 30 s. A stream that lasted 1 s (up to 5 s while the hub
+keeps cutting it) starts the waits afresh, and the first events page after an
 outage is asked with `wait=0`. Activity still reopens after 45 s of silence;
-readers, watchdogs and abort listeners are released on each attempt. A 401/403 or disabled 204 stops reconnecting.
+readers, watchdogs and abort listeners are released on each attempt. A 401/403
+or disabled 204 stops reconnecting.
 Idempotent replays, rejected sends and rate-limit cuts publish nothing. The
 credential is checked again on each heartbeat; a peer or principal credential
 is 403 `forbidden`.
