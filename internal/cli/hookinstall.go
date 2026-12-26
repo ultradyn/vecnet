@@ -177,8 +177,8 @@ func (a *app) hookProjectPrograms(target string) func(dir, program string) bool 
 	projects := []string{cwd, claudeSessionStart(a.getenv), a.localProjectRoot}
 	starts := slices.Clone(projects)
 	if target != "" {
+		starts = append(starts, target) // for pi it can be a directory
 		dir := hookResolvePath(filepath.Dir(target))
-		starts = append(starts, dir)
 		if filepath.Base(dir) == "extensions" { // of pi
 			dir = filepath.Dir(dir)
 		}

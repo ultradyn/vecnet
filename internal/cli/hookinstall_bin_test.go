@@ -240,6 +240,7 @@ func TestWindowsHooksSkipProgramsOfTheProject(t *testing.T) {
 		{"elsewhere for a file of the project", "elsewhere", "", "project/.x/hooks.ts", all, ofBoth},
 		{"elsewhere for a directory without a repository", "elsewhere", "", "plain/.codex/hooks.json", []string{"claude", "codex"}, []string{at("plain"), at("plain/bin"), at("elsewhere")}},
 		{"elsewhere for the extensions of a directory", "elsewhere", "", "plain/.pi/extensions/x.ts", []string{"pi"}, []string{at("plain"), at("plain/bin"), at("elsewhere")}},
+		{"elsewhere for a directory of extensions", "elsewhere", "", "project", []string{"pi"}, ofBoth},
 		{"without a repository", "plain", "", "", all, []string{at("plain"), at("plain/bin")}},
 		// Programs are installed below the user's own directory, so it is no project.
 		{"at home", "home", "", "user.ts", all, []string{at("home")}},
