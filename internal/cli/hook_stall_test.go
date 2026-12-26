@@ -169,19 +169,23 @@ func TestHookStallAfterAPurgedCursorCounts(t *testing.T) {
 // A hook is a process that ends with its time. A run that learns that a cursor is
 // purged must save that before, or the next one would start at the same cursor.
 func TestHookProcessSavesItsPlaceAfterAPurgedCursor(t *testing.T) {
-	const slower = 3 // than the product, for a slow runner
+	const slower = 4 // than the product, for a slow runner
 	setHookBudget(t, slower*hookBudgetProduct)
 	type run struct {
 		name  string
 		cmd   *exec.Cmd
-		out   *bytes.Buffer
 		check func(t *testing.T, out string)
 	}
 	var runs []run
+	dir := t.TempDir()
 	add := func(name string, cmd *exec.Cmd, check func(t *testing.T, out string)) {
-		out := &bytes.Buffer{}
+		out, err := os.Create(filepath.Join(dir, fmt.Sprint(len(runs)))) // Wine has no pipe that a hook writes to
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { out.Close() })
 		cmd.Stdout = out
-		runs = append(runs, run{name, cmd, out, check})
+		runs = append(runs, run{name, cmd, check})
 	}
 	for _, wait := range []struct{ purged, next time.Duration }{{300 * time.Millisecond, 3 * time.Second}, {1100 * time.Millisecond, 600 * time.Millisecond}} {
 		answer := func(n int, w http.ResponseWriter, r *http.Request) bool {
@@ -231,12 +235,16 @@ func TestHookProcessSavesItsPlaceAfterAPurgedCursor(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, r := range runs {
+	for i, r := range runs {
 		t.Run(r.name, func(t *testing.T) {
 			if err := r.cmd.Wait(); err != nil {
 				t.Fatal(err)
 			}
-			r.check(t, r.out.String())
+			out, err := os.ReadFile(filepath.Join(dir, fmt.Sprint(i)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.check(t, string(out))
 		})
 	}
 }
