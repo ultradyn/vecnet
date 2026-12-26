@@ -28,6 +28,7 @@ type launcherFakeTasks struct {
 	calls                     []string
 	failRegister, failRestart bool
 	ends                      bool // the launcher ends right after its start
+	earlier, seen             bool // for launcherWindowsRepairOfAStopped
 }
 
 func (m *launcherFakeTasks) Inspect(ctx context.Context, name string) (launcherTaskState, error) {
@@ -419,21 +420,34 @@ func TestLauncherWindowsRepairSupersedesAFailedUpgrade(t *testing.T) {
 	}
 }
 
-// Task Scheduler shows a launcher that ended by itself as it shows one that was
-// stopped. Only before a restart by the repair it must have been the user.
+// Task Scheduler shows a launcher that ended by itself as it shows one that its user
+// ended. So only a restart by the repair that did not bring a launcher is made again.
 func TestLauncherWindowsRepairLeavesAStoppedLauncherStopped(t *testing.T) {
 	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.failRegister = true }, false)
 }
 func TestLauncherWindowsRepairStartsAfterItWasKilled(t *testing.T) {
 	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.failRestart = true }, true)
 }
-func TestLauncherWindowsRepairStartsAfterAReleaseThatEnds(t *testing.T) {
-	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.ends = true }, true)
+func TestLauncherWindowsRepairLeavesAReleaseThatEndedStopped(t *testing.T) {
+	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.ends = true }, false)
+}
+
+// An upgrade of 0.3.0 or older does not say whether its restart had begun, and the
+// task does not say why it is down.
+func TestLauncherWindowsRepairLeavesWhatAnEarlierVersionLeftStopped(t *testing.T) {
+	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.failRestart, m.earlier = true, true }, false)
+}
+
+// A pass that sees the task running after a failed restart takes it for started.
+func TestLauncherWindowsRepairLeavesAStoppedLauncherThatWasSeenRunning(t *testing.T) {
+	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.failRestart, m.seen = true, true }, false)
 }
 func launcherWindowsRepairOfAStopped(t *testing.T, prepare func(*launcherFakeTasks), starts bool) {
 	t.Helper()
 	localPolicyVersion(t, "0.2.8")
 	_, a, manager, project, art := launcherWindowsRepairFixture(t, true, false)
+	var notes []string
+	a.repairNote = func(note string) { notes = append(notes, note) }
 	localVersion = "0.2.9"
 	launcherTestBinary(t, []byte("the program of 0.2.9"))
 	prepare(manager)
@@ -441,6 +455,30 @@ func launcherWindowsRepairOfAStopped(t *testing.T, prepare func(*launcherFakeTas
 		t.Fatal("not interrupted")
 	}
 	manager.failRegister, manager.failRestart, manager.ends = false, false, false
+	if manager.earlier {
+		root, err := launcherOpenDir(filepath.Dir(art.Path), filepath.Dir(art.Path), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		var intent launcherRepairIntent
+		if err := json.Unmarshal(launcherTestRead(t, filepath.Join(root.Name(), "repair-pending.json")), &intent); err != nil {
+			t.Fatal(err)
+		}
+		intent.Schema, intent.Restarting, intent.RestartAt = 1, false, time.Time{}
+		intent.Checksum = intent.checksum()
+		if err := launcherDurableWrite(root, "repair-pending.json", launcherManagedJSON(intent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if manager.seen {
+		manager.state.Active = true
+		a.launcherEnds = func(launcherManaged, launcherSays) error { return errors.New("not now") }
+		if _, err := a.repairLauncherArtifact(project, art); err == nil || !strings.Contains(err.Error(), "not now") {
+			t.Fatalf("not refused: %v", err)
+		}
+		a.launcherEnds = nil
+	}
 	manager.state.Active = false
 	localVersion = "0.3.0"
 	launcherTestBinary(t, []byte("the program of 0.3.0"))
@@ -451,30 +489,8 @@ func launcherWindowsRepairOfAStopped(t *testing.T, prepare func(*launcherFakeTas
 	if manager.state.Active != starts {
 		t.Fatalf("started: %t", manager.state.Active)
 	}
-}
-
-// The same holds when a repair sees that release between two of its ends, and waits
-// because it does not say how many sessions it has.
-func TestLauncherWindowsRepairStartsAReleaseThatWasSeenRunning(t *testing.T) {
-	localPolicyVersion(t, "0.2.8")
-	_, a, manager, project, art := launcherWindowsRepairFixture(t, true, false)
-	localVersion = "0.2.9"
-	launcherTestBinary(t, []byte("the program of 0.2.9"))
-	manager.ends = true
-	if _, err := a.repairLauncherArtifact(project, art); err == nil {
-		t.Fatal("not interrupted")
-	}
-	manager.ends, manager.state.Active = false, true
-	localVersion = "0.3.0"
-	launcherTestBinary(t, []byte("the program of 0.3.0"))
-	var deferred *launcherDeferredError
-	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
-		t.Fatalf("not deferred: %v", err)
-	}
-	manager.state.Active = false
-	done, err := a.repairLauncherArtifactFor(project, art, true)
-	if err != nil || done.Version != "0.3.0" || !manager.state.Active {
-		t.Fatalf("not started: %+v %v", done, err)
+	if said := strings.Join(notes, "\n"); (strings.Contains(said, "stays stopped") && strings.Contains(said, "launcher install --write --start")) == starts {
+		t.Fatalf("notes: %q", notes)
 	}
 }
 
@@ -965,8 +981,8 @@ func TestLauncherWindowsTaskControllerRejectsConcurrentChanges(t *testing.T) {
 func TestLauncherWindowsRepairTakesOverWhetherTheTaskIsEnabled(t *testing.T) {
 	launcherWindowsRepairOfADisabled(t, false, func(m *launcherFakeTasks) { m.failRegister = true })
 }
-func TestLauncherWindowsRepairLeavesAReleaseThatEndedDisabled(t *testing.T) {
-	launcherWindowsRepairOfADisabled(t, true, func(m *launcherFakeTasks) { m.ends = true })
+func TestLauncherWindowsRepairLeavesAFailedRestartDisabled(t *testing.T) {
+	launcherWindowsRepairOfADisabled(t, true, func(m *launcherFakeTasks) { m.failRestart = true })
 }
 func launcherWindowsRepairOfADisabled(t *testing.T, active bool, prepare func(*launcherFakeTasks)) {
 	t.Helper()
@@ -975,7 +991,7 @@ func launcherWindowsRepairOfADisabled(t *testing.T, active bool, prepare func(*l
 	if _, err := a.repairLauncherArtifact(project, art); err == nil {
 		t.Fatal("did not leave pending repair")
 	}
-	manager.failRegister, manager.ends = false, false
+	manager.failRegister, manager.failRestart = false, false
 	manager.state.Active, manager.state.Enabled = false, false
 	if _, err := a.repairLauncherArtifact(project, art); err != nil {
 		t.Fatal(err)

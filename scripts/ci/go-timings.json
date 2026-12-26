@@ -5463,10 +5463,7 @@
         "TestLauncherRepairUpgradesAGenerationMissingFromTheInventory": 0.04,
         "TestLauncherRepairWatchesTheNewLauncher": 0.04,
         "TestLauncherWindowsReadsTheStartOfARealNode": 0.6,
-        "TestLauncherWindowsRepairLeavesAReleaseThatEndedDisabled": 2.85,
         "TestLauncherWindowsRepairLeavesAStoppedLauncherStopped": 2.88,
-        "TestLauncherWindowsRepairStartsAReleaseThatWasSeenRunning": 4.43,
-        "TestLauncherWindowsRepairStartsAfterAReleaseThatEnds": 3.67,
         "TestLauncherWindowsRepairStartsAfterItWasKilled": 3.15,
         "TestLauncherWindowsRepairSupersedesAFailedUpgrade": 4.47,
         "TestLauncherWindowsRepairTakesOverWhetherTheTaskIsEnabled": 3.34,
@@ -9305,7 +9302,10 @@
       },
       "dropped": [
         "windows TestLauncherWindowsRepairPendingDriftEnabled",
-        "windows TestLauncherWindowsRepairPendingDriftActive"
+        "windows TestLauncherWindowsRepairPendingDriftActive",
+        "windows TestLauncherWindowsRepairStartsAfterAReleaseThatEnds",
+        "windows TestLauncherWindowsRepairStartsAReleaseThatWasSeenRunning",
+        "windows TestLauncherWindowsRepairLeavesAReleaseThatEndedDisabled"
       ],
       "sources": [
         {

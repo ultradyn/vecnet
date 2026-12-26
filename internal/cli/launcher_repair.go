@@ -36,7 +36,8 @@ type launcherRepairIntent struct {
 	Enabled     string `json:"enabled"`
 	// RestartAt is when a repair last began to restart the launcher. Restarting is set
 	// until the launcher has started: without it, one that is down now was stopped by
-	// its user or ended for good, and is not started.
+	// its user or ended for good, and is not started. Task Scheduler does not tell
+	// these from a release that ended soon after its start, so there that stays down too.
 	RestartAt  time.Time `json:"restart_at,omitzero"`
 	Restarting bool      `json:"restarting,omitempty"`
 	// Unasked is why that restart was begun without a number of sessions. It goes into
@@ -784,8 +785,9 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		}
 		if intent.Schema == 1 {
 			// It does not tell a failed restart from a stop by the user. Those versions
-			// kept an intent mostly for the first, and started the launcher again.
-			intent.Restarting = intent.WasActive
+			// kept an intent mostly for the first, and started the launcher again. On
+			// Windows it can also have ended for good, which systemd shows as failed.
+			intent.Restarting = intent.WasActive && runtime.GOOS != "windows"
 		}
 		if again != "" && bytes.Equal(current, intent.NewMetadata) {
 			// The record comes last, so that repair had only its intent left to remove.
@@ -1113,7 +1115,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 				return done, err
 			}
 		}
-		if intent.Restarting && state.Active != "inactive" && state.Active != "failed" && runtime.GOOS != "windows" {
+		if intent.Restarting && state.Active != "inactive" && state.Active != "failed" {
 			// That restart has started the launcher, or had not stopped it yet.
 			restarted(next.Version, launcherRuns(state.PID, next))
 			if err = save(); err != nil {
@@ -1198,7 +1200,6 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 				return done, err
 			}
 			restarted(target.Meta.Version, true)
-			intent.Restarting = runtime.GOOS == "windows"
 			if err = save(); err != nil {
 				return done, err
 			}
