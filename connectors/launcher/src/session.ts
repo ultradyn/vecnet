@@ -445,10 +445,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     let running = false;
     // Asked, not read from state(): behind a restart that can still name a turn which has ended.
     try { const a = await handle.activity(); running = a.turnRunning || a.openApprovals > 0; }
-    catch {
-      // Codex can refuse to resume a session that it still lets the launcher end.
-      try { await handle.interrupt('settle'); } catch (error) { unreadUntil = undefined; throw error; }
-    }
+    catch { await handle.interrupt('settle'); } // Codex can refuse to resume a session that it still lets the launcher end.
     if (jobOver || running && !sure) return false;
     unreadUntil ??= clock.now() + UNREAD_MS;
     return true;
@@ -870,6 +867,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   function endLater() {
     log.warn(ending ? 'session end not finished; retrying' : 'session cancel failed; retrying', { jobId });
     if (ending) try { store.set('ending', JSON.stringify(ending)); } catch { /* The next try stores it. */ }
+    unreadUntil = undefined; // A backend that cannot end the session may not have let the stream read its turn either: that gets its 10 s anew.
     tryAgain(backoff(cancelAttempts++));
     startPump(); // A turn can end meanwhile.
   }

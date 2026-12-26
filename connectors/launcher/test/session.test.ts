@@ -23,6 +23,7 @@ import type { LaneDeps, SessionLane } from '../src/session.ts';
 import { redactText } from '../src/redact.ts';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
+import { SettleUnfinished } from '../src/backend.ts';
 import type { BackendCapabilities, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, SettleMode } from '../src/backend.ts';
 import { threadDelivery } from './fixtures.ts';
 import { createFakeBackend } from './fake-backend.ts';
@@ -1516,6 +1517,14 @@ for (const how of ['settle', 'cancel'] as const) {
   for (const seconds of [14, 40, 3600]) test(`a turn that ended while the launcher was down is posted before a ${how} ends the job, although the backend then does not answer for ${seconds} s`, async t => {
     const s = await setup(t, { attach: false, kind: 'turn_running' }), state = backendAway(s); s.publish(finished('one', 'the result')); state.away = true; s.lane.attach(s.handle); await tick(); await ask(s);
     for (let n = 0; n < seconds; n++) { s.clock.advance(1000); await tick(); } assert.deepEqual(s.statuses(), []); state.away = false;
+    for (let n = 0; n < 45; n++) { s.clock.advance(1000); await tick(); }
+    assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), [over]);
+  });
+  for (const [seconds, fault] of [[15, 'gives no answer'], [40, 'gives no answer'], [15, 'fails'], [40, 'fails']] as const) test(`a turn that ended while the launcher was down is posted before a ${how} ends the job, although for ${seconds} s the backend cannot read it and ${fault} when the session is to end`, async t => {
+    const s = await setup(t, { attach: false, kind: 'turn_running' }), activity = s.handle.activity, state = backendAway(s), end = s.handle.settle; let tries = 0; s.handle.activity = activity;
+    if (fault === 'gives no answer') { s.handle.interrupt = async () => {}; s.handle.settle = async mode => { tries++; if (state.away) throw new SettleUnfinished('connection_closed'); return end(mode); }; }
+    s.publish(finished('one', 'the result')); s.handle.state = () => ({ kind: 'idle' }) as SessionState; state.away = true; s.lane.attach(s.handle); await tick(); await ask(s);
+    for (let n = 0; n < seconds; n++) { s.clock.advance(1000); await tick(); } assert.deepEqual(s.statuses(), []); if (fault === 'gives no answer') assert.ok(tries > 0, 'the end was tried'); state.away = false;
     for (let n = 0; n < 45; n++) { s.clock.advance(1000); await tick(); }
     assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), [over]);
   });
