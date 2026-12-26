@@ -108,6 +108,44 @@ test('the page asks an absent hub no more often than two streams that double the
   await w.close();
 });
 
+// Tries of an absent hub by each mark, on average over many outages: by a page,
+// and by two streams that each double their wait from 1 s to 30 s, one of them
+// only once the 30 s after a hint are over.
+test('on average the page tries an absent hub no more often than before', () => {
+  let seed = 1;
+  const random = () => { seed = (seed * 48271) % 2147483647; return seed / 2147483647; };
+  const jitter = ms => Math.round(ms * (0.8 + 0.4 * random()));
+  const RUNS = 4000, marks = [3, 8, 20, 34, 40, 50, 60, 90, 120, 200].map(s => s * 1000);
+  const count = (tries, sum) => { for (const at of tries) marks.forEach((m, k) => { if (at <= m) sum[k]++; }); };
+  const end = marks[marks.length - 1];
+  for (const hint of [0, HINT]) {
+    const page = marks.map(() => 0), before = marks.map(() => 0);
+    for (let run = 0; run < RUNS; run++) {
+      let at = 0;
+      const outage = createOutage(() => at), lines = [outage.stream(random), outage.stream(random)], tries = [];
+      const due = lines.map(line => (hint ? line.hint(hint) : line.lost()));
+      for (;;) {
+        const k = due[0] <= due[1] ? 0 : 1;
+        at = due[k];
+        if (at > end) break;
+        tries.push(at);
+        due[k] = at + lines[k].lost();
+      }
+      count(tries, page);
+      for (const quiet of [0, hint && hint + 30000]) {
+        const own = [];
+        for (let t = jitter(hint || 1000), wait = hint ? 1000 : 2000; t <= end;) {
+          own.push(t);
+          t += Math.min(30000, jitter(wait));
+          wait = t < quiet ? 1000 : Math.min(wait * 2, 30000);
+        }
+        count(own, before);
+      }
+    }
+    marks.forEach((m, k) => assert.ok(page[k] <= before[k], `hint ${hint}, ${m / 1000} s: ${page[k] / RUNS} tries, ${before[k] / RUNS} before`));
+  }
+});
+
 test('a stream whose route alone stays away keeps trying it, less and less often', { timeout: 20000 }, async t => {
   for (const [only, other] of [['events', 'activity'], ['activity', 'events']]) {
     const w = page(t);

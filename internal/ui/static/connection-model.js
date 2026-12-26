@@ -3,9 +3,10 @@ const FIRST = 1000, MAX = 30000;
 const GRACE_MS = 30000; // after a restart hint (PROTOCOL §21.3)
 const STEADY_MS = 5000; // a stream that lasted this long had a working hub
 const HINT_MIN = 250; // a hub may ask for 0, and still be stopping
-// Between the tries of two streams that are both down. At no time are that more
-// tries than when each doubles its own wait from FIRST to MAX.
+// Between the tries of two streams that are both down. On average that is at no
+// time more tries than when each doubles its own wait from FIRST to MAX.
 const GAPS = [1000, 1600, 1600, 1600, 1600, 1600, 6000, 8000, 8000, 15000];
+const QUIET_TRIES = 3; // where GAPS goes on after the tries that a hint allowed
 
 function retryDelay(ms, random) {
   return Math.min(MAX, Math.round(ms * (0.8 + 0.4 * random())));
@@ -68,6 +69,7 @@ export function createOutage(now = Date.now) {
             last = at + Math.min(own, FIRST);
             return own;
           }
+          if (quiet) tries = QUIET_TRIES;
           const gap = retryDelay(quiet ? FIRST : GAPS[Math.min(tries++, GAPS.length - 1)], random);
           // Never from a time far ahead, which a clock set back leaves.
           last = (last > at && last - at <= 2 * MAX ? last : at) + gap;
