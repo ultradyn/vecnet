@@ -215,7 +215,9 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
         continue;
       }
       // Codex did not get these, and Go took their claims back when the binding ended.
-      const sent = prefix === 'releasing:' ? obj(JSON.parse(kv.get('inflight:' + r.key) ?? '{}')) : {};
+      const row = prefix === 'releasing:' ? kv.get('inflight:' + r.key) : undefined;
+      let sent: RecordValue = {};
+      try { sent = obj(JSON.parse(row ?? '{}')); } catch { /* parseRow() quarantines it. */ }
       if (sent.claim === r.claim) { kv.delete('inflight:' + r.key); kv.delete('diagnostic:unresolved:' + r.key); }
       kv.delete(key);
     }

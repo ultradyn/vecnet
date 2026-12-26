@@ -1678,6 +1678,15 @@ for (const fault of ['cannot be opened once', 'is not valid for a while'] as con
   assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2'], 'each wake is sent once');
 });
 
+test('a damaged row beside the release of an earlier binding still disables the binding', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t, { status: active });
+  h.plan.releaseFailure = true; h.save(); h.fake.failNext('turn/steer', { code: -32603, message: 'internal error' }); await h.wake();
+  const sent = h.rows()[0]; assert.ok(h.kv.get('releasing:' + sent.claim)); await rebind(h);
+  h.kv.set('inflight:' + sent.key, '{'); await h.relaunch(); await h.sync();
+  for (let i = 0; i < 5; i++) await h.tick(1000);
+  assert.equal(quarantines(h), 1); assert.deepEqual(h.engine.liveness(), { live: false, reason: 'ownership_changed' });
+});
+
 // The connector's reload retires such an engine, but only at its next look.
 for (const state of ['refused', 'not valid', 'gone', "another owner's"] as const) test(`a binding whose authority file is ${state} for a moment ${state === 'refused' || state === 'not valid' ? 'goes on after it' : 'has ended'}`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t), path = authorityOf(h), good = readFileSync(path, 'utf8'), watches = runsOf(h, 'watch');

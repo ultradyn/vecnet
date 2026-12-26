@@ -41,7 +41,7 @@ process.${stream}.write(${JSON.stringify(says)}, () => { renameSync(${JSON.strin
     /** taskkill ends the whole tree while the command still runs. */
     notWaited(killed = false) { if (!killed || !windows) assert.ok(alive(), 'it waited for the holder'); } };
 }
-const ends = (code: number) => `process.exit(${code});`, hangs = 'setInterval(() => {}, 1000);', untilAsked = 'process.stdin.on("end", () => process.exit(0)).resume();';
+const ends = (code: number) => `process.exit(${code});`, hangs = 'setTimeout(() => {}, 30000);', untilAsked = 'process.stdin.on("end", () => process.exit(0)).resume();';
 /** Ends the command of `started` as a crash would, and says what `look` sees at that moment. */
 async function atItsEnd<T>(started: ChildProcess, look: () => T): Promise<T> {
   const seen = new Promise<T>(resolve => { started.once('exit', () => resolve(look())); });
