@@ -926,6 +926,11 @@ class PageTests(unittest.TestCase):
                 self.put(path.name, good | change)
                 self.assert_failed_build('unreadable config')
 
+    def test_an_acked_wake_on_the_screen_withholds_proof(self):
+        path = self.frames / 'frame-0002.txt'
+        path.write_text(path.read_text() + '\nVecnet message available.\nFind msg_acked in thread thr_1')
+        self.assert_failed_build('unreadable config')
+
     def test_skipped_prompts_gate(self):
         path = self.evidence / '121-bypass-accept.json'
         good = path.read_text()
@@ -933,6 +938,12 @@ class PageTests(unittest.TestCase):
         self.assert_failed_build('skipped permission prompts')
         path.write_text(good)
         (self.evidence / '120-bypass-unset-screen.txt').write_text('an empty prompt')
+        self.assert_failed_build('skipped permission prompts')
+
+    def test_a_pointer_held_in_spite_of_accept_withholds_proof(self):
+        for name in ('121-bypass-{}.json', '120-bypass-{}-screen.txt'):  # its files agree with each other
+            shutil.copy(self.evidence / name.format('unset'), self.evidence / name.format('accept'))
+        self.change_results(bypass=dict(accept=json.loads((self.evidence / '121-bypass-unset.json').read_text())))
         self.assert_failed_build('skipped permission prompts')
 
     def test_rebaseline_in_the_old_epoch_withholds_proof(self):
