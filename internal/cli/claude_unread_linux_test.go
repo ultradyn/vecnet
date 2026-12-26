@@ -362,9 +362,15 @@ func TestClaudeStatusSaysWhatItCouldNotRead(t *testing.T) {
 		t.Fatalf("with unreadable saved keys: %+v", r)
 	}
 	f.chmod(f.pins, 0o600)
+	host := holdClaudeStatusHost(t, f.dir)
+	host.writeLive([]claudeStatusBinding{{BindingKey: f.key, Generation: f.generation, State: "registered"}})
+	f.chmod(host.sidecarPath(), 0)
+	if r := claudeStatusJSON(t, f.env, "--net", "p", "claude", "status", "--json"); r.Owner != "none" || r.Reason != "cannot read the claude host status: permission denied" {
+		t.Fatalf("with an unreadable host status: %+v", r)
+	}
+	f.chmod(host.sidecarPath(), 0o600)
 	f.chmod(f.session, 0)
 	row := f.row()
-	host := holdClaudeStatusHost(t, f.dir)
 	host.writeLive([]claudeStatusBinding{{BindingKey: f.key, Generation: f.generation, State: row.State, Reason: row.Reason}})
 	r := claudeStatusJSON(t, f.env, "--net", "p", "claude", "status", "--json")
 	if r.Owner != "none" || strings.Contains(r.Reason, "not live") || !strings.Contains(r.Reason, "cannot read the claude session registry row") {
@@ -470,5 +476,25 @@ func TestClaudeDeliverWithoutDescriptors(t *testing.T) {
 	var de *claudeDeliverError
 	if !errors.As(err, &de) || de.code != 5 || !strings.Contains(de.msg, "not checked (socket): ") {
 		t.Fatalf("%v, want exit 5, not checked", err)
+	}
+}
+
+// TestClaudeRootGoneLeavesItsFilesAlone: they may be on a mount that hangs, and
+// one snapshot answers for every binding. Opening the fifo would block for good.
+func TestClaudeRootGoneLeavesItsFilesAlone(t *testing.T) {
+	f := newClaudeUnreadFixture(t)
+	f.rewrite(func(d *claudeBindingsFile) { d.Bindings[0].PID = 1 << 30 })
+	if err := unix.Mkfifo(filepath.Join(f.sessions, strconv.Itoa(1<<30)+".json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan claudeUnreadRow, 1)
+	go func() { done <- f.row() }()
+	select {
+	case r := <-done:
+		if r.State != "blocked" || r.Admission["unread"] != nil {
+			t.Fatalf("a root that is gone: %+v", r)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the snapshot opened the session row of a process that is gone")
 	}
 }

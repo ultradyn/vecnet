@@ -439,8 +439,8 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
    * snapshot removes every key that it refused; stop clears the set. */
   const established = new Set<string>();
   /** Established keys that a pass or a send could not check, until everything
-   * that came in meanwhile is staged. The hooks went on without this adapter, so a wake
-   * goes out only while the hub still has its message unacked. */
+   * that came in meanwhile is staged. The hooks went on without this adapter,
+   * so a wake goes out only while the hub still has its message unacked. */
   const paused = new Set<string>();
   const unreadLogged = new Set<string>();
 
@@ -962,8 +962,9 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
    * disposition. Exit 0 is write-completed and never presentation proof. The
    * durable row is re-read before every write: an operator resolution that
    * landed mid-attempt supersedes this copy and is never overwritten. A
-   * helper that never ran, or could not check the binding, leaves the claim reserved for a later pass, but not
-   * for longer than START_HOLD_MS while others wait behind it. */
+   * helper that never ran, or could not check the binding, leaves the claim
+   * reserved for a later pass, but not for longer than START_HOLD_MS while
+   * others wait behind it. */
   async function attempt(row: ClaudeSnapshotBinding, claim: ClaudeClaimRecord, baseline?: string): Promise<void> {
     if (!running || starts.waiting()) return;
     if (superseded(claim, baseline)) return;

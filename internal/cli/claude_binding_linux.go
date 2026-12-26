@@ -61,11 +61,15 @@ func validateClaudeRoot(root claudeRoot) error {
 	if root.UID != os.Geteuid() {
 		return usageErr("claude root claims another OS user")
 	}
+	live := claudeRootLive(root)
+	if live != nil && claudeUnreadWhat(live) == "" {
+		return live // Its files are not looked at: they can be on a mount that hangs.
+	}
 	var socket error
 	if root.SocketPath != "" {
 		socket = claudeSocketValid(root.SocketPath, root.UID)
 	}
-	return claudeVerdict(claudeRootLive(root), claudeConfigRootValid(root.ConfigRoot, root.UID), claudeSessionRecordValid(root), socket)
+	return claudeVerdict(live, claudeConfigRootValid(root.ConfigRoot, root.UID), claudeSessionRecordValid(root), socket)
 }
 
 // claudeRootLive proves the root's process: this boot, a live pid with the

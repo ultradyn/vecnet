@@ -21,7 +21,8 @@ package cli
 // (outcome uncertain); 5 refused before any write (resolution, admission,
 // generation, lock wait, socket type, frame size, peer identity, the
 // pre-write recheck, or the deadline expiring before the write; zero
-// bytes).
+// bytes). A 5 whose message begins with "not checked" is no refusal: something
+// that decides the binding could not be read.
 
 import (
 	"bytes"

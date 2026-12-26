@@ -290,7 +290,11 @@ func (a *app) readClaudeStatus(ctx context.Context, scope claudeScope) (claudeSt
 	}
 
 	doc, err := a.readClaudeStatusSidecar()
-	if err != nil {
+	var file *os.PathError
+	if errors.As(err, &file) && !errors.Is(err, os.ErrNotExist) {
+		result.Reason, result.Generation = "cannot read the claude host status: "+file.Err.Error(), ""
+		return result, nil
+	} else if err != nil {
 		result.Reason = "no live claude host status is available"
 		return result, nil
 	}

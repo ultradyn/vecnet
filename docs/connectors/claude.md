@@ -334,9 +334,10 @@ means the same as `write_failed_or_outcome_unknown`. An `uncertain` or
   (`restart_may_have_written`). A pass whose snapshot cannot be read, or says
   that the binding could not be checked, changes nothing, and it does not end an
   admission: if the scope is admitted again on the next readable pass, the host
-  resumes its stored cursor rather than rebaselining. A withdrawal hidden entirely behind unreadable passes can
-  therefore still be promoted when it ends; any pass that proves the scope
-  withdrawn drains it and forces a rebaseline.
+  resumes its stored cursor rather than rebaselining. A withdrawal hidden
+  entirely behind unreadable passes can therefore still be promoted when it
+  ends; any pass that proves the scope withdrawn drains it and forces a
+  rebaseline.
 
 ## Disable and enable
 
