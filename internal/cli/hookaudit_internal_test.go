@@ -791,13 +791,19 @@ func TestClaudeHookProblemsRenamedMissingBinaryNeedsTargetedRepair(t *testing.T)
 // repairs such an installation, so the warning names the command that does, once
 // for each file.
 func TestClaudeHookProblemsNamesBareProgramsOnWindows(t *testing.T) {
-	const danger = "Windows can run a program of that name in the project instead"
+	const danger, node = "Windows can run a program of that name in the project instead", "it can run a node.exe in the project"
 	env, getenv := hookAuditEnv(t, "p")
 	root := t.TempDir()
 	t.Chdir(root)
 	installed := filepath.Join(t.TempDir(), "vecnet.exe")
 	if err := os.WriteFile(installed, nil, 0600); err != nil {
 		t.Fatal(err)
+	}
+	batch := filepath.Join(filepath.Dir(installed), "vecnet.cmd")
+	for _, path := range []string{batch, filepath.Join(filepath.Dir(installed), "other.cmd")} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	file := filepath.Join(root, ".claude", "settings.local.json")
 	reinstall := func(flags, file string) string {
@@ -814,8 +820,13 @@ func TestClaudeHookProblemsNamesBareProgramsOnWindows(t *testing.T) {
 		{"relative path", hookAuditStanza(`.\vecnet.exe`, "p", "", hookAuditAll), []string{` start .\vecnet.exe `, danger, reinstall("", file)}},
 		{"two spellings", both, []string{" start tools/vecnet.exe, vecnet ", danger, reinstall("", file)}},
 		// A reinstall would leave these handlers, or change their flags.
-		{"another name", hookAuditStanza("vecnet-dev", "p", "", hookAuditAll), []string{" start vecnet-dev ", danger, "absolute path in the affected handlers"}},
-		{"different flags", mixed, []string{" start vecnet ", danger, "absolute path in the affected handlers"}},
+		{"another name", hookAuditStanza("vecnet-dev", "p", "", hookAuditAll), []string{" start vecnet-dev ", danger, "absolute path of an .exe in the affected handlers"}},
+		{"different flags", mixed, []string{" start vecnet ", danger, "absolute path of an .exe in the affected handlers"}},
+		{"batch file", hookAuditStanza(batch, "p", "", hookAuditAll), []string{" start the batch file " + batch + ": ", node, reinstall("", file)}},
+		{"batch file that is gone", hookAuditStanza(filepath.Join(filepath.Dir(batch), "gone", "vecnet.cmd"), "p", "", hookAuditAll), []string{" cannot run: ", " does not exist. With vecnet installed, ", reinstall("", file)}},
+		{"batch file from the top of a drive", hookAuditStanza(`\npm\VECNET.BAT`, "p", "", hookAuditAll), []string{` start the batch file \npm\VECNET.BAT: `, node, reinstall("", file)}},
+		{"batch file of another name", hookAuditStanza(filepath.Join(filepath.Dir(batch), "other.cmd"), "p", "", hookAuditAll), []string{" start the batch file ", node, "absolute path of an .exe in the affected handlers"}},
+		{"name and batch file", strings.Replace(hookAuditStanza("vecnet", "p", "", hookAuditAll), `"command":"vecnet `, `"command":"'\\npm\\vecnet.cmd' `, 1), []string{" start vecnet ", danger, `, and start the batch file \npm\vecnet.cmd: `, node, reinstall("", file)}},
 		{"control characters", hookAuditStanza("tools/\x1b[31m\nvecnet\u202e", "p", "", hookAuditAll), []string{danger}},
 		{"absolute path", hookAuditStanza(installed, "p", "", hookAuditAll), nil},
 		{"path from the top of a drive", hookAuditStanza(`\tools\vecnet.exe`, "p", "", hookAuditAll), nil},
@@ -823,7 +834,7 @@ func TestClaudeHookProblemsNamesBareProgramsOnWindows(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hookAuditProject(t, root, tc.settings)
-			if got := claudeHookProblems(getenv, "p"); got != nil {
+			if got := claudeHookProblems(getenv, "p"); got != nil && !strings.Contains(got[0], " does not exist. Update the executable ") {
 				t.Errorf("elsewhere: %q", got)
 			}
 			setHookInstallOS(t, "windows")

@@ -375,7 +375,7 @@ func codexHookBinary(command string) string {
 }
 
 // codexHooksWork reports that raw's vecnet handlers are up to date and none
-// names a missing executable or, on Windows, one that the project can replace.
+// names a missing executable or, on Windows, one with which the project's can run.
 func codexHooksWork(raw []byte, bin string) bool {
 	owners := codexHookOwners(raw, bin)
 	return len(owners) > 0 && !slices.ContainsFunc(owners, func(o codexHookOwner) bool { return !o.current || o.gone() || o.bare() })
@@ -392,9 +392,9 @@ func (o codexHookOwner) gone() bool {
 }
 
 // bare reports that Windows can run a program of the project for the handler,
-// because it names its own without an absolute path.
+// because it names its own without an absolute path, or a batch file.
 func (o codexHookOwner) bare() bool {
-	return hookInstallOS == "windows" && !filepath.IsAbs(o.binary)
+	return hookInstallOS == "windows" && (!filepath.IsAbs(o.binary) || hookBatchFile(o.binary))
 }
 
 // codexHooksOfOtherCopy reports that raw's vecnet handlers are up to date and
@@ -402,7 +402,7 @@ func (o codexHookOwner) bare() bool {
 func codexHooksOfOtherCopy(raw []byte, bin string) bool {
 	owners := codexHookOwners(raw, bin)
 	return len(owners) > 0 && !slices.ContainsFunc(owners, func(o codexHookOwner) bool {
-		return !o.current || o.binary == bin || !filepath.IsAbs(o.binary) || o.gone()
+		return !o.current || o.binary == bin || !filepath.IsAbs(o.binary) || o.gone() || o.bare()
 	})
 }
 

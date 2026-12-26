@@ -139,9 +139,7 @@ func hookInstallBin(bin, search string, skip func(dir, program string) bool) (st
 		}
 		program := filepath.Join(dir, name+".exe")
 		if !hookRegularFile(program) && strings.EqualFold(name, "vecnet") && hookRegularFile(filepath.Join(dir, "vecnet.cmd")) {
-			// npm's command is a batch file. Node cannot start it without a shell,
-			// and it runs a bare node; npm/bin/run.cjs finds the same program.
-			program = filepath.Join(dir, "node_modules", "vecnet", "native", "win32-"+strings.Replace(runtime.GOARCH, "amd64", "x64", 1), "vecnet.exe")
+			program = hookNPMProgram(dir)
 		}
 		if hookRegularFile(program) && !inTemporary(program) && !skip(dir, program) {
 			return program, nil
@@ -150,14 +148,36 @@ func hookInstallBin(bin, search string, skip func(dir, program string) bool) (st
 	return "", &refusedError{msg: "hook install: PATH has no installed .exe for " + bin + " outside the project: " + why + "; install vecnet with `npm install -g vecnet`, or name the program with" + ` --bin C:\...\vecnet.exe`}
 }
 
+// hookNPMProgram is where npm keeps the program behind the vecnet.cmd in dir;
+// npm/bin/run.cjs finds the same one.
+func hookNPMProgram(dir string) string {
+	return filepath.Join(dir, "node_modules", "vecnet", "native", "win32-"+strings.Replace(runtime.GOARCH, "amd64", "x64", 1), "vecnet.exe")
+}
+
+// hookBatchFile reports whether path names a batch file on Windows, which drops dots
+// and spaces at the end. npm's runs a bare node, so a node.exe in the project can run
+// instead, and Node starts no batch file without a shell.
+func hookBatchFile(path string) bool {
+	ext := filepath.Ext(strings.TrimRight(path, ". "))
+	return strings.EqualFold(ext, ".cmd") || strings.EqualFold(ext, ".bat")
+}
+
 // hookBin returns the program that hooks in the file target, and an MCP server,
 // name for bin; target is empty for the default file. Windows can look for a bare
 // name in the working directory, which is the project, before PATH. So there it is
-// an absolute path, or the installation is refused. A build in a worktree gets a
-// warning, and none is taken unattended, where nobody reads it.
+// an absolute path of no batch file, or the installation is refused. A build in a
+// worktree gets a warning, and none is taken unattended, where nobody reads it.
 func (a *app) hookBin(bin, target string, unattended bool) (string, error) {
-	if hookInstallOS != "windows" || filepath.IsAbs(bin) {
+	if hookInstallOS != "windows" || filepath.IsAbs(bin) && !hookBatchFile(bin) {
 		return bin, nil // the caller has warned about it
+	}
+	if filepath.IsAbs(bin) {
+		program := hookNPMProgram(filepath.Dir(bin))
+		if !strings.EqualFold(filepath.Base(bin), "vecnet.cmd") || !hookRegularFile(program) {
+			return "", &refusedError{msg: "hook install: " + bin + " is a batch file, which on Windows can run a node.exe in the project" + `; name the program itself with --bin C:\...\vecnet.exe, or run ` + "`npm install -g vecnet` and leave out --bin"}
+		}
+		fmt.Fprintf(a.stderr, "using %s, the program behind %s\n", program, bin)
+		return program, nil
 	}
 	ofProject := a.hookProjectPrograms(target)
 	program, err := hookInstallBin(bin, a.getenv("PATH"), func(dir, program string) bool {
@@ -217,7 +237,7 @@ func (a *app) hookProjectPrograms(target string) func(dir, program string) bool 
 
 // hookProgramName is bin without the extension that Windows would add.
 func hookProgramName(bin string) string {
-	if ext := filepath.Ext(bin); strings.EqualFold(ext, ".exe") || strings.EqualFold(ext, ".cmd") {
+	if ext := filepath.Ext(bin); strings.EqualFold(ext, ".exe") || strings.EqualFold(ext, ".cmd") || strings.EqualFold(ext, ".bat") {
 		return strings.TrimSuffix(bin, ext)
 	}
 	return bin

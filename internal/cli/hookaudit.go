@@ -393,7 +393,7 @@ func hookDeadBinaryProblems(state hookInstallState, profile, file, repair string
 		if _, err := os.Stat(bin); errors.Is(err, os.ErrNotExist) {
 			// The path is the settings file's text: one safe terminal line.
 			advice := "Update the executable in the affected handlers to a working vecnet path"
-			if base := filepath.Base(bin); repair != "" && (base == "vecnet" || base == "vecnet.exe") {
+			if base := filepath.Base(bin); repair != "" && (base == "vecnet" || base == "vecnet.exe" || hookSameProgram(bin, "vecnet")) {
 				advice = "With vecnet installed, re-run " + repair
 			}
 			problems = append(problems, fmt.Sprintf("the Claude Code hooks for profile %s in %s cannot run: %s does not exist. %s", profile, file, unbidi(flatten(bin)), advice))
@@ -403,31 +403,45 @@ func hookDeadBinaryProblems(state hookInstallState, profile, file, repair string
 }
 
 // hookBareProgramProblem names the executables of the profile's handlers in file
-// that are no absolute path, where Windows can run a program of the project
-// instead. Only `hook install` replaces them. repair is as above.
+// with which Windows can run a program of the project: those that are no absolute
+// path, and batch files. Only `hook install` replaces them. repair is as above.
 func hookBareProgramProblem(state hookInstallState, profile, file, repair string) string {
 	if hookInstallOS != "windows" {
 		return ""
 	}
-	var names []string
+	var names, batch, starts []string
 	for _, bin := range state.binaries {
 		// Bash reads /c/dir/vecnet.exe as an absolute path.
-		if filepath.IsAbs(bin) || strings.HasPrefix(bin, "/") || strings.HasPrefix(bin, `\`) {
+		absolute := filepath.IsAbs(bin) || strings.HasPrefix(bin, "/") || strings.HasPrefix(bin, `\`)
+		switch {
+		case !absolute:
+			names = append(names, unbidi(flatten(bin)))
+		case hookBatchFile(bin):
+			if _, err := os.Stat(bin); filepath.IsAbs(bin) && errors.Is(err, os.ErrNotExist) {
+				continue // hookDeadBinaryProblems reports it
+			}
+			batch = append(batch, unbidi(flatten(bin)))
+		default:
 			continue
 		}
-		names = append(names, unbidi(flatten(bin)))
 		if !hookSameProgram(bin, "vecnet") {
 			repair = "" // it would leave this handler
 		}
 	}
-	if len(names) == 0 {
+	if len(names) > 0 {
+		starts = append(starts, "start "+strings.Join(names, ", ")+" without an absolute path: Windows can run a program of that name in the project instead")
+	}
+	if len(batch) > 0 {
+		starts = append(starts, "start the batch file "+strings.Join(batch, ", ")+": it can run a node.exe in the project")
+	}
+	if len(starts) == 0 {
 		return ""
 	}
-	advice := "Write the absolute path in the affected handlers, in single quotes"
+	advice := "Write the absolute path of an .exe in the affected handlers, in single quotes"
 	if repair != "" {
 		advice = "With vecnet installed, re-run " + repair
 	}
-	return fmt.Sprintf("the Claude Code hooks for profile %s in %s start %s without an absolute path: Windows can run a program of that name in the project instead. %s", profile, file, strings.Join(names, ", "), advice)
+	return fmt.Sprintf("the Claude Code hooks for profile %s in %s %s. %s", profile, file, strings.Join(starts, ", and "), advice)
 }
 
 // claudeHookProblems names what keeps the Claude Code hooks installed for
