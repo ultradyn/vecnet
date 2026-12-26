@@ -552,6 +552,8 @@ class SourceTests(unittest.TestCase):
         self.git(repo, 'checkout', '-q', '.')
         (repo / 'new.go').write_text('package main')
         self.assertIs(harness.source_state(repo)['modified'], True)
+        self.git(repo, 'config', 'status.showUntrackedFiles', 'no')  # go build compiles the file all the same
+        self.assertIs(harness.source_state(repo)['modified'], True)
 
     def test_a_repository_named_in_the_environment_is_neither_read_nor_changed(self):
         # As git sets them for hooks, aliases and `rebase --exec` in a linked worktree. They beat -C.

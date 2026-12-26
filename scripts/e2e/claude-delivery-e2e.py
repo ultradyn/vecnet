@@ -327,7 +327,7 @@ def source_state(repo) -> dict:
     """The commit that is built and run, and whether the tree has changes that it does not name."""
     git = f"git --no-optional-locks -C {shlex.quote(str(repo))}"
     return {"commit": must(f"{git} rev-parse HEAD", "git rev-parse").strip(),
-            "modified": bool(must(f"{git} status --porcelain", "git status").strip())}
+            "modified": bool(must(f"{git} status --porcelain --untracked-files=normal", "git status").strip())}
 
 
 def client_version(text: str) -> str:
