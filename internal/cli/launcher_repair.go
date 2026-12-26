@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -613,14 +614,18 @@ func launcherInstallCommand(meta launcherManaged, start bool) string {
 
 var errLauncherKept = errors.New("launcher belongs to a build that automatic repair may not replace")
 
+// errLauncherLeft reports a project that the installed launcher does not have.
+var errLauncherLeft = errors.New("project is no longer in the launcher")
+
 // repairLauncherArtifactFor never writes the registry. MAIN owns the per-project
 // registry CAS and only receives a refreshed artifact after verification.
 // An automatic call returns errLauncherKept, and the row of the launcher that is
-// there, for the launcher of another build.
+// there, for the launcher of another build. errLauncherLeft means that nothing
+// here is about the project any more.
 func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifact, automatic bool) (done localArtifact, err error) {
 	done = artifact
 	defer func() {
-		if err != nil && err != errLauncherKept {
+		if err != nil && err != errLauncherKept && err != errLauncherLeft {
 			err = fmt.Errorf("managed launcher upgrade pending: %w", err)
 		}
 	}()
@@ -679,6 +684,26 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if err != nil {
 		return done, err
 	}
+	keeps := func(raw []byte, meta launcherManaged) bool {
+		if !automatic || localBuildReplaceable(meta.Version) && (meta.Version != localSoftwareVersion() || !localOtherBinary(meta.BinarySHA256)) {
+			return false
+		}
+		done.Hash, done.Version = launcherHash(raw), meta.Version
+		return true
+	}
+	// The record of a project that was taken out of the launcher still names the
+	// generation that had it, so what is installed now decides.
+	again := ""
+	var installed launcherManaged
+	if launcherDecode(current, &installed) == nil && launcherValidateMetadata(installed, artifact.Path) == nil {
+		if !launcherHasProject(installed.ProjectRoots, projectRoot) {
+			if keeps(current, installed) {
+				return done, errLauncherKept
+			}
+			return done, errLauncherLeft
+		}
+		again = "; review the launcher, then run " + launcherInstallCommand(installed, false)
+	}
 	var intent *launcherRepairIntent
 	pending, e := launcherManagedRead(root, "repair-pending.json")
 	if e == nil {
@@ -699,12 +724,12 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		} else {
 			history, e := launcherOpenDir(filepath.Join(filepath.Dir(artifact.Path), "repair-history"), filepath.Dir(artifact.Path), false)
 			if e != nil {
-				return done, errors.New("managed metadata hash changed; review before repair")
+				return done, errors.New("managed metadata hash changed" + again)
 			}
 			baseline, e = launcherManagedRead(history, artifact.Hash+".json")
 			history.Close()
 			if e != nil || launcherHash(baseline) != artifact.Hash {
-				return done, errors.New("managed metadata hash changed; no exact generation receipt")
+				return done, errors.New("managed metadata hash changed; no exact generation receipt" + again)
 			}
 			// Without this the launcher of such a project could never be upgraded.
 			// Everything on disk is checked against what is found here.
@@ -720,18 +745,11 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if err = launcherValidateMetadata(meta, artifact.Path); err != nil {
 		return done, err
 	}
-	if automatic {
-		if version := localSoftwareVersion(); !localBuildReplaceable(meta.Version) || meta.Version == version && localOtherBinary(meta.BinarySHA256) {
-			done.Hash, done.Version = launcherHash(baseline), meta.Version
-			return done, errLauncherKept
-		}
+	if keeps(baseline, meta) {
+		return done, errLauncherKept
 	}
 	if !launcherHasProject(meta.ProjectRoots, projectRoot) {
-		forget, ok := shellQuote(projectRoot)
-		if !ok {
-			forget = "with its path"
-		}
-		return done, fmt.Errorf("project is no longer in the launcher's config; run vecnet projects forget %s, or add it to the config and install the launcher again", forget)
+		return done, errors.New("project root is not enrolled in this managed launcher" + again)
 	}
 	resolved, e := localRegistryCanonical(projectRoot)
 	if e != nil || resolved != projectRoot {
@@ -988,4 +1006,13 @@ func launcherHasProject(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// dropLocalLauncher takes the launcher out of the record of a project that is no
+// longer in it, unless an installation has written that record again meanwhile.
+func (a *app) dropLocalLauncher(root string, seen localArtifact) error {
+	return a.updateLocalProject(root, func(p *localProject) error {
+		p.Artifacts = slices.DeleteFunc(p.Artifacts, func(art localArtifact) bool { return sameLocalArtifact(seen, art) })
+		return nil
+	})
 }

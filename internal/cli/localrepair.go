@@ -740,6 +740,10 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 					worker.localProjectRoot = p.Root
 					worker.stdout, worker.stderr = io.Discard, io.Discard
 					done, e := worker.repairLauncherArtifactFor(p.Root, art, automatic)
+					if e == errLauncherLeft {
+						failures = append(failures, a.dropLocalLauncher(p.Root, art))
+						continue
+					}
 					if e != nil && e != errLauncherKept {
 						status, why = "pending", e.Error()
 						continue
