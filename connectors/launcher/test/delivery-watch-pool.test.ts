@@ -1,13 +1,16 @@
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import type { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createWatchPool, spawnWatchChild } from '../src/delivery/watch-pool.ts';
+import { createWatchPool, createWatchRetry, spawnWatchChild } from '../src/delivery/watch-pool.ts';
 import type { WakeEvent, WatchChild, WatchEnd, WatchScope } from '../src/delivery/watch-pool.ts';
-import { memoryLog } from '../../hub-client/testing/fixtures.ts';
+import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { removeTree } from './fixtures/platform.ts';
 
 /** A controllable child standing in for a spawned `watch --json` process. */
@@ -181,6 +184,137 @@ test('pool close closes every owned child and waits for their exit', async () =>
   const before = started.length;
   pool.subscribe({ scope: scope(), revision: 'r1', start }, () => assert.fail(), () => assert.fail());
   assert.equal(started.length, before, 'a closed pool starts no child');
+});
+
+test('a start that throws tells its subscriber after subscribe() has returned', async () => {
+  const pool = createWatchPool({ log: memoryLog() });
+  const ends: WatchEnd[] = [], fail = () => { throw new Error('spawn E2BIG'); };
+  const release = pool.subscribe({ scope: scope(), revision: 'r1', start: fail }, () => assert.fail('no wake'), end => ends.push(end));
+  assert.deepEqual(ends, [], 'the caller has no release to compare with yet');
+  await Promise.resolve();
+  assert.deepEqual(ends, [{ kind: 'reconnect' }]);
+  release();
+  // The failure leaves nothing behind that a later start would join.
+  const child = fakeChild(), wakes: WakeEvent[] = [];
+  pool.subscribe({ scope: scope(), revision: 'r1', start: () => child }, e => wakes.push(e), () => {});
+  child.emit(wake); assert.deepEqual(wakes, [wake]); assert.equal(ends.length, 1);
+  child.finish({ kind: 'reconnect' }); await pool.close();
+});
+
+for (const by of ['its subscriber', 'the end of the pool'] as const) test(`a start that throws tells nobody after ${by} let go of it`, async () => {
+  const pool = createWatchPool({ log: memoryLog() });
+  const release = pool.subscribe({ scope: scope(), revision: 'r1', start: () => { throw new Error('spawn E2BIG'); } },
+    () => assert.fail('no wake'), () => assert.fail('told after it was over'));
+  if (by === 'its subscriber') release(); else await pool.close();
+  await delay(1);
+});
+
+test('a watch child without pipes ends as a reconnect once its error comes', async () => {
+  // What spawn() returns when no file descriptor is left: no stdio, no pid, and 'error' on the next tick.
+  const bare = Object.assign(new EventEmitter(), { stdin: null, stdout: undefined, stderr: null, pid: undefined, exitCode: null, signalCode: null });
+  const child = spawnWatchChild({ command: { file: 'vecnet', args: [] }, env: {}, log: memoryLog(), spawnChild: (() => bare) as unknown as typeof spawn });
+  bare.emit('error', new Error('spawn vecnet EMFILE'));
+  assert.deepEqual(await child.ended, { kind: 'reconnect' });
+  child.close();
+});
+
+test('the pool goes on, and its subscriber hears of it, when no file descriptor is left for the pipe', { skip: process.platform === 'win32' && 'ulimit of a POSIX shell' }, () => {
+  const src = JSON.stringify(new URL('../src/delivery/watch-pool.ts', import.meta.url).href);
+  const run = spawnSync('/bin/sh', ['-c', 'ulimit -n 60; exec "$0" --disable-warning=ExperimentalWarning --input-type=module -e "$1"', process.execPath, `import { openSync } from 'node:fs';
+    import { createWatchPool, spawnWatchChild } from ${src};
+    const log = { info() {}, warn() {}, error() {} }, ends = [];
+    try { for (;;) openSync('/dev/null'); } catch {}
+    createWatchPool({ log }).subscribe({ scope: { hubIdentity: 'h', endpoint: 'h', streamOwner: 'o', credentialSlot: 'c', scope: 's' }, revision: 'r',
+      start: () => spawnWatchChild({ command: { file: '/bin/true', args: [] }, env: {}, log }) }, () => {}, end => ends.push(end.kind));
+    setTimeout(() => console.log(ends.join()), 50);`], { encoding: 'utf8', timeout: 60_000 });
+  assert.equal(run.stdout, 'reconnect\n', run.stderr);
+});
+
+/** One binding whose watch the test starts and ends itself. */
+function retryLab() {
+  const clock = fakeClock(), said: [string, object][] = [], due: number[] = []; let config = 'a';
+  const retry = createWatchRetry({ clock, config: () => config, retry: () => { due.push(clock.now()); }, warn: (what, meta) => { said.push([what, meta]); } });
+  return { clock, retry, said, due, change(to: string) { config = to; },
+    /** A watch that ends after `lived` ms, and the time until the next one is due. */
+    fail(lived = 0, end: WatchEnd & { kind: 'reconnect' } = { kind: 'reconnect' }) {
+      retry.started(); clock.advance(lived); retry.failed(end);
+      const from = clock.now(), before = due.length;
+      assert.equal(retry.waiting(), true);
+      while (due.length === before) clock.advance(500);
+      assert.equal(retry.waiting(), false);
+      return due.at(-1)! - from;
+    } };
+}
+
+test('a watch that keeps ending is started again after 1, 2, 4, 8, 15, 30 and 60 s', () => {
+  const lab = retryLab();
+  assert.deepEqual(Array.from({ length: 9 }, () => lab.fail()), [1000, 2000, 4000, 8000, 15_000, 30_000, 60_000, 60_000, 60_000]);
+  // Not a success, however often it is started.
+  assert.equal(lab.fail(59_999), 60_000);
+  assert.equal(lab.fail(60_000), 1000, 'a watch that lived a minute worked'); assert.equal(lab.fail(), 2000);
+  lab.retry.started(); lab.retry.worked(); lab.retry.failed({ kind: 'reconnect' });
+  const from = lab.clock.now(), before = lab.due.length; lab.clock.advance(1000);
+  assert.deepEqual(lab.due.slice(before), [from + 1000], 'so did one that announced a wake');
+});
+
+test('a changed config ends the delay within a second, and the count', () => {
+  const lab = retryLab(); for (let i = 0; i < 6; i++) lab.fail();
+  lab.retry.started(); lab.retry.failed({ kind: 'reconnect' }); lab.clock.advance(5000); const before = lab.due.length;
+  lab.change('b'); assert.equal(lab.retry.waiting(), false, 'whoever asks first may start it');
+  lab.retry.started(); lab.clock.advance(5000); assert.equal(lab.due.length, before, 'and it is not started twice');
+  assert.equal(lab.fail(), 1000);
+  for (let i = 0; i < 5; i++) lab.fail();
+  lab.retry.started(); lab.retry.failed({ kind: 'reconnect' }); lab.clock.advance(5000); const then = lab.due.length;
+  lab.change('c'); lab.clock.advance(1000); assert.equal(lab.due.length, then + 1, 'nobody has to ask');
+  assert.equal(lab.fail(), 1000);
+  // The config that this watch was started with is gone when it ends.
+  for (let i = 0; i < 3; i++) lab.fail();
+  lab.retry.started(); lab.change('d'); lab.retry.failed({ kind: 'reconnect' }); const from = lab.clock.now(), last = lab.due.length;
+  lab.clock.advance(1000); assert.deepEqual(lab.due.slice(last), [from + 1000]);
+});
+
+test('one warning at the third failure, and one when the watch works again', () => {
+  const lab = retryLab(), end = { kind: 'reconnect', code: 1, reason: 'relocation_unverified' } as const;
+  lab.fail(0, end); lab.fail(0, end); assert.deepEqual(lab.said, []);
+  for (let i = 0; i < 10; i++) lab.fail(0, end);
+  const failing: [string, object] = ['failing', { failures: 3, code: 1, reason: 'relocation_unverified' }];
+  assert.deepEqual(lab.said, [failing]);
+  lab.change('b'); for (let i = 0; i < 4; i++) lab.fail(0, end);
+  assert.deepEqual(lab.said, [failing, failing], 'a config that did not help is told, and is no success');
+  lab.change('c'); lab.retry.started(); lab.clock.advance(59_999); assert.equal(lab.said.length, 2);
+  lab.clock.advance(1); assert.deepEqual(lab.said, [failing, failing, ['recovered', {}]]);
+  lab.retry.worked(); lab.clock.advance(120_000); assert.equal(lab.said.length, 3);
+  lab.retry.failed({ kind: 'reconnect' }); lab.clock.advance(1000); lab.fail(); lab.fail();
+  assert.deepEqual(lab.said.slice(3), [['failing', { failures: 3 }]], 'the next run of failures is told again');
+});
+
+test('a watch that its owner closed neither fails nor works again', () => {
+  const lab = retryLab(); for (let i = 0; i < 3; i++) lab.fail();
+  lab.retry.started(); lab.retry.closed(); lab.clock.advance(120_000);
+  assert.deepEqual(lab.said.map(([what]) => what), ['failing']); assert.equal(lab.fail(), 8000);
+  lab.retry.started(); lab.retry.failed({ kind: 'reconnect' }); const before = lab.due.length;
+  lab.retry.reset(); lab.clock.advance(120_000); assert.equal(lab.due.length, before); assert.equal(lab.fail(), 1000);
+});
+
+test('the end of a watch child carries its exit code and the type of its own last line', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vn-wp-'));
+  t.after(() => removeTree(dir));
+  const own = { type: 'relocation_unverified', cursor: '', data: { text: 'not following https://other.invalid' } };
+  const event = { type: 'delivery', cursor: 'e1.4', data: { message: { priority: 'hold' } } };
+  for (const [i, [lines, end]] of ([
+    [[event, own], { kind: 'reconnect', code: 3, reason: 'relocation_unverified' }],
+    [[own, event], { kind: 'reconnect', code: 3 }],
+    [[{ ...own, type: 'Any text https://other.invalid' }], { kind: 'reconnect', code: 3 }],
+    [[], { kind: 'reconnect', code: 3 }],
+  ] as [object[], WatchEnd][]).entries()) {
+    const script = join(dir, `watch-${i}.mjs`);
+    writeFileSync(script, `process.stderr.write('hub_identity_changed: secret');
+process.stdout.write(${JSON.stringify(lines.map(line => JSON.stringify(line) + '\n').join(''))}, () => process.exit(3));`);
+    const child = spawnWatchChild({ command: { file: process.execPath, args: [script] }, env: {}, log: memoryLog() });
+    assert.deepEqual(await child.ended, end);
+  }
+  const missing = spawnWatchChild({ command: { file: join(dir, 'missing'), args: [] }, env: {}, log: memoryLog() });
+  assert.deepEqual(await missing.ended, { kind: 'reconnect', reason: 'ENOENT' });
 });
 
 test('watch child parsing is bounded and notification-only', async t => {

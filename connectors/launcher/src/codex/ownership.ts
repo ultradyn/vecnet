@@ -5,7 +5,7 @@ import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Clock } from '../../../hub-client/src/ports.ts';
 import type { Binding } from './engine.ts';
-import { cliEnvironment, commandInvocation, terminateProcess, userHome } from '../../../hub-client/src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, terminateProcess, userHome } from '../../../hub-client/src/platform.ts';
 
 export type Owner = Pick<Binding, 'profile' | 'as' | 'hub' | 'caller' | 'codexHome' | 'threadId' | 'configPath' | 'generation'>;
 export function ownerOf(b: Owner): Owner {
@@ -40,13 +40,16 @@ export function authorityPath(env: Record<string, string>): string | undefined {
     return expected;
   } catch { return; }
 }
-/** A row whose config or home is away, or leads elsewhere, still names its owner: the
+/** `changed` only if the file is gone, or was read whole and does not name this owner. A
+ * file that cannot be read, or is refused or not valid, tells nothing: `unknown`.
+ * A row whose config or home is away, or leads elsewhere, still names its owner: the
  * path can come back. Go admits nothing meanwhile. */
-export function verifyOwner(env: Record<string, string>, owner: Owner, euid: number, now: number): boolean {
-  const path = authorityPath(env);
-  if (!path || !validOwner(owner)) return false;
-  const file = readBindings(path, euid, env);
-  return file.state === 'ok' && [...file.bindings, ...file.stored].some(b => sameOwner(ownerOf(b), owner) && b.expiresAt > now);
+export function verifyOwner(env: Record<string, string>, owner: Owner, euid: number, now: number): 'owner' | 'changed' | 'unknown' {
+  if (!validOwner(owner)) return 'changed';
+  const file = readBindings(authorityPath(env), euid, env);
+  if (file.state === 'absent') return 'changed';
+  if (file.state !== 'ok') return 'unknown';
+  return [...file.bindings, ...file.stored].some(b => sameOwner(ownerOf(b), owner) && b.expiresAt > now) ? 'owner' : 'changed';
 }
 export function ownerArgs(b: Owner): string[] {
   return ['--thread', b.threadId, '--codex-home', b.codexHome, '--expect-generation', b.generation ?? '', '--expect-hub', b.hub, '--expect-caller', b.caller];
@@ -64,9 +67,12 @@ export function acquireGuard(bin: string, env: Record<string, string>, b: Owner,
     let ready = false, live = true, settled = false, exitCode: number | null = null;
     const timer = clock?.timer(32_000, () => terminateProcess(child));
     const timeout = timer ? undefined : setTimeout(() => terminateProcess(child), 32_000);
+    child.once('error', () => { live = false; reject(new Error('ownership_guard_failed')); });
+    if (!child.stdout) { clearTimeout(timeout); timer?.cancel(); return; } // No file descriptor was left for the pipes, and 'error' follows.
+    child.once('exit', () => { live = false; }); // The lock is gone with the process.
+    closeAfterExit(child);
     const reader = createInterface({ input: child.stdout });
     const closed = new Promise<void>(done => {
-      child.once('error', () => { live = false; reject(new Error('ownership_guard_failed')); });
       child.once('close', code => { exitCode = code; live = false; clearTimeout(timeout); timer?.cancel(); reader.close(); if (!ready) reject(new Error('ownership_guard_refused')); done(); });
     });
     child.stdin.on('error', () => {});
