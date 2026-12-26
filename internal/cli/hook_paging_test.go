@@ -523,6 +523,16 @@ func TestHookSmallMark(t *testing.T) {
 			t.Fatalf("polls=%q out=%q state=%+v", got, out, s)
 		}
 	})
+	t.Run("a small page first, and then all that a run can show", func(t *testing.T) {
+		h, out, s := run(t, hookState{PollShort: true, PollSmall: true}, func(h *stallHub, _ int, _ http.ResponseWriter, _ *http.Request) bool {
+			h.events = nil
+			h.deliveries(40, "text") // more than a page, so this is not the end of the log
+			return false
+		})
+		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32"}) || strings.Count(out, "delivery=dly_") != hookMaxItems || bool(s.PollSmall || s.PollShort) {
+			t.Fatalf("polls=%q out=%q state=%+v", got, out, s)
+		}
+	})
 	t.Run("a failure keeps it as it was", func(t *testing.T) {
 		for _, small := range []hookMark{false, true} {
 			_, _, s := run(t, hookState{PollShort: true, PollSmall: small}, func(_ *stallHub, _ int, w http.ResponseWriter, _ *http.Request) bool {
