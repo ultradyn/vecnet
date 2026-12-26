@@ -65,7 +65,7 @@ export function commandInvocation(argv: readonly string[], env: Environment = pr
  * would wait for that one. What the command wrote is in the pipe when it ends. */
 export function closeAfterExit(child: ChildProcess): void {
   // After a standstill of this process the pipe is read between the timer and the immediate.
-  child.once('exit', () => setTimeout(() => setImmediate(() => { child.stdout?.destroy(); child.stderr?.destroy(); }), 200));
+  child.once('exit', () => setTimeout(() => setImmediate(() => { child.stdout?.destroy(); child.stderr?.destroy(); }), 200).unref());
 }
 
 /** Kill the owned process tree, not just a cmd/npm wrapper. Unix callers that

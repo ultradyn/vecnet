@@ -70,6 +70,12 @@ process.stderr.write(String(holder.pid), () => process.stdout.write('x'.repeat($
   assert.deepEqual(await once(child, 'close'), [3, null]); assert.equal(out, size);
   assert.ok(process.kill(Number(pid), 0), 'it waited for the holder');
 });
+test('the wait for held output does not keep this process alive', async () => {
+  const child = spawn(process.execPath, ['-e', '0'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }), counts: number[] = [];
+  const count = () => { counts.push(process.getActiveResourcesInfo().filter(name => name === 'Timeout').length); };
+  child.once('exit', count); closeAfterExit(child); child.once('exit', count); // Only what closeAfterExit() does lies between the two.
+  await once(child, 'exit'); assert.equal(counts[1], counts[0]);
+});
 test('process termination kills an owned subprocess tree', { timeout: 10000 }, async t => {
   const dir = directory(t), heartbeat = join(dir, 'heartbeat');
   const grandchild = `setInterval(()=>require('node:fs').appendFileSync(${JSON.stringify(heartbeat)},'x'),20);`;

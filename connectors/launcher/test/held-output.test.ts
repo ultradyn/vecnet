@@ -37,7 +37,12 @@ writeFileSync(${JSON.stringify(file + '.new')}, String(holder.pid)); holder.unre
 process.${stream}.write(${JSON.stringify(says)}, () => { renameSync(${JSON.stringify(file + '.new')}, ${JSON.stringify(file)}); ${then} });`);
   const env = { ...Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined)), HOME: dir, VECNET_BIN: bin };
   return { dir, bin, env, clock: fakeClock(1000), log: memoryLog(),
-    async started() { while (!holder()) await delay(10); await delay(50); },
+    /** `pending` settles when the command ends. */
+    async started(pending: Promise<unknown>) {
+      let ended = false; const end = () => { ended = true; }; void pending.then(end, end);
+      while (!holder() && !ended) await delay(10);
+      assert.ok(holder(), 'the command ended before it started the holder'); await delay(50);
+    },
     /** taskkill ends the whole tree while the command still runs. */
     notWaited(killed = false) { if (!killed || !windows) assert.ok(alive(), 'it waited for the holder'); } };
 }
@@ -66,7 +71,7 @@ test('nobody waits for a process that holds the output of a command', { concurre
     }),
     t.test('the inbox read at its time limit, whatever was said', { skip: linuxOnly }, async t => {
       const l = lab(t, '{"events":[],"next_cursor":"e1.7"}', hangs), page = spawnClaudeInbox(l.env, l.clock)(coordinates(l.dir), 'head');
-      await l.started(); l.clock.advance(8000); assert.equal(await page, undefined); l.notWaited(true);
+      await l.started(page); l.clock.advance(8000); assert.equal(await page, undefined); l.notWaited(true);
     }),
     t.test('the snapshot of a command that ends', { skip: linuxOnly }, async t => {
       const l = lab(t, '{"version":1,"bindings":[]}', ends(0));
@@ -82,7 +87,7 @@ test('nobody waits for a process that holds the output of a command', { concurre
     }),
     t.test('the send at its time limit is uncertain', { skip: linuxOnly }, async t => {
       const l = lab(t, 'why', hangs, 'stderr'), sent = spawnClaudeDeliver(l.env, l.clock)(frame);
-      await l.started(); l.clock.advance(5000); assert.deepEqual(await sent, { exit: 4, stderr: 'why' }); l.notWaited(true);
+      await l.started(sent); l.clock.advance(5000); assert.deepEqual(await sent, { exit: 4, stderr: 'why' }); l.notWaited(true);
     }),
     t.test('a watch that ends', async t => {
       const l = lab(t, '{"type":"watch_stopped","cursor":"","data":{"status":401}}\n', ends(2));
@@ -91,7 +96,7 @@ test('nobody waits for a process that holds the output of a command', { concurre
     }),
     t.test('a watch that its pool closes', async t => {
       const l = lab(t, '', hangs), child = spawnWatchChild({ command: commandInvocation([l.bin, 'watch'], l.env), env: l.env, log: l.log });
-      await l.started(); child.close(); assert.deepEqual(await child.ended, { kind: 'reconnect' }); l.notWaited(true);
+      await l.started(child.ended); child.close(); assert.deepEqual(await child.ended, { kind: 'reconnect' }); l.notWaited(true);
     }),
     t.test('a guard that ends, and its lock is gone at once', async t => {
       const l = lab(t, '{"ready":true}\n', hangs), [guard, child] = await childOf(() => acquireGuard(l.bin, l.env, owner(l.dir), 'a'.repeat(24), 'b'.repeat(32), l.clock));
