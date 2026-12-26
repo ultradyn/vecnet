@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -63,6 +64,15 @@ func (f *claudeUnreadFixture) cut(path string, n int64) {
 	if err := os.Truncate(path, n); err != nil {
 		f.t.Fatal(err)
 	}
+}
+
+// move gives a file another name and returns that.
+func (f *claudeUnreadFixture) move(path string) string {
+	f.t.Helper()
+	if err := os.Rename(path, path+".away"); err != nil {
+		f.t.Fatal(err)
+	}
+	return path + ".away"
 }
 
 func (f *claudeUnreadFixture) saveConfig(edit func(*Profile)) {
@@ -213,11 +223,13 @@ func TestClaudeSnapshotRefusalWinsOverUnread(t *testing.T) {
 				f.t.Fatal(err)
 			}
 		},
-		"no session row": func(f *claudeUnreadFixture) {
-			if err := os.Remove(f.session); err != nil {
+		"no session row": func(f *claudeUnreadFixture) { f.move(f.session) },
+		"session row is a symlink": func(f *claudeUnreadFixture) {
+			if err := os.Symlink(f.move(f.session), f.session); err != nil {
 				f.t.Fatal(err)
 			}
 		},
+		"no socket": func(f *claudeUnreadFixture) { f.socket = f.move(f.socket) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newClaudeUnreadFixture(t)
@@ -261,6 +273,11 @@ func TestClaudeSnapshotStillWithdrawsWhatWasRead(t *testing.T) {
 		"pin changed, saved keys not readable": func(f *claudeUnreadFixture) {
 			f.pinOnFirstUse()
 			f.saveConfig(func(p *Profile) { p.HubPubkey = claudeTestHubPinOther })
+			f.chmod(f.pins, 0)
+		},
+		"caller changed, saved keys not readable": func(f *claudeUnreadFixture) {
+			f.pinOnFirstUse()
+			f.saveConfig(func(p *Profile) { p.HubPubkey, p.PeerID = "", claudeTestPeerB })
 			f.chmod(f.pins, 0)
 		},
 	} {
@@ -369,6 +386,11 @@ func TestClaudeStatusSaysWhatItCouldNotRead(t *testing.T) {
 		t.Fatalf("with an unreadable host status: %+v", r)
 	}
 	f.chmod(host.sidecarPath(), 0o600)
+	f.chmod(host.lock, 0)
+	if r := claudeStatusJSON(t, f.env, "--net", "p", "claude", "status", "--json"); r.Owner != "none" || r.Reason != "cannot check the delivery host lease" {
+		t.Fatalf("with an unreadable lease: %+v", r)
+	}
+	f.chmod(host.lock, 0o600)
 	f.chmod(f.session, 0)
 	row := f.row()
 	host.writeLive([]claudeStatusBinding{{BindingKey: f.key, Generation: f.generation, State: row.State, Reason: row.Reason}})
@@ -395,6 +417,28 @@ func TestClaudeDeliverSaysWhatItCouldNotRead(t *testing.T) {
 		want  string
 		fault func(*claudeUnreadFixture)
 	}{"registry", func(f *claudeUnreadFixture) { f.chmod(registry(f), 0) }}
+	faults["settings not readable"] = struct {
+		want  string
+		fault func(*claudeUnreadFixture)
+	}{"settings", func(f *claudeUnreadFixture) {
+		claudeSeedLocalState(f.t, f.env, claudeSettingsName, []byte(`{"version":1,"disabled":false}`))
+		f.chmod(claudeStatePath(f.dir, claudeSettingsName), 0)
+	}}
+	faults["registry not private"] = struct {
+		want  string
+		fault func(*claudeUnreadFixture)
+	}{"registry", func(f *claudeUnreadFixture) { f.chmod(registry(f), 0o644) }}
+	faults["lock not private"] = struct {
+		want  string
+		fault func(*claudeUnreadFixture)
+	}{"lock", func(f *claudeUnreadFixture) {
+		unlock, err := deliverHoldLock(f.t, f.env, time.Second)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		unlock()
+		f.chmod(claudeStatePath(f.dir, claudeLockName+".lock"), 0o644)
+	}}
 	faults["lock held"] = struct {
 		want  string
 		fault func(*claudeUnreadFixture)
@@ -412,6 +456,9 @@ func TestClaudeDeliverSaysWhatItCouldNotRead(t *testing.T) {
 			code, errs, got := f.deliver()
 			if code != 5 || !strings.HasPrefix(errs, "vecnet: claude deliver: not checked ("+c.want+"): ") {
 				t.Fatalf("exit %d %q, want 5, not checked (%s)", code, errs, c.want)
+			}
+			if strings.Contains(errs, f.dir) { // An older host logs it.
+				t.Fatalf("it names a path: %q", errs)
 			}
 			if len(got) != 0 {
 				t.Fatalf("it connected: %q", got)
@@ -432,6 +479,8 @@ func TestClaudeDeliverSaysWhatItCouldNotRead(t *testing.T) {
 			f.rewrite(func(d *claudeBindingsFile) { d.Bindings[0].ProcessStart = "1" + d.Bindings[0].ProcessStart })
 			f.chmod(f.config, 0)
 		},
+		"no socket, config not readable":      func(f *claudeUnreadFixture) { f.socket = f.move(f.socket); f.chmod(f.config, 0) },
+		"no session row, config not readable": func(f *claudeUnreadFixture) { f.move(f.session); f.chmod(f.config, 0) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newClaudeUnreadFixture(t)
@@ -444,17 +493,20 @@ func TestClaudeDeliverSaysWhatItCouldNotRead(t *testing.T) {
 }
 
 // TestClaudeDeliverUnreadBeforeTheWrite: the same on the open connection. Not a
-// byte leaves, and the next attempt delivers.
+// byte leaves, and the next attempt delivers. A refusal wins there too.
 func TestClaudeDeliverUnreadBeforeTheWrite(t *testing.T) {
 	f := newClaudeUnreadFixture(t)
 	old := claudeDeliverNow
 	t.Cleanup(func() { claudeDeliverNow = old })
-	claudeDeliverNow = func() time.Time { // Resolved, not yet connected.
-		claudeDeliverNow = old
-		f.chmod(f.config, 0)
-		return time.Now()
+	deliverAfter := func(fault func()) (int, string, [][]byte) {
+		claudeDeliverNow = func() time.Time { // Resolved, not yet connected.
+			claudeDeliverNow = old
+			fault()
+			return time.Now()
+		}
+		return f.deliver()
 	}
-	code, errs, got := f.deliver()
+	code, errs, got := deliverAfter(func() { f.chmod(f.config, 0) })
 	if code != 5 || !strings.Contains(errs, "not checked (config): ") || len(got) != 1 || len(got[0]) != 0 {
 		t.Fatalf("exit %d %q %q, want 5, not checked and an empty connection", code, errs, got)
 	}
@@ -462,20 +514,51 @@ func TestClaudeDeliverUnreadBeforeTheWrite(t *testing.T) {
 	if code, errs, got = f.deliver(); code != 0 || len(got) != 1 || string(got[0]) != deliverWantFrame {
 		t.Fatalf("afterwards: exit %d %q %q", code, errs, got)
 	}
+	code, errs, got = deliverAfter(func() { f.move(f.session); f.chmod(f.config, 0) })
+	if code != 5 || strings.Contains(errs, "not checked") || len(got) != 1 || len(got[0]) != 0 {
+		t.Fatalf("without a session row: exit %d %q %q, want a plain refusal", code, errs, got)
+	}
 }
 
-// TestClaudeDeliverWithoutDescriptors: no connection can be made, which says
-// nothing about the owner of the socket.
-func TestClaudeDeliverWithoutDescriptors(t *testing.T) {
+// TestClaudeDeliverConnectionNotChecked: what the attempt itself cannot open or
+// look up says nothing about the owner of the socket, and is told without a path.
+func TestClaudeDeliverConnectionNotChecked(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can look into every directory")
+	}
 	_, dir := claudeDeliverFixture(t)
 	newDeliverSink(t, dir, "short.sock")
 	in := deliverAttemptInput(filepath.Join(dir, "short.sock"))
-	err := withoutDescriptors(t, func() error {
+	conn, err := net.Dial("unix", in.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	shut := in
+	shut.socket = filepath.Join(dir, "shut", "short.sock")
+	if err := os.Mkdir(filepath.Dir(shut.socket), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(shut.socket), 0o700) })
+	attempt := func(in claudeDeliverInput) error {
 		return (&app{}).claudeDeliverAttempt(t.Context(), in, []byte("x"), func() error { return nil })
-	})
-	var de *claudeDeliverError
-	if !errors.As(err, &de) || de.code != 5 || !strings.Contains(de.msg, "not checked (socket): ") {
-		t.Fatalf("%v, want exit 5, not checked", err)
+	}
+	for name, c := range map[string]struct {
+		check func() error
+		want  string
+	}{
+		"no descriptor to connect with":      {func() error { return withoutDescriptors(t, func() error { return attempt(in) }) }, "not checked (socket): cannot open a connection: too many open files"},
+		"endpoint behind a closed directory": {func() error { return attempt(shut) }, "not checked (socket): cannot look up the messaging endpoint: permission denied"},
+		"process entry of the peer": {func() error {
+			return claudeDeliverRefusalOf(withoutDescriptors(t, func() error {
+				return claudeDeliverVerifyPeer(conn.(*net.UnixConn), in.expectPID, in.expectUID, in.expectStart)
+			}))
+		}, "not checked (process): cannot read the start time of the connected process"},
+	} {
+		var de *claudeDeliverError
+		if err := c.check(); !errors.As(err, &de) || de.code != 5 || de.msg != "claude deliver: "+c.want {
+			t.Errorf("%s: %v, want exit 5, %q", name, err, c.want)
+		}
 	}
 }
 
