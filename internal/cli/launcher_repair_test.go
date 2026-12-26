@@ -1339,8 +1339,8 @@ func TestLauncherRepairLeavesAStoppedLauncherStopped(t *testing.T) {
 	}
 }
 
-// Up to 0.3.0 an upgrade noted no restart, and stayed pending only when that had
-// failed. A launcher that is stopped then was not stopped by its user.
+// Up to 0.3.0 an upgrade noted no restart, and stayed pending mostly because that
+// had failed. The launcher is started then, unless it was turned off since.
 func TestLauncherRepairStartsWhatAnEarlierVersionLeftStopped(t *testing.T) {
 	for _, off := range []bool{false, true} {
 		t.Run(fmt.Sprintf("turned off since=%t", off), func(t *testing.T) {

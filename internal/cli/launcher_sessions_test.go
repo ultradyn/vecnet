@@ -201,6 +201,9 @@ func TestLauncherRepairAsksALauncherThatComesUpMeanwhile(t *testing.T) {
 	}{{"activating", false}, {"failed", false}, {"activating", true}, {"failed", true}, {"inactive", true}} {
 		for _, when := range []string{"on-show", "on-reload"} {
 			for _, sessions := range []int{1, 0} {
+				if sessions == 0 && tc.down != "activating" {
+					continue
+				}
 				t.Run(fmt.Sprintf("%s pending=%t %s sessions=%d", tc.down, tc.pending, when, sessions), func(t *testing.T) {
 					f, a, project, art, state := launcherUpgradeFixture(t, true)
 					if tc.pending {

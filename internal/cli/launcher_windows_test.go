@@ -421,35 +421,34 @@ func TestLauncherWindowsRepairSupersedesAFailedUpgrade(t *testing.T) {
 // Task Scheduler shows a launcher that ended by itself as it shows one that was
 // stopped. Only before a restart by the repair it must have been the user.
 func TestLauncherWindowsRepairLeavesAStoppedLauncherStopped(t *testing.T) {
-	for name, tc := range map[string]struct {
-		prepare func(*launcherFakeTasks)
-		starts  bool
-	}{
-		"stopped before the restart":       {func(m *launcherFakeTasks) { m.failRegister = true }, false},
-		"killed within the restart":        {func(m *launcherFakeTasks) { m.failRestart = true }, true},
-		"a release that ends at its start": {func(m *launcherFakeTasks) { m.ends = true }, true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			localPolicyVersion(t, "0.2.8")
-			_, a, manager, project, art := launcherWindowsRepairFixture(t, true, false)
-			localVersion = "0.2.9"
-			launcherTestBinary(t, []byte("the program of 0.2.9"))
-			tc.prepare(manager)
-			if _, err := a.repairLauncherArtifact(project, art); err == nil {
-				t.Fatal("not interrupted")
-			}
-			manager.failRegister, manager.failRestart, manager.ends = false, false, false
-			manager.state.Active = false
-			localVersion = "0.3.0"
-			launcherTestBinary(t, []byte("the program of 0.3.0"))
-			done, err := a.repairLauncherArtifact(project, art)
-			if err != nil || done.Version != "0.3.0" {
-				t.Fatalf("not upgraded: %+v %v", done, err)
-			}
-			if manager.state.Active != tc.starts {
-				t.Fatalf("started: %t", manager.state.Active)
-			}
-		})
+	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.failRegister = true }, false)
+}
+func TestLauncherWindowsRepairStartsAfterItWasKilled(t *testing.T) {
+	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.failRestart = true }, true)
+}
+func TestLauncherWindowsRepairStartsAfterAReleaseThatEnds(t *testing.T) {
+	launcherWindowsRepairOfAStopped(t, func(m *launcherFakeTasks) { m.ends = true }, true)
+}
+func launcherWindowsRepairOfAStopped(t *testing.T, prepare func(*launcherFakeTasks), starts bool) {
+	t.Helper()
+	localPolicyVersion(t, "0.2.8")
+	_, a, manager, project, art := launcherWindowsRepairFixture(t, true, false)
+	localVersion = "0.2.9"
+	launcherTestBinary(t, []byte("the program of 0.2.9"))
+	prepare(manager)
+	if _, err := a.repairLauncherArtifact(project, art); err == nil {
+		t.Fatal("not interrupted")
+	}
+	manager.failRegister, manager.failRestart, manager.ends = false, false, false
+	manager.state.Active = false
+	localVersion = "0.3.0"
+	launcherTestBinary(t, []byte("the program of 0.3.0"))
+	done, err := a.repairLauncherArtifact(project, art)
+	if err != nil || done.Version != "0.3.0" {
+		t.Fatalf("not upgraded: %+v %v", done, err)
+	}
+	if manager.state.Active != starts {
+		t.Fatalf("started: %t", manager.state.Active)
 	}
 }
 
@@ -848,28 +847,25 @@ func TestLauncherWindowsTaskControllerRejectsConcurrentChanges(t *testing.T) {
 // Each drift case is an independent root so native whole-root scheduling can
 // place it without a seven-fixture indivisible straggler. Assertions stay shared.
 func TestLauncherWindowsRepairTakesOverWhetherTheTaskIsEnabled(t *testing.T) {
-	for name, tc := range map[string]struct {
-		active  bool
-		prepare func(*launcherFakeTasks)
-	}{
-		"a stopped launcher":               {false, func(m *launcherFakeTasks) { m.failRegister = true }},
-		"a release that ends at its start": {true, func(m *launcherFakeTasks) { m.ends = true }},
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, a, manager, project, art := launcherWindowsRepairFixture(t, tc.active, true)
-			tc.prepare(manager)
-			if _, err := a.repairLauncherArtifact(project, art); err == nil {
-				t.Fatal("did not leave pending repair")
-			}
-			manager.failRegister, manager.ends = false, false
-			manager.state.Active, manager.state.Enabled = false, false
-			if _, err := a.repairLauncherArtifact(project, art); err != nil {
-				t.Fatal(err)
-			}
-			if manager.state.Enabled || manager.state.Active {
-				t.Fatalf("turned on again: %+v", manager.state)
-			}
-		})
+	launcherWindowsRepairOfADisabled(t, false, func(m *launcherFakeTasks) { m.failRegister = true })
+}
+func TestLauncherWindowsRepairLeavesAReleaseThatEndedDisabled(t *testing.T) {
+	launcherWindowsRepairOfADisabled(t, true, func(m *launcherFakeTasks) { m.ends = true })
+}
+func launcherWindowsRepairOfADisabled(t *testing.T, active bool, prepare func(*launcherFakeTasks)) {
+	t.Helper()
+	_, a, manager, project, art := launcherWindowsRepairFixture(t, active, true)
+	prepare(manager)
+	if _, err := a.repairLauncherArtifact(project, art); err == nil {
+		t.Fatal("did not leave pending repair")
+	}
+	manager.failRegister, manager.ends = false, false
+	manager.state.Active, manager.state.Enabled = false, false
+	if _, err := a.repairLauncherArtifact(project, art); err != nil {
+		t.Fatal(err)
+	}
+	if manager.state.Enabled || manager.state.Active {
+		t.Fatalf("turned on again: %+v", manager.state)
 	}
 }
 func TestLauncherWindowsRepairPendingDriftActive(t *testing.T) {

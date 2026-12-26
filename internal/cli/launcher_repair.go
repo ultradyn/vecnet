@@ -777,7 +777,8 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			return done, errLauncherKept
 		}
 		if intent.Schema == 1 {
-			// Such an upgrade stayed pending only when its restart had failed.
+			// It does not tell a failed restart from a stop by the user. Those versions
+			// kept an intent mostly for the first, and started the launcher again.
 			intent.Restarting = intent.WasActive
 		}
 		if again != "" && bytes.Equal(current, intent.NewMetadata) {
