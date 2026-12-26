@@ -206,6 +206,10 @@ test('a backend whose capabilities() fails at restart: the lane keeps its last k
 const MARGIN = 5 * 60_000, DAY = 86_400_000;
 /** Lets ms pass. A periodic task runs once in it, however long it is, and is armed again for after it. */
 async function tick(h: Awaited<ReturnType<typeof harness>>, ms = 30_000, real = 20) { h.clock.advance(ms); await settle(real); }
+/** Ticks through the time of a job until it is done: a day in minutes takes Windows 20 s, so only its last hour goes in minutes. */
+async function untilDeadline(h: Awaited<ReturnType<typeof harness>>, jobId: string, done: () => boolean) {
+  const { deadlineAt } = h.inspect(l => l.job(jobId)!); while (h.clock.now() < deadlineAt && !done()) await tick(h, deadlineAt - h.clock.now() > 3_600_000 ? 600_000 : 60_000, 3);
+}
 
 const twoBackends = {
   backends: [{ id: 'fake', module: '../test/fake-backend-plugin.ts', config: {} }, { id: 'slow', module: '../test/fake-backend-plugin.ts', config: {} }],
@@ -1323,9 +1327,12 @@ for (const how of ['a turn is unread after a restart', 'its first write failed']
         r.handle.turns = async function* (after, signal) { while (slow && !signal?.aborted) await settle(5); yield* turns(after, signal); }; return r;
       };
       h.daemon.crash(); h.backend.finishTurn(jobId, 'the result'); await h.restart();
-      await h.push('delivery', first); await settle(); assert.deepEqual(finals(h, first), []); t.after(() => { slow = false; }); setTimeout(() => { slow = false; }, 100);
+      await h.push('delivery', first); await settle(); assert.deepEqual(finals(h, first), []); t.after(() => { slow = false; });
+      // The cancel waits 10 s of the launcher's clock for the turn, which comes after two of them.
+      await h.push('delivery', second); await tick(h, 2000); assert.equal(h.statuses(jobId).length, 2); slow = false; await until(() => h.replies(thread).length === 1, 'the reply');
     }
-    await h.push('delivery', second); for (let n = 0; n < 40 && h.statuses(jobId).length < 3; n++) { h.clock.advance(1000); await settle(10); }
+    if (how === 'its first write failed') await h.push('delivery', second);
+    for (let n = 0; n < 40 && h.statuses(jobId).length < 3; n++) { h.clock.advance(1000); await settle(10); }
     assert.deepEqual(h.statuses(jobId).slice(2).map(x => x.state), ['cancelled']); await until(() => finals(h, first).length + finals(h, second).length === 2, 'the receipts'); await settle();
     assert.deepEqual([finals(h, first), finals(h, second)], [['processed undefined'], ['processed undefined']]); assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the result']);
     assert.equal(h.inspect(l => l.queued(9).length), 0);
@@ -1391,7 +1398,7 @@ for (const how of ['the machine sleeps over the deadline', 'the launcher starts 
 }
 test('a settle whose backend stays away ends with the job at its deadline, with one receipt', async t => {
   const s = await sessionAway(t), { h, thread, jobId } = s, stop = control(thread, jobId, 'settle'), late = message(thread, REQUESTER, 'go on'); await h.push('delivery', stop); await h.push('delivery', late); await until(() => finals(h, late).length > 0, 'the refusal');
-  for (let n = 0; n < 24 * 60 && !s.end().length; n++) await tick(h, 60_000, 2); const job = h.inspect(l => l.job(jobId)!); assert.ok(h.clock.now() < job.deadlineAt);
+  await untilDeadline(h, jobId, () => s.end().length > 0); const job = h.inspect(l => l.job(jobId)!); assert.ok(h.clock.now() < job.deadlineAt);
   assert.deepEqual(s.end(), [['failed', 'outcome_unknown']]); await until(() => finals(h, stop).length > 0, 'the receipt'); assert.deepEqual([finals(h, stop), finals(h, late)], [['processed undefined'], ['failed session_ended']]);
   s.back(); await until(() => { h.clock.advance(600_000); return h.backend.sessions()[0].settles === 1; }, 'the end of the late session'); assert.equal(s.end().length, 1);
 });
@@ -1464,7 +1471,7 @@ for (const then of ['ends', 'runs on'] as const) {
     for (let n = 0; n < 180 && !sent(); n++) await tick(h, 60_000, 3); assert.equal(sent(), 1, 'the wrap-up turn');
     await h.push('delivery', more); await settle(20); h.backend.finishTurn(jobId, 'wrapped'); await until(() => sent() === 2, 'the message');
     if (then === 'ends') { h.backend.finishTurn(jobId, 'more done'); await until(() => h.replies(thread).length === 3, 'the last reply'); }
-    for (let n = 0; n < (then === 'ends' ? 180 : 24 * 60) && h.statuses(jobId).length < 3; n++) await tick(h, 60_000, 3);
+    if (then === 'ends') for (let n = 0; n < 180 && h.statuses(jobId).length < 3; n++) await tick(h, 60_000, 3); else await untilDeadline(h, jobId, () => h.statuses(jobId).length > 2);
     assert.deepEqual(h.statuses(jobId).slice(2).map(x => [x.state, (x.output as Record<string, unknown>).ended]), [['succeeded', then === 'ends' ? 'idle_wrapup' : 'deadline']]);
     assert.ok(h.inspect(l => l.job(jobId)!.endedAt!) < deadline); assert.equal(sent(), 2); await until(() => finals(h, more).length === 1, 'the receipt');
   });

@@ -135,13 +135,14 @@ const backends: Record<string, (t: TestContext, h: Harness, dir: string, repo: s
 for (const id of Object.keys(backends)) for (const cut of ['fails', 'never answers'] as const) {
   test(`every job of ${id} ends once before its deadline when the backend ${cut} from some moment on, whatever its session does then`,
     { timeout: 120_000, skip: id === 'codex-app-server' && process.platform === 'win32' && 'Unix socket fixture' }, async t => {
-      const dir = realpathSync(mkdtempSync(join(tmpdir(), 'launcher-deadline-'))); t.after(() => removeTree(dir));
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), 'launcher-deadline-')));
       const repo = repository(dir), kinds: Kind[] = ['starting', 'turn_running', 'waiting_approval', 'parked', 'idle', 'ended'];
       const h = await harness(t, { cfg: { backends: [{ id, module: 'unused', config: {} }], projects: { repo: { repo_root: repo, base_ref: 'master' } }, limits: { max_sessions: 9, max_open_sessions: 9 },
         policies: { default: { backends: [id], permission_modes: ['ask', 'full-access'], projects: ['repo'], max_sessions: 9, max_open_sessions: 9, launches_per_hour: 30 } } } });
       const ledger = openLedger(':memory:', h.clock);
       const rig = await backends[id](t, h, dir, repo, pluginContext({ host: 'test-host', log: h.log, ledger, id, clock: h.clock }));
       t.after(() => ledger.close()); // Behind the backend, which can write until its end.
+      t.after(() => removeTree(dir)); // Last: Windows keeps the directory of an agent that still runs.
       await h.restart({ backends: new Map([[id, rig.backend]]) });
       const preset = (kind: Kind) => id === 'acp' ? { preset: kind === 'idle' ? 'normal' : kind === 'waiting_approval' ? 'permission' : 'hold' } : {};
       const jobs: Array<Awaited<ReturnType<typeof launched>> & { kind: Kind; later: Delivery }> = [];
