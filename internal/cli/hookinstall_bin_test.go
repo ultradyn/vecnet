@@ -666,6 +666,54 @@ func TestWindowsRepairSkipsAProgramInAWorktree(t *testing.T) {
 	}
 }
 
+// A link on PATH is as dead as the build that it leads to.
+func TestWindowsRepairSkipsALinkToAWorktree(t *testing.T) {
+	root, _ := windowsHookProject(t)
+	built, links, npm := filepath.Join(root, ".worktrees", "x", "vecnet.exe"), filepath.Join(root, "links"), filepath.Join(root, "npm")
+	hookBinFile(t, built)
+	hookBinFile(t, filepath.Join(links, "other"))
+	native := npmVecnet(t, npm)
+	link := filepath.Join(links, "vecnet.exe")
+	if err := os.Symlink(built, link); err != nil || !hookRegularFile(link) {
+		if runtime.GOOS == "windows" {
+			t.Skip("links do not work here:", err)
+		}
+		t.Fatal(err)
+	}
+	var said bytes.Buffer
+	env := map[string]string{"HOME": filepath.Join(root, "home"), "PATH": links + ";" + npm}
+	a := &app{stderr: &said, getenv: func(k string) string { return env[k] }}
+	if got, err := a.hookBin("vecnet", "", true); err != nil || got != native || said.Len() != 0 {
+		t.Errorf("unattended: %q %v, want %s\n%s", got, err, native, said.String())
+	}
+	if got, err := a.hookBin("vecnet", "", false); err != nil || got != link || strings.Count(said.String(), worktreeBinWarning) != 1 {
+		t.Errorf("on request: %q %v, want %s and a warning\n%s", got, err, link, said.String())
+	}
+}
+
+// The background repair starts in the root of a drive. Programs elsewhere on that
+// drive are not planted because of it.
+func TestWindowsHooksTakeProgramsBelowTheRootOfADrive(t *testing.T) {
+	root, _ := windowsHookProject(t)
+	installed := filepath.Join(root, "installed", "vecnet.exe")
+	hookBinFile(t, installed)
+	top := filepath.VolumeName(root) + string(filepath.Separator)
+	cliFixtureChdir(t, top)
+	env := map[string]string{"PATH": filepath.Dir(installed)} // The user's own directory is on another drive.
+	a := &app{stderr: io.Discard, getenv: func(k string) string { return env[k] }}
+	for _, target := range []string{"", filepath.Join(root, "project", ".codex", "hooks.json"), filepath.Join(top, ".codex", "hooks.json")} {
+		if got, err := a.hookBin("vecnet", target, true); err != nil || got != installed {
+			t.Errorf("for %q: %q %v, want %s", target, got, err, installed)
+		}
+	}
+	ofProject := a.hookProjectPrograms(filepath.Join(root, "project", ".codex", "hooks.json"))
+	for dir, want := range map[string]bool{top: true, filepath.Join(root, "project", "tools"): true, filepath.Join(root, "installed"): false} {
+		if got := ofProject(dir, filepath.Join(dir, "vecnet.exe")); got != want {
+			t.Errorf("a program in %s is the project's: %t", dir, got)
+		}
+	}
+}
+
 func TestWindowsHooksWarnOfAProgramInAWorktree(t *testing.T) {
 	root, _ := windowsHookProject(t)
 	dir := filepath.Join(root, ".worktrees", "x")

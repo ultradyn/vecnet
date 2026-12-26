@@ -180,10 +180,11 @@ func (a *app) hookBin(bin, target string, unattended bool) (string, error) {
 		return program, nil
 	}
 	ofProject := a.hookProjectPrograms(target)
+	built := func(program string) bool { return inWorktree(program) || inWorktree(hookResolvePath(program)) }
 	program, err := hookInstallBin(bin, a.getenv("PATH"), func(dir, program string) bool {
-		return ofProject(dir, program) || unattended && inWorktree(program)
+		return ofProject(dir, program) || unattended && built(program)
 	})
-	if err == nil && inWorktree(program) {
+	if err == nil && built(program) {
 		a.warn("%s", worktreeBinWarning)
 	}
 	return program, err
@@ -226,8 +227,11 @@ func (a *app) hookProjectPrograms(target string) func(dir, program string) bool 
 	return func(dir, program string) bool {
 		return slices.ContainsFunc(projects, func(project string) bool {
 			// npm and others install below the user's own directory. That one, or
-			// one above it, is no project, even if it is a repository.
-			if slices.ContainsFunc(homes, func(home string) bool { return home != "" && hookPathBelow(home, project) }) {
+			// one above it, is no project, even if it is a repository. Nor is the
+			// root of a drive, where the background repair starts, unless it is one.
+			top := hookResolvePath(project)
+			_, err := os.Lstat(filepath.Join(top, ".git"))
+			if filepath.Dir(top) == top && err != nil || slices.ContainsFunc(homes, func(home string) bool { return home != "" && hookPathBelow(home, project) }) {
 				return hookSamePath(dir, project)
 			}
 			return hookPathBelow(program, project)
