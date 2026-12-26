@@ -280,7 +280,7 @@ The normative rules are [PROTOCOL §13.8](../PROTOCOL.md#138-launcher-issue-26);
   "recipients": ["peer_<launcher>"],
   "priority": "wake",
   "locked_participants": true,
-  "expires_at": "2026-11-08T00:00:00Z",
+  "expires_at": "2026-11-08T00:00:00.000Z",
   "content": { "text": "launch: tidy the README" },
   "job_request": {
     "version": 1, "job_key": "tidy-readme-1", "operation": "launch",

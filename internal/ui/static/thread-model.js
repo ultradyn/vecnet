@@ -121,7 +121,7 @@ export function items(messages, matrix, openApprovals) {
 export function budgetBanner() {
   return {
     kind: 'budget',
-    text: 'Thread budget exhausted: 0 messages left. The hub refuses new messages here until you raise the budget with the admin thread PATCH (PROTOCOL §2.12), or start a new thread.',
+    text: 'Thread budget exhausted: 0 messages left. The hub refuses new messages here until you raise the budget (vecnet thread budget ID N), or start a new thread.',
   };
 }
 

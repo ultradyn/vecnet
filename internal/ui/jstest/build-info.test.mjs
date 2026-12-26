@@ -17,7 +17,10 @@ test('buildInfoLine includes dirty version, hash, date, and age', () => {
     commit_date: '2026-11-06T20:49:00Z',
   }, Date.parse('2026-11-06T23:49:00Z'));
   assert.equal(line, 'vecnet 2026.1106.2049+8877c73.dirty · 8877c73 · 2026-11-06 · 3 hours ago');
-  assert.equal(buildInfoLine(null, 0), 'vecnet dev · unknown · unknown · unknown');
+  assert.equal(buildInfoLine(null, 0), 'vecnet dev');
+  // A release from npm knows its version only.
+  assert.equal(buildInfoLine({ version: '0.3.0', commit: 'unknown', commit_date: 'unknown' }, 0), 'vecnet 0.3.0');
+  assert.equal(buildInfoLine({ version: '0.3.0', commit: 'aaaa111', commit_date: 'unknown' }, 0), 'vecnet 0.3.0 · aaaa111');
 });
 
 const A = { ok: true, version: '0.2.6', commit: 'aaaa111', commit_date: '2026-12-01T00:00:00Z' };
@@ -83,7 +86,7 @@ test('a hub that went back to the version of the page needs no reload', async t 
 test('a failed read keeps the last good line, and a later one replaces the unknown line', async t => {
   const h = shown(t, [new Error('down'), 503, A, new Error('down'), 502, null, { ok: true }, B]);
   await settle();
-  assert.equal(h.root.textContent, 'vecnet dev · unknown · unknown · unknown');
+  assert.equal(h.root.textContent, 'vecnet dev');
   const lines = [];
   for (let i = 0; i < 7; i++) { h.info.refresh(); await settle(); lines.push([h.root.textContent.split(' · ')[0], !!h.button()]); }
   assert.deepEqual(lines, [['vecnet dev', false], ...Array(5).fill(['vecnet 0.2.6', false]), ['vecnet 0.2.7', true]]);
