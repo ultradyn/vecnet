@@ -2,8 +2,9 @@
 """End-to-end canary proof of Vecnet's native Claude delivery chain (Phase 2).
 
 One disposable run, entirely inside a bubblewrap sandbox with processes and a
-loopback-only network of its own, proves every link of the pointer-only native delivery chain
-against a real Claude Code interactive session, with no test-env provision:
+loopback-only network of its own, proves every link of the pointer-only native
+delivery chain against a real Claude Code interactive session, with no
+test-env provision:
 
   per-profile `claude canary enable` -> daemon admission and a real
   `inbox --since head` baseline -> hub send receipt -> reserved/attempting/
@@ -15,15 +16,16 @@ Controls in the same run: no CLAUDE_CODE_VERSION in the disposable Claude
 process and status `build_check: "disabled"` (no provision); a wake sent
 before the baseline is never pointered; a hold-priority message stays
 inbox-only; when the hub's log is rebuilt under a new epoch, the running
-daemon's stored cursor is refused and it rebaselines once at the head; a SIGKILL of the daemon between `attempting` and the write (canary
-crash seam) restarts to `uncertain` with no resend; the 129th staged pending
-message latches `blocked_pending_limit` with no send; canary disable drains
-reserved rows to `fenced_scope_not_admitted` with no new claim; and the
+daemon's stored cursor is refused and it rebaselines once at the head; a
+SIGKILL of the daemon between `attempting` and the write (canary crash seam)
+restarts to `uncertain` with no resend; the 129th staged pending message
+latches `blocked_pending_limit` with no send; canary disable drains reserved
+rows to `fenced_scope_not_admitted` with no new claim; and the
 `VECNET_CLAUDE_DELIVERY_CANARY=0` kill switch constructs no adapter. Then the
 binding's config file cannot be read for 14 seconds while two wakes wait, and
 the session acks the first of them: afterwards only the other one arrives, once.
 Last, two sessions that skip permission prompts get a wake each: one without
-`crossSessionInbound`, where it is recorded what the person is asked and what
+`crossSessionInbound`, where the run records what the person is asked and what
 the model gets, and one with "accept" in the user settings, which must get it.
 
 Nothing here touches a user hub identity, a user session or a paid provider:
@@ -1875,8 +1877,10 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
     def bypass_control(self) -> None:
         log("phase 12: sessions that skip permission prompts")
         self.stop_process(int((self.logs / "claude.pid").read_text()), "claude")
-        self.record("bypass", {"unset": self.bypass_session("unset"), "accept": self.bypass_session("accept")})
-        if self.results["bypass"]["accept"]["outcome"] != "delivered":
+        seen = self.results["bypass"] = {}
+        for inbound in ("unset", "accept"):
+            seen[inbound] = self.bypass_session(inbound)
+        if seen["accept"]["outcome"] != "delivered":
             raise Fail('the pointer was held although the user settings say "accept"')
 
     def bypass_session(self, inbound: str) -> dict:

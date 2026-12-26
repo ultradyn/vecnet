@@ -261,8 +261,10 @@ def verify_proof(run):
 
     with gate("skipped permission prompts"):
         bypass = results["bypass"]
-        for name, result in ((name, result) for inbound in ("unset", "accept") for name, result in (
-                (inbound, bypass[inbound]), (f"{inbound}-approved", bypass[inbound].get("after_approval"))) if result):
+        looks = {"unset": bypass["unset"], "accept": bypass["accept"]}
+        if "after_approval" in bypass["unset"]:
+            looks["unset-approved"] = bypass["unset"]["after_approval"]
+        for name, result in looks.items():
             seen, screen = read_json(f"121-bypass-{name}.json"), text(f"120-bypass-{name}-screen.txt")
             require(all(result[key] == seen[key] for key in ("outcome", "model_requests", "turns", "claim", "in_inbox")))
             require((harness.HELD in screen) == (seen["outcome"] == "held for approval"))
@@ -535,7 +537,7 @@ def build_page(run, page_dir, summary, meta, index):
             </section>
             <section class="workspace-section prose" id="evidence" aria-labelledby="evidence-title">
               <h2 id="evidence-title">Evidence &amp; teardown</h2>
-              <p>Every published evidence artifact sits beside this page under <code>assets/</code>; the committed index with SHA-256 digests is <code>docs/research/evidence/claude-delivery-e2e-phase2-2026-11-21.json</code> in the vecnet repository. Full daemon log: <a href="assets/50-daemon.log">50-daemon.log</a>; enrolments and receipts: <a href="assets/20-enrol-sender.txt">sender</a> · <a href="assets/21-enrol-claude-rx.txt">receiver</a> · <a href="assets/40b-send-wake-cli.txt">send output</a>; transcript rows: <a href="assets/60-transcript-rows.json">60-transcript-rows.json</a>.</p>
+              <p>Every published evidence artifact sits beside this page under <code>assets/</code>; what was recorded from the runs with 2.1.322 and 2.1.357 is <code>docs/research/evidence/claude-delivery-e2e-2.1.357.json</code> in the vecnet repository. Full daemon log: <a href="assets/50-daemon.log">50-daemon.log</a>; enrolments and receipts: <a href="assets/20-enrol-sender.txt">sender</a> · <a href="assets/21-enrol-claude-rx.txt">receiver</a> · <a href="assets/40b-send-wake-cli.txt">send output</a>; transcript rows: <a href="assets/60-transcript-rows.json">60-transcript-rows.json</a>.</p>
               <p>Teardown was verified in the same run: the private tmux server was stopped with everything in it, and its socket then answered <em>no server running</em> (<a href="assets/99-teardown.txt">teardown record</a>). Raw lab state: <strong>{E(results.get("teardown", {}).get("raw_disposition", "not disposed by this historical harness"))}</strong>.</p>
               <details class="disclosure-row">
                 <summary>How the run was isolated</summary>
