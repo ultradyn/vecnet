@@ -176,3 +176,10 @@ test('the status publisher takes the snapshot of the delivery adapter only while
   }
   assert.equal(runs, 9);
 });
+
+test('the status publisher takes no snapshot from the future after the clock was set back', async () => {
+  let now = 100_000, runs = 0;
+  const snapshots = createClaudeSnapshots({ clock: { now: () => now }, run: async () => { runs++; return snapshot; } });
+  await snapshots.fresh(); await snapshots.recent(); assert.equal(runs, 1);
+  now -= 1; await snapshots.recent(); assert.equal(runs, 2); now -= 3_600_000; await snapshots.recent(); assert.equal(runs, 3);
+});
