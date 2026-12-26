@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -62,6 +64,45 @@ func launcherSessionCount(n int) string {
 	return fmt.Sprintf("%d active sessions", n)
 }
 
+// launcherOpenState opens the state directory that config names. Only the directory
+// itself has to be private: the launcher makes it so, and asks nothing of the path
+// above it, which may be a link or writable for the group.
+func launcherOpenState(config []byte) (*launcherRoot, error) {
+	dir, err := launcherStateDir(config)
+	if err != nil {
+		return nil, err
+	}
+	if runtime.GOOS == "windows" {
+		return launcherOpenDir(dir, dir, false)
+	}
+	above, err := filepath.EvalSymlinks(filepath.Dir(dir))
+	if err != nil {
+		return nil, err
+	}
+	dir = filepath.Join(above, filepath.Base(dir))
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	// OpenRoot follows a link in the last place, which the comparison refuses.
+	opened, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	root := &launcherRoot{Root: opened}
+	pinned, err := opened.Stat(".")
+	if err == nil && !os.SameFile(info, pinned) {
+		err = usageErr("unsafe launcher path type")
+	}
+	if err == nil {
+		err = launcherWritableAt(dir, launcherSafeInfo(pinned, true, true))
+	}
+	if err != nil {
+		root.Close()
+		return nil, usageErr(fmt.Sprintf("launcher directory %s: %v", dir, err))
+	}
+	return root, nil
+}
 func launcherStateDir(config []byte) (string, error) {
 	var c struct {
 		State string `json:"state_dir"`
@@ -78,11 +119,7 @@ func launcherStateDir(config []byte) (string, error) {
 // launcherReadStatus returns what the last launcher process wrote, whether it
 // still runs or not.
 func launcherReadStatus(config []byte) (status launcherSessions, err error) {
-	dir, err := launcherStateDir(config)
-	if err != nil {
-		return status, err
-	}
-	root, err := launcherOpenDir(dir, dir, false)
+	root, err := launcherOpenState(config)
 	if err != nil {
 		return status, err
 	}
@@ -134,18 +171,14 @@ func launcherReadSessions(root *launcherRoot) (says launcherSays, pid int) {
 // launcherDrainRequest is the request to one launcher to take no new job. It
 // stands from the first ask to end: a launcher that finds none goes on at once.
 type launcherDrainRequest struct {
-	dir string
-	pid int // 0 before one was written
+	config []byte
+	pid    int // 0 before one was written
 }
 
 // ask makes or renews the request, and returns what the launcher says after that:
 // it announces a job before it looks for a request, so that no job starts unseen.
 func (d *launcherDrainRequest) ask(config []byte) launcherSays {
-	dir, err := launcherStateDir(config)
-	var root *launcherRoot
-	if err == nil {
-		root, err = launcherOpenDir(dir, dir, false)
-	}
+	root, err := launcherOpenState(config)
 	if errors.Is(err, os.ErrNotExist) {
 		return launcherSays{sessions: -1, why: "this version does not say how many"}
 	}
@@ -163,7 +196,7 @@ func (d *launcherDrainRequest) ask(config []byte) launcherSays {
 		}
 		return says
 	}
-	d.dir, d.pid = dir, pid
+	d.config, d.pid = config, pid
 	says, _ = launcherReadSessions(root)
 	return says
 }
@@ -181,7 +214,7 @@ func (d *launcherDrainRequest) open(do func(*launcherRoot)) {
 	if d.pid == 0 {
 		return
 	}
-	if root, err := launcherOpenDir(d.dir, d.dir, false); err == nil {
+	if root, err := launcherOpenState(d.config); err == nil {
 		do(root)
 		root.Close()
 	}

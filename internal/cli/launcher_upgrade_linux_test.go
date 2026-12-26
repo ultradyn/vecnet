@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -493,5 +494,48 @@ func TestLauncherRepairAsksForNoNewJobUntilTheRestart(t *testing.T) {
 				t.Fatalf("%v", got)
 			}
 		})
+	}
+}
+
+// The launcher runs with any path above its state directory, so an upgrade must not
+// ask more of it. What it cannot read there is an unknown number, and no refusal.
+func TestLauncherRepairBelowAnyStatePath(t *testing.T) {
+	for _, kind := range []string{"group-writable above", "link above", "itself group-writable", "itself a link"} {
+		for _, sessions := range []int{0, 2} {
+			t.Run(fmt.Sprintf("%s sessions=%d", kind, sessions), func(t *testing.T) {
+				f, a, project, art, state := launcherUpgradeFixture(t, true)
+				launcherTestSessions(t, f, sessions)
+				above := filepath.Dir(filepath.Dir(f.paths.State))
+				switch kind {
+				case "group-writable above":
+					launcherTestChmod(t, above, 0o775)
+				case "link above":
+					launcherTestMoveToSymlink(t, above)
+				case "itself group-writable":
+					launcherTestChmod(t, f.paths.State, 0o775)
+				case "itself a link":
+					launcherTestMoveToSymlink(t, f.paths.State)
+				}
+				_, err := a.repairLauncherArtifactFor(project, art, true)
+				restarted := strings.Contains(launcherTestCommands(t, state), "--user restart ")
+				if _, e := os.Lstat(filepath.Join(f.paths.State, launcherDrainFile)); !os.IsNotExist(e) {
+					t.Errorf("a request is left: %v", e)
+				}
+				if strings.HasSuffix(kind, "above") && sessions == 0 {
+					if err != nil || !restarted {
+						t.Fatalf("an idle launcher was not upgraded: %v", err)
+					}
+					return
+				}
+				var deferred *launcherDeferredError
+				if !errors.As(err, &deferred) || restarted {
+					t.Fatalf("restarted %t: %v", restarted, err)
+				}
+				want := map[string]string{"itself group-writable": "run chmod go-w '" + f.paths.State + "'", "itself a link": "unsafe launcher path type"}[kind]
+				if (deferred.sessions == sessions) != strings.HasSuffix(kind, "above") || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "managed launcher upgrade pending") {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }
