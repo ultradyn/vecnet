@@ -885,6 +885,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	// job until this returns.
 	var drain launcherDrainRequest
 	defer drain.end()
+	waited := false
 	mayRestart := func() error {
 		if automatic {
 			if err := launcherStillDeferred(root, target.Raw); err != nil {
@@ -896,6 +897,14 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			says := drain.ask(config)
 			if automatic {
 				overdue, err := launcherDefer(root, target.Raw, says)
+				if overdue && !waited {
+					waited = true
+					says = drain.wait(ctx, config)
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					overdue, err = launcherDefer(root, target.Raw, says)
+				}
 				if overdue && a.repairNote != nil {
 					a.repairNote(fmt.Sprintf("the upgrade of launcher %s went on without knowing which sessions it ends, because the launcher had not said for %.0f hours how many it has: %s", meta.Profile, launcherUnknownLimit.Hours(), says.why))
 				}

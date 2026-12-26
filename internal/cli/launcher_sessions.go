@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +31,14 @@ const (
 	launcherDeferral     = 9 * time.Minute
 	// A launcher that never says how many sessions it has is not waited for longer.
 	launcherUnknownLimit = 24 * time.Hour
+)
+
+var (
+	// launcherSpeakLimit is how long an overdue upgrade still waits for a number. The
+	// computer may have slept all that time, and then the launcher writes the next one
+	// within 30 s.
+	launcherSpeakLimit = 40 * time.Second
+	launcherSpeakPause = func(ctx context.Context) bool { return sleepCtx(ctx, 500*time.Millisecond) }
 )
 
 type launcherSessions struct {
@@ -137,7 +146,7 @@ func launcherReadStatus(config []byte) (status launcherSessions, err error) {
 // launcherSays is what the running launcher says about its sessions.
 type launcherSays struct {
 	sessions int           // that a restart ends; -1 when it is not known
-	age      time.Duration // of a number that is not current
+	age      time.Duration // of the last number, when it is not current
 	why      string        // what is wrong with the number; empty when it holds until the restart
 }
 
@@ -156,11 +165,11 @@ func launcherReadSessions(root *launcherRoot) (says launcherSays, pid int) {
 	if launcherDecode(raw, &status) != nil || status.Schema != 1 || status.PID <= 0 || status.Sessions < 0 {
 		return unknown("its " + launcherStatusFile + " is damaged")
 	}
+	age := time.Since(time.UnixMilli(status.WrittenAt)).Abs()
 	start := procStart(status.PID)
 	if alive, known := procAlive(status.PID); known && !alive || start != "" && status.ProcessStart != "" && start != status.ProcessStart {
-		return unknown("it has not said yet how many")
+		return launcherSays{-1, age, "it has not said yet how many"}, 0
 	}
-	age := time.Since(time.UnixMilli(status.WrittenAt)).Abs()
 	if age <= launcherStatusAge {
 		return launcherSays{sessions: status.Sessions}, status.PID
 	}
@@ -202,6 +211,23 @@ func (d *launcherDrainRequest) ask(config []byte) launcherSays {
 	d.config, d.pid = config, pid
 	says, _ = launcherReadSessions(root)
 	return says
+}
+
+// wait gives a launcher without a current number the time to write one, and asks
+// again.
+func (d *launcherDrainRequest) wait(ctx context.Context, config []byte) launcherSays {
+	for began := time.Now(); time.Since(began) < launcherSpeakLimit && launcherSpeakPause(ctx); {
+		root, err := launcherOpenState(config)
+		if err != nil {
+			continue
+		}
+		says, _ := launcherReadSessions(root)
+		root.Close()
+		if says.why == "" {
+			break
+		}
+	}
+	return d.ask(config)
 }
 
 // renew has the request count from now on.
@@ -303,7 +329,8 @@ func launcherStillDeferred(root *launcherRoot, target []byte) error {
 
 // launcherDefer puts an automatic upgrade off, unless the launcher says that a
 // restart ends nothing. overdue is set when it has not said anything of use for so
-// long that the upgrade goes on.
+// long that the upgrade goes on. No pass may have looked in between, so an old
+// number counts too: the launcher was not silent before that.
 func launcherDefer(root *launcherRoot, target []byte, says launcherSays) (overdue bool, err error) {
 	if says.sessions == 0 && says.why == "" {
 		return false, nil
@@ -314,6 +341,9 @@ func launcherDefer(root *launcherRoot, target []byte, says launcherSays) (overdu
 		d.Sessions, d.Why, d.Since = -1, says.why, now
 		if last, ok := launcherReadDeferral(root); ok && !last.Since.IsZero() && !last.Since.After(now) {
 			d.Since = last.Since
+			if spoke := now.Add(-says.age); says.age > 0 && spoke.After(d.Since) {
+				d.Since = spoke
+			}
 		}
 		if now.Sub(d.Since) >= launcherUnknownLimit {
 			return true, nil

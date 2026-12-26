@@ -203,7 +203,7 @@ func TestLauncherAutomaticRepairDoesNotWaitForever(t *testing.T) {
 	}{
 		"no file": {func(t *testing.T, f launcherFixture) { os.Remove(status(f)) }, false},
 		"hangs": {func(t *testing.T, f launcherFixture) {
-			launcherTestStatus(t, f, func(s *launcherSessions) { s.WrittenAt -= time.Hour.Milliseconds(); s.Sessions = 1 })
+			launcherTestStatus(t, f, func(s *launcherSessions) { s.WrittenAt -= 25 * time.Hour.Milliseconds(); s.Sessions = 1 })
 		}, false},
 		"damaged":         {func(t *testing.T, f launcherFixture) { os.WriteFile(status(f), []byte("{"), 0o600) }, false},
 		"readable by all": {func(t *testing.T, f launcherFixture) { os.Chmod(status(f), 0o644) }, false},
@@ -214,6 +214,7 @@ func TestLauncherAutomaticRepairDoesNotWaitForever(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, a, project, art, state := launcherUpgradeFixture(t, true)
+			launcherTestSpeaks(t, 100*time.Millisecond, nil)
 			var notes []string
 			a.repairNote = func(note string) { notes = append(notes, note) }
 			tc.prepare(t, f)
@@ -262,6 +263,124 @@ func TestLauncherAutomaticRepairDoesNotWaitForever(t *testing.T) {
 			}
 			if _, err := os.Stat(path); !os.IsNotExist(err) {
 				t.Fatalf("the deferral is left: %v", err)
+			}
+		})
+	}
+}
+
+// launcherTestSpeaks has a repair wait this long for a launcher to say its number,
+// and calls during, if there is one, once it waits.
+func launcherTestSpeaks(t *testing.T, limit time.Duration, during func()) {
+	t.Helper()
+	oldLimit, oldPause := launcherSpeakLimit, launcherSpeakPause
+	launcherSpeakLimit = limit
+	launcherSpeakPause = func(ctx context.Context) bool {
+		if during != nil {
+			during()
+			during = nil
+		}
+		return sleepCtx(ctx, 20*time.Millisecond)
+	}
+	t.Cleanup(func() { launcherSpeakLimit, launcherSpeakPause = oldLimit, oldPause })
+}
+
+// launcherTestDeferredFor has the number not be known for this long, and the last
+// look be over for long enough that the next pass looks again.
+func launcherTestDeferredFor(t *testing.T, art localArtifact, age time.Duration) {
+	t.Helper()
+	path := filepath.Join(filepath.Dir(art.Path), launcherDeferredFile)
+	var d launcherDeferred
+	if err := json.Unmarshal(launcherTestRead(t, path), &d); err != nil {
+		t.Fatal(err)
+	}
+	if d.Since.IsZero() {
+		t.Fatalf("the number was known: %+v", d)
+	}
+	d.At, d.Since = d.At.Add(-age), d.Since.Add(-age)
+	if err := os.WriteFile(path, launcherManagedJSON(d), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A computer that slept: the number of a healthy launcher is stale until its next
+// write. Two such looks a day apart are no day of silence.
+func TestLauncherAutomaticRepairDoesNotAddUpSilence(t *testing.T) {
+	f, a, project, art, state := launcherUpgradeFixture(t, true)
+	launcherTestSpeaks(t, 100*time.Millisecond, nil)
+	stale := func(sessions int) {
+		launcherTestSessions(t, f, sessions)
+		launcherTestStatus(t, f, func(s *launcherSessions) { s.WrittenAt -= 100 * time.Second.Milliseconds() })
+	}
+	for _, sessions := range []int{2, 0} {
+		for look := range 2 {
+			stale(sessions)
+			var deferred *launcherDeferredError
+			if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+				t.Fatalf("look %d at %d sessions named 100 s ago: %v", look, sessions, err)
+			}
+			launcherTestDeferredFor(t, art, 25*time.Hour)
+		}
+	}
+	if strings.Contains(launcherTestCommands(t, state), "restart") {
+		t.Fatal("restarted")
+	}
+}
+
+// After a longer sleep the number really is older than the limit. The launcher gets
+// the time that it needs to write again; only one that stays silent is restarted.
+func TestLauncherAutomaticRepairLetsALauncherSpeak(t *testing.T) {
+	for name, tc := range map[string]struct {
+		dead     bool // the number is from the process before this one, as after a reboot
+		sessions int  // that it says after a while; -1 when it says nothing
+		restarts bool
+	}{
+		"one session":                 {false, 1, false},
+		"no session":                  {false, 0, true},
+		"silent":                      {false, -1, true},
+		"one session after a reboot":  {true, 1, false},
+		"silent since the reboot":     {true, -1, true},
+		"no session after the reboot": {true, 0, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, true)
+			waited := false
+			if tc.sessions < 0 {
+				launcherTestSpeaks(t, 100*time.Millisecond, func() { waited = true })
+			} else {
+				launcherTestSpeaks(t, time.Minute, func() { waited = true; launcherTestSessions(t, f, tc.sessions) })
+			}
+			var notes []string
+			a.repairNote = func(note string) { notes = append(notes, note) }
+			launcherTestStatus(t, f, func(s *launcherSessions) {
+				s.Sessions, s.WrittenAt = 1, s.WrittenAt-60*time.Hour.Milliseconds()
+				if tc.dead {
+					s.PID = 1 << 30
+				}
+			})
+			var deferred *launcherDeferredError
+			if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+				t.Fatalf("not deferred: %v", err)
+			}
+			launcherTestDeferredFor(t, art, 60*time.Hour)
+			_, err := a.repairLauncherArtifactFor(project, art, true)
+			if !waited {
+				t.Errorf("the launcher had no time to say its number")
+			}
+			if restarted := strings.Contains(launcherTestCommands(t, state), "--user restart "); restarted != tc.restarts || (err == nil) != tc.restarts {
+				t.Fatalf("restarted: %t, %v", restarted, err)
+			}
+			if silent := len(notes) > 0; silent != (tc.sessions < 0) {
+				t.Fatalf("notes: %q", notes)
+			}
+			if tc.restarts {
+				return
+			}
+			if !errors.As(err, &deferred) || deferred.sessions != 1 {
+				t.Fatalf("not deferred for the session: %v", err)
+			}
+			var d launcherDeferred
+			if err := json.Unmarshal(launcherTestRead(t, filepath.Join(filepath.Dir(art.Path), launcherDeferredFile)), &d); err != nil || !d.Since.IsZero() {
+				t.Fatalf("the silence still counts: %+v %v", d, err)
 			}
 		})
 	}
