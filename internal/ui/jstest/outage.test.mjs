@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createActivity } from '../static/activity.js';
 import { connectionState, createOutage } from '../static/connection-model.js';
 import { createStore } from '../static/store.js';
+import { fakeTab } from './tab-fixture.mjs';
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const refused = () => Object.assign(new Error('refused'), { status: 0 });
@@ -10,7 +11,7 @@ const HINT = 5000;
 
 // A page's two streams against a hub that stops and comes back, on a mocked
 // clock. The hub holds a poll that waits for its 25 s, as the real one does.
-function page(t, random = () => 0.5) {
+function page(t, random = () => 0.5, tab = fakeTab()) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
   const stop = new AbortController(), held = new Set(), encode = text => new TextEncoder().encode(text);
   const w = { up: true, only: '', asked: [], cutsHeld: false, life: 0 };
@@ -47,7 +48,7 @@ function page(t, random = () => 0.5) {
     },
   };
   const outage = createOutage();
-  const store = createStore({ api, random, outage }), feed = createActivity({ api, random, outage, signal: stop.signal });
+  const store = createStore({ api, random, tab, outage }), feed = createActivity({ api, random, tab, outage, signal: stop.signal });
   const running = [store.pump(stop.signal), feed.start()];
   Object.assign(w, {
     state: () => connectionState(store.conn(), feed.conn()),
@@ -117,6 +118,42 @@ test('a short stop soon after an outage does not keep the page from live', { tim
       await w.close();
     }
   }
+});
+
+test('a tab that is hidden while the hub is away asks no more often than its pump alone', { timeout: 30000 }, async t => {
+  const tab = fakeTab(), w = page(t, undefined, tab);
+  await w.pass(1000);
+  await w.go(0);
+  await w.pass(3500);
+  tab.set(true);
+  w.asked = [];
+  await w.pass(900000);
+  // A hidden pump waits 45 s before each try, and after it as long as its failures ask for.
+  let most = 0;
+  for (let at = 45000, wait = 4000; at <= 900000; most++) { at += wait + 45000; wait = Math.min(wait * 2, 30000); }
+  assert.ok(w.asked.every(a => a.what.startsWith('events')), 'the feed stays closed');
+  assert.ok(w.asked.length > 5 && w.asked.length <= most, `${w.asked.length} requests, ${most} before`);
+  // Shown again, both ask at once and go on with long waits.
+  tab.set(false);
+  w.asked = [];
+  await w.pass(60000);
+  assert.ok(w.asked.length > 2 && w.asked.length <= 10, `${w.asked.length} requests in the first minute in view`);
+  await w.back();
+  assert.equal(w.state(), 'live');
+  await w.close();
+});
+
+test('a stream that the other one leaves alone goes on with its own long wait, until the hub answers', () => {
+  let at = 1e12;
+  const outage = createOutage(() => at), [pump, feed] = [outage.stream(() => 0.5), outage.stream(() => 0.5)];
+  for (let i = 0; i < 6; i++) { feed.lost(); at += pump.lost(); }
+  feed.pause();
+  assert.equal(pump.lost(), 30000);
+  assert.ok(feed.down(), 'a paused stream has no hub yet');
+  // The feed is back while the pump's own request still runs, and fails.
+  feed.lost();
+  feed.up(true);
+  assert.equal(pump.lost(), 1000);
 });
 
 test('the page asks an absent hub no more often than two streams that double their waits', { timeout: 20000 }, async t => {

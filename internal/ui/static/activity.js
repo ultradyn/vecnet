@@ -28,6 +28,7 @@ export function createActivity({ api, signal, sleep = waitFor, random = Math.ran
     while (!signal.aborted) {
       if (tab.hidden()) {
         setConn('paused');
+        line.pause();
         await waitFor(null, signal, tab);
         if (!tab.hidden()) setConn('connecting');
         continue;

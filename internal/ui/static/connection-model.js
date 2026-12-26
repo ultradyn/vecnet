@@ -26,27 +26,38 @@ export function createOutage(now = Date.now) {
     or: (tab = SHOWN) => ({ onChange(fn) { const off = tab.onChange(fn); sleepers.add(fn); return () => { off(); sleepers.delete(fn); }; } }),
     stream(random) {
       const me = { wait: FIRST };
-      let since = -Infinity, steady = STEADY_MS;
+      let since = -Infinity, steady = STEADY_MS, lost = false; // lost: it has no hub since it went down or paused
       const fall = () => {
         const at = now(), life = at - since;
-        if (!down.has(me) && life >= steady) {
+        if (!lost && life >= steady) {
           steady = life >= CALM_MS ? STEADY_MS : Math.min(steady * 2, CALM_MS);
           me.wait = FIRST;
           woken = false;
           tries = down.size;
           if (!tries) last = 0;
         }
+        lost = true;
         down.add(me);
         return at;
       };
       return {
-        down: () => down.has(me),
+        down: () => lost,
+        // pause: it stops trying. The other is down alone then, and its wait goes
+        // on where its share of the tries has brought it. A failure once this one
+        // goes on is no new outage: it has not seen the hub since.
+        pause() {
+          down.delete(me);
+          lost = true;
+          for (const other of down) other.wait = Math.max(other.wait, Math.min(FIRST * 2 ** Math.ceil(tries / 2), MAX));
+        },
         // up: the hub answered. Only a sure answer starts the waits afresh, and
         // an outage wakes the other stream once, or a hub that hangs up after
         // each answer would be asked in a loop.
         up(sure) {
           if (sure) me.wait = FIRST;
-          if (!down.delete(me)) return;
+          if (!lost) return;
+          lost = false;
+          down.delete(me);
           since = now();
           if (woken) return;
           for (const other of down) other.wait = FIRST;
@@ -71,7 +82,7 @@ export function createOutage(now = Date.now) {
           if (down.size < 2) {
             const own = retryDelay(quiet ? FIRST : me.wait, random);
             me.wait = quiet ? FIRST : Math.min(me.wait * 2, MAX);
-            tries = Math.max(tries, 1);
+            tries++;
             last = at + Math.min(own, FIRST);
             return own;
           }
