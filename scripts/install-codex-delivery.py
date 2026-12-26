@@ -10,9 +10,11 @@ import tempfile
 import time
 
 
-def unit_quote(value):
-    # systemd quoting is not shell quoting. Disable specifier expansion as well.
-    return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
+def unit_quote(value, argument=False):
+    # systemd quoting is not shell quoting. Disable specifier expansion as well. systemd
+    # expands $ in the arguments of ExecStart=, but not in its program path or Environment=.
+    value = str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%')
+    return '"' + (value.replace('$', '$$') if argument else value) + '"'
 
 
 def atomic_copy(source, target, mode, backup=True):
@@ -53,6 +55,13 @@ def main():
     for path in (binary, node):
         if not path.is_file() or not os.access(path, os.X_OK):
             parser.error('binary and node must be executable files')
+    # However they are escaped, systemd starts no program with one of these in its path.
+    for characters, name in (('"', 'a quote (")'), ("'", "an apostrophe (')"), ('\\', 'a backslash (\\)'),
+                             ([*map(chr, range(32)), '\x7f'], 'a control character')):
+        if any(character in str(node) for character in characters):
+            shown = node if str(node).isprintable() else repr(str(node))
+            parser.error(f'the path of Node has {name}, and systemd starts no such program: {shown}; nothing was installed. '
+                         'Pass a Node at a path without it; a link to this one does not help')
     version = subprocess.check_output([node, '--version'], text=True).strip().lstrip('v').split('.')
     if tuple(map(int, version[:2])) < (22, 18):
         parser.error('Node >=22.18 is required')
@@ -87,7 +96,7 @@ def main():
         '[Service]', 'Type=simple', 'UMask=0077',
         *['Environment=' + unit_quote(key + '=' + value) for key, value in env.items()],
         'ExecStart=' + unit_quote(node) + ' --disable-warning=ExperimentalWarning --experimental-strip-types ' +
-        unit_quote(release / 'connectors/launcher/src/codex/delivery-main.ts'),
+        unit_quote(release / 'connectors/launcher/src/codex/delivery-main.ts', argument=True),
         'Restart=on-failure', 'RestartSec=5', 'TimeoutStopSec=45',
         '[Install]', 'WantedBy=default.target', '',
     ])

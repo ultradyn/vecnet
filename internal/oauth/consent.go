@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -15,9 +16,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/XertroV/vecnet/internal/audit"
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hub"
+	"github.com/XertroV/vecnet/internal/store"
 )
 
 // cookieName holds the sealed subject of a returning principal.
@@ -95,7 +96,17 @@ func deadEnd(w http.ResponseWriter, code, message string) {
 	writePage(w, http.StatusBadRequest, page{Code: code, Error: message}, "")
 }
 
-func serverError(w http.ResponseWriter, err error) {
+// serverError is the page for a request that the hub itself could not carry out. It
+// logs the cause, of which the page says nothing.
+func serverError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrBusy) {
+		slog.Warn("storage busy", "err", err)
+		w.Header().Set("Retry-After", "1")
+		writePage(w, http.StatusServiceUnavailable, page{Code: "temporarily_unavailable",
+			Error: "The hub is busy, so nothing was changed. Try again in a few seconds."}, "")
+		return
+	}
+	logFailure(r, err)
 	writePage(w, http.StatusInternalServerError, page{Code: "server_error", Error: "Something went wrong on the hub."}, "")
 }
 
@@ -260,7 +271,7 @@ func (s *Server) getAuthorize(w http.ResponseWriter, r *http.Request) {
 		deadEnd(w, "temporarily_unavailable", "The hub is not accepting new applications right now.")
 		return
 	case err != nil:
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	if !slices.Contains(c.Redirects, redirectURI) || !s.redirectAllowed(redirectURI) {
@@ -294,7 +305,7 @@ func (s *Server) getAuthorize(w http.ResponseWriter, r *http.Request) {
 	scope = AuthorizationScopes
 	p, err := s.cookiePrincipal(r.Context(), s.DB, r)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	pg, err := s.consentForm(authRequest{
@@ -303,7 +314,7 @@ func (s *Server) getAuthorize(w http.ResponseWriter, r *http.Request) {
 		ExpiresMs: s.now().Add(requestTTL).UnixMilli(),
 	}, c, p, "")
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	oauthReason(w, "consent_required")
@@ -353,9 +364,10 @@ func (s *Server) postAuthorize(w http.ResponseWriter, r *http.Request) {
 	var p *principal
 	var code string
 	var bound string // the peer a link code just bound, to wake its readers
+	var paused hub.PausedSubscriptions
 	switch worth, err := s.linkCodeWorth(ctx, r); {
 	case err != nil:
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	case worth == linkLocked:
 		s.lockedPage(w, r, req, s.Hub.DotLinkLocked())
@@ -368,7 +380,7 @@ func (s *Server) postAuthorize(w http.ResponseWriter, r *http.Request) {
 	err := s.DB.Tx(ctx, func(tx *sql.Tx) error {
 		var err error
 		if submitted {
-			if p, bound, err = s.bindLink(ctx, tx, req.ClientID, r.PostForm.Get("link_code")); err != nil {
+			if p, bound, paused, err = s.bindLink(ctx, tx, req.ClientID, r.PostForm.Get("link_code")); err != nil {
 				return err
 			}
 		} else if p, err = s.cookiePrincipal(ctx, tx, r); err != nil {
@@ -396,14 +408,15 @@ func (s *Server) postAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
+	paused.Log()
 	if bound != "" {
 		s.Hub.Log.Notify(bound, p.PrnID) // the principal's peer set changed
 	}
 	if err := s.setConsentCookie(w, p.Subject); err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	if bound != "" {
@@ -465,7 +478,7 @@ func (s *Server) refuseLink(w http.ResponseWriter, r *http.Request, req authRequ
 	if strings.TrimSpace(r.PostForm.Get("link_code")) != "" {
 		p, err := s.cookiePrincipal(r.Context(), s.DB, r)
 		if err != nil {
-			serverError(w, err)
+			serverError(w, r, err)
 			return
 		}
 		if p == nil {
@@ -484,12 +497,12 @@ func (s *Server) refuseLink(w http.ResponseWriter, r *http.Request, req authRequ
 func (s *Server) refreshConsent(w http.ResponseWriter, r *http.Request, req authRequest) {
 	c, err := s.storedClient(r.Context(), req.ClientID)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	p, err := s.cookiePrincipal(r.Context(), s.DB, r)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	msg := "The peer this browser would approve changed. Enter a link code to continue."
@@ -498,7 +511,7 @@ func (s *Server) refreshConsent(w http.ResponseWriter, r *http.Request, req auth
 	}
 	pg, err := s.consentForm(req, c, p, msg)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	oauthReason(w, "consent_changed")
@@ -531,72 +544,49 @@ func (s *Server) lockedPage(w http.ResponseWriter, r *http.Request, req authRequ
 func (s *Server) formPage(w http.ResponseWriter, r *http.Request, req authRequest, status int, msg string) {
 	c, err := s.storedClient(r.Context(), req.ClientID)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	p, err := s.cookiePrincipal(r.Context(), s.DB, r)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	pg, err := s.consentForm(req, c, p, msg)
 	if err != nil {
-		serverError(w, err)
+		serverError(w, r, err)
 		return
 	}
 	writePage(w, status, pg, req.RedirectURI)
 }
 
 // bindLink spends a link code and binds its peer to a new principal, which it
-// returns with the peer. Nothing about a ChatGPT login reaches the hub, so a
-// code cannot show that its holder is the account already bound to the peer:
-// each code starts a new account and ends the one before it (retirePrincipal).
-// That is also how an operator re-homes a dot or cuts an account off. A
-// returning account gets here only when the form submits a link code; the
-// cookie principal is ignored, and a successful bind replaces the cookie.
-func (s *Server) bindLink(ctx context.Context, tx *sql.Tx, clientID, linkCode string) (*principal, string, error) {
+// returns with the peer and the subscriptions to log after commit. Nothing about
+// a ChatGPT login reaches the hub, so a code cannot show that its holder is the
+// account already bound to the peer: each code starts a new account and ends the
+// one before it (hub.RetireOAuthPrincipalTx). That is also how an operator
+// re-homes a dot or cuts an account off. A returning account gets here only when
+// the form submits a link code; the cookie principal is ignored, and a successful
+// bind replaces the cookie.
+func (s *Server) bindLink(ctx context.Context, tx *sql.Tx, clientID, linkCode string) (*principal, string, hub.PausedSubscriptions, error) {
 	peer, err := s.Hub.ConsumeDotLinkTx(ctx, tx, linkCode)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
-	if err := s.retirePrincipal(ctx, tx, peer); err != nil {
-		return nil, "", err
+	if err := s.Hub.RetireOAuthPrincipalTx(ctx, tx, peer, s.now()); err != nil {
+		return nil, "", nil, err
 	}
 	p := principal{Subject: subjectFor(clientID, randomID(""))}
-	if p.PrnID, err = s.Hub.BindDotPrincipalTx(ctx, tx, peer); err != nil {
-		return nil, "", err
+	var paused hub.PausedSubscriptions
+	if p.PrnID, paused, err = s.Hub.BindDotPrincipalTx(ctx, tx, peer); err != nil {
+		return nil, "", nil, err
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO oauth_principals(prn_id, subject, peer_id, created_at) VALUES (?, ?, ?, ?)`,
 		p.PrnID, p.Subject, peer, envelope.FormatTime(s.now())); err != nil {
-		return nil, "", fmt.Errorf("oauth: insert principal: %w", err)
+		return nil, "", nil, fmt.Errorf("oauth: insert principal: %w", err)
 	}
-	return &p, peer, nil
-}
-
-// retirePrincipal ends the grant of the principal bound to peer, if any: its
-// tokens and unspent codes end here, and its row stays, unbound, which is what
-// stops its consent cookie.
-func (s *Server) retirePrincipal(ctx context.Context, tx *sql.Tx, peer string) error {
-	var prn string
-	err := tx.QueryRowContext(ctx, `SELECT prn_id FROM oauth_principals WHERE peer_id = ?`, peer).Scan(&prn)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("oauth: find principal: %w", err)
-	}
-	now := envelope.FormatTime(s.now())
-	for _, step := range []struct{ query, name string }{
-		{`UPDATE oauth_principals SET peer_id = NULL WHERE prn_id = ?2`, "unbind principal"},
-		{`UPDATE oauth_tokens SET revoked_at = ?1 WHERE principal_id = ?2 AND revoked_at IS NULL`, "revoke tokens"},
-		{`UPDATE oauth_codes SET used_at = ?1 WHERE principal_id = ?2 AND used_at IS NULL`, "spend codes"},
-	} {
-		if _, err := tx.ExecContext(ctx, step.query, now, prn); err != nil {
-			return fmt.Errorf("oauth: %s: %w", step.name, err)
-		}
-	}
-	return audit.Record(ctx, tx, "hub", "oauth_principal_retire", []string{peer, prn}, nil)
+	return &p, peer, paused, nil
 }
 
 // mintCode stores a single-use code for req and returns it, once.

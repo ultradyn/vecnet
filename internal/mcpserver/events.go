@@ -17,6 +17,7 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
 	"github.com/XertroV/vecnet/internal/audit"
+	"github.com/XertroV/vecnet/internal/auth"
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/eventlog"
 	"github.com/XertroV/vecnet/internal/events"
@@ -254,8 +255,10 @@ func (s *Server) requestedCursor(ctx context.Context, raw *string) (*eventlog.Cu
 // failed challenge removes a row it just created. A row that already existed
 // keeps its cursor and queue, unverified, so the worker leaves it alone and a
 // later subscribe that passes resumes it: a callback down for the moment must
-// not cost the client its place.
-func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) (any, error) {
+// not cost the client its place. If the caller's credential ends before the
+// subscription stands, the error is auth.ErrUnauthenticated and the rows stay in
+// the same way.
+func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) (result any, err error) {
 	if req.IsNotification() {
 		return nil, nil // a write with no way to report its outcome is not run
 	}
@@ -334,6 +337,8 @@ func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) 
 	if err != nil {
 		return nil, err
 	}
+	cleanup := context.WithoutCancel(ctx) // drop deletes also when the credential has ended
+	ctx = events.WithSubscriber(ctx, principal.Caller)
 	sub, created, err := s.Events.Upsert(ctx, events.Subscription{
 		PrincipalKind: kind, PrincipalID: id, PeerID: peer, Name: p.Name, URL: p.Delivery.URL,
 		Arguments: args, Types: types, Cursor: head, TokenHash: tokenHash,
@@ -345,6 +350,19 @@ func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) 
 	if err != nil {
 		return nil, err
 	}
+	drop := func() {
+		if !created {
+			return
+		}
+		if err := s.Events.Delete(cleanup, kind, id, p.Delivery.URL, p.Name, args); err != nil {
+			slog.Error("mcp: drop unverified subscription", "subscription", sub.ID, "err", err)
+		}
+	}
+	defer func() {
+		if errors.Is(err, auth.ErrUnauthenticated) {
+			drop()
+		}
+	}()
 	verify := !sub.Verified
 	verifiedAt := s.now()
 	cached := sub.Verified
@@ -356,11 +374,7 @@ func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) 
 	if verify && !cached {
 		noteEventVerification(ctx, "pending", "")
 		if err := events.Challenge(ctx, s.EventsClient, sub, p.Delivery.Secret, s.now()); err != nil {
-			if created {
-				if err := s.Events.Delete(context.WithoutCancel(ctx), kind, id, p.Delivery.URL, p.Name, args); err != nil {
-					slog.Error("mcp: drop unverified subscription", "subscription", sub.ID, "err", err)
-				}
-			}
+			drop()
 			var failed events.ErrChallenge
 			if errors.As(err, &failed) {
 				noteEventVerification(ctx, "failed", failed.Reason)
@@ -464,7 +478,8 @@ func (s *Server) auditSubscribe(ctx context.Context, sub events.Subscription) er
 
 // eventsUnsubscribe deletes the caller's subscription with this key; the key
 // includes the principal, so another account's call touches nothing, and it
-// answers {} whether or not a row existed.
+// answers {} whether or not a row existed. If the caller's credential ends before
+// the delete, the error is auth.ErrUnauthenticated and the row stays.
 func (s *Server) eventsUnsubscribe(ctx context.Context, _ *Session, req *Request) (any, error) {
 	if req.IsNotification() {
 		return nil, nil
@@ -516,7 +531,7 @@ func (s *Server) eventsUnsubscribe(ctx context.Context, _ *Session, req *Request
 	if findErr != nil && !errors.Is(findErr, events.ErrNotFound) {
 		return nil, findErr
 	}
-	if err := s.Events.Delete(ctx, kind, id, p.Delivery.URL, p.Name, args); err != nil {
+	if err := s.Events.Delete(events.WithSubscriber(ctx, principal.Caller), kind, id, p.Delivery.URL, p.Name, args); err != nil {
 		return nil, fmt.Errorf("mcp: unsubscribe: %w", err)
 	}
 	events.LogLifecycle("events.unsubscribe", sub, map[string]any{"method": "events/unsubscribe", "result": "unsubscribed"})

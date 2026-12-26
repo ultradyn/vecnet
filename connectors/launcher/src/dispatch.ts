@@ -223,6 +223,8 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       if (lane) {
         try { await lane.handleMessage(d); }
         catch (err) {
+          // Once the input is stored the lane owns it: it sends it again and
+          // posts its only receipt. The hub never takes back a failed one.
           if (!laneHolds(row)) throw err;
           log.warn('input kept after a failed send', { jobId: job.jobId, deliveryId: row.deliveryId });
         }

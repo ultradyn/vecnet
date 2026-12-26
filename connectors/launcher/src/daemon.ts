@@ -37,6 +37,7 @@ import { localPlatform, readPrivateFile } from './private-files.ts';
 import { createLane } from './session.ts';
 import type { SessionLane } from './session.ts';
 import { sweep } from './sweep.ts';
+import { createUploadGate } from './uploads.ts';
 
 /** A refusal whose message is a fixed, safe operator instruction (main prints it). */
 export class DaemonError extends Error {
@@ -72,6 +73,9 @@ const HOURLY_MS = 3_600_000;
 const RETIRE_GRACE_MS = 600_000;
 const SWEEP_GRACE_MS = 86_400_000;
 const PUSH_TIMEOUT_MS = 300_000;
+const READY_MS = 10_000;
+// Longer than the time limits of all the commands in one check of a backend together.
+const CHECK_LIMIT_MS = 600_000;
 
 /** The production Clock: the only place real timers are created. */
 export const systemClock: Clock = {
@@ -131,6 +135,7 @@ async function whoAmI(hub: HubApi, cfg: LauncherConfig, credential: string | und
 
 type Info = { caps: BackendCapabilities; health: BackendHealth };
 const downHealth: BackendHealth = { ok: false, version: 'unknown', detail: { error: 'unreachable' } };
+const notReady: BackendHealth = { ok: false, version: 'unknown', detail: { error: 'not ready after 10 s' } };
 const noCaps: BackendCapabilities = { steer: false, queue: 'launcher', interrupt: false, approvals: 'none', questions: 'text-only', resume: 'none',
   backgroundTasks: 'opaque', attachments: false, workspace: 'launcher-dir', branchName: 'backend-chosen', permissionModes: [], presets: [] };
 
@@ -177,7 +182,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
   // 2. The ledger.
   if (process.platform === 'win32') localPlatform('mkdir-private', cfg.state_dir, { env: { ...process.env, ...o.env } });
   else await mkdir(cfg.state_dir, { recursive: true, mode: 0o700 });
-  const ledger = openLedger(join(cfg.state_dir, 'ledger.sqlite'), clock);
+  const ledger = openLedger(join(cfg.state_dir, 'ledger.sqlite'), clock, log);
   const daemonKv = ledger.kv('daemon');
   try {
     // The ledger belongs to the identity the credential proves (PROTOCOL 2.10, 13.9).
@@ -226,20 +231,45 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       info.set(id, { caps, health });
       if (!dead) daemonKv.set(`caps:${id}`, JSON.stringify(caps));
     }
-    async function refreshHealth(): Promise<void> {
-      await Promise.all([...backends].map(async ([id, backend]) => {
+    /** The checks that are not over. One can go on after refreshHealth() has stopped waiting for it, and counts when it ends. */
+    const checks = new Map<string, { began: number; done: Promise<void> }>();
+    const unanswered = new Set(backends.keys()); // No check of these has ended since the start.
+    // The checks that outlast the start. When one ends, the pending jobs of its backend are due at once.
+    let first: ReadonlyMap<string, unknown> = new Map(), look = () => {};
+    const due = new Set<string>();
+    function check(id: string, backend: Backend): void {
+      const entry = { began: clock.now(), done: Promise.resolve() };
+      checks.set(id, entry);
+      entry.done = (async () => {
         let caps: BackendCapabilities | undefined, health = downHealth;
         try { caps = await backend.capabilities(); } catch { log.warn('backend capabilities unavailable', { backend: id }); }
         try { health = await backend.health(); } catch { log.warn('backend health unavailable', { backend: id }); }
-        if (dead) return;
+        if (dead || checks.get(id) !== entry) return;
+        checks.delete(id); unanswered.delete(id);
         if (caps) learned(id, caps, health);
         else info.set(id, { caps: info.get(id)?.caps ?? noCaps, health });
-      }));
+        if (first.get(id) === entry) { due.add(id); look(); }
+      })();
+    }
+    async function refreshHealth(): Promise<void> {
+      for (const [id, backend] of backends) {
+        const last = checks.get(id), age = last ? clock.now() - last.began : -1;
+        if (age < 0 || age >= CHECK_LIMIT_MS) check(id, backend);
+      }
+      let limit: { cancel(): void } | undefined;
+      const late = new Promise<void>(resolve => { limit = clock.timer(READY_MS, resolve); });
+      try { await Promise.race([Promise.all([...checks.values()].map(c => c.done)), late]); } finally { limit?.cancel(); }
+      for (const id of checks.keys()) {
+        if ((info.get(id)?.health ?? downHealth) !== downHealth) continue; // Its last answer stands until the next one.
+        log.warn('backend not ready after 10 s; its launches are refused until it answers', { backend: id });
+        info.set(id, { caps: info.get(id)?.caps ?? noCaps, health: notReady });
+      }
     }
     await refreshHealth();
+    first = new Map(checks);
 
     // 4. Directory, outbox, reports, parent bridge.
-    const dir = createDirectory({ hub, log });
+    const dir = createDirectory({ hub, log, clock });
     let directoryLoaded = false;
     try { await dir.refresh(); directoryLoaded = true; } catch { log.warn('directory unavailable at startup; refreshing on demand'); }
     const outbox = createOutbox({ ledger, hub, clock, log });
@@ -249,7 +279,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
 
     const controller = new AbortController(); // Ends the loops of step 10 and the uploads of the lanes.
     const signal = controller.signal;
-    const lanes = new Map<string, SessionLane>();
+    const lanes = new Map<string, SessionLane>(), uploads = createUploadGate();
     const parkable = new Map<string, boolean>();
     const attached = new Set<string>();
     const background = new Set<Promise<unknown>>();
@@ -267,7 +297,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       return { alias: job.project, repoRoot: p.repo_root, baseRef: job.input.base_ref ?? p.base_ref, ...(p.scratch === undefined ? {} : {scratch:p.scratch}) };
     };
     const launchDeps: LaunchDeps = {
-      ledger, jobs, backends, clock, log, host: cfg.host, cfg, projects, beforeRecordRef: o.beforeRecordRef, kick: () => outbox.kick(),
+      ledger, jobs, backends, clock, log, host: cfg.host, cfg, projects, beforeRecordRef: o.beforeRecordRef, kick: () => outbox.kick(), unanswered: id => unanswered.has(id),
       // The session's own workspace, read per prompt from the ledger: the
       // worktree is recorded only after launch returns. Until then no path is
       // claimed to be inside it (a placeholder that contains nothing real).
@@ -339,7 +369,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       const job = ledger.job(jobId);
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
-        ledger, outbox, jobs, dir, hub, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms, stopping: signal,
+        ledger, outbox, jobs, dir, hub, uploads, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms, stopping: signal,
         onActivity: id => idle.touch(id), onEnded: ended,
       });
       lanes.set(jobId, lane);
@@ -393,7 +423,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       for (const job of ledger.openJobs()) {
         if (!unattachedOver(job, launchDeps, pass)) continue;
         log.warn('unattached job ended at its deadline', { jobId: job.jobId, backend: job.backend });
-        jobs.report(job.jobId, 'failed', { error: 'outcome_unknown', reason: 'deadline' });
+        // A job that is still 'accepted' was never started, so its outcome is known.
+        jobs.report(job.jobId, 'failed', { error: job.state === 'accepted' ? 'backend_unhealthy' : 'outcome_unknown', reason: 'deadline' });
         outbox.kick();
         ended(job.jobId);
       }
@@ -457,10 +488,14 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       // An earlier version could reopen a finished job, which then held its
       // slot for good. Its session may still run: retryPending settles it.
       if (job.terminal !== null) ledger.tx(() => { markPending(job.jobId, launchDeps); ledger.updateJob(job.jobId, { state: 'ended' }); });
-      else laneFor(job.jobId);
+      else {
+        laneFor(job.jobId);
+        // Left to retryPending, unless the backend is ready before its turn below.
+        if (checks.has(job.backend)) markPending(job.jobId, launchDeps);
+      }
     }
     pass.began = clock.now();
-    for (const r of await reattachAll(launchDeps)) outcome(r);
+    for (const r of await reattachAll(launchDeps, job => !checks.has(job.backend))) outcome(r);
     endUnattached();
     for (const key of daemonKv.keys('retire:')) armRetire(key.slice('retire:'.length), Number(daemonKv.get(key)));
     // A requester retired while the daemon was down never leaves a later
@@ -515,6 +550,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     };
     presence = createPresence({ hub, clock, log, host: cfg.host, heartbeatMs: cfg.presence.heartbeat_ms, snapshot });
     presence.start();
+    const reportLate = () => { for (const c of checks.values()) detach(c.done.then(changed), 'backend check'); };
+    reportLate();
 
     const dispatcher = createDispatcher({
       ledger, outbox, jobs, dir, cfg, clock, log, host: cfg.host, self, bridge,
@@ -548,13 +585,20 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       const tick = () => { clock.timer(ms, () => { void (async () => { try { await fn(); } catch { if (!dead) log.warn('periodic task failed'); } tick(); })(); }); };
       tick();
     };
-    every(RETRY_EVERY_MS, async () => {
-      if (pass.running || (!ledger.openJobs().some(j => j.reattachPending) && ledger.kv('reattach').keys().length === 0)) return;
-      pass = { began: clock.now(), running: true };
-      // A job is ended only after this pass, so that its backend is asked first.
-      try { await retryPending(launchDeps, r => { if (!dead) outcome(r); }); }
-      finally { pass.running = false; if (!dead) endUnattached(); }
-    });
+    async function askAgain(): Promise<void> {
+      if (pass.running) return; // It goes on with the backends that are due.
+      do {
+        const now = new Set(due); due.clear();
+        if (!ledger.openJobs().some(j => j.reattachPending) && ledger.kv('reattach').keys().length === 0) return;
+        pass = { began: clock.now(), running: true };
+        // A job is ended only after this pass, so that its backend is asked first.
+        try { await retryPending(launchDeps, r => { if (!dead) outcome(r); }, now); }
+        finally { pass.running = false; if (!dead) endUnattached(); }
+      } while (due.size && !signal.aborted && !dead);
+    }
+    every(RETRY_EVERY_MS, askAgain);
+    look = () => { if (!signal.aborted) detach(askAgain(), 'reattach'); };
+    if (due.size) look();
     // A reattach that hangs must not hold up a deadline.
     every(RETRY_EVERY_MS, () => { if (pass.running) endUnattached(); });
     every(HOURLY_MS, async () => {
@@ -562,7 +606,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       const report = await sweep({ ...launchDeps, graceMs: SWEEP_GRACE_MS, retentionMs: cfg.limits.workspace_retention_ms, firstSeen: ledger.kv('sweep:first-seen') });
       if (report.settled.length || report.workspacesRemoved.length) log.info('sweep', { settled: report.settled.length, workspacesRemoved: report.workspacesRemoved.length });
     });
-    every(cfg.presence.heartbeat_ms, async () => { await refreshHealth(); changed(); });
+    every(cfg.presence.heartbeat_ms, async () => { await refreshHealth(); reportLate(); changed(); });
 
     // Passive Claude status is the default auxiliary adapter: it rides the
     // elected host lease, never elects its own, and adds no stream or post.

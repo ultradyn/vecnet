@@ -14,7 +14,7 @@ Configure the trusted publisher at <https://www.npmjs.com/package/vecnet/access>
 | Workflow filename | `release.yml` |
 | Environment | Leave blank |
 
-The workflow uses GitHub OIDC with `id-token: write` only in the publish job. It does not need an npm token secret. npm provenance is enabled when the source repository is public; the current private repository uses OIDC with provenance disabled, as required by [npm's trusted publishing documentation](https://docs.npmjs.com/trusted-publishers).
+The workflow uses GitHub OIDC with `id-token: write` only in the publish job. It does not need an npm token secret. The repository is public, so the workflow turns npm provenance on. For a private repository it turns provenance off, as [npm's trusted publishing documentation](https://docs.npmjs.com/trusted-publishers) requires.
 
 ## Cut a release
 
