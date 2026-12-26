@@ -11,6 +11,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -92,6 +94,46 @@ class ProofTests(unittest.TestCase):
             (root / 'logs').mkdir()
             self.assertEqual(harness.dispose_run(root, keep_evidence=True), 'retained privately')
             self.assertTrue((root / 'logs').is_dir())
+
+    def test_what_is_written_meanwhile_is_not_reported_as_disposed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, remove = Path(tmp), shutil.rmtree
+            (root / 'logs').mkdir()
+
+            def rmtree(path):
+                remove(path)
+                (root / 'ca.key').write_text('private')
+            with mock.patch.object(harness.shutil, 'rmtree', rmtree), self.assertRaisesRegex(harness.Fail, 'ca.key'):
+                harness.dispose_run(root, keep_evidence=False)
+
+
+class CommandTests(unittest.TestCase):
+    def test_output_and_failure(self):
+        self.assertEqual(harness.must('echo out; echo err >&2', 'it'), 'out\nerr\n')
+        with self.assertRaisesRegex(harness.Fail, r'it failed \(rc=3\): why'):
+            harness.must('echo why; exit 3', 'it')
+
+    def test_an_interrupted_command_ends_with_all_it_started(self):
+        class Stop(BaseException):
+            pass
+
+        def stop(*_):
+            raise Stop
+        self.addCleanup(signal.signal, signal.SIGUSR1, signal.signal(signal.SIGUSR1, stop))
+        with tempfile.TemporaryDirectory() as tmp:
+            started, go_on, late = (Path(tmp) / name for name in ('started', 'go-on', 'late'))
+
+            def interrupt():
+                harness.wait_until(started.exists, 'the command', timeout=30, interval=0.05)
+                os.kill(os.getpid(), signal.SIGUSR1)
+            thread = threading.Thread(target=interrupt)
+            thread.start()
+            with self.assertRaises(Stop):
+                harness.must(f'(echo > {started}; for i in $(seq 100); do [ -e {go_on} ] || sleep 0.1; done; echo > {late}); true', 'it')
+            thread.join()
+            go_on.touch()
+            time.sleep(0.5)
+            self.assertFalse(late.exists())
 
 
 class ProvisionFreeTests(unittest.TestCase):
@@ -362,6 +404,23 @@ case "$4" in list-sessions) echo "no server running on $2" >&2; exit 1;; esac
             self.assertTrue(call.startswith(f'-S {self.sock} -N '), call)
         self.assertFalse(self.tmux_dir.exists())
         self.assertTrue(self.harness.results['teardown']['private_server_stopped'])
+
+    def test_teardown_waits_for_the_last_process_of_the_sandbox(self):
+        self.harness.evidence.mkdir()
+        late = self.harness.run / 'late'
+        self.harness.sandbox = subprocess.Popen(['sh', '-c', f'sleep 0.5; echo > {late}'])
+        self.harness.teardown(keep_evidence=False)
+        self.assertIsNotNone(self.harness.sandbox.returncode)
+        self.assertFalse(late.exists())
+
+    def test_a_server_that_does_not_listen_yet_is_stopped_later(self):
+        self.calls.touch()
+        self.harness.sandbox = subprocess.Popen(
+            ['sh', '-c', f'until [ "$(grep -c kill-server {self.calls})" -ge 2 ]; do sleep 0.05; done'])
+        self.addCleanup(self.harness.sandbox.wait)
+        self.addCleanup(self.harness.sandbox.kill)
+        self.assertIn('no server running', self.harness.stop_tmux())
+        self.assertIsNotNone(self.harness.sandbox.returncode)
 
     def test_the_server_reads_no_configuration_of_the_user(self):
         command = self.harness.server_command()

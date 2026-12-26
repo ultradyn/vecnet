@@ -54,6 +54,7 @@ retains raw diagnostics and credentials in the mode-0700 run directory
 """
 
 import argparse
+import contextlib
 import json
 import os
 import pwd
@@ -88,17 +89,20 @@ def log(msg: str) -> None:
     print(f"[e2e {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def sh(cmd, **kw) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, shell=isinstance(cmd, str), check=False,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, **kw)
-
-
 def must(cmd: str, what: str) -> str:
-    r = sh(cmd)
-    if r.returncode != 0:
-        raise Fail(f"{what} failed (rc={r.returncode}): {r.stdout.strip()[:800]}")
-    return r.stdout
+    with subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                          start_new_session=True) as p:
+        try:
+            out, _ = p.communicate()
+        except BaseException:
+            # Not only the shell: what it started would go on and write into the run directory.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+            raise
+    if p.returncode != 0:
+        raise Fail(f"{what} failed (rc={p.returncode}): {out.strip()[:800]}")
+    return out
 
 
 def wait_until(fn, what: str, timeout: float = HOLD, interval: float = 0.5):
@@ -238,6 +242,8 @@ def dispose_run(run, keep_evidence):
             shutil.rmtree(path)
         else:
             path.unlink()
+    if left := sorted({path.name for path in run.iterdir()} - {"evidence", "frames"}):
+        raise Fail(f"written while the run directory was cleared: {' '.join(left)}; delete {run} by hand")
     return "disposed"
 
 
@@ -885,14 +891,17 @@ class Harness:
         return self.sandbox
 
     def stop_tmux(self) -> str:
-        """Stop the run's server; returns what its socket answers afterwards."""
-        self.tmux("kill-server", check=False)
+        """Stop the run's server and its sandbox; returns what its socket answers afterwards."""
+        private_socket(self.tmux_dir)  # refused here, not tried again until the wait is over
 
         def gone():
+            self.tmux("kill-server", check=False)  # each time: a server that has just been started does not listen yet
             probe = self._tmux("list-sessions")
             # The second one: it never started.
             ended = re.search(r"no server running|No such file or directory", probe.stderr)
-            return probe.stderr.strip() if probe.returncode and ended else None
+            # Until the sandbox has ended, something in it can still write into the run directory.
+            left = self.sandbox and self.sandbox.poll() is None
+            return probe.stderr.strip() if probe.returncode and ended and not left else None
         return wait_until(gone, "the private tmux server to end", timeout=20, interval=0.2)
 
     def window(self, name: str, command: str) -> None:
