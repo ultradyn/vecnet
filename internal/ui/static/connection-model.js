@@ -22,7 +22,7 @@ function retryDelay(ms, random) {
 // answer: they take turns to try it, and the first that gets through wakes the
 // other. A stream that is down alone doubles its own wait. The clock is the one
 // that timers follow: the wall clock may be set back, and the tries put off.
-export function createOutage(now = () => performance.now()) {
+export function createOutage(now = () => Math.round(performance.now())) {
   const down = new Set(), sleepers = new Set();
   let tries = 0, last = 0, quietUntil = 0, even = 0, woken = false; // last: when the latest planned try is due; even: tries left at that pace
   return {

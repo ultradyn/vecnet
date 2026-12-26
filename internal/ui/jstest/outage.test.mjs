@@ -344,16 +344,14 @@ test('a stream that missed the restart notice waits as the notice says too', () 
 });
 
 test('a wall clock that is set back or forward does not move the tries', t => {
+  t.mock.method(performance, 'now', () => 5000);
   for (const by of [-3600000, -60000, -30000, 3600000]) {
-    let skew = 0;
-    const wall = Date.now, clock = t.mock.method(Date, 'now', () => wall.call(Date) + skew);
+    let wall = 1e12;
+    const clock = t.mock.method(Date, 'now', () => wall);
     const outage = createOutage(), [a, b] = [outage.stream(() => 0.5), outage.stream(() => 0.5)];
-    a.lost();
-    b.lost();
-    skew = by;
-    // 1 s and twice 1.6 s, less the time that this test itself takes.
-    const wait = a.lost();
-    assert.ok(wait > 2600 && wait <= 4200, `set by ${by} ms: the next try is due in ${wait} ms`);
+    assert.deepEqual([a.lost(), b.lost()], [1000, 2600]);
+    wall += by;
+    assert.equal(a.lost(), 4200, `set by ${by} ms`); // 1 s and twice 1.6 s
     clock.mock.restore();
   }
 });
