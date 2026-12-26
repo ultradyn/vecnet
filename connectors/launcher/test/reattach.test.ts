@@ -12,6 +12,7 @@ import { createOutbox } from '../src/outbox.ts';
 import { parseConfig } from '../src/config.ts';
 import { startLaunch } from '../src/launch.ts';
 import type { LaunchDeps } from '../src/launch.ts';
+import { OWNED_LAUNCH_REFUSAL } from '../src/backend.ts';
 import type { SessionHooks } from '../src/backend.ts';
 
 const hooks: SessionHooks = { onEvent() {}, async onPermissionRequest(r) { return {optionId:r.defaultOnExpiry,decidedBy:'expired'}; }, async onQuestion() { return {answers:{},answeredBy:'timeout'}; } };
@@ -247,4 +248,75 @@ test('a session lost across a restart fails its pending inputs with session_ende
   assert.deepEqual(receipts,['dly_buffered','dly_sending','dly_sent'].map(id => ({delivery_id:id,state:'failed',note:'session_ended'})));
   assert.deepEqual(ledger.inputs(job().jobId,['buffered','sending','sent']),[]);
   assert.equal(ledger.inputs(job().jobId,['consumed']).length,1);
+});
+
+// Until a check of the backend has ended after a start, only a session that it finds counts.
+const held: Array<[string, (s: ReturnType<typeof setup>) => Promise<unknown>, Record<string, unknown>]> = [
+  ['accepted', async () => {}, {}],
+  ['launching without a ref, and its tag is not found', async ({deps,job,backend}) => {
+    deps.beforeRecordRef = () => { throw new Error('kill'); };
+    await assert.rejects(startLaunch(job(),deps)); backend.lose(job().jobId);
+  }, {error:'outcome_unknown'}],
+  ['running, and its session is not found', async ({deps,job,backend}) => { await startLaunch(job(),deps); backend.lose(job().jobId); }, {error:'outcome_unknown'}],
+  ['launching with a saved launch failure', async ({deps,clock,job,backend}) => {
+    backend.throwAfterLaunch(new Error('response lost')); backend.failReattach(5); await drain(startLaunch(job(),deps),clock);
+  }, {error:'backend_error',reason:'response lost',settled_orphan:true}],
+];
+for (const [name,before,output] of held) test(`before the first check of its backend has ended, nothing final happens to a job that is ${name}`, async t => {
+  const s = setup(t), {deps,clock,job,backend,reports} = s;
+  await before(s);
+  let checked = false, launches = 0;
+  const launch = backend.launch.bind(backend); backend.launch = (...args) => { launches++; return launch(...args); };
+  deps.unanswered = id => id === 'fake' && !checked;
+  const state = job().state, sessions = backend.sessions().length, told = reports();
+  assert.deepEqual((await reattachAll(deps)).map(r => r.outcome),['unreachable']);
+  clock.advance(30000); assert.deepEqual((await retryPending(deps)).map(r => r.outcome),['unreachable']);
+  assert.equal(job().state,state); assert.equal(job().terminal,null); assert.equal(job().reattachPending,true);
+  assert.equal(launches,0); assert.deepEqual(reports(),told); assert.ok(backend.sessions().every(x => x.settles === 0));
+  checked = true; clock.advance(30000); const [result] = await retryPending(deps);
+  assert.equal(job().reattachPending,false);
+  if (state === 'accepted') { assert.equal(result.outcome,'launch_started'); assert.equal(job().state,'running'); assert.equal(launches,1); }
+  else { assert.equal(result.outcome,'lost'); assert.deepEqual(reports().at(-1)!.output,output); assert.equal(launches,0); assert.equal(backend.sessions().length,sessions); }
+});
+
+test('a refusal by Codex of a launch that got no input ends its job only after the first check of the backend', async t => {
+  const {deps,clock,job,backend,reports} = setup(t);
+  deps.beforeRecordRef = () => { throw new Error('kill'); }; await assert.rejects(startLaunch(job(),deps));
+  const ref = {...backend.sessions()[0].ref,backend:'codex-app-server'}, codex = createFakeBackend({id:'codex-app-server',clock}), settled: string[] = [];
+  deps.ledger.updateJob(job().jobId,{backend:'codex-app-server',sessionRef:ref}); deps.backends.set('codex-app-server',codex);
+  codex.reattach = async () => { throw Object.assign(new Error('refused'),{[OWNED_LAUNCH_REFUSAL]:{ref,reason:'no_rollout'}}); };
+  codex.settleOwned = async r => { settled.push(r.id); };
+  let checked = false; deps.unanswered = () => !checked;
+  assert.equal((await reattachAll(deps))[0].outcome,'unreachable'); assert.equal(job().terminal,null); assert.deepEqual(settled,[]);
+  checked = true; clock.advance(30000);
+  assert.equal((await retryPending(deps))[0].outcome,'lost'); assert.deepEqual(settled,[ref.id]);
+  assert.equal((reports().at(-1)!.output as Record<string,unknown>).error,'backend_error');
+});
+
+test('an answer that was asked for before the first check ended is not taken as final either', async t => {
+  const {deps,clock,job,backend} = setup(t);
+  await startLaunch(job(),deps);
+  let checked = false; deps.unanswered = () => !checked;
+  const reattach = backend.reattach.bind(backend);
+  backend.reattach = async () => { checked = true; return {found:'none'}; };
+  assert.equal((await reattachAll(deps))[0].outcome,'unreachable'); assert.equal(job().terminal,null);
+  backend.reattach = reattach; clock.advance(30000);
+  assert.equal((await retryPending(deps))[0].outcome,'live');
+});
+
+test('before the first check has ended a session that is found is attached, and that of an ended job is settled', async t => {
+  const {deps,job,backend} = setup(t);
+  await startLaunch(job(),deps); deps.unanswered = () => true;
+  assert.equal((await reattachAll(deps))[0].outcome,'live'); assert.equal(job().reattachPending,false);
+  backend.failReattach(1); await reattachAll(deps); deps.jobs.report(job().jobId,'cancelled');
+  deps.clock = {...deps.clock,now:() => 1_000_000}; await retryPending(deps);
+  assert.equal(backend.sessions()[0].settles,1); assert.equal(job().reattachPending,false);
+});
+
+test('the note about a backend that stays away does not speak of a session when the job has not been started', async t => {
+  const {deps,ledger,clock} = setup(t);
+  deps.unanswered = () => true; await reattachAll(deps);
+  clock.advance(300000); await retryPending(deps);
+  const notes = ledger.pendingOutbox(100,clock.now()).map(r => r.payload as SendRequest).filter(p => p.kind === 'message');
+  assert.deepEqual(notes.map(n => n.content.text),['backend not ready; the job will be started when it is']);
 });

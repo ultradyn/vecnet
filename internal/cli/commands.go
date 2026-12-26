@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -150,6 +151,10 @@ admin (operator credential):
   principal scope <prn> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear)
        default scopes for peers it creates later; replaces both lists, as peer scope does
   principal list
+  principal rotate <prn> [--confirm-revoke]
+       prints a new secret, once; the old one, its open streams and the event subscriptions
+       made with it end at once. OAuth logins and secrets that its peers hold themselves stay.
+       The operator's own principal holds the secret in use here and asks for --confirm-revoke
   peer add --kind K --name N [--principal PRN]
   peer invite [--name N [--open-name]] [--kind K] [--principal PRN] [--ttl 24h] [--profile P] [--copy]
        adds the peer and prints a short block to paste to the agent (token valid --ttl,
@@ -1512,13 +1517,7 @@ type sendReceipt struct {
 // a stored key with the first response and sends nothing (PROTOCOL §2.2). It
 // keeps req in lostSend while the outcome is unknown.
 func (a *app) postSend(c *client, req envelope.SendRequest) (raw json.RawMessage, resp sendReceipt, err error) {
-	// An attempt that wrote nothing sent nothing, whatever its error says. The
-	// transport looks for another connection only when the last took nothing.
-	var written atomic.Bool
-	ctx := httptrace.WithClientTrace(a.ctx, &httptrace.ClientTrace{
-		GetConn:      func(string) { written.Store(false) },
-		WroteHeaders: func() { written.Store(true) },
-	})
+	ctx, written := traceWritten(a.ctx)
 	for attempt := 0; attempt < 2; attempt++ {
 		written.Store(false)
 		if err = c.do(ctx, http.MethodPost, "/v1/messages", nil, req, &raw); err == nil {
@@ -1537,6 +1536,17 @@ func (a *app) postSend(c *client, req envelope.SendRequest) (raw json.RawMessage
 		}
 	}
 	return raw, resp, err
+}
+
+// traceWritten returns the context for a request and whether that has written
+// anything. An attempt that wrote nothing sent nothing, whatever its error says. The
+// transport looks for another connection only when the last took nothing.
+func traceWritten(ctx context.Context) (context.Context, *atomic.Bool) {
+	written := new(atomic.Bool)
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn:      func(string) { written.Store(false) },
+		WroteHeaders: func() { written.Store(true) },
+	}), written
 }
 
 // retrySend reports a send worth one repeat: a transport failure or a gateway
@@ -2294,26 +2304,30 @@ func (a *app) cmdReceipt(args []string) error {
 // --- admin ---
 
 // emitObject prints an admin response: JSON as-is, else "key value" lines
-// in keys order.
+// in keys order. They go out in one write, so that a reader which stops after the
+// first line does not make the rest fail.
 func (a *app) emitObject(out map[string]any, keys ...string) error {
 	if a.json {
 		return a.emitValue(out)
 	}
+	var b bytes.Buffer
 	for _, k := range keys {
 		if v, ok := out[k]; ok {
-			fmt.Fprintf(a.stdout, "%s %v\n", k, v)
+			fmt.Fprintf(&b, "%s %v\n", k, v)
 		}
 	}
-	return nil
+	_, err := a.stdout.Write(b.Bytes())
+	return err
 }
 
 func (a *app) cmdPrincipal(args []string) error {
-	const usage = "usage: vecnet principal add --name N | principal limits <prn> --max-peers N --creates-per-hour N --kinds K[,K] | principal scope <prn> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear) | principal list"
+	const usage = "usage: vecnet principal add --name N | principal limits <prn> --max-peers N --creates-per-hour N --kinds K[,K] | principal scope <prn> (--allow IDS|--deny IDS|--allow IDS --deny IDS|--clear) | principal list | principal rotate <prn> [--confirm-revoke]"
 	specs := map[string]map[string]flagKind{
 		"add":    {"name": strFlag},
 		"limits": {"max-peers": strFlag, "creates-per-hour": strFlag, "kinds": strFlag},
 		"scope":  {"allow": multiFlag, "deny": multiFlag, "clear": boolFlag},
 		"list":   {},
+		"rotate": {"confirm-revoke": boolFlag},
 	}
 	// Parse the complete slice so flag values cannot be mistaken for a
 	// subcommand, and flags may appear before or after any positional.
@@ -2407,8 +2421,77 @@ func (a *app) cmdPrincipal(args []string) error {
 				p.PrincipalID, displayText(p.Name), p.Active, p.MaxPeers, p.Disabled, p.CreatesLastHour, p.CreatesPerHour, strings.Join(p.Kinds, ","), scopes)
 		}
 		return nil
+	case "rotate":
+		if len(o.pos) != 1 {
+			return usageErr(usage)
+		}
+		return a.principalRotate(o.pos[0], o.has("confirm-revoke"))
 	}
 	return usageErr(usage)
+}
+
+// principalRotate prints id's new secret. The operator's own principal holds the
+// credential that this command runs with, and the hub gives out no other: whoever
+// loses that answer is locked out, so its rotation needs confirm.
+func (a *app) principalRotate(id string, confirm bool) error {
+	var body struct {
+		Peers []opapi.PeerRow `json:"peers"`
+	}
+	if err := a.call(http.MethodGet, "/v1/admin/peers", nil, &body); err != nil {
+		return err
+	}
+	own := slices.ContainsFunc(body.Peers, func(p opapi.PeerRow) bool { return p.Peer.Kind == "operator" && p.PrincipalID == id })
+	if own && !confirm {
+		return usageErr(id + " is the operator's own principal, and its secret is the one in use here; nothing was changed. " +
+			"The new secret is shown once, and without it nobody can administer the hub. Re-run with --confirm-revoke, and save what it prints")
+	}
+	out, err := a.postRotate(id, own)
+	if err != nil {
+		return err
+	}
+	// A closed pipe must not end the process before it has said what is lost.
+	hookGuardSIGPIPE(func() { err = a.emitObject(out, "secret") })
+	if err != nil {
+		selection, missing := a.commandSelection()
+		word, _ := shellQuote(id)
+		next := fmt.Sprintf("`vecnet%s principal rotate %s` makes another one%s", selection, word, missing)
+		if own {
+			next = "without it nobody can administer the hub, and no command makes another operator secret; " +
+				"a backup of the hub's database from before the rotation still takes the old one"
+		}
+		return fmt.Errorf("the new secret could not be written (%w): the old secret has already ended, and the new one is lost unless the output holds all of it; %s", err, next)
+	}
+	if own {
+		where := "the config"
+		if path, name, _, err := a.profileSelection(); err == nil {
+			where = "profile " + name + " in " + path
+		}
+		fmt.Fprintf(a.stderr, "the operator secret from before no longer works; save the new one in %s, and use it wherever else the old one was, such as the web UI\n", where)
+	}
+	return nil
+}
+
+// postRotate asks the hub for id's new secret. When no answer says whether it was
+// made, it tells how to find out.
+func (a *app) postRotate(id string, own bool) (out map[string]any, err error) {
+	c, _, _, err := a.connect()
+	if err != nil {
+		return nil, err
+	}
+	ctx, written := traceWritten(a.ctx)
+	err = c.do(ctx, http.MethodPost, "/v1/admin/principals/"+pathEscape(id)+"/rotate", nil, nil, &out)
+	if secret, _ := out["secret"].(string); err == nil && secret == "" {
+		err = &hubError{Code: "bad_response", Message: "the hub answered without a secret"}
+	}
+	if written.Load() && unansweredSend(err) {
+		selection, missing := a.commandSelection()
+		check := fmt.Sprintf("`vecnet%s audit` lists a new rotate of this principal if it has, and then the old secret has ended and the new one is lost; run the same command again for a new one%s", selection, missing)
+		if own {
+			check = fmt.Sprintf("`vecnet%s whoami` answers `unauthenticated` if it has, and then the new secret is lost, nobody can administer the hub, and only a backup of its database from before the rotation still takes the old one; if whoami works, run the same command again%s", selection, missing)
+		}
+		fmt.Fprintf(a.stderr, "the rotation may have happened, although no answer says so: %s\n", check)
+	}
+	return out, err
 }
 
 func (a *app) principalRows() ([]opapi.PrincipalRow, error) {

@@ -451,6 +451,14 @@ test('symlink HOME and canonical authority override retain the same owner', { sk
   assert.ok(h.records().filter(r => !r.ack).every(r => r.env.VECNET_CODEX_BINDINGS === undefined));
 });
 
+test('an engine whose authority override leads elsewhere does not go live', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), before = h.records().length, opens = h.opens; await h.engine.stop();
+  h.deps.env.VECNET_CODEX_BINDINGS = h.plan.trace + '.elsewhere'; await h.relaunch();
+  for (let i = 0; i < 40 && !h.engine.liveness().live; i++) { await h.tick(500); await delay(10); }
+  assert.deepEqual(h.engine.liveness(), { live: false, reason: 'unverified_thread' });
+  assert.equal(h.opens, opens); assert.equal(h.records().length, before, 'no command was started');
+});
+
 test('restart clears recovery after the claim release already committed', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t, { status: active });
   h.fake.failNext('turn/steer', { code: -32602, message: 'invalid input' });

@@ -67,7 +67,7 @@ The launcher retains the generation-fenced exact-root connector. It never implic
 
 ## Set up Claude through ACP
 
-A host may instead select the ACP backend with an operator-pinned executable. The launcher starts that executable directly; arguments are separate repeatable flags, never a shell command. Claude ACP exposes only ask permissions. For a preset with provider `claude` the launcher also disallows the tools `EnterPlanMode` and `ExitPlanMode`: in plan mode Claude lets its own classifier approve commands instead of asking. Check that the adapter still honours this (`_meta.claudeCode.options.disallowedTools` in `session/new`) when you change its version. Its executable health check does not prove authentication or model availability; use the intended service account's existing approved Claude authentication. Setup never creates or copies credentials.
+A host may instead select the ACP backend with an operator-pinned executable. The launcher starts that executable directly; arguments are separate repeatable flags, never a shell command. On Windows setup takes a native `.exe` only. A preset that you edit can name the `.cmd` of an npm, pnpm or yarn package, which runs through `cmd.exe` with `NoDefaultCurrentDirectoryInExePath=1`, so that it does not run a `node` that lies in the workspace. The agent and the programs that it starts inherit this variable: there `cmd.exe`, Node 22 or later and Go start a program of the working directory only as `.\name`, as PowerShell always does. Claude ACP exposes only ask permissions. For a preset with provider `claude` the launcher also disallows the tools `EnterPlanMode` and `ExitPlanMode`: in plan mode Claude lets its own classifier approve commands instead of asking. Check that the adapter still honours this (`_meta.claudeCode.options.disallowedTools` in `session/new`) when you change its version. Its executable health check does not prove authentication or model availability; use the intended service account's existing approved Claude authentication. Setup never creates or copies credentials.
 
 ```sh
 vecnet --net PROFILE launcher setup --backend acp \
@@ -139,7 +139,7 @@ Use the `peer_id` that `peer add` printed.
     } } }
 ```
 
-  A preset names a T3 provider instance, a model and its option values exactly as `t3-bridge models --json` lists them. `runtime_modes` (optional) narrows the modes it offers; `route` (optional, `{base_url, key_file}`) makes `health()` probe a model route. `projects` (optional, `alias → {project_id}`) pins T3 project ids; otherwise the plugin resolves the project by `repo_root`.
+  A preset names a T3 provider instance, a model and its option values exactly as `t3-bridge models --json` lists them. `runtime_modes` (optional) narrows the modes it offers; `route` (optional, `{base_url, key_file}`) makes `health()` probe a model route; a route that has not answered in full after 5 s counts as unavailable. `projects` (optional, `alias → {project_id}`) pins T3 project ids; otherwise the plugin resolves the project by `repo_root`.
 
 **4. Check, install and start.**
 
@@ -348,7 +348,7 @@ An `output` over 8 KiB is replaced by `{output_truncated: true, summary}`.
 |---|---|
 | `policy_denied` | `reason`: `sender_kind`, `backend`, `preset`, `permission_mode`, `project`, `idle` or `expires_too_soon` |
 | `cap_reached` | `details {limit, running, open}`; `limit` names the cap (`limits.max_sessions`, `max_open_sessions`, `launches_per_hour`, …) |
-| `backend_unhealthy` | The backend is down; retry later or pick another launcher |
+| `backend_unhealthy` | The backend is down; retry later or pick another launcher. With `reason: "deadline"` the job was accepted before a restart of the launcher, but its backend was not ready before the job's deadline; nothing was started |
 | `backend_error` | The launch call failed; `settled_orphan: true` when a half-started session was found and settled |
 | `directory_unavailable` | The launcher does not know you yet and could not read the peer directory from the hub, although it tried for up to 10 minutes. Nothing was started; send a new launch later |
 | `invalid_input` | `input` failed the schema, or the `job_request` is malformed |
@@ -365,6 +365,8 @@ Every step here is **coordinator-only**: Max or the coordinator runs it, never a
 1. D9 first, Max's action: fix `paseo-bot.service`'s bad setting and the failed `paseo-bridge-watch` and `paseo-cache-prune` units.
 2. Move the `paseo` entry from `_disabled_backends` into `backends`, with `config` `{"bridge_bin": "/home/xertrov/.local/bin/paseo-bridge", "workspace_root": "<an absolute directory for launcher workspaces>", "presets": {"sol": {"preset": "<paseo-bridge preset>"}}}`.
 3. `just ln-run check --config …` must show `paseo` healthy with its presets; then restart the unit.
+
+The Paseo config also takes `poll_ms` (optional, 3000): the least time in milliseconds between two looks at a session that is idle or waits for a permission in Paseo.
 
 A Paseo settle never removes work: the agent's commits stay on `launch/<job_id>` (pushed too, when the requester set `deliver.push_branch`), and the sweep reclaims a workspace only after `workspace_retention_ms` and by the rules under [Workspaces of finished jobs](#workspaces-of-finished-jobs).
 
@@ -413,6 +415,7 @@ Record the evidence (job ids, link, screenshots of the T3 thread) in the build's
 | Unit exits 3 and stays stopped, `cursor_purged` | The hub no longer holds events the launcher missed while it was down, so launches, controls or inputs in that gap were never admitted. Check the open job threads and any launches sent to it meanwhile, then run once with `--accept-cursor-gap` (`node … main.ts run --config PATH --accept-cursor-gap`), which resumes from the hub's oldest retained event; then start the unit again |
 | `vecnet repair` says `managed launcher upgrade pending` | The launcher stays on its version until this is settled; the message names what differs from the recorded installation. Compare the unit and `launcher/p-<id>/` with your own changes, and look for open jobs, because a restart ends ACP jobs. Then run the command in the message, or `vecnet --net PROFILE launcher install --write` with the `--node`, `--source` and `--vecnet-bin` that you chose before. A running launcher is restarted soon after it, with `--start` at once. A project that you took out of the launcher does not hold it back: the repair removes the launcher from the record of that project |
 | Every launch `backend_unhealthy`; presence `blocked` | `just ln-run check` shows which backend is down and why |
+| `backend not ready after 10 s` | The launcher starts without waiting longer for this backend. It refuses the backend's launches with `backend_unhealthy` until the check that is still running ends. Meanwhile it looks for the sessions of the backend's open jobs every 30 s, and every 10 minutes once a job has waited for an hour, but ends no job as lost and starts none that it had accepted before. When the check ends it goes on with all of them at once. A check that takes over 10 minutes is given up for a new one, and then they go on at their next look after that has ended. `just ln-run check` shows what is wrong if the backend stays down |
 | `policy_denied` / `project` | The alias is not in the requester's `projects` ceiling (the default allows none) |
 | `backend_error` on `full-access` (T3) | `vecnet-launcher` is not in `full_access.callers`; see [T3 prerequisites](#t3-prerequisites) |
 | A requester's replies get 422 `expired` | It replied to an old reply; reply to the launch message |

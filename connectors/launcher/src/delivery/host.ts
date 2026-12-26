@@ -6,6 +6,8 @@ import type { CodexConnector, CodexConnectorOutcome } from '../codex/connector.t
 import { openDeliveryLease } from '../codex/connector-status.ts';
 import type { DeliveryLease } from '../codex/connector-status.ts';
 import { createClaudeDeliveryAdapter } from './claude-adapter.ts';
+import { createClaudeSnapshots, spawnClaudeSnapshot } from './claude-status.ts';
+import type { ClaudeSnapshots } from './claude-status.ts';
 import { createWatchPool } from './watch-pool.ts';
 import type { WatchPool } from './watch-pool.ts';
 
@@ -32,8 +34,9 @@ export interface DeliveryHostOptions {
   startCodex?: typeof startCodexConnector;
   /** The caller's adapter (passive Claude status). It receives the native
    * delivery adapter's current admissions (binding key -> generation),
-   * which are always empty when the delivery adapter is not constructed. */
-  auxiliary?: (native: () => ReadonlyMap<string, string>) => HostedAdapter;
+   * which are always empty when the delivery adapter is not constructed, and
+   * a snapshot source that uses the delivery adapter's last one if it can. */
+  auxiliary?: (native: () => ReadonlyMap<string, string>, fetchSnapshot: ClaudeSnapshots['recent']) => HostedAdapter;
   /** Notification-watch pool owned by this host; defaults to a fresh pool. */
   watchPool?: WatchPool;
   /** Pointer-only Claude native-delivery canary (task 7; Phase 2 task 3).
@@ -115,19 +118,20 @@ export function startDeliveryHost(o: DeliveryHostOptions): DeliveryHost {
     // The caller's adapter (passive Claude status) always rides the lease;
     // the native-delivery canary adapter composes beside it unless the kill
     // switch is thrown, and reports its admissions to the status adapter.
-    // The delivery adapter is built first so status can read it; status is
-    // listed (and so started) first. `auxiliary` is reassigned after every
+    // The delivery adapter is built first so status can read it, and started
+    // first so that status finds its snapshot. `auxiliary` is reassigned after every
     // built part, so a failure partway through (a throwing status factory, a
     // failing start) still drains everything already built — including the
     // never-started delivery adapter and its ledger.
     const adapters: HostedAdapter[] = [];
     const compose = () => { auxiliary = adapters.length === 1 ? adapters[0] : composeHosted([...adapters]); };
     try {
+      const snapshots = createClaudeSnapshots({ clock, run: spawnClaudeSnapshot(env) });
       let native = () => NO_ADMISSIONS;
       if (o.claudeDeliveryCanary) {
         const ledger = openLedger(codexRecoveryPath(env, location), clock);
         const delivery = (() => {
-          try { return createClaudeDeliveryAdapter({ pool: watchPool, clock, log, kv: ledger.kv('claude'), env }); }
+          try { return createClaudeDeliveryAdapter({ pool: watchPool, clock, log, kv: ledger.kv('claude'), env, fetchSnapshot: snapshots.fresh }); }
           catch (error) { ledger.close(); throw error; }
         })();
         native = () => delivery.admitted();
@@ -137,8 +141,8 @@ export function startDeliveryHost(o: DeliveryHostOptions): DeliveryHost {
         });
         compose();
       }
-      const base = o.auxiliary?.(native);
-      if (base) { adapters.unshift(base); compose(); }
+      const base = o.auxiliary?.(native, snapshots.recent);
+      if (base) { adapters.push(base); compose(); }
       if (adapters.length === 0) auxiliary = undefined;
       if (!stopping) auxiliary?.start();
     } catch {

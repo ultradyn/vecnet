@@ -9,6 +9,7 @@ export interface PaseoConfig {
   workspace_root: string;
   presets: Record<string, { preset: string; service_tier?: string; route?: { base_url: string; key_file?: string } }>;
   wait_s?: number;
+  poll_ms?: number;
 }
 export interface Agent { id: string; name: string; cwd?: string; status?: string; archived?: boolean; archivedAt?: string | null }
 export interface Preset { name: string; provider_model: string; mode: string | null; thinking?: string; description?: string }

@@ -246,11 +246,11 @@ func subscribeParams(cb *testhub.Callback, args map[string]any, secret, cursor s
 	return p
 }
 
-// letIn sends an events/subscribe and returns once the hub has authenticated it:
+// letIn sends an events call and returns once the hub has authenticated it:
 // the hub asks for the body (100 Continue) only after that. The answer follows.
-func letIn(t *testing.T, env *testhub.Env, access string, params map[string]any) <-chan subscribeAnswer {
+func letIn(t *testing.T, env *testhub.Env, access, method string, params map[string]any) <-chan subscribeAnswer {
 	t.Helper()
-	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "events/subscribe", "params": params})
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,13 +271,13 @@ func letIn(t *testing.T, env *testhub.Env, access string, params map[string]any)
 		defer close(answer)
 		resp, err := client.Do(req)
 		if err != nil {
-			t.Errorf("subscribe: %v", err)
+			t.Errorf("%s: %v", method, err)
 			return
 		}
 		defer resp.Body.Close()
 		out, err := io.ReadAll(resp.Body)
 		if err != nil {
-			t.Errorf("subscribe: %v", err)
+			t.Errorf("%s: %v", method, err)
 			return
 		}
 		answer <- subscribeAnswer{resp, string(out)}
@@ -285,14 +285,15 @@ func letIn(t *testing.T, env *testhub.Env, access string, params map[string]any)
 	select {
 	case <-in:
 	case <-time.After(time.Minute):
-		t.Fatal("the hub did not let the subscribe in")
+		t.Fatalf("the hub did not let the %s in", method)
 	}
 	return answer
 }
 
 // A subscribe waits for its callback, and longer behind another one for the same
 // callback. If the credential that asked ends meanwhile, the subscribe ends with
-// it: 401, as the next request gets, and nothing goes to that callback.
+// it: 401, as the next request gets, and nothing goes to that callback. An
+// unsubscribe waits behind it too, and deletes nothing then.
 func TestSubscribeInFlightEndsWithItsCredential(t *testing.T) {
 	ctx := context.Background()
 	admin := func(t *testing.T, env *testhub.Env, path string) {
@@ -387,26 +388,32 @@ func TestSubscribeInFlightEndsWithItsCredential(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(map[string]string{"challenge": challenge})
 				})
 				// The new secret asks for a challenge; the old one would need none.
-				challenged := letIn(t, env, access, subscribeParams(cb, one, webhook.NewSecret(), cursor))
+				challenged := letIn(t, env, access, "events/subscribe", subscribeParams(cb, one, webhook.NewSecret(), cursor))
 				select {
 				case <-held:
 				case <-time.After(time.Minute):
 					t.Fatal("no challenge")
 				}
-				queued := letIn(t, env, access, subscribeParams(cb, two, secret, ""))
+				waiting := map[string]<-chan subscribeAnswer{
+					"challenged subscribe": challenged,
+					"queued subscribe":     letIn(t, env, access, "events/subscribe", subscribeParams(cb, two, secret, "")),
+					"queued unsubscribe": letIn(t, env, access, "events/unsubscribe", map[string]any{
+						"name": events.Name, "arguments": two, "delivery": map[string]any{"mode": "webhook", "url": cb.URL},
+					}),
+				}
 
 				tc.cut(t, env, peer)
 				answerAll()
-				for which, answer := range map[string]<-chan subscribeAnswer{"challenged": challenged, "queued": queued} {
+				for which, answer := range waiting {
 					resp, ok := <-answer
 					if !ok {
 						continue // reported
 					}
-					if which == "queued" && strings.Contains(resp.body, `"not_linked"`) {
+					if which == "queued subscribe" && strings.Contains(resp.body, `"not_linked"`) {
 						continue // the login ended before the hub looked up its peer
 					}
 					if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(resp.Header.Get("WWW-Authenticate"), "resource_metadata=") {
-						t.Errorf("%s subscribe: %d %s; want the 401 of the next request", which, resp.StatusCode, resp.body)
+						t.Errorf("%s: %d %s; want the 401 of the next request", which, resp.StatusCode, resp.body)
 					}
 				}
 				subs, err := store.Active(ctx, env.Now.Now())

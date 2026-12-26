@@ -196,12 +196,14 @@ class T3Backend implements Backend {
     catch { ok=false; degraded.push('models unavailable'); }
     try { await this.bridge.call('t3_project_list',{},signal); }
     catch { ok=false; degraded.push('projects unavailable'); }
-    for (const [id,preset] of Object.entries(this.config.presets)) {
+    // All at once: checkRoute itself lets only a few of them run at a time.
+    const routes=await Promise.all(Object.values(this.config.presets).map(async ({route}) => {
+      if (!route) return true;
+      try { return (await this.ctx.checkRoute(route,signal)).ok; } catch { return false; }
+    }));
+    for (const [i,[id,preset]] of Object.entries(this.config.presets).entries()) {
       if (this.modes(preset,catalog).length === 0) degraded.push(this.ctx.redact(`preset ${id} unavailable`));
-      if (preset.route) {
-        try { if (!(await this.ctx.checkRoute(preset.route,signal)).ok) degraded.push(this.ctx.redact(`preset ${id} route unavailable`)); }
-        catch { degraded.push(this.ctx.redact(`preset ${id} route unavailable`)); }
-      }
+      if (!routes[i]) degraded.push(this.ctx.redact(`preset ${id} route unavailable`));
     }
     return {ok,version:'t3-bridge',...(degraded.length ? {degraded} : {})};
   }
