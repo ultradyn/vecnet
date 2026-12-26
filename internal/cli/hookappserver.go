@@ -109,7 +109,7 @@ func (a *app) appServerBound(s *hookState) {
 // An app-server claim is durable before it is printed: the caller's nonce
 // lets its crash-recovery ledger release even a claim whose output was lost.
 func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error, limit int) hookResult {
-	readTime := newHookReadTime(a.ctx)
+	readTime := newHookReadTime(a.ctx, hookClaimSaveShare)
 	empty := func() { _ = publish(appServerEmpty()) }
 	refuse := func() { _ = publish([]byte("{\"version\":1,\"deliveries\":[],\"refused\":\"identity_changed\"}\n")) }
 	// The engine disables a refused binding until it has a new generation, which
@@ -395,7 +395,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 					unseen[r.ID] = true
 				}
 			}
-			page, e := read(hookRead{after: first, patient: len(claimed) == 0, enough: func(id string) bool {
+			page, e := read(hookRead{after: first, patient: len(claimed) == 0, enough: func(_ envelope.Event, id string) bool {
 				delete(unseen, id)
 				return len(unseen) == 0
 			}})
@@ -442,8 +442,24 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		if waiting || len(claimed) > 0 && !mayRead() {
 			return finish(true)
 		}
-		after, size := s.AppCursor, readTime.limit(hookPollLimit, answered)
-		page, e := read(hookRead{after: after, limit: size, patient: len(claimed) == 0})
+		// A whole page is read up to one message more than the claim can still take.
+		newer := func(after string, limit int) hookRead {
+			r := hookRead{after: after, limit: limit}
+			if limit == hookPageLimit {
+				r.enough = hookPast(s, hookMaxItems-len(claimed), func(ev envelope.Event) bool {
+					p, e := priorityOf(ev)
+					return e == nil && allowed[p]
+				})
+			}
+			return r
+		}
+		after := s.AppCursor
+		first := func() hookRead {
+			r := newer(after, readTime.limit(answered))
+			r.patient = len(claimed) == 0
+			return r
+		}
+		page, e := read(first())
 		if hookPurged(e) {
 			oldest, _ := oldestCursor(e)
 			s.AppCursor = oldest
@@ -453,7 +469,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 				return a.ctx.Err()
 			}
 			after = oldest
-			page, e = read(hookRead{after: after, limit: size, patient: len(claimed) == 0})
+			page, e = read(first())
 			if e != nil && !hubFailed && !hookPurged(e) {
 				return e // the binding changed
 			}
@@ -469,7 +485,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		again := hubFailed // a failed read leaves an empty page
 		cut := false
 		for e == nil {
-			start, before := after, len(claimed)
+			start := after
 			for i, ev := range page.Events {
 				if a.ctx.Err() != nil {
 					return a.ctx.Err()
@@ -510,8 +526,8 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			if page.cut || len(claimed) == hookMaxItems || !page.more || !mayRead() {
 				break
 			}
-			after, size = page.NextCursor, readTime.next(size, page, len(claimed) > before)
-			next, e := read(hookRead{after: after, limit: size})
+			after = page.NextCursor
+			next, e := read(newer(after, hookPageLimit))
 			if hubFailed || hookPurged(e) {
 				break // the place is saved; the engine asks again
 			}

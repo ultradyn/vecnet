@@ -25,7 +25,7 @@ func TestHookAppServerReadsPastPagesWithoutAWake(t *testing.T) {
 	if got.Again || got.More != 0 {
 		t.Fatalf("last page: %q", out)
 	}
-	if want := []string{"e1.0 32", "e1.32 128"}; !slices.Equal(f.asked, want) {
+	if want := []string{"e1.0 32", "e1.32 500"}; !slices.Equal(f.asked, want) {
 		t.Fatalf("polls=%q, want %q", f.asked, want)
 	}
 	if got, out, _ = f.run(t, "c2", "wake"); got.Again || got.Retry || len(got.Deliveries) != 0 {
@@ -47,6 +47,57 @@ func TestHookAppServerLastReadAsksForAWholePage(t *testing.T) {
 	appHookIDs(t, got, "dly_401")
 	if got.Again || !slices.Equal(f.asked, []string{"e1.0 500"}) {
 		t.Fatalf("polls=%q output=%q", f.asked, out)
+	}
+}
+
+// The read of a whole page ends at the ninth wake, and messages for later are none.
+func TestHookAppServerStopsAWholePageAfterTheNinthWake(t *testing.T) {
+	for _, before := range []int{0, 4} { // wakes on the first page
+		t.Run(fmt.Sprint(before), func(t *testing.T) {
+			f := newAppHookFixture(t)
+			for i := range 70 {
+				wake := i >= hookPollLimit-before && i < hookPollLimit || i >= hookPollLimit+10
+				f.add(t, map[bool]string{true: "wake", false: "hold"}[wake], "text", "")
+			}
+			f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+				if n == 2 {
+					hookPartOf(w, r, f.events[hookPollLimit:], 10+hookMaxItems-before+1)
+				}
+				return n == 2
+			})
+			start := time.Now()
+			out, _ := runHook(t, f.env, f.claimArgs("c1", "wake")...)
+			// A read may take 13 s of the fixture's 20 s.
+			if took := time.Since(start); took > 10*time.Second || !strings.Contains(out, `"more":1`) {
+				t.Fatalf("output=%q after %s", out, took)
+			}
+			if s := f.state(t); s.AppCursor != fmt.Sprintf("e1.%d", 50-before) || len(s.Claims) != hookMaxItems {
+				t.Fatalf("state=%+v", s)
+			}
+		})
+	}
+}
+
+// Messages for later do not end the read, however many come before the wake.
+func TestHookAppServerReadsOnPastMessagesForLater(t *testing.T) {
+	f := newAppHookFixture(t)
+	for i := range 60 {
+		f.add(t, map[bool]string{true: "wake", false: "hold"}[i == 59], "text", "")
+	}
+	f.answerWith(func(n int, w http.ResponseWriter, _ *http.Request) bool {
+		if n == 2 {
+			raw, _ := json.Marshal(pollBody{Events: f.events[hookPollLimit:], NextCursor: "e1.60"})
+			_, _ = w.Write(raw[:len(raw)/2])
+			w.(http.Flusher).Flush()
+			time.Sleep(4 * hookPollRest)
+			_, _ = w.Write(raw[len(raw)/2:])
+		}
+		return n == 2
+	})
+	got, out, _ := f.run(t, "c1", "wake")
+	appHookIDs(t, got, "dly_60")
+	if got.Again || f.state(t).AppCursor != "e1.60" {
+		t.Fatalf("output=%q state=%+v", out, f.state(t))
 	}
 }
 

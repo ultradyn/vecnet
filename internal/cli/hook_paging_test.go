@@ -10,12 +10,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
@@ -111,9 +114,9 @@ func endHookPollsAfter(t *testing.T, d time.Duration) {
 // keepHookSaveShare keeps another share of the runs for the save.
 func keepHookSaveShare(t *testing.T, share float64) {
 	t.Helper()
-	previous := hookSaveShare
-	hookSaveShare = share
-	t.Cleanup(func() { hookSaveShare = previous })
+	hook, claim := hookSaveShare, hookClaimSaveShare
+	hookSaveShare, hookClaimSaveShare = share, share
+	t.Cleanup(func() { hookSaveShare, hookClaimSaveShare = hook, claim })
 	awaitHookWorkers(t) // one left behind still reads the share
 }
 
@@ -123,8 +126,9 @@ func TestHookPollTime(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
 	defer cancel()
-	run := newHookReadTime(ctx)
-	if !run.more(true, 0) || !newHookReadTime(t.Context()).more(true, time.Hour) {
+	run := newHookReadTime(ctx, hookClaimSaveShare)
+	hook := newHookReadTime(ctx, hookSaveShare)
+	if !run.more(true, 0) || !newHookReadTime(t.Context(), hookClaimSaveShare).more(true, time.Hour) {
 		t.Fatal("no time at the start of a run")
 	}
 	if run.more(true, 50*time.Minute) || !run.more(false, 50*time.Minute) {
@@ -134,9 +138,12 @@ func TestHookPollTime(t *testing.T) {
 	if last, save := end.Sub(run.last).Round(time.Minute), end.Sub(run.save).Round(time.Minute); last != 20*time.Minute || save != 12*time.Minute {
 		t.Fatalf("the last read of an hour starts %s and ends %s before the end, want 20 and 12 minutes", last, save)
 	}
+	if last, save := end.Sub(hook.last).Round(time.Minute), end.Sub(hook.save).Round(time.Minute); last != 20*time.Minute || save != 6*time.Minute {
+		t.Fatalf("that of a hook starts %s and ends %s before the end, want 20 and 6 minutes", last, save)
+	}
 	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Hour))
 	defer cancel()
-	if newHookReadTime(expired).more(false, 0) {
+	if newHookReadTime(expired, hookClaimSaveShare).more(false, 0) {
 		t.Fatal("time left in an expired run")
 	}
 }
@@ -183,7 +190,7 @@ func TestHookReadsPastPagesWithoutNews(t *testing.T) {
 		if ctx := contextOf(t, out); !strings.Contains(ctx, "behind two pages") || strings.Contains(ctx, "not shown yet") {
 			t.Fatalf("context=%q", ctx)
 		}
-		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 128"}) || readHookState(t, path).PollCursor != "e1.71" {
+		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 500"}) || readHookState(t, path).PollCursor != "e1.71" {
 			t.Fatalf("polls=%q state=%+v", got, readHookState(t, path))
 		}
 	})
@@ -206,7 +213,7 @@ func TestHookReadsPastPagesWithoutNews(t *testing.T) {
 			t.Fatalf("context=%q", ctx)
 		}
 		// The check before the ack reads everything since the last one.
-		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 128", ""}) || !slices.Equal(h.acks, []string{"e1.41"}) {
+		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 500", ""}) || !slices.Equal(h.acks, []string{"e1.41"}) {
 			t.Fatalf("polls=%q acks=%q", got, h.acks)
 		}
 	})
@@ -224,11 +231,11 @@ func TestHookReadsPastPagesWithoutNews(t *testing.T) {
 		env, path := hookFixture(t, h.serve)
 		seedHook(t, path, "e1.0")
 		out, _ := runHook(t, env, "--event", "user-prompt")
-		if s := readHookState(t, path); out != "" || s.PollCursor != "e1.160" || len(h.asked()) != 3 {
+		if s := readHookState(t, path); out != "" || s.PollCursor != "e1.160" || len(h.asked()) != 2 {
 			t.Fatalf("out=%q state=%+v polls=%q", out, s, h.asked())
 		}
 	})
-	t.Run("larger pages until there is news", func(t *testing.T) {
+	t.Run("whole pages after the first", func(t *testing.T) {
 		h := (&pagingHub{}).receipts(700).deliveries(1, "one").receipts(40).deliveries(1, "two")
 		env, path := hookFixture(t, h.serve)
 		seedHook(t, path, "e1.0")
@@ -236,15 +243,8 @@ func TestHookReadsPastPagesWithoutNews(t *testing.T) {
 		if ctx := contextOf(t, out); strings.Count(ctx, "delivery=dly_") != 2 {
 			t.Fatalf("context=%q", ctx)
 		}
-		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 128", "e1.160 500", "e1.660 500"}) {
+		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 500", "e1.532 500"}) {
 			t.Fatalf("polls=%q", got)
-		}
-		h = (&pagingHub{}).receipts(100).deliveries(1, "one").receipts(60).deliveries(1, "two")
-		env, path = hookFixture(t, h.serve)
-		seedHook(t, path, "e1.0")
-		runHook(t, env, "--event", "user-prompt")
-		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 128", "e1.160 32"}) {
-			t.Fatalf("polls=%q, want a small page after one with a message", got)
 		}
 	})
 	t.Run("a hub that repeats itself", func(t *testing.T) {
@@ -257,8 +257,11 @@ func TestHookReadsPastPagesWithoutNews(t *testing.T) {
 		env, path := hookFixture(t, h.serve)
 		seedHook(t, path, "e1.0")
 		runHook(t, env, "--event", "user-prompt")
-		if got := h.asked(); len(got) != 4 {
+		if got := h.asked(); len(got) != 3 {
 			t.Fatalf("polls=%q, want the first one without progress to end it", got)
+		}
+		if s := readHookState(t, path); s.PollShort {
+			t.Fatalf("state=%+v, but the time was not short", s)
 		}
 	})
 }
@@ -274,29 +277,197 @@ func TestHookReadLimit(t *testing.T) {
 		{7 * time.Hour, hookPageLimit},  // the read after this one could start, but not end
 		{11 * time.Hour, hookPageLimit}, // it could not start
 	} {
-		if got := run.limit(32, tc.took); got != tc.want {
+		if got := run.limit(tc.took); got != tc.want {
 			t.Errorf("limit after a request of %s = %d, want %d", tc.took, got, tc.want)
 		}
 	}
-	if got := (hookReadTime{}).limit(32, time.Hour); got != 32 {
+	if got := (hookReadTime{}).limit(time.Hour); got != 32 {
 		t.Errorf("limit in a run without an end = %d, want 32", got)
 	}
 }
 
-// With a distant hub a run has time for few reads, so its last one asks for all it
-// can get.
-func TestHookLastReadAsksForAWholePage(t *testing.T) {
-	h := (&pagingHub{}).receipts(400).deliveries(1, "behind the receipts")
-	h.answer = func(int, http.ResponseWriter, *http.Request) bool {
-		time.Sleep(1700 * time.Millisecond)
-		return false
+// A read of a whole page ends at the ninth message, and one that the run shows already
+// is none of them.
+func TestHookPast(t *testing.T) {
+	s := &hookState{Shown: []string{"dly_1"}, Displayed: []string{"dly_1"}}
+	enough := hookPast(s, 2, func(ev envelope.Event) bool { return ev.Type == "delivery" })
+	for i, step := range []struct {
+		id   string
+		want bool
+	}{{"dly_1", false}, {"dly_2", false}, {"", false}, {"dly_3", false}, {"dly_3", false}, {"dly_4", true}} {
+		if got := enough(envelope.Event{Type: "delivery"}, step.id); got != step.want {
+			t.Fatalf("event %d (%q): enough=%t, want %t", i+1, step.id, got, step.want)
+		}
+	}
+	enough = hookPast(s, 0, func(ev envelope.Event) bool { return ev.Type != "delivery" })
+	if enough(envelope.Event{Type: "delivery"}, "dly_9") {
+		t.Fatal("a message that the run does not take ended the read")
+	}
+}
+
+// Once a run has more than it can show, the rest of a long page is not waited for.
+func TestHookStopsAWholePageAfterTheNinthMessage(t *testing.T) {
+	for _, before := range []int{0, 4} { // messages on the first page
+		t.Run(fmt.Sprint(before), func(t *testing.T) {
+			h := (&pagingHub{}).receipts(hookPollLimit-before).deliveries(before, "text").receipts(8).deliveries(30, "text")
+			h.answer = func(n int, w http.ResponseWriter, r *http.Request) bool {
+				if n == 2 {
+					hookPartOf(w, r, h.events[hookPollLimit:], 8+hookMaxItems-before+1)
+				}
+				return n == 2
+			}
+			env, path := hookFixture(t, h.serve)
+			seedHook(t, path, "e1.0")
+			start := time.Now()
+			out, _ := runHook(t, env, "--event", "user-prompt")
+			// A read may take 13 s of the fixture's 20 s.
+			if took := time.Since(start); took > 10*time.Second {
+				t.Fatalf("the read of the second page took %s", took)
+			}
+			if ctx := contextOf(t, out); strings.Count(ctx, "delivery=dly_") != hookMaxItems || !strings.Contains(ctx, "(+1 or more more not shown yet:") {
+				t.Fatalf("context=%q", ctx)
+			}
+			if s := readHookState(t, path); s.PollCursor != fmt.Sprintf("e1.%d", 48-before) || s.PollShort {
+				t.Fatalf("state=%+v", s)
+			}
+		})
+	}
+}
+
+// A run that ended for lack of time leaves a mark, and the next one asks for a whole
+// page at once. The mark goes with a run that shows all it can or reaches the end.
+func TestHookAsksForAWholePageAfterAShortRun(t *testing.T) {
+	short := func(t *testing.T, h *pagingHub) (map[string]string, string) {
+		t.Helper()
+		env, path := hookFixture(t, h.serve)
+		seedHook(t, path, "e1.0")
+		h.answer = func(n int, _ http.ResponseWriter, _ *http.Request) bool {
+			if n == 1 {
+				time.Sleep(700 * time.Millisecond)
+			}
+			return false
+		}
+		share := hookPollShare
+		endHookPollsAfter(t, 500*time.Millisecond)
+		runHook(t, env, "--event", "user-prompt")
+		hookPollShare = share // the next run has time
+		if s := readHookState(t, path); !s.PollShort || s.PollCursor != "e1.32" {
+			t.Fatalf("state=%+v, want the mark", s)
+		}
+		return env, path
+	}
+	t.Run("to the end of the log", func(t *testing.T) {
+		h := (&pagingHub{}).receipts(400).deliveries(1, "behind the receipts")
+		env, path := short(t, h)
+		out, _ := runHook(t, env, "--event", "user-prompt")
+		if s := readHookState(t, path); !strings.Contains(out, "behind the receipts") || s.PollShort {
+			t.Fatalf("out=%q state=%+v", out, s)
+		}
+		if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "poll_short") {
+			t.Fatalf("state=%s, %v", raw, err)
+		}
+		runHook(t, env, "--event", "user-prompt")
+		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32", "e1.32 500", "e1.401 32"}) {
+			t.Fatalf("polls=%q", got)
+		}
+	})
+	t.Run("all that a run can show", func(t *testing.T) {
+		h := (&pagingHub{}).receipts(40).deliveries(30, "text")
+		env, path := short(t, h)
+		runHook(t, env, "--event", "user-prompt")
+		if s := readHookState(t, path); s.PollShort || s.PollCursor != "e1.48" {
+			t.Fatalf("state=%+v", s)
+		}
+	})
+	t.Run("fewer, because they are long", func(t *testing.T) {
+		h := (&pagingHub{}).receipts(40).deliveries(30, strings.Repeat(`"`, 300))
+		env, path := short(t, h)
+		a := &app{ctx: t.Context(), stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard, getenv: func(k string) string { return env[k] }, inHook: true}
+		shown := 0
+		a.hookRun([]string{"--event", "user-prompt"}, hookNow, hookAfterPoll, func(data []byte) error {
+			shown = strings.Count(string(data), "delivery=dly_")
+			return nil
+		}, hookPipeAtomicBytes)
+		if s := readHookState(t, path); shown == 0 || shown >= hookMaxItems || !s.PollShort {
+			t.Fatalf("%d messages, state=%+v, want the mark for those that did not fit", shown, s)
+		}
+	})
+	t.Run("a failure keeps the mark", func(t *testing.T) {
+		h := (&pagingHub{}).receipts(400).deliveries(1, "text")
+		env, path := short(t, h)
+		h.mu.Lock()
+		h.answer = func(_ int, w http.ResponseWriter, _ *http.Request) bool {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		h.mu.Unlock()
+		runHook(t, env, "--event", "user-prompt")
+		if s := readHookState(t, path); !s.PollShort || s.PollCursor != "e1.32" {
+			t.Fatalf("state=%+v", s)
+		}
+	})
+	t.Run("a purged cursor", func(t *testing.T) {
+		h := (&pagingHub{}).receipts(400).deliveries(1, "text")
+		env, _ := short(t, h)
+		h.mu.Lock()
+		h.polls = nil
+		h.answer = func(n int, w http.ResponseWriter, _ *http.Request) bool {
+			if n == 1 {
+				w.WriteHeader(http.StatusConflict)
+				fmt.Fprint(w, `{"error":{"code":"cursor_purged","details":{"oldest_cursor":"e1.50"}}}`)
+			}
+			return n == 1
+		}
+		h.mu.Unlock()
+		out, _ := runHook(t, env, "--event", "user-prompt")
+		if got := h.asked(); !strings.Contains(out, "delivery=dly_401 ") || !slices.Equal(got, []string{"e1.32 500", "e1.50 500"}) {
+			t.Fatalf("polls=%q out=%q", got, out)
+		}
+	})
+}
+
+// A vecnet from before the mark reads the file, and drops it when it writes. A strict
+// writer of this one removes it with the identity it was for.
+func TestHookShortMarkInTheStateFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "p.json")
+	seedState(t, path, hookState{PollCursor: "e1.0", Shown: []string{}, PollShort: true})
+	if s := readHookState(t, path); !s.PollShort {
+		t.Fatalf("state=%+v", s)
+	}
+	oldWriter(t, path)
+	if s := readHookState(t, path); s.PollShort || s.PollCursor != "e1.0" {
+		t.Fatalf("state=%+v", s)
+	}
+	id := hookIdentity{Hub: "http://hub", Caller: "peer_a", Cred: "0123456789abcdef"}
+	seedState(t, path, hookState{Hub: id.Hub, Caller: id.Caller, Cred: id.Cred, PollCursor: "e1.5", PollShort: true})
+	id.Hub = "http://other"
+	if err := (stateFile{path}).updateMode(t.Context(), func(s *hookState) error { s.bind(id); return nil }, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "poll_short") {
+		t.Fatalf("the mark survived the reset: %s, %v", raw, err)
+	}
+}
+
+// The read after a message stops while there is time to save it.
+func TestHookLeavesTimeToSave(t *testing.T) {
+	h := (&pagingHub{}).receipts(31).deliveries(1, "text").receipts(40)
+	h.answer = func(n int, w http.ResponseWriter, r *http.Request) bool {
+		if n == 2 {
+			hookPartOf(w, r, nil, -1)
+		}
+		return n == 2
 	}
 	env, path := hookFixture(t, h.serve)
 	seedHook(t, path, "e1.0")
-	endHookPollsAfter(t, 3*time.Second)
+	keepHookSaveShare(t, 0.9) // of 20 s, where a read may otherwise take 13 s
+	start := time.Now()
 	out, _ := runHook(t, env, "--event", "user-prompt")
-	if got := h.asked(); !strings.Contains(out, "behind the receipts") || !slices.Equal(got, []string{"e1.0 32", "e1.32 500"}) {
-		t.Fatalf("polls=%q out=%q", got, out)
+	if took := time.Since(start); took > 10*time.Second || !strings.Contains(contextOf(t, out), "delivery=dly_32 ") {
+		t.Fatalf("out=%q after %s", out, took)
+	}
+	if s := readHookState(t, path); s.PollCursor != "e1.32" || !s.PollShort || len(s.Displayed) != 1 {
+		t.Fatalf("state=%+v", s)
 	}
 }
 
@@ -839,3 +1010,122 @@ func TestHookOutputFitsWhateverALaterPageAdds(t *testing.T) {
 		}
 	}
 }
+
+// pipeListener hands the server's ends of the connections that dial makes to an
+// http.Server.
+type pipeListener struct{ conns chan net.Conn }
+
+func (l pipeListener) Accept() (net.Conn, error) {
+	c, ok := <-l.conns
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return c, nil
+}
+func (l pipeListener) Close() error { close(l.conns); return nil }
+func (pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// hookFarHub serves h to profile p from a distance: each request takes one round trip,
+// and a new connection takes one more, or two over TLS. Everything is in memory, so in
+// a synctest bubble the clock counts these times and nothing else. next ends a run's
+// connections: each hook is a process of its own.
+func hookFarHub(t *testing.T, roundTrip time.Duration, tls bool, h *pagingHub) (env map[string]string, path string, next func()) {
+	t.Helper()
+	env = hookTestEnv(t)
+	setHookBudget(t, hookBudgetProduct)
+	l := pipeListener{make(chan net.Conn)}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(roundTrip)
+		h.serve(w, r)
+	})}
+	go srv.Serve(l)
+	dial := func(trips int) func(context.Context, string, string) (net.Conn, error) {
+		return func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if !sleepCtx(ctx, time.Duration(trips)*roundTrip) {
+				return nil, ctx.Err()
+			}
+			client, server := net.Pipe()
+			l.conns <- server
+			return client, nil
+		}
+	}
+	transport := &http.Transport{DialContext: dial(1), DialTLSContext: dial(2)}
+	previous := http.DefaultTransport
+	http.DefaultTransport = transport
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		http.DefaultTransport = previous
+		srv.Close()
+	})
+	url := map[bool]string{false: "http://127.0.0.1:1", true: "https://127.0.0.1:1"}[tls]
+	if err := cliFixtureMkdirAll(filepath.Dir(env["VECNET_CONFIG"]), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliFixtureWriteFile(env["VECNET_CONFIG"], fmt.Appendf(nil, "default = \"p\"\n[profiles.p]\nhub = %q\nsecret = \"vn_peer_test\"\n", url), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path, err := statePath(func(k string) string { return env[k] }, "p", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An earlier run has asked the hub who the caller is.
+	seedState(t, path, hookState{Hub: normalizeHub(url), Caller: "peer_test", Cred: hookCredential("vn_peer_test"), PollCursor: "e1.0", Shown: []string{}})
+	return env, path, transport.CloseIdleConnections
+}
+
+// A distant hub leaves time for one or two reads in a run. Messages with other events
+// between them come in one prompt while two reads fit, and else in two.
+func TestHookOverADistance(t *testing.T) {
+	hookCatchSIGPIPE() // its goroutine must not belong to a bubble
+	logs := map[string]*pagingHub{}
+	for _, others := range []int{12, 31} {
+		h := &pagingHub{}
+		for range hookMaxItems {
+			h.receipts(others).deliveries(1, "text")
+		}
+		logs[fmt.Sprintf("%d messages, %d other events before each", hookMaxItems, others)] = h
+	}
+	for _, others := range []int{40, 150, 400} {
+		logs[fmt.Sprintf("a message behind %d other events", others)] = (&pagingHub{}).receipts(others).deliveries(1, "text")
+	}
+	for name, log := range logs {
+		var want []string
+		for _, ev := range log.events {
+			if ev.Type == "delivery" {
+				want = append(want, "delivery=dly_"+strings.TrimPrefix(ev.Cursor, "e1.")+" ")
+			}
+		}
+		for _, tls := range []bool{false, true} {
+			for _, roundTrip := range []time.Duration{200, 300, 400} {
+				t.Run(fmt.Sprintf("%s/tls=%t/%d ms", name, tls, roundTrip), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						h := &pagingHub{events: log.events}
+						env, path, next := hookFarHub(t, roundTrip*time.Millisecond, tls, h)
+						prompts := 1
+						if tls && roundTrip == 400 {
+							prompts = 2 // the first page has taken 1.2 s of the 1.5
+						}
+						var got []string
+						for n := 1; n <= prompts; n++ {
+							start := time.Now()
+							out, errs := runHook(t, env, "--event", "user-prompt")
+							if took := time.Since(start); took >= hookBudget {
+								t.Fatalf("prompt %d took %s", n, took)
+							}
+							got = append(got, hookDeliveries.FindAllString(out, -1)...)
+							if s := readHookState(t, path); s.PollShort != (n < prompts) || errs != "" {
+								t.Fatalf("after prompt %d of %d: state=%+v stderr=%q", n, prompts, s, errs)
+							}
+							next()
+						}
+						if !slices.Equal(got, want) {
+							t.Fatalf("%d prompts showed %q, want %q; polls=%q", prompts, got, want, h.asked())
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+var hookDeliveries = regexp.MustCompile(`delivery=\S+ `)

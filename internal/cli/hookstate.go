@@ -51,7 +51,10 @@ type hookState struct {
 	LastPostToolPoll time.Time `json:"last_post_tool_poll,omitzero"`
 	// PollStalls counts the hook runs in a row that used up their time. It sets
 	// how long tool hooks leave the hub alone (hookPause).
-	PollStalls  int `json:"poll_stalls,omitempty"`
+	PollStalls int `json:"poll_stalls,omitempty"`
+	// PollShort says that the last hook run had no time to read to the end of the
+	// log, so the next one asks for a whole page at once.
+	PollShort   bool `json:"poll_short,omitempty"`
 	hookBinding `json:"-"`
 }
 
@@ -284,7 +287,7 @@ func (f stateFile) updateBy(ctx context.Context, fn func(*hookState) error, stri
 			}
 		}
 		for key := range prior {
-			for _, known := range []string{"hub", "caller", "as", "cred", "app_cursor", "replay", "claims", "poll_cursor", "shown", "displayed", "backlog_clear", "last_post_tool_poll", "poll_stalls"} {
+			for _, known := range []string{"hub", "caller", "as", "cred", "app_cursor", "replay", "claims", "poll_cursor", "shown", "displayed", "backlog_clear", "last_post_tool_poll", "poll_stalls", "poll_short"} {
 				if strings.EqualFold(key, known) {
 					delete(prior, key)
 					break
@@ -402,7 +405,7 @@ func (s *hookState) bind(id hookIdentity) bool {
 		s.Displayed = nil
 		s.AppCursor, s.Replay, s.Claims = "", nil, nil
 		s.BacklogClear = false
-		s.PollStalls = 0
+		s.PollStalls, s.PollShort = 0, false
 	}
 	s.Hub, s.As = id.Hub, id.As
 	if id.Caller != "" {
