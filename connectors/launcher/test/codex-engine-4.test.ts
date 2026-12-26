@@ -13,6 +13,7 @@ import type { InflightRow } from '../src/codex/engine.ts';
 import { CodexRpcError } from '../src/codex/rpc.ts';
 import type { CodexRpc } from '../src/codex/rpc.ts';
 import type { AllowedMethod } from '../src/codex/protocol.ts';
+import { createWatchPool } from '../src/delivery/watch-pool.ts';
 import { threadId, minute, hour, stub, eventually, harness, active, row, receiptSettles, claimReservations, deliveryGuards, ambiguousAfterAccept } from './codex-engine-harness.ts';
 import type { RecoveryHarness } from './codex-engine-harness.ts';
 
@@ -1659,23 +1660,31 @@ for (const place of ['recallEarlierBindings', 'verifyAdmission', 'openWatch', 's
   if (place === 'transmit') assert.ok(h.releases().length, 'the claim of the failed guard is released');
 });
 
-for (const fault of ['cannot be opened once', 'is not valid for a while'] as const) test(`the row of an earlier binding waits for an authority file that ${fault} at the start`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+for (const fault of ['cannot be opened once', 'is not valid for a while', 'is not valid while the limit ends', 'is not valid while the engine stops and starts again'] as const) test(`the row of an earlier binding waits for an authority file that ${fault} at the start`, { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t, { status: active });
   h.fake.withholdNextItem(); await h.wake(); const sent = h.rows()[0]; assert.equal(h.sends().length, 1);
   await rebind(h); const path = authorityOf(h), good = readFileSync(path, 'utf8'), opens = h.opens;
   const hit = fault === 'cannot be opened once' ? shortageAt(t, 'recallEarlierBindings') : undefined;
   if (!hit) writeFileSync(path, '{');
+  const watchPool = createWatchPool({ log: h.log }); t.after(() => watchPool.close());
+  h.deps.watchPool = watchPool; // As in the connector. An engine closes a pool of its own when it stops.
   await h.relaunch(); await h.sync();
   if (hit) assert.equal(hit.count, 1);
-  else { for (let i = 0; i < 20; i++) await h.tick(1000); }
+  // The connector does either at any time, and neither may judge the row.
+  if (fault === 'is not valid while the limit ends') h.engine.setOverLimit(false);
+  if (fault === 'is not valid while the engine stops and starts again') { await h.engine.stop(); h.engine.start(); }
+  if (!hit) { for (let i = 0; i < 20; i++) await h.tick(1000); }
   assert.equal(h.opens, opens, 'nothing is started before the file has told whose the row is');
   assert.equal(quarantines(h), 0); assert.ok(h.kv.get('inflight:' + sent.key));
   if (!hit) writeFileSync(path, good);
   for (let i = 0; i < 200 && h.engine.state() !== 'ready'; i++) { await h.tick(100); await delay(5); }
   await connected(h, 3);
   assert.deepEqual(h.engine.liveness(), { live: true }); assert.deepEqual(h.engine.setAside(), ['w1']); assert.equal(quarantines(h), 0);
-  await h.wake([{ id: 'w2', priority: 'wake' }]); await connected(h, 10);
-  assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2'], 'each wake is sent once');
+  await h.wake([{ id: 'w2', priority: 'wake' }]);
+  // wake() does not wait for the watch of an engine that was only started again.
+  await eventually(() => h.records().some(r => r.ack && r.watchRevision === h.plan.revision), 'the watch announces the wake');
+  for (let i = 0; i < 200 && h.sends().length < 2; i++) { await h.tick(100); await delay(5); }
+  await connected(h, 10); assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2'], 'each wake is sent once');
 });
 
 test('a damaged row beside the release of an earlier binding still disables the binding', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
