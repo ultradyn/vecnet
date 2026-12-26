@@ -1121,6 +1121,10 @@ func TestLauncherRepairCommandFollowsTheInstalledLauncher(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "launcher install --write") || !strings.Contains(err.Error(), " --source '"+own+"'") {
 				t.Fatalf("the own source is not named: %v", err)
 			}
+			// The launcher was running when the unfinished upgrade began.
+			if restart := strings.Contains(err.Error(), "launcher install --write --start "); restart != (unfinished != nil) {
+				t.Fatalf("restarts the launcher: %t: %v", restart, err)
+			}
 		})
 	}
 	// Without a readable record of the installed launcher the older one has to do.

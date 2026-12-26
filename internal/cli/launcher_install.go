@@ -509,6 +509,22 @@ func launcherUnit(template []byte, m launcherInstall, config, vecnetConfig, home
 	return strings.NewReplacer(replacements...).Replace(unit), nil
 }
 
+// launcherHintRestart names the restart that an installation beside a running
+// launcher leaves to the user. What it cannot read it does not mention.
+func (a *app) launcherHintRestart(root *launcherRoot) {
+	raw, err := launcherManagedRead(root, "managed.json")
+	if err != nil {
+		return
+	}
+	var meta launcherManaged
+	if launcherDecode(raw, &meta) != nil {
+		return
+	}
+	if state, err := a.launcherManagerInspect(meta, true); err == nil && state.Active == "active" {
+		a.warn("launcher %s is still running what it was started with; to restart it, which ends its ACP sessions, run %s", meta.Profile, launcherInstallCommand(meta, true))
+	}
+}
+
 func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
 		return usageErr("launcher install requires Linux/systemd or Windows Task Scheduler")
@@ -731,5 +747,8 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 		return err
 	}
 	launcherPruneBinaries(a.ctx, launcherManaged{ConfigPath: p.Config, UnitPath: p.Unit, DataPath: p.Data}, "")
+	if !o.has("start") {
+		a.launcherHintRestart(manifestRoot)
+	}
 	return a.emitValue(plan)
 }

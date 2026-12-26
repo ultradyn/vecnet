@@ -871,7 +871,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		old = meta
 		oldRaw = baseline
 		if !bytes.Equal(current, baseline) && !bytes.Equal(current, target.Raw) {
-			return done, fmt.Errorf("managed metadata differs from verified target; review the launcher, then run %s (a running launcher is restarted soon after, with --start at once)", launcherInstallCommand(installed, false))
+			return done, fmt.Errorf("managed metadata differs from verified target; review the launcher, then run %s (add --start to restart a running launcher, which ends its ACP sessions)", launcherInstallCommand(installed, false))
 		}
 	}
 	config, err := launcherManagedRead(root, filepath.Base(meta.ConfigPath))

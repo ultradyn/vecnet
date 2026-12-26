@@ -438,6 +438,48 @@ func TestLauncherUpgradeKeepsTheCopyThatRanBefore(t *testing.T) {
 	}
 }
 
+// Nothing restarts the launcher after such an installation, so it is said.
+func TestLauncherInstallNamesARunningLauncher(t *testing.T) {
+	const hint = "is still running what it was started with"
+	for _, tc := range []struct {
+		name    string
+		prepare func(t *testing.T, state string)
+		args    []string
+		want    bool
+	}{
+		{"running", nil, nil, true},
+		{"restarted", nil, []string{"--start"}, false},
+		{"stopped", func(t *testing.T, state string) {
+			if err := os.WriteFile(filepath.Join(state, "active"), []byte("inactive"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, nil, false},
+		{"unknown", func(t *testing.T, state string) {
+			if err := os.WriteFile(filepath.Join(state, "uncertain"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _, _, _, state := launcherUpgradeFixture(t, true)
+			t.Chdir(t.TempDir())
+			if tc.prepare != nil {
+				tc.prepare(t, state)
+			}
+			code, out, errs := f.run(t, append([]string{"install", "--write"}, tc.args...)...)
+			if code != 0 || !json.Valid([]byte(out)) {
+				t.Fatalf("exit %d %s", code, errs)
+			}
+			if got := strings.Contains(errs, hint) && strings.Contains(errs, "vecnet --net 'launcher/test' launcher install --write --start --node "); got != tc.want {
+				t.Fatalf("said %t, want %t: %s", got, tc.want, errs)
+			}
+			if restarted := strings.Contains(launcherTestCommands(t, state), "--user restart "); restarted != (len(tc.args) > 0) {
+				t.Fatalf("restarted: %t", restarted)
+			}
+		})
+	}
+}
+
 // launcherTestProcess starts a process that looks like the launcher which a repair
 // by the running version starts, and returns its id. It waits for input.
 func launcherTestProcess(t *testing.T, f launcherFixture) int {
