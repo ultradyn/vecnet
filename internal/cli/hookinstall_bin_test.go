@@ -917,16 +917,28 @@ func TestWindowsHooksTakeProgramsBelowTheRootOfADrive(t *testing.T) {
 		}
 	}
 	// All clients write their default file into the root, and pi's global one elsewhere.
-	for _, client := range []string{"pi", "claude", "codex", "pi --global"} {
+	for _, tc := range []struct {
+		args    []string
+		refused bool
+	}{
+		{[]string{"pi"}, true},
+		{[]string{"claude"}, true},
+		{[]string{"codex"}, true},
+		{[]string{"pi", "--global"}, false},
+		{[]string{"claude", "--settings", ofUser}, false},
+		// Claude Code runs the MCP server in sessions in the root.
+		{[]string{"claude", "--settings", ofUser, "--mcp"}, true},
+		{[]string{"claude", "--settings", ofUser, "--mcp", "--settings-only"}, false},
+	} {
 		env := map[string]string{"PATH": filepath.Dir(installed), "PI_CODING_AGENT_DIR": filepath.Join(root, "agent")}
 		a := &app{ctx: context.Background(), stdout: io.Discard, stderr: io.Discard, getenv: func(k string) string { return env[k] }}
-		args := append([]string{"--client"}, strings.Fields(client)...)
-		if client != "codex" {
+		args := append([]string{"--client"}, tc.args...)
+		if tc.args[0] != "codex" {
 			args = append(args, "--profile", "p")
 		}
 		var refused *refusedError
-		if err := a.cmdHookInstall(args); client == "pi --global" && err != nil || client != "pi --global" && !errors.As(err, &refused) {
-			t.Errorf("%s: %v", client, err)
+		if err := a.cmdHookInstall(args); !tc.refused && err != nil || tc.refused && !errors.As(err, &refused) {
+			t.Errorf("%q: %v", tc.args, err)
 		}
 	}
 }

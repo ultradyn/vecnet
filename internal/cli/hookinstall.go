@@ -162,11 +162,12 @@ func hookExe(path string) bool {
 }
 
 // hookBin returns the program that hooks in the file target, and an MCP server,
-// name for bin; target is empty for the default file. Windows can look for a bare
+// name for bin; target is empty for the default file, and projects are more
+// directories that a session with them can start in. Windows can look for a bare
 // name in the working directory, which is the project, before PATH. So there it is
 // the absolute path of an .exe, or the installation is refused. A build in a
 // worktree gets a warning, and none is taken unattended, where nobody reads it.
-func (a *app) hookBin(bin, target string, unattended bool) (string, error) {
+func (a *app) hookBin(bin, target string, unattended bool, projects ...string) (string, error) {
 	if hookInstallOS != "windows" || filepath.IsAbs(bin) && hookExe(bin) {
 		return bin, nil // the caller has warned about it
 	}
@@ -182,7 +183,7 @@ func (a *app) hookBin(bin, target string, unattended bool) (string, error) {
 		fmt.Fprintf(a.stderr, "using %s, the program behind %s\n", program, bin)
 		return program, nil
 	}
-	ofProject := a.hookProjectPrograms(target, unattended)
+	ofProject := a.hookProjectPrograms(target, unattended, projects...)
 	built := func(program string) bool { return inWorktree(program) || inWorktree(hookResolvePath(program)) }
 	program, err := hookInstallBin(bin, a.getenv("PATH"), func(dir, program string) bool {
 		return ofProject(dir, program) || unattended && built(program)
@@ -197,7 +198,7 @@ func (a *app) hookBin(bin, target string, unattended bool) (string, error) {
 // of the hooks in target, in the working directory and, unattended, in every project
 // of the inventory: the background repair does not know in which one the command ran
 // that started it. dir is the entry of PATH that led to program.
-func (a *app) hookProjectPrograms(target string, unattended bool) func(dir, program string) bool {
+func (a *app) hookProjectPrograms(target string, unattended bool, projects ...string) func(dir, program string) bool {
 	homes := []string{platform.Home(a.getenv), a.getenv("USERPROFILE")} // HOME can name another one
 	// npm and others install below the user's own directory. That one, or one above
 	// it, is no project, even if it is a repository.
@@ -205,7 +206,7 @@ func (a *app) hookProjectPrograms(target string, unattended bool) func(dir, prog
 		return slices.ContainsFunc(homes, func(home string) bool { return home != "" && hookPathBelow(home, project) })
 	}
 	cwd, _ := os.Getwd()
-	projects := []string{a.getenv("CLAUDE_PROJECT_DIR"), a.localProjectRoot}
+	projects = append(slices.Clone(projects), a.getenv("CLAUDE_PROJECT_DIR"), a.localProjectRoot)
 	starts := append(slices.Clone(projects), cwd)
 	// The directories of target, as given and resolved: a link can lead into a project
 	// or out of it, and both ends count.
@@ -494,7 +495,12 @@ func (a *app) cmdHookInstall(args []string) error {
 				target = filepath.Join(dir, "extensions", piExtensionName(profile))
 			}
 		}
-		if bin, err = a.hookBin(bin, target, false); err != nil {
+		var projects []string
+		if registerMCP { // for the working directory, also in the root of a drive
+			cwd, _ := os.Getwd()
+			projects = append(projects, cwd)
+		}
+		if bin, err = a.hookBin(bin, target, false, projects...); err != nil {
 			return err
 		}
 	}
