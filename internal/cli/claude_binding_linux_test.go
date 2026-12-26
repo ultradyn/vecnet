@@ -363,9 +363,18 @@ func (tr *claudeTree) reg(scope claudeScope, root claudeRoot, env map[string]str
 	}
 }
 
+// claudeRowStep is what Claude Code has done to its session row by the time the
+// hook looks again.
+type claudeRowStep struct {
+	Row  string      `json:"row"`  // the row's content so far; "" leaves it missing
+	Root os.FileMode `json:"root"` // a new mode of the config root, if any
+}
+
 // hook runs one hook invocation from a child of this tree, through the
-// real hookRun path, and captures its output.
-func (tr *claudeTree) hook(env map[string]string, args []string, stdin string) claudeHookResult {
+// real hookRun path, and captures its output. Each step in late happens in one
+// of the hook's waits for the session row, which then takes no time; after the
+// last step the hook gives up.
+func (tr *claudeTree) hook(env map[string]string, args []string, stdin string, late ...claudeRowStep) claudeHookResult {
 	tr.f.t.Helper()
 	tr.f.seq++
 	base := filepath.Join(tr.f.dir, fmt.Sprintf("job-%s-%d", tr.name, tr.f.seq))
@@ -383,7 +392,8 @@ func (tr *claudeTree) hook(env map[string]string, args []string, stdin string) c
 		Args    []string          `json:"args"`
 		Stdin   string            `json:"stdin"`
 		HashLog string            `json:"hash_log"`
-	}{merged, args, stdin, tr.f.hashLog})
+		Late    []claudeRowStep   `json:"late"`
+	}{merged, args, stdin, tr.f.hashLog, late})
 	if err != nil {
 		tr.f.t.Fatal(err)
 	}
@@ -1312,8 +1322,10 @@ func claudeHelperRegister(t *testing.T) {
 }
 
 type claudeHookResult struct {
-	Stdout string `json:"stdout"`
-	Stderr string `json:"stderr"`
+	Stdout string        `json:"stdout"`
+	Stderr string        `json:"stderr"`
+	Waits  int           `json:"waits"` // how often it waited for the session row
+	Took   time.Duration `json:"took"`
 }
 
 // claudeHelperReconcile runs one enrollment reconciliation with an isolated
@@ -1415,18 +1427,50 @@ func claudeHelperHook(t *testing.T) {
 		Args    []string          `json:"args"`
 		Stdin   string            `json:"stdin"`
 		HashLog string            `json:"hash_log"`
+		Late    []claudeRowStep   `json:"late"`
 	}
 	if err := json.Unmarshal(raw, &job); err != nil {
 		fail("payload: " + err.Error())
 	}
 	claudeHelperJobSeams(t, job.HashLog)
+	waits, pause := 0, claudeRowPause
+	claudeRowPause = func(ctx context.Context, until time.Time) bool {
+		if len(job.Late) == 0 {
+			again := pause(ctx, until)
+			if again {
+				waits++
+			}
+			return again
+		}
+		if waits == len(job.Late) {
+			return false
+		}
+		step := job.Late[waits]
+		waits++
+		root := job.Env["CLAUDE_CONFIG_DIR"]
+		if step.Row != "" {
+			if err := os.MkdirAll(filepath.Join(root, "sessions"), 0o700); err != nil {
+				fail(err.Error())
+			}
+			if err := os.WriteFile(filepath.Join(root, "sessions", job.Env["CLAUDE_PID"]+".json"), []byte(step.Row), 0o600); err != nil {
+				fail(err.Error())
+			}
+		}
+		if step.Root != 0 {
+			if err := os.Chmod(root, step.Root); err != nil {
+				fail(err.Error())
+			}
+		}
+		return true
+	}
 	var out, errs bytes.Buffer
+	began := time.Now()
 	a := &app{ctx: context.Background(), stdin: strings.NewReader(job.Stdin), stdout: &out, stderr: &errs, getenv: func(k string) string { return job.Env[k] }, inHook: true}
 	a.hookRun(job.Args, hookNow, func() {}, func(data []byte) error {
 		_, e := out.Write(data)
 		return e
 	}, 0)
-	raw, _ = json.Marshal(claudeHookResult{Stdout: out.String(), Stderr: errs.String()})
+	raw, _ = json.Marshal(claudeHookResult{Stdout: out.String(), Stderr: errs.String(), Waits: waits, Took: time.Since(began)})
 	_ = os.WriteFile(result, raw, 0o600)
 	os.Exit(0)
 }

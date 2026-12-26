@@ -38,7 +38,11 @@ func claudeDeliverVerifyPeer(conn *net.UnixConn, expectPID, expectUID, expectSta
 	if strconv.Itoa(peerUID) != expectUID {
 		return usageErr("claude deliver: the connected process runs as another OS user")
 	}
-	if start := procStart(peerPID); start == "" || start != expectStart {
+	start, err := readProcStart(peerPID)
+	if err != nil && !claudeProcGone(err) {
+		return claudeUnreadErr("process", "cannot read the start time of the connected process")
+	}
+	if start == "" || start != expectStart {
 		return usageErr("claude deliver: the connected process start identity does not match the registered owner (pid reuse?)")
 	}
 	return nil
@@ -53,6 +57,9 @@ func claudeDeliverSocketValid(path, expectUID string) error {
 	if err := unix.Lstat(path, &st); err != nil {
 		if err == unix.ENOENT {
 			return nil
+		}
+		if !claudePathGone(err) {
+			return claudeUnreadErr("socket", "cannot look up the messaging endpoint: "+err.Error())
 		}
 		return usageErr("claude deliver: the messaging endpoint is unavailable")
 	}

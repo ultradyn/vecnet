@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import fs, { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import fs, { copyFileSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -54,6 +54,31 @@ test('Windows PATH executable suffix and npm cmd shim preserve argv without shel
   assert.equal(result.status, 0, result.stderr); assert.deepEqual(JSON.parse(result.stdout), args);
   assert.throws(() => readFileSync(marker), { code: 'ENOENT' });
 });
+/** What npm, and pnpm and yarn, write as the .cmd of a script. Without a node.exe beside it cmd.exe looks for "node". */
+const shims = {
+  npm: ['@ECHO off', 'GOTO start', ':find_dp0', 'SET dp0=%~dp0', 'EXIT /b', ':start', 'SETLOCAL', 'CALL :find_dp0', '', 'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ') ELSE (', '  SET "_prog=node"',
+    '  SET PATHEXT=%PATHEXT:;.JS;=;%', ')', '', 'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\agent.mjs" %*', ''],
+  pnpm: ['@SETLOCAL', '@IF EXIST "%~dp0\\node.exe" (', '  "%~dp0\\node.exe"  "%~dp0\\agent.mjs" %*', ') ELSE (', '  @SET PATHEXT=%PATHEXT:;.JS;=;%', '  node  "%~dp0\\agent.mjs" %*', ')', ''],
+};
+test('the shims of npm, pnpm and yarn on Windows run the node of PATH, never one in the working directory', { skip: process.platform !== 'win32' }, t => {
+  const dir = directory(t), bin = join(dir, 'space bin'); mkdirSync(bin);
+  writeFileSync(join(bin, 'agent.mjs'), 'process.stdout.write(JSON.stringify([process.execPath.toLowerCase(), ...process.argv.slice(2)])); process.exitCode = 7;');
+  for (const [name, lines] of Object.entries(shims)) writeFileSync(join(bin, name + '.cmd'), lines.join('\r\n'));
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: bin + ';' + dirname(process.execPath) }; delete env.NoDefaultCurrentDirectoryInExePath;
+  const args = ['', 'hello world', '"quoted"', 'foo&bar|^x', '%PATH%', '!test!', '(a) <b>', '{"json":"x"}', 'C:\\tail\\'];
+  const right = `7 ${JSON.stringify([process.execPath.toLowerCase(), ...args])}`, results: Record<string, string> = {}, expected: Record<string, string> = {};
+  for (const planted of ['node.exe', 'node.cmd', 'node.bat']) {
+    const cwd = join(dir, 'with ' + planted), path = join(cwd, planted); mkdirSync(cwd);
+    if (planted === 'node.exe') copyFileSync(process.execPath, path); // The script tells which program runs it.
+    else writeFileSync(path, `@echo planted ${planted}\r\n`);
+    for (const name of Object.keys(shims)) {
+      const command = commandInvocation([name, ...args], env, cwd);
+      const result = spawnSync(command.file, command.args, { ...command, cwd, env, encoding: 'utf8', windowsHide: true });
+      results[`${name}, planted ${planted}`] = `${result.status} ${result.stdout}${result.stderr}`; expected[`${name}, planted ${planted}`] = right;
+    }
+  }
+  assert.deepEqual(results, expected);
+});
 /** Looks commands up as on Windows, among empty files with these names. */
 function windowsLookup(t: Parameters<typeof directory>[0], ...names: string[]) {
   const dir = directory(t), platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
@@ -68,6 +93,10 @@ test('on Windows a bare name finds the npm shim, never the shell script beside i
   const shim = run('tool', 'x'); assert.equal(shim.file, join(dir, 'System32', 'cmd.exe'));
   assert.ok(shim.windowsVerbatimArguments && shim.args.at(-1)!.replaceAll('^', '').includes(join(dir, 'second', 'tool.CMD')), shim.args.at(-1));
   assert.deepEqual(run('native', 'x'), { file: join(dir, 'first', 'native.EXE'), args: ['x'] });
+});
+test('on Windows cmd.exe is told to skip the working directory before it reads the batch file', t => {
+  const { run } = windowsLookup(t, 'first/tool.CMD');
+  for (const command of ['tool', './first/tool', './first/tool.CMD']) assert.match(run(command, 'x').args.at(-1)!, /^"set NoDefaultCurrentDirectoryInExePath=1&[^&]*tool\.CMD /i, command);
 });
 test('on Windows a bare name that PATH does not have starts nothing from the working directory, and fails like a missing program', t => {
   // Windows itself looks for a bare name in the working directory first, and so does cmd.exe.

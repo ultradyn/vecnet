@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"time"
 )
@@ -54,25 +55,36 @@ type diagReader struct {
 	sleep  func(context.Context, time.Duration) bool
 }
 
+type diagRecord struct {
+	Sequence uint64         `json:"sequence"`
+	Time     string         `json:"time"`
+	Kind     string         `json:"kind"`
+	Fields   map[string]any `json:"fields"`
+}
+
 func (d *diagReader) run() error {
 	outage := reconnectStatus{out: d.a.stderr, name: "diag mcp", now: d.now}
 	var after uint64
+	var last diagRecord // the record numbered after
 	var ring string
 	continuing := false
 	failures := 0
 	for {
 		var page struct {
-			Records []struct {
-				Sequence uint64         `json:"sequence"`
-				Time     string         `json:"time"`
-				Kind     string         `json:"kind"`
-				Fields   map[string]any `json:"fields"`
-			} `json:"records"`
-			Ring string `json:"ring"` // empty from an older hub
+			Records []diagRecord `json:"records"`
+			Ring    string       `json:"ring"` // empty from an older hub
+		}
+		// An older hub does not name its ring. It is asked for the last record
+		// again: when that is not first on the page, all that the hub has is new,
+		// because it restarted or has dropped that record.
+		from, asked, again := after, d.limit, ring == "" && after > 0
+		if again {
+			from, asked = after-1, min(d.limit+1, 1000)
 		}
 		if continuing {
-			d.query.Set("after", strconv.FormatUint(after, 10))
+			d.query.Set("after", strconv.FormatUint(from, 10))
 		}
+		d.query.Set("limit", strconv.Itoa(asked))
 		if err := d.c.do(d.a.ctx, http.MethodGet, "/v1/diag/mcp", d.query, nil, &page); err != nil {
 			if d.a.ctx.Err() != nil && d.follow {
 				return nil
@@ -98,10 +110,18 @@ func (d *diagReader) run() error {
 				continue
 			}
 		}
+		full := len(page.Records) == asked
+		if again {
+			if len(page.Records) == 0 || !reflect.DeepEqual(page.Records[0], last) {
+				after = 0
+				continue
+			}
+			page.Records = page.Records[1:]
+		}
 		continuing = true
 		for _, rec := range page.Records {
 			if rec.Sequence > after {
-				after = rec.Sequence
+				after, last = rec.Sequence, rec
 			}
 			if d.a.json {
 				if err := json.NewEncoder(d.a.stdout).Encode(rec); err != nil {
@@ -119,7 +139,7 @@ func (d *diagReader) run() error {
 			return nil
 		}
 		// Drain full pages immediately before returning to the polling interval.
-		if len(page.Records) == d.limit {
+		if full {
 			continue
 		}
 		if !d.sleep(d.a.ctx, time.Second) {

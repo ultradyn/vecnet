@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"strings"
@@ -201,20 +202,52 @@ func TestPollRefsInvalidateTheSame(t *testing.T) {
 	}
 }
 
-// A stream takes neither option, whatever their values.
-func TestSSEIgnoresPollOptions(t *testing.T) {
+// requestSSE asks for a stream and returns the answer unread.
+func requestSSE(t *testing.T, env *testhub.Env, secret, query string) *http.Response {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, env.URL+"/v1/events"+query, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); resp.Body.Close() })
+	return resp
+}
+
+// A stream takes neither option. It says so, for a client that relied on one
+// would get whole events without a bound.
+func TestSSERefusesPollOptions(t *testing.T) {
 	env := testhub.Start(t)
 	b, secret := env.NewPeer("session", "b")
-	appendRaw(t, env, b, receipts(0, 3)...)
-	for _, query := range []string{"limit=1&detail=refs", "limit=0&detail=everything"} {
-		s := openSSE(t, env, secret, "?"+query+"&after="+zeroCursor(env), nil).start()
-		s.expectPreamble(t, zeroCursor(env))
-		for i := range 3 {
-			f := s.nextEvent(t, 5*time.Second)
-			if want := fmt.Sprintf(`"data":{"thread_id":"thr_%d","state":"accepted"}`, i); f.Event != "receipt" || !strings.Contains(f.Data, want) {
-				t.Fatalf("%s: frame %d = %+v, want %s", query, i, f, want)
-			}
+	appendRaw(t, env, b, receipts(0, 1)...)
+	for _, tc := range []struct{ query, field string }{
+		{"limit=1", "limit"}, {"limit=500", "limit"}, {"limit=0", "limit"}, {"detail=refs", "detail"}, {"detail=everything", "detail"}, {"limit=1&detail=refs", "limit"},
+	} {
+		resp := requestSSE(t, env, secret, "?after="+zeroCursor(env)+"&"+tc.query)
+		if resp.StatusCode == http.StatusOK { // an open stream has no end to read to
+			t.Errorf("%s: the stream opened", tc.query)
+			continue
 		}
-		s.cancel()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := mustErr(t, resp, body, http.StatusUnprocessableEntity, "invalid_value")
+		if e.Error.Details["field"] != tc.field || !strings.Contains(e.Error.Message, "stream") {
+			t.Errorf("%s: error = %+v, want field %s and a word about the stream", tc.query, e.Error, tc.field)
+		}
 	}
+	// An empty value counts as none here too.
+	s := openSSE(t, env, secret, "?limit=&detail=&after="+zeroCursor(env), nil).start()
+	s.expectPreamble(t, zeroCursor(env))
+	if f := s.nextEvent(t, 5*time.Second); f.Event != "receipt" {
+		t.Fatalf("frame = %+v, want the receipt", f)
+	}
+	s.cancel()
 }

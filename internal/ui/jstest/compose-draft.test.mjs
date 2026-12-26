@@ -21,7 +21,7 @@ const peers = [{ peer_id: 'peer_c', name: 'codex', kind: 'session' }];
 const refusal = (status, code) => Object.assign(new Error('Demo failure'), { status, code, details: {} });
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
 
-function setup(t) {
+function setup(t, nameOf = id => id) {
   const previous = globalThis.document;
   globalThis.document = doc;
   const mounted = new Set();
@@ -29,7 +29,7 @@ function setup(t) {
   const sends = [], toasts = [], ctx = {
     api: { send: body => new Promise((resolve, reject) => sends.push({ body, resolve, reject })), upload: () => new Promise(() => {}) },
     store: { hubNow: () => 0, invalidate() {} },
-    me: 'peer_me', nameOf: id => id, kindOf: () => 'session',
+    me: 'peer_me', nameOf, kindOf: () => 'session',
     peers: { get: () => ({ peers }), error: () => null, subscribe: () => () => {} },
     toast: msg => toasts.push(msg), nav() {},
   };
@@ -43,6 +43,7 @@ function setup(t) {
       write(t1, t2) { title.value = t1; text.value = t2; text.on.input(); },
       pick() { root.querySelector('.opt').on.click(); },
       attach(name) { const p = root.querySelectorAll('input').find(e => e.attrs.type === 'file'); p.files = [{ name, size: 1, type: 'text/plain' }]; p.on.change(); },
+      error: () => root.querySelector('.err').textContent,
       send() { root.querySelector('form').on.submit({ preventDefault() {} }); },
       shown: () => [title.value, text.value, root.querySelectorAll('.pick').length],
     };
@@ -81,6 +82,15 @@ test('a definite refusal after leaving comes back under a new key', async t => {
   assert.deepEqual(back.shown(), ['Plan', 'Body', 1]);
   back.send();
   assert.notEqual(sends[1].body.idempotency_key, sends[0].body.idempotency_key);
+});
+
+test('a refusal that names a peer shows the name without control and direction characters', async t => {
+  const { sends, compose } = setup(t, id => (id === 'peer_c' ? 'co\u202edex\u0007' : id));
+  const f = compose('Plan', 'Body');
+  f.send();
+  sends[0].reject(Object.assign(refusal(403, 'scope_denied'), { details: { recipient: 'peer_c' } }));
+  await settle();
+  assert.equal(f.error(), 'Your send scopes do not allow messages to codex.');
 });
 
 test('a send in flight or landed after leaving does not come back', async t => {

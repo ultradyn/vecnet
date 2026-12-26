@@ -42,7 +42,7 @@ func TestDiagMCPFiltersAndFollow(t *testing.T) {
 					seq = 8
 					defer cancel()
 				}
-				json.NewEncoder(w).Encode(map[string]any{"records": []any{map[string]any{"sequence": seq, "time": "2026-11-05T00:00:00Z", "kind": "events.refresh", "fields": map[string]any{"peer_id": "peer_test", "result": "refreshed"}}}})
+				json.NewEncoder(w).Encode(map[string]any{"ring": "r1", "records": []any{map[string]any{"sequence": seq, "time": "2026-11-05T00:00:00Z", "kind": "events.refresh", "fields": map[string]any{"peer_id": "peer_test", "result": "refreshed"}}}})
 			}))
 			defer srv.Close()
 			u := profileUser(t, srv.URL, "operator-test-credential")
@@ -133,7 +133,8 @@ func diagMCPFollowBurst(t *testing.T, initiallyEmpty bool) {
 			drainMu.Unlock()
 		}
 		page := ring.Snapshot(mcpdiag.Filter{After: after, AfterSet: r.URL.Query().Has("after"), Limit: 2})
-		json.NewEncoder(w).Encode(map[string]any{"records": page})
+		id, next := ring.Position()
+		json.NewEncoder(w).Encode(map[string]any{"records": page, "ring": id, "next": next})
 	}))
 	defer srv.Close()
 	u := profileUser(t, srv.URL, "operator-test-credential")

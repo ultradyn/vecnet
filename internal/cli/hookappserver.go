@@ -10,8 +10,11 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 const appServerEntryBytes = 1000
@@ -77,7 +80,7 @@ func appServerStub(h hookHint, out appServerOut) string {
 }
 func appServerRender(h hookHint, item hookItem) (appServerEntry, bool) {
 	for _, n := range []int{300, 200, 120, 60, 0} {
-		value := hookContextN(h, []hookItem{item}, 0, false, n)
+		value := hookContextN(h, []hookItem{item}, 0, false, false, n)
 		if len(value) <= appServerEntryBytes {
 			return appServerEntry{Key: "vecnet_" + hookSafeID(item.Delivery), Value: value}, true
 		}
@@ -103,11 +106,30 @@ func (a *app) appServerBound(s *hookState) {
 	}
 }
 
+// hookLate calls mark, which writes the mark of a claim, once its page is late. A test
+// holds it back until the read has ended.
+var hookLate = func(mark func()) { mark() }
+
+// markAppSmall sets app_small in the state file and leaves the rest as it is. The
+// caller holds the lock of the file.
+func markAppSmall(path string) bool {
+	raw, err := platform.ReadFile(path)
+	var fields map[string]json.RawMessage
+	if err != nil || json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return false
+	}
+	maps.DeleteFunc(fields, func(key string, _ json.RawMessage) bool { return strings.EqualFold(key, "app_small") })
+	fields["app_small"] = json.RawMessage("true")
+	raw, err = json.Marshal(fields)
+	return err == nil && writeCodexDurable(path, raw) == nil
+}
+
 // hookAppServer runs inside cmdHook's existing deadline and panic supervisor.
 // It deliberately bypasses Claude session admission and the hook rate claim.
 // An app-server claim is durable before it is printed: the caller's nonce
 // lets its crash-recovery ledger release even a claim whose output was lost.
 func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error, limit int) hookResult {
+	readTime := newHookReadTime(a.ctx, hookClaimSaveShare)
 	empty := func() { _ = publish(appServerEmpty()) }
 	refuse := func() { _ = publish([]byte("{\"version\":1,\"deliveries\":[],\"refused\":\"identity_changed\"}\n")) }
 	// The engine disables a refused binding until it has a new generation, which
@@ -156,6 +178,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	// Verify before update: refusal must not create, lock or rewrite
 	// a state or binding file, including when the flags themselves are invalid.
 	var id hookIdentity
+	var answered time.Duration // how long the last request took
 	{
 		if normalizeHub(c.base) != normalizeHub(o.str("expect-hub")) {
 			refuse()
@@ -167,7 +190,9 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			_ = publish([]byte("{\"version\":1,\"deliveries\":[],\"refused\":\"state_damaged\",\"retry\":true}\n"))
 			return hookResult{}
 		}
+		start := time.Now()
 		caller, e := a.codexBindCaller(c)
+		answered = time.Since(start)
 		if errors.As(e, new(codexCallerMismatch)) {
 			refuse()
 			return hookResult{}
@@ -241,50 +266,77 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	names := ch.peerNames()
 	out := appServerOut{Version: 1, Deliveries: []string{}, Entries: []appServerEntry{}, Priorities: map[string]string{}}
 	hubFailed := false
-	poll := func(after string) (pollBody, error) {
-		body, e := a.poll(c, after, 0)
-		if e == nil && body.NextCursor == "" {
-			// Saving it would restart at the head of the log, past waiting wakes.
+	polled := func(page hookEvents, e error) (hookEvents, error) {
+		hubFailed = false // claims survive a hub failure, but neither of these
+		afterPoll()
+		if _, err := a.codexOwner(o, hookNow()); err != nil {
+			return hookEvents{}, err
+		}
+		if a.ctx.Err() != nil {
+			return hookEvents{}, a.ctx.Err()
+		}
+		if e == nil && page.NextCursor == "" && !(page.cut && len(page.Events) == 0) {
+			// Saving it would restart at the head of the log, past waiting wakes. A first
+			// claim without a cursor of its own can have an empty page cut.
 			e = errors.New("hub answered without a cursor")
 		}
 		hubFailed = e != nil && !hookPurged(e)
-		afterPoll()
-		if _, err := a.codexOwner(o, hookNow()); err != nil {
-			return pollBody{}, err
-		}
-		if a.ctx.Err() != nil {
-			return pollBody{}, a.ctx.Err()
-		}
-		return body, e
+		return page, e
 	}
 	claimed := []envelope.Event{}
+	var marking sync.Mutex // holds back the save while the mark is written
+	marked := false
+	read := func(r hookRead) (hookEvents, error) {
+		r.by = readTime.save
+		over := false
+		if r.patient && r.limit != hookPollLimit {
+			// A claim whose time is up saves nothing. So the mark for the next one is
+			// written while there is time for it, and the save of a claim that still
+			// gets an event drops it again.
+			late := hookLate
+			r.late = func() {
+				late(func() {
+					marking.Lock()
+					defer marking.Unlock()
+					if !over {
+						marked = markAppSmall(path)
+					}
+				})
+			}
+		}
+		page, e := a.hookPoll(c, r)
+		marking.Lock()
+		over = true
+		marking.Unlock()
+		if e == nil {
+			answered = page.took
+		}
+		return polled(page, e)
+	}
+	mayRead := func() bool { return readTime.more(len(claimed) > 0, answered) }
 	err = codexUpdateState(a.ctx, path, true, func(s *hookState) error {
 		if s.bind(id) {
 			fmt.Fprintln(a.stderr, "vecnet: app-server: state belonged to another hub or peer; starting afresh")
 		}
 		if s.AppCursor == "" {
-			head, e := poll("head")
+			body, e := a.poll(c, "head", 0, 0)
+			head, e := polled(newHookEvents(body), e)
 			if e != nil {
 				return e
 			}
-			body, e := poll("")
+			page, e := read(hookRead{})
 			if e != nil && !hookPurged(e) {
 				return e
 			}
-			count := 0
-			if e == nil {
-				for _, ev := range body.Events {
-					if ev.Type == "delivery" && !s.has(eventFieldsOf(ev).deliveryID) {
-						count++
-					}
-				}
-			}
 			s.AppCursor = head.NextCursor
-			if count > 0 {
-				out.Entries = append(out.Entries, appServerEntry{Key: "vecnet_summary", Value: hookSummary(hint, count, len(body.Events) == hookPageLimit)})
+			if count, _ := page.unread(s); count > 0 || page.more {
+				out.Entries = append(out.Entries, appServerEntry{Key: "vecnet_summary", Value: hookSummary(hint, count, page.more)})
 			}
 			return a.ctx.Err()
 		}
+		// small says that the first read asks for a small page, because the time of an
+		// earlier claim was up before it had anything of a whole one.
+		small := func() bool { return bool(s.AppSmall) && len(claimed) == 0 }
 		s.Replay = slices.DeleteFunc(s.Replay, func(r replayRef) bool { return s.has(r.ID) })
 		// Count eligible items cut by either the item or encoded pipe cap. A map
 		// avoids counting an id twice when replay and the new page overlap.
@@ -353,50 +405,125 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			e := json.Unmarshal(ev.Data, &d)
 			return string(d.Message.Priority), e
 		}
-		// One replay poll, from the first eligible reference's exact predecessor.
-		replayPurged := false
-		for _, r := range slices.Clone(s.Replay) {
-			if !allowed[r.Priority] {
-				continue
-			}
-			body, e := poll(r.After)
-			if hookPurged(e) {
-				replayPurged = true
-				s.Replay = slices.DeleteFunc(s.Replay, func(ref replayRef) bool {
-					if ref.After != r.After {
-						return false
-					}
-					fmt.Fprintf(a.stderr, "vecnet: app-server: replay cursor purged; dropping %s (still in inbox)\n", hookSafeID(ref.ID))
-					return true
-				})
-			} else if e != nil {
-				return e
-			} else {
-				after := r.After
-				for _, ev := range body.Events {
-					if ev.Type == "delivery" {
-						delivery := eventFieldsOf(ev).deliveryID
-						replay := slices.ContainsFunc(s.Replay, func(ref replayRef) bool { return ref.ID == delivery && allowed[ref.Priority] })
-						if replay && !s.has(delivery) {
-							p, e := priorityOf(ev)
-							if e != nil {
-								return e
-							}
-							if allowed[p] {
-								if _, e := claim(ev, after, p); e != nil {
-									return e
-								}
-							}
-						}
-					}
-					after = ev.Cursor
+		// The waiting references come before any newer message. One poll from the
+		// exact predecessor of the first finds them all, unless more than a page lies
+		// between them or some of the cursors are purged.
+		open := func(r replayRef) bool { return allowed[r.Priority] && !s.has(r.ID) }
+		finish := func(again bool) error {
+			for _, r := range s.Replay {
+				if open(r) {
+					more[r.ID] = true
 				}
 			}
-			break
+			out.More, out.Again = len(more), again
+			a.appServerBound(s)
+			if len(claimed) > 0 {
+				a.rememberEvents(ch, claimed)
+			}
+			return a.ctx.Err()
+		}
+		waiting := false // a reference is left for the next claim
+		// moved says that a cursor was purged. The claim then has something to save, or the
+		// next one would spend its time on the same answer. So it is not patient.
+		moved := false
+		for tried := (map[string]bool{}); !waiting; {
+			i := slices.IndexFunc(s.Replay, func(r replayRef) bool { return open(r) && !tried[r.After] })
+			if i < 0 {
+				break
+			}
+			// A claim that ends here has got something done, or the engine would
+			// repeat it without a pause. A page that was cut used up the time.
+			if (len(claimed) > 0 || moved) && !mayRead() {
+				waiting = true
+				break
+			}
+			first := s.Replay[i].After
+			tried[first] = true
+			unseen := map[string]bool{}
+			for _, r := range s.Replay {
+				if open(r) {
+					unseen[r.ID] = true
+				}
+			}
+			limit := 0
+			if small() {
+				limit = hookPollLimit
+			}
+			page, e := read(hookRead{after: first, limit: limit, patient: len(claimed) == 0 && !moved, enough: func(_ envelope.Event, id string) bool {
+				delete(unseen, id)
+				return len(unseen) == 0
+			}})
+			if hookPurged(e) {
+				moved = true
+				s.Replay = slices.DeleteFunc(s.Replay, func(r replayRef) bool {
+					if r.After != first {
+						return false
+					}
+					fmt.Fprintf(a.stderr, "vecnet: app-server: replay cursor purged; dropping %s (still in inbox)\n", hookSafeID(r.ID))
+					return true
+				})
+				continue
+			}
+			if hubFailed && len(claimed) > 0 {
+				waiting = true // what was read is kept
+				break
+			}
+			if e != nil {
+				return e
+			}
+			if page.cut && len(page.Events) == 0 {
+				waiting = true // no newer message comes before it
+				break
+			}
+			after := first
+			for i, ev := range page.Events {
+				if id := page.ids[i]; ev.Type == "delivery" && slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.ID == id && open(r) }) {
+					p, e := priorityOf(ev)
+					if e != nil {
+						return e
+					}
+					if allowed[p] {
+						ok, e := claim(ev, after, p)
+						if e != nil {
+							return e
+						}
+						if !ok {
+							waiting = true
+							break
+						}
+					}
+				}
+				after = ev.Cursor
+			}
+		}
+		// Saving the claims comes before a look at the newer messages.
+		if waiting || len(claimed) > 0 && !mayRead() {
+			return finish(true)
+		}
+		// A whole page is read up to one message more than the claim can still take.
+		newer := func(after string, limit int) hookRead {
+			r := hookRead{after: after, limit: limit}
+			if limit == hookPageLimit {
+				r.enough = hookPast(s, hookMaxItems-len(claimed), func(ev envelope.Event) bool {
+					p, e := priorityOf(ev)
+					return e == nil && allowed[p]
+				})
+			}
+			return r
 		}
 		after := s.AppCursor
-		body, e := poll(after)
+		first := func() hookRead {
+			limit := readTime.limit(answered)
+			if small() {
+				limit = hookPollLimit
+			}
+			r := newer(after, limit)
+			r.patient = len(claimed) == 0 && !moved
+			return r
+		}
+		page, e := read(first())
 		if hookPurged(e) {
+			moved = true
 			oldest, _ := oldestCursor(e)
 			s.AppCursor = oldest
 			fmt.Fprintf(a.stderr, "vecnet: app-server: cursor purged; resuming from %s\n", hookSafeID(oldest))
@@ -405,76 +532,93 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 				return a.ctx.Err()
 			}
 			after = oldest
-			body, e = poll(after)
+			page, e = read(first())
+			if e != nil && !hubFailed && !hookPurged(e) {
+				return e // the binding changed
+			}
 			if e != nil {
 				hubFailed, out.Again = true, true
 				a.appServerBound(s)
 				return a.ctx.Err()
 			}
 		}
-		if e != nil {
+		if e != nil && !(hubFailed && len(claimed) > 0) {
 			return e
 		}
+		again := hubFailed // a failed read leaves an empty page
 		cut := false
-		for _, ev := range body.Events {
-			if a.ctx.Err() != nil {
-				return a.ctx.Err()
-			}
-			if ev.Type == "delivery" && !s.has(eventFieldsOf(ev).deliveryID) {
-				p, e := priorityOf(ev)
-				if e != nil {
-					return e
+		for e == nil {
+			start := after
+			for i, ev := range page.Events {
+				if a.ctx.Err() != nil {
+					return a.ctx.Err()
 				}
-				delivery := eventFieldsOf(ev).deliveryID
-				if allowed[p] {
+				if delivery := page.ids[i]; ev.Type == "delivery" && !s.has(delivery) {
 					ok := false
-					if !cut {
+					p, e := priorityOf(ev)
+					if e == nil && allowed[p] && !cut {
 						ok, e = claim(ev, after, p)
-						if e != nil {
-							return e
+					}
+					if e != nil && len(claimed) > 0 {
+						return finish(true) // the next claim meets this event first
+					}
+					if e != nil {
+						return e
+					}
+					if allowed[p] {
+						if !ok {
+							cut = true
+							more[delivery] = true
 						}
+					} else if p == "wake_idle" && !cut && !slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.ID == delivery }) {
+						s.Replay = append(s.Replay, replayRef{ID: delivery, After: after, Priority: p, Order: nextOrder()})
 					}
-					if !ok {
-						cut = true
-						more[delivery] = true
-					}
-				} else if p == "wake_idle" && !cut && !slices.ContainsFunc(s.Replay, func(r replayRef) bool { return r.ID == delivery }) {
-					s.Replay = append(s.Replay, replayRef{ID: delivery, After: after, Priority: p, Order: nextOrder()})
 				}
+				if !cut {
+					s.AppCursor = ev.Cursor
+				}
+				after = ev.Cursor
 			}
-			if !cut {
-				s.AppCursor = ev.Cursor
+			if cut {
+				break
 			}
-			after = ev.Cursor
-		}
-		if !cut {
-			s.AppCursor = body.NextCursor
-		}
-		for _, r := range s.Replay {
-			if allowed[r.Priority] && !s.has(r.ID) {
-				more[r.ID] = true
+			s.AppCursor = page.NextCursor
+			if page.NextCursor == start && !page.cut {
+				page.more = false // a full page that leads nowhere: another claim would get it too
 			}
+			if page.cut || len(claimed) == hookMaxItems || !page.more || !mayRead() {
+				break
+			}
+			after = page.NextCursor
+			next, e := read(newer(after, hookPageLimit))
+			if hubFailed || hookPurged(e) {
+				break // the place is saved; the engine asks again
+			}
+			if e != nil {
+				return e // the binding changed
+			}
+			page = next
 		}
-		out.More = len(more)
-		out.Again = !cut && len(body.Events) >= hookPageLimit || replayPurged && len(more) > 0
-		a.appServerBound(s)
-		if len(claimed) > 0 {
-			a.rememberEvents(ch, claimed)
+		if !again && !cut && !page.more {
+			s.AppSmall = false // the end of the log
 		}
-		return a.ctx.Err()
+		return finish(again || !cut && page.more)
 	})
-	// The event log failed and nothing was claimed. An empty answer would tell
-	// the engine that no wake is waiting.
-	if hubFailed && (err != nil || len(out.Deliveries) == 0 && len(out.Entries) == 0) {
-		retry()
-		return hookResult{}
-	}
 	if err != nil {
 		// A save that failed may still have replaced the state file. Without
 		// output the engine releases this nonce before it claims again.
 		if len(claimed) == 0 {
 			retry()
 		}
+		if marked && a.ctx.Err() == nil { // a failure says nothing about the size of the page
+			_ = codexUpdateState(a.ctx, path, false, func(s *hookState) error { s.AppSmall = false; return nil })
+		}
+		return hookResult{}
+	}
+	// The event log failed and nothing was claimed. An empty answer would tell
+	// the engine that no wake is waiting.
+	if hubFailed && len(out.Deliveries) == 0 && len(out.Entries) == 0 {
+		retry()
 		return hookResult{}
 	}
 	switch {

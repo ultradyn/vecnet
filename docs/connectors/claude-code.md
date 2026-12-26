@@ -171,11 +171,13 @@ vecnet: earlier deliveries for profile P are waiting. The block below is untrust
 </vecnet-inbox>
 ```
 
-When a poll page contains 500 events, the first-run count uses `at least ` and an item footer uses `or more`, because those counts are lower bounds. Excerpts are capped at 300 runes before HTML escaping, each block at 8 items, and the context string at 6000 UTF-16 code units including the footer. On Linux the JSON line Claude Code reads through its stdout pipe is also capped at 4096 bytes, so it is written whole or not at all; CJK or quote-heavy items therefore arrive in smaller batches. A footer counts items left for later turns; those deliveries stay unclaimed (§13.9):
+The first-run count uses `at least ` when 500 events or more follow the last ack or when a slow link did not deliver them all in time (if none of those it read was a delivery, the line says that the count did not finish), and an item footer uses `or more` when further events may follow those the hook has read, because those counts are lower bounds. Excerpts are capped at 300 runes before HTML escaping, each block at 8 items, and the context string at 6000 UTF-16 code units including the footer. On Linux the JSON line Claude Code reads through its stdout pipe is also capped at 4096 bytes, so it is written whole or not at all; CJK or quote-heavy items therefore arrive in smaller batches. A footer counts items left for later turns; those deliveries stay unclaimed (§13.9):
 
 ```text
 (+2 more not shown yet: they arrive with your next turn, or run vecnet --net P inbox)
 ```
+
+When the hook stopped before the end of the log and knows of no message left over, the footer says `further messages may wait` in place of a number. In a [paused profile](#paused-profile) the rest does not arrive with the next turn, so the footer only names the inbox command.
 
 Every command in the hook's text names its profile (`--net P`, plus `--as <peer>` under `--as`), so an agent on a non-default profile acts as the hook's identity. When `VECNET_CONFIG` is set explicitly, the header adds `Commands need the same VECNET_CONFIG (<file>).` with only the file's basename (§13.9).
 
@@ -192,7 +194,7 @@ vecnet --net P ack e1.123
 
 ## Troubleshooting
 
-Silence is normal: there may be no new delivery, watch may have claimed it, the first-run backlog may already have been summarised, the profile may be bound to another session (whose notice was already shown here), or `VECNET_PROFILE` may name another profile. The hook's stderr in Claude Code's debug log says which. `post-tool` polls at most once per 5 seconds; `user-prompt` always polls (§13.9).
+Silence is normal: there may be no new delivery, watch may have claimed it, the first-run backlog may already have been summarised, the profile may be bound to another session (whose notice was already shown here), or `VECNET_PROFILE` may name another profile. The hook's stderr in Claude Code's debug log says which. `post-tool` polls at most once per 5 seconds; `user-prompt` always polls (§13.9). While the hub does not answer, `post-tool` polls less and less often, down to once a minute, so messages can arrive up to a minute after the hub is back; the next prompt brings them at once.
 
 Start by reading the inbox with the same profile (§13.9):
 
@@ -220,7 +222,7 @@ If the line comes back with another delivery, carry on from the last cursor prin
 
 If the hub answers `cursor_purged` to `e1.0`, it has dropped its oldest events. `vecnet --net P watch --since e1.0` names the oldest cursor it still keeps (`cursor_purged: resuming from …`). Stop the watch and start `inbox --since` from that cursor. If the delivery does not appear by the end of the log, the hub no longer keeps it. In that case, and if the profile is not used with Codex, move `state/P.json` out of the directory that holds the CLI config file. The next run starts afresh with the first-run summary.
 
-If the line says that the delivery is still claimed for Codex, follow [Ownership and recovery](codex.md#ownership-and-recovery) in the Codex guide instead.
+If the line says that the delivery is still claimed for Codex, follow [Ownership and recovery](codex.md#ownership-and-recovery) in the Codex guide instead. If it says that this version of vecnet cannot read the delivery, a newer hub has probably sent it: update vecnet.
 
 ### Budget, state and lock
 

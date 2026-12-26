@@ -1,14 +1,16 @@
 import { spawn } from 'node:child_process';
 import { readdirSync, realpathSync, statSync } from 'node:fs';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { isAbsolute, join, parse, sep } from 'node:path';
 import { Duplex } from 'node:stream';
-import { cliEnvironment, commandInvocation, localPlatform, terminateProcess } from '../../backend.ts';
+import { cliEnvironment, commandInvocation, localPlatform, terminateProcess, windowsPathEntries } from '../../backend.ts';
 import { connectStreamWebSocket } from './ws.ts';
 import type { WsConn, WsOptions } from './ws.ts';
 
 function value(env: NodeJS.ProcessEnv, key: string): string | undefined {
   return env[key] ?? Object.entries(env).reverse().find(([k]) => k.toUpperCase() === key.toUpperCase())?.[1];
 }
+/** Whether a path names the same place from every working directory. On Windows "\tools" is absolute too, but takes its drive from there. */
+const isFixed = (path: string) => isAbsolute(path) && (sep === '/' || parse(path).root.length > 1);
 /** Resolve a native binary, never a .cmd shim/shell or an arbitrary new server.
  * Prefer the running daemon's managed release; an explicit binary is useful
  * for installations outside the usual npm/managed layouts. */
@@ -22,7 +24,7 @@ export function nativeCodexBinary(home: string, env: NodeJS.ProcessEnv = process
     const roots = new Set([home]);
     // A custom CODEX_HOME selects state/socket, NOT the native installation.
     // Services intentionally have a minimal PATH and may omit APPDATA.
-    for (const user of [value(env, 'HOME'), value(env, 'USERPROFILE')]) if (user && isAbsolute(user)) roots.add(join(user, '.codex'));
+    for (const user of [value(env, 'HOME'), value(env, 'USERPROFILE')]) if (user && isFixed(user)) roots.add(join(user, '.codex'));
     for (const root of roots) {
       const releases = join(root, 'packages', 'app-server-daemon', 'releases');
       try {
@@ -34,14 +36,15 @@ export function nativeCodexBinary(home: string, env: NodeJS.ProcessEnv = process
     }
     const arch = process.arch === 'arm64' ? 'arm64' : 'x64', triple = arch === 'arm64' ? 'aarch64' : 'x86_64';
     const roaming = new Set<string>();
-    const appdata = value(env, 'APPDATA'); if (appdata) roaming.add(appdata);
-    for (const user of [value(env, 'HOME'), value(env, 'USERPROFILE')]) if (user && isAbsolute(user)) roaming.add(join(user, 'AppData', 'Roaming'));
+    const appdata = value(env, 'APPDATA'); if (appdata && isFixed(appdata)) roaming.add(appdata);
+    for (const user of [value(env, 'HOME'), value(env, 'USERPROFILE')]) if (user && isFixed(user)) roaming.add(join(user, 'AppData', 'Roaming'));
     for (const appdata of roaming) {
       const npm = join(appdata, 'npm', 'node_modules', '@openai');
       candidates.push(join(npm, 'codex', 'node_modules', '@openai', `codex-win32-${arch}`, 'vendor', `${triple}-pc-windows-msvc`, 'codex', 'codex.exe'));
       candidates.push(join(npm, 'codex', 'vendor', `${triple}-pc-windows-msvc`, 'codex', 'codex.exe'));
     }
-    for (const dir of (value(env, 'PATH') ?? '').split(delimiter)) if (dir) candidates.push(join(dir.replace(/^"(.*)"$/, '$1'), 'codex.exe'));
+    // An entry that depends on the working directory could name a file of a workspace.
+    for (const dir of windowsPathEntries(value(env, 'PATH') ?? '')) if (isFixed(dir)) candidates.push(join(dir, 'codex.exe'));
   }
   for (const path of candidates) {
     try {

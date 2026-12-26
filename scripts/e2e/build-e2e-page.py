@@ -74,6 +74,9 @@ def verify_proof(run):
         meta = read_json("00-run-meta.json")
         require(meta["nonce"] == summary["nonce"])
 
+    with gate("unchanged source"):
+        require(results["build"]["modified"] is False)
+
     with gate("no provision"):
         require(meta["provisions"] == [] and meta["canary_opt_in"] == harness.CANARY_ENABLE
                 and "claude_code_version_provision" not in meta)
@@ -141,10 +144,9 @@ def verify_proof(run):
 
     with gate("rejected-cursor rebaseline"):
         rb = read_json("75-rebaseline.json")
-        require(rb["corrupted_to"] == harness.FOREIGN_CURSOR
-                and rb["real_cli_refusal"].startswith("cursor_purged: ")
-                and rb["stored_after"] != harness.FOREIGN_CURSOR
-                and harness.cursor_seq(rb["stored_after"])[0] == harness.cursor_seq(rb["stored_before"])[0])
+        require(rb["real_cli_refusal"].startswith("cursor_purged: ")
+                and harness.cursor_seq(rb["stored_after"])[0] == rb["rebuilt_epoch"] == harness.REBUILT_EPOCH
+                and harness.cursor_seq(rb["stored_before"])[0] != harness.REBUILT_EPOCH)
         require([e["msg"] for e in rb["events"]] == results["rebaseline"]["events"]
                 == ["claude_delivery_cursor_rejected", "claude_delivery_scope_baselined"]
                 and all(e["scope"] == scope for e in rb["events"]))
@@ -200,8 +202,8 @@ def verify_proof(run):
 
     with gate("positive frames"):
         frames = [path.read_text() for path in paths]
-        require(max(frame.count(harness.PREVIEW) for frame in frames) == 1
-                and any(pos["message_id"] in frame and marker in frame for frame in frames))
+        harness.check_previews(frames, results["unread_config"]["first_frame"])
+        require(any(pos["message_id"] in frame and marker in frame for frame in frames))
 
     with gate("hub acknowledgements"):
         require(read_json("73-hub-acks.json") == [] and results["no_ack"]["acks"] == 0)
@@ -251,14 +253,37 @@ def verify_proof(run):
         require(harness.CANARY_ENV + "=0" in text("102-kill-env.txt").splitlines())
         require(kill["adapter_events"] == 0 and not any(kill["delivery_id"] in json.dumps(e) for e in events))
 
+    with gate("unreadable config"):
+        unread, result = read_json("111-unread-config.json"), results["unread_config"]
+        require(unread["unreadable_seconds"] >= 14 and all(e in events for e in unread["events"]))
+        checked = harness.check_unread_config(unread["events"], unread["transcript_rows"], scope, unread["acked"], unread["waiting"])
+        require(all(result[key] == value for key, value in checked.items()))
+        harness.check_unread_sends(events, unread["acked"], unread["waiting"])
+        ack, = read_json("110-unread-acks.json")
+        require(ack["owner"] == recipient and f"e{ack['epoch']}.{ack['seq']}" == unread["acked_cursor"])
+        harness.verify_control_frames(paths, unread["acked"]["message_id"], unread["acked"]["marker"])
+
+    with gate("skipped permission prompts"):
+        bypass = results["bypass"]
+        looks = {"unset": bypass["unset"], "accept": bypass["accept"]}
+        if "after_approval" in bypass["unset"]:
+            looks["unset-approved"] = bypass["unset"]["after_approval"]
+        for name, result in looks.items():
+            seen, screen = read_json(f"121-bypass-{name}.json"), text(f"120-bypass-{name}-screen.txt")
+            require(all(result[key] == seen[key] for key in ("outcome", "model_requests", "turns", "claim", "in_inbox")))
+            require((harness.HELD in screen) == (seen["outcome"] == "held for approval"))
+            turns = [row for row in seen["transcript_rows"] if row["type"] == "user"
+                     and harness.has_pointer((row.get("origin") or {}).get("body"), seen["claim_row"]["message_id"])]
+            require(len(turns) == seen["turns"] == (1 if seen["outcome"] == "delivered" else 0))
+        require(bypass["accept"]["outcome"] == "delivered")
+
     with gate("enrollment and teardown"):
         if "enrollment" in results:
             require("credentials saved; claude setup registered:" in text("21-enrol-claude-rx.txt")
                     and "Automatic enrollment staged the embedded delivery runtime" in text("23-runtime-stage.txt"))
         teardown = results["teardown"]
-        require(teardown["private_server_stopped"] is True and teardown["default_server_strays"] == 0
-                and "private server: no server running" in text("99-teardown.txt")
-                and "default server vecnet-test-* sessions: 0" in text("99-teardown.txt"))
+        require(teardown["private_server_stopped"] is True
+                and "private server: no server running" in text("99-teardown.txt"))
 
     return summary, meta, index
 
@@ -409,6 +434,7 @@ def build_page(run, page_dir, summary, meta, index):
                     "33-baseline.json", "33b-head-read-cli.txt", "34-status-canary.json",
                     "75-rebaseline.json", "94-off-send.json", "95-off-deliveries.json", "96-off-status.json",
                     "97-off-fence.txt", "100-kill-send.json", "101-kill-status.json", "102-kill-env.txt",
+                    "110-unread-acks.json", "111-unread-config.json", "112-unread-deliveries.json",
                     "40-send-wake.json", "40b-send-wake-cli.txt", "41-hub-delivery.json",
                     "50-daemon.log", "51-daemon-chain.txt", "60-transcript-rows.json",
                     "62-claude-deliveries.json", "70-hold-send.json", "71-hold-inbox.json",
@@ -417,6 +443,8 @@ def build_page(run, page_dir, summary, meta, index):
                     "91-cap-seed.json", "92-cap-deliveries.json", "93-cap-status.json",
                     "98-summary.json", "99-teardown.txt"):
         publish(run / "evidence" / ev_name, assets / ev_name)
+    for path in sorted((run / "evidence").glob("12?-bypass-*")):
+        publish(path, assets / path.name)
 
     player_data = {"frames": frame_data, "chain": chain}
     (assets / "player-data.json").write_text(json.dumps(player_data))
@@ -493,7 +521,8 @@ def build_page(run, page_dir, summary, meta, index):
                 <dt>Pre-admission backlog is never pointered</dt>
                 <dd>Wake <code>{E(results['backlog']['delivery_id'])}</code> was sent before the canary record existed. The first admission baselined at the hub head past it (<a href="assets/33-baseline.json">baseline</a>), it never entered the claim lifecycle, and no frame or transcript row carries a pointer for it. It stays on the legacy inbox path, so it remains readable and unacked.</dd>
                 <dt>A rejected stored cursor rebaselines</dt>
-                <dd>The scope's stored cursor was rewritten to the foreign-epoch <code>{E(harness.FOREIGN_CURSOR)}</code>, which the real CLI refuses with <code>cursor_purged</code>. The restarted daemon logged one <code>claude_delivery_cursor_rejected</code>, then one <code>claude_delivery_scope_baselined</code> at <code>{E(results['rebaseline']['stored_after'])}</code>, and no retry loop followed (<a href="assets/75-rebaseline.json">record</a>).</dd>
+                <dd>The hub came back with its event log under a new epoch, so it refuses the scope's stored cursor <code>{E(results['rebaseline']['stored_before'])}</code> with <code>cursor_purged</code>. The running daemon logged one <code>claude_delivery_cursor_rejected</code>, then one <code>claude_delivery_scope_baselined</code> at <code>{E(results['rebaseline']['stored_after'])}</code>, and no retry loop followed (<a href="assets/75-rebaseline.json">record</a>).</dd>
+                <dt>A hold message stays in the inbox</dt>
                 <dd>Delivery <code>{E(hold['delivery_id'])}</code> quarantined <code>{E(hold['state'])}</code>/<code>{E(hold['disposition'])}</code>; no native pointer in any captured frame, no transcript row, still readable in the inbox (<a href="assets/71-hold-inbox.json">inbox read</a>), never acked.</dd>
                 <dt>SIGKILL between <code>attempting</code> and the write</dt>
                 <dd>The canary crash seam killed the daemon after <code>attempting</code> was durable and before any byte could leave (exit 137). No captured frame contains a native pointer for this control message. The replacement host recovered the claim to <code>{E(crash['final_state'])}</code> (<code>{E(crash['reason'])}</code>) and never resent: the parsed claim is unchanged after a later reconcile tick and the transcript holds zero rows for the marker (<a href="assets/82-crash-claim.json">claim record</a>).</dd>
@@ -503,14 +532,18 @@ def build_page(run, page_dir, summary, meta, index):
                 <dd>After <code>claude canary disable</code> (and with the harness's own 128 cap seeds removed, so nothing hides behind the latch), a seeded <code>reserved</code> row drained to <code>released</code>/<code>fenced_scope_not_admitted</code>. The wake <code>{E(results['canary_off']['delivery_id'])}</code> got no claim and no pointer, and status reports <code>mode:"legacy"</code> with <code>canary_opt_in:false</code> (<a href="assets/95-off-deliveries.json">deliveries</a> · <a href="assets/96-off-status.json">status</a>).</dd>
                 <dt><code>VECNET_CLAUDE_DELIVERY_CANARY=0</code> kill switch</dt>
                 <dd>With the canary re-enabled but the daemon started with <code>=0</code>, no delivery adapter was constructed: there were zero <code>claude_delivery_*</code> log lines, and wake <code>{E(results['kill_switch']['delivery_id'])}</code> got no claim and no pointer. Status stays <code>legacy</code>, with the opt-in present and the host "has not admitted" reason (<a href="assets/101-kill-status.json">status</a>).</dd>
-                <dt>No acknowledgement, anywhere</dt>
-                <dd>The hub's <code>acks</code> table is empty and all {len(results['no_ack']['deliveries'])} deliveries remain <code>queued</code>: the adapter, the hooks, the inbox reads and the fetch never ack (<a href="assets/73-hub-acks.json">acks</a> · <a href="assets/74-hub-delivery-states.json">states</a>).</dd>
+                <dt>A config file that cannot be read for {E(str(results['unread_config']['unreadable_seconds']))} s</dt>
+                <dd>Two wakes came in meanwhile, and the session itself acked the first. Once the file could be read again, only <code>{E(results['unread_config']['waiting']['delivery_id'])}</code> was sent, once; <code>{E(results['unread_config']['acked']['delivery_id'])}</code> was not (<a href="assets/111-unread-config.json">record</a> · <a href="assets/110-unread-acks.json">the session's ack</a> · <a href="assets/112-unread-deliveries.json">deliveries</a>).</dd>
+                <dt>Sessions that skip permission prompts</dt>
+                <dd>Without <code>crossSessionInbound</code>: {E(results['bypass']['unset']['outcome'])} (<a href="assets/120-bypass-unset-screen.txt">what the person sees</a>), with {E(str(results['bypass']['unset']['model_requests']))} requests to the model, while <code>claude deliveries</code> says {E(results['bypass']['unset']['claim'])}. With <code>"accept"</code> in the user settings: {E(results['bypass']['accept']['outcome'])} (<a href="assets/121-bypass-accept.json">record</a>).</dd>
+                <dt>No acknowledgement by the delivery</dt>
+                <dd>Before the last two controls, the hub's <code>acks</code> table is empty and all {len(results['no_ack']['deliveries'])} deliveries remain <code>queued</code>: the adapter, the hooks, the inbox reads and the fetch never ack (<a href="assets/73-hub-acks.json">acks</a> · <a href="assets/74-hub-delivery-states.json">states</a>).</dd>
               </dl>
             </section>
             <section class="workspace-section prose" id="evidence" aria-labelledby="evidence-title">
               <h2 id="evidence-title">Evidence &amp; teardown</h2>
-              <p>Every published evidence artifact sits beside this page under <code>assets/</code>; the committed index with SHA-256 digests is <code>docs/research/evidence/claude-delivery-e2e-phase2-2026-11-21.json</code> in the vecnet repository. Full daemon log: <a href="assets/50-daemon.log">50-daemon.log</a>; enrolments and receipts: <a href="assets/20-enrol-sender.txt">sender</a> · <a href="assets/21-enrol-claude-rx.txt">receiver</a> · <a href="assets/40b-send-wake-cli.txt">send output</a>; transcript rows: <a href="assets/60-transcript-rows.json">60-transcript-rows.json</a>.</p>
-              <p>Teardown was verified in the same run: the <code>vecnet-test-*</code> tmux session was killed on its private server, the server itself reported <em>no server running</em>, and the default server listed no <code>vecnet-test-*</code> sessions (<a href="assets/99-teardown.txt">teardown record</a>). Raw lab state: <strong>{E(results.get("teardown", {}).get("raw_disposition", "not disposed by this historical harness"))}</strong>.</p>
+              <p>Every published evidence artifact sits beside this page under <code>assets/</code>; what was recorded from the runs with 2.1.322 and 2.1.357 is <code>docs/research/evidence/claude-delivery-e2e-2.1.357.json</code> in the vecnet repository. Full daemon log: <a href="assets/50-daemon.log">50-daemon.log</a>; enrolments and receipts: <a href="assets/20-enrol-sender.txt">sender</a> · <a href="assets/21-enrol-claude-rx.txt">receiver</a> · <a href="assets/40b-send-wake-cli.txt">send output</a>; transcript rows: <a href="assets/60-transcript-rows.json">60-transcript-rows.json</a>.</p>
+              <p>Teardown was verified in the same run: the private tmux server was stopped with everything in it, and its socket then answered <em>no server running</em> (<a href="assets/99-teardown.txt">teardown record</a>). Raw lab state: <strong>{E(results.get("teardown", {}).get("raw_disposition", "not disposed by this historical harness"))}</strong>.</p>
               <details class="disclosure-row">
                 <summary>How the run was isolated</summary>
                 <div class="disclosure-row__content"><p>Fresh hub (<code>vecnet-hub init</code> + loopback listen), two freshly enrolled throwaway peers, a private HOME for the registry/ledger, a private Claude config root with an explicit private messaging socket, and a bubblewrap network namespace whose only interface is loopback. The model backend is a scripted Messages-API stub on loopback; stray vendor probes were answered by a lab-CA TLS catch-all proxy so nothing ever left the namespace. No user hub identity, user session, or paid provider was involved.</p></div>

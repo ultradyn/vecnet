@@ -307,6 +307,51 @@ func TestSlowUploadOutlivesHTTP2Pings(t *testing.T) {
 	})
 }
 
+// A server can send a whole page of messages as one HTTP/2 frame, and the client
+// hands a frame on only when all of it is there. A hook on a slow link keeps
+// what arrived in its time, so the frames must be small.
+func TestSlowPageArrivesInPieces(t *testing.T) {
+	shipped := shippedTransport(t).HTTP2
+	synctest.Test(t, func(t *testing.T) {
+		const size = 256 << 10 // 16 s at uplinkRate
+		var protocols http.Protocols
+		protocols.SetUnencryptedHTTP2(true)
+		ln := make(connListener)
+		srv := &http.Server{Protocols: &protocols, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write(make([]byte, size))
+		})}
+		go srv.Serve(ln)
+		tr := &http.Transport{Protocols: &protocols, HTTP2: shipped, DialContext: func(context.Context, string, string) (net.Conn, error) {
+			client, server := net.Pipe()
+			ln <- newSlowUplink(server)
+			return client, nil
+		}}
+		defer srv.Close()
+		defer tr.CloseIdleConnections()
+
+		resp, err := (&http.Client{Transport: tr}).Get("http://127.0.0.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		start := time.Now()
+		if _, err := io.ReadFull(resp.Body, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		first := time.Since(start)
+		if n, err := io.Copy(io.Discard, resp.Body); err != nil || n != size-1 || resp.Proto != "HTTP/2.0" {
+			t.Fatalf("read %d more bytes over %s: %v", n, resp.Proto, err)
+		}
+		whole := time.Since(start)
+		if whole < size/uplinkRate*time.Second {
+			t.Fatalf("the page took %s, so the link was not slow", whole)
+		}
+		if first > whole/8 {
+			t.Fatalf("the first bytes came after %s of %s", first, whole)
+		}
+	})
+}
+
 // stuckListener accepts connections that stop reading once an upload has begun,
 // as a link does that is slower than the client. What the client still takes
 // from the upload then waits in the kernel's buffers or in the frame being

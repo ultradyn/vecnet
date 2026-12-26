@@ -20,9 +20,9 @@ const maxWriteWait = 10 * time.Second
 // runs again at a later tick anyway.
 const maintenanceWait = time.Second
 
-// ErrBusy is a write that waited too long to start, behind this process's other
-// writes or for a lock that another process holds. Its transaction did not
-// start, so it stored nothing.
+// ErrBusy is a write that took too long to start: behind this process's other
+// writes, for a lock that another process holds, or on a slow machine. Its
+// transaction did not start, so it stored nothing.
 var ErrBusy = errors.New("the database is busy")
 
 // gate gives this process's writes their turns, first come, first served, and
@@ -136,13 +136,15 @@ func (db *DB) begin(ctx context.Context) (tx *sql.Tx, end func(), err error) {
 		cancel(ErrBusy) // the timer's own call may still be on its way
 	}
 	switch {
+	case sqliteBusy(err):
+		err = fmt.Errorf("%w: waited for a lock that another process holds: %w", ErrBusy, err)
 	case context.Cause(starting) == ErrBusy:
 		if err == nil { // too late by a moment
 			db.rollback(tx)
 		}
-		err = fmt.Errorf("%w: waited %v, at last for a lock that another process holds", ErrBusy, wait)
-	case sqliteBusy(err):
-		err = fmt.Errorf("%w: %w", ErrBusy, err)
+		// A slow machine does this. So does a foreign lock that outlasts wait: the
+		// driver then drops SQLite's code, and the text cannot name the lock.
+		err = fmt.Errorf("%w: the start of the write took longer than %v", ErrBusy, wait)
 	}
 	if err != nil {
 		end()
