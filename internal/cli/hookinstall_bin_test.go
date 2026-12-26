@@ -109,7 +109,7 @@ func TestWindowsHooksNameAnAbsoluteProgram(t *testing.T) {
 	at := func(name string) string { return filepath.Join(root, filepath.FromSlash(name)) }
 	for _, name := range []string{"installed/vecnet.exe", "second/vecnet.exe", "with space/vecnet.exe", "semi;colon/vecnet.exe", "installed/vecnet-dev.exe",
 		"temp/x/vecnet.exe", "cache/_npx/01/node_modules/.bin/vecnet.exe", "above/node_modules/.bin/vecnet.exe", "directory/vecnet.exe/file",
-		"unknown shim/vecnet.cmd", "unknown shim/vecnet", "unknown shim/vecnet.ps1", "script/vecnet", "com/vecnet.com", "tool/other", "tool/other.exe", "tool/lone", "tool/lone.cmd"} {
+		"unknown shim/vecnet.cmd", "unknown shim/vecnet", "unknown shim/vecnet.ps1", "script/vecnet", "com/vecnet.com", "tool/other", "tool/other.exe", "tool/other.js.exe", "tool/lone", "tool/lone.cmd"} {
 		hookBinFile(t, at(name))
 	}
 	native := npmVecnet(t, at("npm"))
@@ -750,6 +750,18 @@ func TestWindowsRepairSkipsProgramsOfEveryProject(t *testing.T) {
 			t.Errorf("saved setup %t: got %q %v, want %s", saved, got, err, want)
 		}
 	}
+	search, atHomeItself := a.getenv, filepath.Join(home, "vecnet.exe")
+	hookBinFile(t, atHomeItself)
+	a.getenv = func(k string) string {
+		if k == "PATH" {
+			return home
+		}
+		return search(k)
+	}
+	if got, err := a.hookBin("vecnet", files[1], true); err != nil || got != atHomeItself {
+		t.Errorf("the user's own directory counts as a project: %q %v", got, err)
+	}
+	a.getenv = search
 	if err := os.WriteFile(localRegistryInventory(home), []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}

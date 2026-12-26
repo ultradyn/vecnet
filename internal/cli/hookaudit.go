@@ -404,9 +404,9 @@ func hookDeadBinaryProblems(state hookInstallState, profile, file, repair string
 	return problems
 }
 
-// hookBareProgramProblem names the executables of the profile's handlers in file
-// with which Windows can run a program of the project: those that are no absolute
-// path, and those that are no .exe. Only `hook install` replaces them. repair is as above.
+// hookBareProgramProblem names the executables of the profile's handlers in file with
+// which Windows can run a program of the project: those that are no absolute path, or
+// no .exe. Only `hook install` replaces them. repair is as above.
 func hookBareProgramProblem(state hookInstallState, profile, file, repair string) string {
 	if hookInstallOS != "windows" {
 		return ""
