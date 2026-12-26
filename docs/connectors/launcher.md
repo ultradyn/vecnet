@@ -358,8 +358,10 @@ Every step here is **coordinator-only**: Max or the coordinator runs it, never a
 
 **Paseo on xsm** (coordinator-only).
 1. D9 first, Max's action: fix `paseo-bot.service`'s bad setting and the failed `paseo-bridge-watch` and `paseo-cache-prune` units.
-2. Move the `paseo` entry from `_disabled_backends` into `backends`, with `config` `{"bridge_bin": "/home/xertrov/.local/bin/paseo-bridge", "workspace_root": "<an absolute directory for launcher workspaces>", "presets": {"sol": {"preset": "<paseo-bridge preset>"}}}`. `poll_ms` (optional, 3000) is the least time in milliseconds between two looks at a session that is idle or waits for a permission in Paseo.
+2. Move the `paseo` entry from `_disabled_backends` into `backends`, with `config` `{"bridge_bin": "/home/xertrov/.local/bin/paseo-bridge", "workspace_root": "<an absolute directory for launcher workspaces>", "presets": {"sol": {"preset": "<paseo-bridge preset>"}}}`.
 3. `just ln-run check --config …` must show `paseo` healthy with its presets; then restart the unit.
+
+The Paseo config also takes `poll_ms` (optional, 3000): the least time in milliseconds between two looks at a session that is idle or waits for a permission in Paseo.
 
 A Paseo settle never removes work: the agent's commits stay on `launch/<job_id>` (pushed too, when the requester set `deliver.push_branch`), and the sweep reclaims a workspace only after `workspace_retention_ms` and by the rules under [Workspaces of finished jobs](#workspaces-of-finished-jobs).
 
