@@ -130,8 +130,8 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 		return state, errors.New("launcher enablement is uncertain; require enabled or disabled")
 	}
 	if state.Active == "failed" && values["Result"] == "start-limit-hit" && state.Enabled == "enabled" {
-		// It was started too often within 10 s, so it is to run. The limit is never
-		// reached by the 10 s between the starts of a launcher that keeps ending.
+		// Somebody started it too often within 10 s, so it is to run. A launcher that
+		// keeps ending is started every 10 s, which systemd's own limit allows.
 		state.Active = "activating"
 	}
 	return state, nil
