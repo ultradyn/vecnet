@@ -19,7 +19,9 @@ daemon's stored cursor is refused and it rebaselines once at the head; a SIGKILL
 crash seam) restarts to `uncertain` with no resend; the 129th staged pending
 message latches `blocked_pending_limit` with no send; canary disable drains
 reserved rows to `fenced_scope_not_admitted` with no new claim; and the
-`VECNET_CLAUDE_DELIVERY_CANARY=0` kill switch constructs no adapter.
+`VECNET_CLAUDE_DELIVERY_CANARY=0` kill switch constructs no adapter. Then the
+binding's config file cannot be read for 14 seconds while two wakes wait, and
+the session acks the first of them: afterwards only the other one arrives, once.
 
 Nothing here touches a user hub identity, a user session or a paid provider:
 the hub is a fresh loopback child, credentials are freshly enrolled, the
@@ -444,6 +446,59 @@ def check_backlog(frames, rows, events, message_id, delivery_id):
         raise Fail(f"backlog {delivery_id} entered the claim lifecycle")
 
 
+def strings_in(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from strings_in(item)
+
+
+def check_unread_config(events, rows, scope, acked, waiting):
+    """Two wakes waited while the binding's config could not be read, and one of
+    them was acked meanwhile: only the other one is sent, once, and only after
+    the binding could be checked again. `events` begin when the file became
+    unreadable; `rows` are the session's transcript."""
+    own = [e for e in events if e.get("scope") == scope]
+    names = [e.get("msg") for e in own]
+    for event in ("claude_delivery_binding_unread", "claude_delivery_binding_recovered"):
+        if names.count(event) != 1:
+            raise Fail(f"expected one {event}, got {names}")
+    unread, recovered = (names.index("claude_delivery_binding_" + word) for word in ("unread", "recovered"))
+    if unread > recovered or own[recovered].get("admitted") is not True:
+        raise Fail(f"the binding was not admitted again after it could not be checked: {own[recovered]}")
+    for event in ("claude_delivery_scope_baselined", "claude_delivery_ack_check_given_up"):
+        if event in names:
+            raise Fail(f"{event} after the pause: what waited was skipped or not checked")
+    if any(e.get("deliveryId") == acked["delivery_id"] and e.get("msg") in CLAIM_EVENTS[1:] for e in own):
+        raise Fail(f"the acked wake {acked['delivery_id']} was sent")
+    life = [(i, e) for i, e in enumerate(own) if e.get("deliveryId") == waiting["delivery_id"] and e.get("msg") in CLAIM_EVENTS]
+    if tuple(e["msg"] for _, e in life) != CLAIM_EVENTS or life[0][0] < recovered:
+        raise Fail(f"the waiting wake {waiting['delivery_id']} was not sent exactly once after the pause: {life}")
+    last = life[-1][1]
+    if (last.get("exit"), last.get("state"), last.get("disposition")) != (0, "released", "attempted"):
+        raise Fail(f"the waiting wake ended as {last}")
+    if any(has_pointer(text, acked["message_id"]) for text in strings_in(rows)):
+        raise Fail(f"the acked wake {acked['message_id']} reached the transcript")
+    enqueued = sum(row.get("type") == "queue-operation" and row.get("operation") == "enqueue"
+                   and has_pointer(row.get("content"), waiting["message_id"]) for row in rows)
+    turns = sum(row.get("type") == "user" and has_pointer((row.get("origin") or {}).get("body"), waiting["message_id"])
+                for row in rows)
+    if (enqueued, turns) != (1, 1):
+        raise Fail(f"expected one pointer for {waiting['message_id']}, found {enqueued} enqueued and {turns} turns")
+    return {"unread": own[unread].get("unread"), "pointers": {"acked": 0, "waiting": 1}}
+
+
+def check_previews(frames, later):
+    """The screen never shows a second preview of one wake. From frame `later`
+    on there is a second wake, after the session's own ack; the first one's
+    preview may have left the screen by then."""
+    before = [text.count(PREVIEW) for text in frames[:later]]
+    after = [text.rpartition("Acknowledged.")[2].count(PREVIEW) for text in frames[later:] if "Acknowledged." in text]
+    if max(before, default=0) != 1 or max(after, default=0) != 1 or after[-1] != 1:
+        raise Fail("expected one collapsed pointer preview, and one more after the unreadable config")
+
+
 def deliver_window_ms(attempting_at: str, disposition_at: str) -> int:
     """Upper bound on the deliver helper's bindings-lock hold: attempting to disposition."""
     import datetime
@@ -460,14 +515,57 @@ def cursor_seq(cursor: str):
 
 # ------------------------------------------------------ embedded lab scripts ---
 # The model stub: a Messages-API SSE server whose scripted replies drive the
-# disposable session through the fetch the pointer asks for.
+# disposable session through the fetch the pointer asks for. It answers the last
+# message of the user or of a tool; a request without tools (2.1.357 asks for a
+# session title) is no turn of the conversation.
 
 STUB_PY = r'''#!/usr/bin/env python3
 import json, sys, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(sys.argv[1]); LOG = open(sys.argv[2], "a", buffering=1)
-FETCH_CMD, ENROL_CMD = sys.argv[3:5]
+FETCH_CMD, ENROL_CMD, ACK_CMD = sys.argv[3:6]
+
+
+def use(name, calls, command, description):
+    """A call with the next free id of its name; `calls` are the ids of the conversation so far."""
+    number = 1 + sum(call.startswith(f"toolu_e2e_{name}_") for call in calls)
+    return {"type": "tool_use", "id": f"toolu_e2e_{name}_{number}", "name": "Bash",
+            "input": {"command": command, "description": description}}
+
+
+def say(text):
+    return {"type": "text", "text": text}
+
+
+def script(messages):
+    """The reply to the last message of the user or a tool."""
+    last = next((m.get("content") for m in reversed(messages) if m.get("role") == "user"), "")
+    blocks = [b for b in last if isinstance(b, dict)] if isinstance(last, list) else [say(last)]
+    result = next((b for b in blocks if b.get("type") == "tool_result"), None)
+    if result:
+        call = result.get("tool_use_id", "")
+        if call.startswith("toolu_e2e_enrol"):
+            return [say("Disposable receiver enrollment finished.")]
+        if call.startswith("toolu_e2e_ack"):
+            return [say("Acknowledged.")]
+        # Echo the inbox result only, never the startup context or prompt.
+        body = result.get("content", "")
+        body = body if isinstance(body, str) else json.dumps(body)
+        return [say("Vecnet inbox fetch completed. The tool output was:\n" + body + "\n(end of fetched inbox data)")]
+    text = block_text([{"content": blocks}])
+    calls = [b.get("id", "") for m in messages if isinstance(m.get("content"), list)
+             for b in m["content"] if isinstance(b, dict) and b.get("type") == "tool_use"]
+    if "Vecnet message available." in text:
+        return [say("A Vecnet pointer arrived. Fetching the inbox now."),
+                use("fetch", calls, FETCH_CMD, "Read this session's Vecnet inbox")]
+    if "ACK: acknowledge" in text:
+        return [use("ack", calls, ACK_CMD, "Acknowledge the first waiting message")]
+    if "SETUP: enroll the disposable receiver." in text:
+        return [use("enrol", calls, ENROL_CMD, "Enroll the disposable receiver")]
+    if "READY" in text:
+        return [say("READY: e2e receiver idle; stub model online.")]
+    return [say("unexpected-stub-request: " + text[:400])]
 
 
 def block_text(messages):
@@ -493,14 +591,6 @@ def block_text(messages):
     return "\n".join(out)
 
 
-def has_tool_result(messages):
-    for m in messages or []:
-        c = m.get("content")
-        if isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
-            return True
-    return False
-
-
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -521,40 +611,8 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(out)
             return
-        messages = req.get("messages") or []
-        text = block_text(messages)
-        if "Vecnet message available." in text and not any(
-            isinstance(b, dict) and b.get("tool_use_id") == "toolu_e2e_fetch_1"
-            for m in messages for b in m.get("content", [])
-        ):
-            blocks = [{"type": "text", "text": "A Vecnet pointer arrived. Fetching the inbox now."},
-                      {"type": "tool_use", "id": "toolu_e2e_fetch_1", "name": "Bash",
-                       "input": {"command": FETCH_CMD,
-                                 "description": "Read this session's Vecnet inbox"}}]
-            stop = "tool_use"
-        elif has_tool_result(messages) and "Vecnet message available." in text:
-            # Echo the inbox result only, never the startup context or prompt.
-            result = next((b.get("content", "") for m in reversed(messages)
-                           for b in m.get("content", []) if isinstance(b, dict)
-                           and b.get("type") == "tool_result"), "")
-            body = result if isinstance(result, str) else json.dumps(result)
-            blocks = [{"type": "text",
-                       "text": "Vecnet inbox fetch completed. The tool output was:\n" + body +
-                               "\n(end of fetched inbox data)"}]
-            stop = "end_turn"
-        elif "SETUP: enroll the disposable receiver." in text and not has_tool_result(messages):
-            blocks = [{"type": "tool_use", "id": "toolu_e2e_enrol_1", "name": "Bash",
-                       "input": {"command": ENROL_CMD, "description": "Enroll the disposable receiver"}}]
-            stop = "tool_use"
-        elif "SETUP: enroll the disposable receiver." in text and "READY: acknowledge" not in text:
-            blocks = [{"type": "text", "text": "Disposable receiver enrollment finished."}]
-            stop = "end_turn"
-        elif "READY" in text:
-            blocks = [{"type": "text", "text": "READY: e2e receiver idle; stub model online."}]
-            stop = "end_turn"
-        else:
-            blocks = [{"type": "text", "text": "unexpected-stub-request: " + text[:400]}]
-            stop = "end_turn"
+        blocks = script(req.get("messages") or []) if req.get("tools") else [say('{"title": "Lab session"}')]
+        stop = "tool_use" if blocks[-1]["type"] == "tool_use" else "end_turn"
         if req.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -719,6 +777,9 @@ class Harness:
                       f"{LAB_REPO}/scripts": repo / "scripts", f"{LAB_REPO}/connectors": repo / "connectors"}
         self.fetch_cmd = f"{run}/vec.sh inbox --json --limit 8"
         self.enrol_cmd = f"{run}/enrol-receiver.sh"
+        self.ack_cmd = f"{run}/ack-waiting.sh"
+        # The same profiles at another path, for the others while the binding's own file cannot be read.
+        self.other_cfg = run / "other-config/config.toml"
         self.unit = "vecnet-codex-delivery.service"
         self.runtime = None
         self.frame_thread = None
@@ -791,10 +852,10 @@ class Harness:
         text = out.read_text() if out.exists() else ""
         return rc, text
 
-    def cli(self, argv, timeout: float = 60.0, name: str = None):
+    def cli(self, argv, timeout: float = 60.0, name: str = None, cfg: Path = None):
         argv = [str(a) for a in argv]
         line = " ".join(shlex.quote(a) for a in argv)
-        env = f"HOME={shlex.quote(str(self.home))} VECNET_CONFIG={shlex.quote(str(self.cfg))}"
+        env = f"HOME={shlex.quote(str(self.home))} VECNET_CONFIG={shlex.quote(str(cfg or self.cfg))}"
         return self.in_netns(f"env {env} {shlex.quote(str(self.bin / 'vecnet'))} {line}",
                              timeout=timeout, name=name)
 
@@ -886,7 +947,7 @@ class Harness:
                   f"python3 {d}/proxy.py {PROXY_PORT} {d} {d}/logs/proxy-observed.jsonl > {d}/logs/proxy.out 2>&1")
         self.tmux("new-window", "-d", "-n", "stub",
                   f"python3 {d}/stub.py {STUB_PORT} {d}/logs/stub-observed.jsonl "
-                  f"{shlex.quote(self.fetch_cmd)} {shlex.quote(self.enrol_cmd)} > {d}/logs/stub.out 2>&1")
+                  f"{shlex.join([self.fetch_cmd, self.enrol_cmd, self.ack_cmd])} > {d}/logs/stub.out 2>&1")
         rc, out = 1, ""
         for _ in range(6):
             rc, out = self.in_netns(
@@ -995,7 +1056,7 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
         log("phase 4: Claude session + automatic in-session enrollment")
         settings = {
             "crossSessionInbound": "accept",
-            "permissions": {"allow": [f"Bash({self.run}/vec.sh:*)", f"Bash({self.enrol_cmd})"]},
+            "permissions": {"allow": [f"Bash({self.run}/vec.sh:*)", f"Bash({self.enrol_cmd})", f"Bash({self.ack_cmd})"]},
             "theme": "dark",
         }
         (self.cconfig / "settings.json").write_text(json.dumps(settings, indent=2))
@@ -1393,9 +1454,7 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
         self.evidence_write("51-daemon-chain.txt", "".join(json.dumps(r) + "\n" for r in lifecycle))
         self.evidence_write("60-transcript-rows.json", json.dumps(selected, indent=2))
         frames = [self.frames / f["file"] for f in self.frame_index]
-        preview_counts = [p.read_text().count(PREVIEW) for p in frames]
-        if max(preview_counts, default=0) != 1:
-            raise Fail("expected one collapsed pointer preview and no additional previews in any frame")
+        check_previews([p.read_text() for p in frames], self.unread_frame)
         backlog = self.results["backlog"] = {"delivery_id": self.backlog_delivery,
                                              "message_id": self.backlog_message}
         check_backlog(frames, rows, events, self.backlog_message, self.backlog_delivery)
@@ -1416,6 +1475,8 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
                    for row in rows):
                 raise Fail(f"control {message_id} reached the transcript")
             control["pointer_frames"] = 0
+        acked = self.results["unread_config"]["acked"]
+        verify_control_frames(frames, acked["message_id"], acked["marker"])
         self.results["positive"].update(enqueues=1, fetch_pairs=1, tool_use_id=tool_id,
                                         lifecycle=[r["msg"] for r in lifecycle])
 
@@ -1708,6 +1769,70 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
                                     "adapter_events": 0, "mode": status["mode"], "canary_opt_in": True})
         log(f"kill-switch control complete: {self.kill_delivery} untouched, mode legacy")
 
+    def unread_config_control(self) -> None:
+        log("phase 11: the binding's config cannot be read for 14 s while two wakes wait")
+        self.other_cfg.parent.mkdir(mode=0o700)
+        shutil.copy2(self.cfg, self.other_cfg)
+        cursor_file = self.run / "ack-cursor"
+        ack = Path(self.ack_cmd)
+        ack.write_text(f"#!/bin/sh\nexec env HOME={self.home} VECNET_CONFIG={self.other_cfg} "
+                       f"{self.bin / 'vecnet'} --net claude-rx ack \"$(cat {cursor_file})\"\n")
+        ack.chmod(0o700)
+        self.start_daemon(tag="daemon6")
+        self.wait_baselined("daemon6")
+        self.unread_frame = len(self.frame_index)
+        mark = len((self.logs / "daemon.log").read_text())
+        mode = self.cfg.stat().st_mode & 0o777
+        self.cfg.chmod(0)
+        since = time.monotonic()
+        try:
+            wakes = []
+            for name in ("acked", "waiting"):
+                marker = f"UNREAD-{name.upper()}-E2E-" + secrets.token_hex(8)
+                rc, out = self.cli(["--net", "sender", "send", self.claude_peer, f"{marker}: sent while the config is unreadable.",
+                                    "--wake", "--json"], name=f"send-unread-{name}", cfg=self.other_cfg)
+                if rc != 0:
+                    raise Fail(f"send {name} failed: {out}")
+                receipt = parse_json_output(out)
+                wakes.append({"marker": marker, "message_id": receipt["message_id"],
+                              "delivery_id": receipt["deliveries"][0]["delivery_id"]})
+            acked, waiting = wakes
+            rc, out = self.cli(["--net", "claude-rx", "inbox", "--json", "--no-display-proof"], name="unread-inbox",
+                               cfg=self.other_cfg)
+            if rc != 0:
+                raise Fail(f"the inbox of the receiver could not be read: {out}")
+            cursors = {e["data"].get("delivery_id"): e["cursor"] for e in parse_json_output(out)["events"]}
+            cursor_file.write_text(cursors[acked["delivery_id"]])
+            self.send_prompt("ACK: acknowledge the first waiting message.")
+            wait_until(lambda: "Acknowledged." in self.pane_text(), "the session's own ack", timeout=60, interval=0.2)
+            self.hub_query("110-unread-acks.json", "SELECT * FROM acks")
+            time.sleep(max(0, since + 14 - time.monotonic()))  # more than one reload tick of the daemon
+            during = self.daemon_events(mark)
+        finally:
+            self.cfg.chmod(mode)
+            seconds = round(time.monotonic() - since, 1)
+        if not json.loads((self.evidence / "110-unread-acks.json").read_text()):
+            raise Fail("the hub has no ack of the session")
+        if any(e.get("msg") == "claude_delivery_binding_recovered" for e in during):
+            raise Fail("the binding recovered while its config could not be read")
+        wait_until(lambda: waiting["marker"] in self.pane_text(), "the waiting wake to be fetched by the session", timeout=90)
+        time.sleep(13)  # one more reload tick: a second send would be seen
+        events = self.daemon_events(mark)
+        rows = [json.loads(line) for line in self.transcript.read_text().splitlines()]
+        result = check_unread_config(events, rows, self.binding_key, acked, waiting)
+        _, tool_id = transcript_proof(rows, waiting["message_id"], self.fetch_cmd, waiting["marker"])
+        rc, out = self.cli(["--net", "claude-rx", "claude", "deliveries", "--json"], name="deliveries-unread")
+        self.evidence_write("112-unread-deliveries.json", out)
+        ids = {acked["message_id"], waiting["message_id"]}
+        self.evidence_write("111-unread-config.json", json.dumps({
+            "unreadable_seconds": seconds, "acked": acked, "waiting": waiting, "acked_cursor": cursor_file.read_text(),
+            "events": events, "transcript_rows": [row for row in rows if any(
+                has_pointer(text, i) for text in strings_in(row) for i in ids)]}, indent=2))
+        self.record("unread_config", result | {"unreadable_seconds": seconds, "acked": acked, "waiting": waiting,
+                                               "tool_use_id": tool_id, "first_frame": self.unread_frame})
+        log(f"unreadable config control complete: {seconds} s, {waiting['delivery_id']} sent once, "
+            f"{acked['delivery_id']} not sent")
+
     def no_ack_evidence(self) -> None:
         log("phase 10: hub shows no ack for any delivered cursor")
         self.hub_query("73-hub-acks.json", "SELECT * FROM acks")
@@ -1728,7 +1853,7 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
     # ------------------------------------------------------------ teardown --
 
     def teardown(self, keep_evidence) -> None:
-        log("phase 11: verified teardown")
+        log("phase 13: verified teardown")
         errors = []
         gone = ""
         # Stop only this run's tracked daemon; never sweep host processes.
@@ -1804,6 +1929,7 @@ def main() -> int:
         h.canary_off_control()
         h.kill_switch_control()
         h.no_ack_evidence()
+        h.unread_config_control()
         h.stop_daemon()
         h.stop_frame_capture()
         h.finalize_proof()

@@ -199,8 +199,8 @@ def verify_proof(run):
 
     with gate("positive frames"):
         frames = [path.read_text() for path in paths]
-        require(max(frame.count(harness.PREVIEW) for frame in frames) == 1
-                and any(pos["message_id"] in frame and marker in frame for frame in frames))
+        harness.check_previews(frames, results["unread_config"]["first_frame"])
+        require(any(pos["message_id"] in frame and marker in frame for frame in frames))
 
     with gate("hub acknowledgements"):
         require(read_json("73-hub-acks.json") == [] and results["no_ack"]["acks"] == 0)
@@ -249,6 +249,15 @@ def verify_proof(run):
                 == ("legacy", True, "disabled") and "has not admitted" in kill_status["reason"])
         require(harness.CANARY_ENV + "=0" in text("102-kill-env.txt").splitlines())
         require(kill["adapter_events"] == 0 and not any(kill["delivery_id"] in json.dumps(e) for e in events))
+
+    with gate("unreadable config"):
+        unread, result = read_json("111-unread-config.json"), results["unread_config"]
+        require(unread["unreadable_seconds"] >= 14 and all(e in events for e in unread["events"]))
+        checked = harness.check_unread_config(unread["events"], unread["transcript_rows"], scope, unread["acked"], unread["waiting"])
+        require(all(result[key] == value for key, value in checked.items()))
+        ack, = read_json("110-unread-acks.json")
+        require(ack["owner"] == recipient and f"e{ack['epoch']}.{ack['seq']}" == unread["acked_cursor"])
+        harness.verify_control_frames(paths, unread["acked"]["message_id"], unread["acked"]["marker"])
 
     with gate("enrollment and teardown"):
         if "enrollment" in results:
@@ -407,6 +416,7 @@ def build_page(run, page_dir, summary, meta, index):
                     "33-baseline.json", "33b-head-read-cli.txt", "34-status-canary.json",
                     "75-rebaseline.json", "94-off-send.json", "95-off-deliveries.json", "96-off-status.json",
                     "97-off-fence.txt", "100-kill-send.json", "101-kill-status.json", "102-kill-env.txt",
+                    "110-unread-acks.json", "111-unread-config.json", "112-unread-deliveries.json",
                     "40-send-wake.json", "40b-send-wake-cli.txt", "41-hub-delivery.json",
                     "50-daemon.log", "51-daemon-chain.txt", "60-transcript-rows.json",
                     "62-claude-deliveries.json", "70-hold-send.json", "71-hold-inbox.json",
@@ -501,8 +511,10 @@ def build_page(run, page_dir, summary, meta, index):
                 <dd>After <code>claude canary disable</code> (and with the harness's own 128 cap seeds removed, so nothing hides behind the latch), a seeded <code>reserved</code> row drained to <code>released</code>/<code>fenced_scope_not_admitted</code>. The wake <code>{E(results['canary_off']['delivery_id'])}</code> got no claim and no pointer, and status reports <code>mode:"legacy"</code> with <code>canary_opt_in:false</code> (<a href="assets/95-off-deliveries.json">deliveries</a> · <a href="assets/96-off-status.json">status</a>).</dd>
                 <dt><code>VECNET_CLAUDE_DELIVERY_CANARY=0</code> kill switch</dt>
                 <dd>With the canary re-enabled but the daemon started with <code>=0</code>, no delivery adapter was constructed: there were zero <code>claude_delivery_*</code> log lines, and wake <code>{E(results['kill_switch']['delivery_id'])}</code> got no claim and no pointer. Status stays <code>legacy</code>, with the opt-in present and the host "has not admitted" reason (<a href="assets/101-kill-status.json">status</a>).</dd>
-                <dt>No acknowledgement, anywhere</dt>
-                <dd>The hub's <code>acks</code> table is empty and all {len(results['no_ack']['deliveries'])} deliveries remain <code>queued</code>: the adapter, the hooks, the inbox reads and the fetch never ack (<a href="assets/73-hub-acks.json">acks</a> · <a href="assets/74-hub-delivery-states.json">states</a>).</dd>
+                <dt>A config file that cannot be read for {E(str(results['unread_config']['unreadable_seconds']))} s</dt>
+                <dd>Two wakes came in meanwhile, and the session itself acked the first. Once the file could be read again, only <code>{E(results['unread_config']['waiting']['delivery_id'])}</code> was sent, once; <code>{E(results['unread_config']['acked']['delivery_id'])}</code> was not (<a href="assets/111-unread-config.json">record</a> · <a href="assets/110-unread-acks.json">the session's ack</a> · <a href="assets/112-unread-deliveries.json">deliveries</a>).</dd>
+                <dt>No acknowledgement by the delivery</dt>
+                <dd>Before that last control, the hub's <code>acks</code> table is empty and all {len(results['no_ack']['deliveries'])} deliveries remain <code>queued</code>: the adapter, the hooks, the inbox reads and the fetch never ack (<a href="assets/73-hub-acks.json">acks</a> · <a href="assets/74-hub-delivery-states.json">states</a>).</dd>
               </dl>
             </section>
             <section class="workspace-section prose" id="evidence" aria-labelledby="evidence-title">

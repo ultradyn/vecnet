@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -158,6 +159,103 @@ class ProvisionFreeTests(unittest.TestCase):
                     [rej, base, dict(msg='claude_delivery_reconcile_failed')]):
             with self.subTest(events=bad), self.assertRaises(harness.Fail):
                 harness.check_rebaseline(bad, 's', 'g')
+
+
+class UnreadConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.acked, self.waiting = (dict(delivery_id=f'dly_{n}', message_id=f'msg_{n}') for n in (1, 2))
+        self.life = [dict(msg=event, scope='s', deliveryId='dly_2') for event in harness.CLAIM_EVENTS]
+        self.life[-1].update(exit=0, state='released', disposition='attempted')
+        self.events = [dict(msg='claude_delivery_binding_unread', scope='s', unread='config'),
+                       dict(msg='claude_delivery_binding_recovered', scope='s', admitted=True), *self.life]
+        body = 'Vecnet message available.\nFind msg_2 in thread thr_1'
+        self.rows = [dict(type='queue-operation', operation='enqueue', content=body),
+                     dict(type='user', origin=dict(kind='peer', body=body))]
+
+    def check(self, events, rows):
+        return harness.check_unread_config(events, rows, 's', self.acked, self.waiting)
+
+    def test_the_waiting_wake_comes_once_and_the_acked_one_never(self):
+        self.assertEqual(self.check(self.events, self.rows)['pointers'], {'acked': 0, 'waiting': 1})
+
+    def test_anything_else_fails(self):
+        unread, recovered, *life = self.events
+        first = json.loads(json.dumps(self.rows).replace('msg_2', 'msg_1'))
+        bad = {
+            'the waiting wake was lost': ([unread, recovered], []),
+            'it was written but not shown': (self.events, []),
+            'it came twice': (self.events, self.rows * 2),
+            'it was sent twice': ([*self.events, *life], self.rows),
+            'the acked one was shown': (self.events, [*first, *self.rows]),
+            'the acked one was sent': ([*self.events, life[1] | dict(deliveryId='dly_1')], self.rows),
+            'it was sent while the config could not be read': ([unread, *life, recovered], self.rows),
+            'the ack check was given up': ([*self.events, dict(msg='claude_delivery_ack_check_given_up', scope='s')], self.rows),
+            'the binding was never unread': ([recovered, *life], self.rows),
+            'the binding was admitted anew': ([unread, recovered, dict(msg='claude_delivery_scope_baselined', scope='s'), *life],
+                                              self.rows),
+        }
+        for what, (events, rows) in bad.items():
+            with self.subTest(what), self.assertRaises(harness.Fail):
+                self.check(events, rows)
+
+
+    def test_the_screen_shows_each_wake_once(self):
+        one, acked = 'x\n' + harness.PREVIEW, 'ACK: acknowledge\nAcknowledged.\n'
+        for frames in (['', one, one + acked, acked + harness.PREVIEW], ['', one, one, one + acked + harness.PREVIEW]):
+            harness.check_previews(frames, 2)
+        for frames in (['', one * 2, one, acked + harness.PREVIEW], ['', '', '', acked + harness.PREVIEW], ['', one, one, one + acked],
+                       ['', one, one, one], ['', one, one, acked + harness.PREVIEW * 2], ['', one]):
+            with self.subTest(frames=frames), self.assertRaises(harness.Fail):
+                harness.check_previews(frames, 2)
+
+
+class StubTests(unittest.TestCase):
+    """The scripted model answers what came last, however long the conversation is."""
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with socket.socket() as free:
+            free.bind(('127.0.0.1', 0))
+            self.port = free.getsockname()[1]
+        (root / 'stub.py').write_text(harness.STUB_PY)
+        stub = subprocess.Popen([sys.executable, '-I', str(root / 'stub.py'), str(self.port), str(root / 'log'),
+                                 'fetch', 'enrol', 'ack'])
+        self.addCleanup(stub.wait)
+        self.addCleanup(stub.kill)
+        self.messages = []
+
+    def say(self, *content):
+        self.messages.append(dict(role='user', content=list(content)))
+        body = json.dumps(dict(messages=self.messages, tools=[{}])).encode()
+        url = f'http://127.0.0.1:{self.port}/v1/messages'
+
+        def ask():
+            with urllib.request.urlopen(urllib.request.Request(url, body), timeout=10) as answer:
+                return json.load(answer)['content']
+        blocks = harness.wait_until(ask, 'the stub', timeout=30, interval=0.1)
+        self.messages.append(dict(role='assistant', content=blocks))
+        return blocks[-1]
+
+    def test_each_pointer_is_fetched_and_each_result_answered(self):
+        def text(s):
+            return dict(type='text', text=s)
+
+        def result(call, s):
+            return dict(type='tool_result', tool_use_id=call['id'], content=s)
+        call = self.say(text('SETUP: enroll the disposable receiver.'))
+        self.assertEqual(call['input']['command'], 'enrol')
+        self.assertIn('enrollment finished', self.say(result(call, 'done'))['text'])
+        self.assertIn('READY: e2e receiver idle', self.say(text('READY: acknowledge and stay idle.'))['text'])
+        fetched = []
+        for n in (1, 2):
+            call = self.say(text(f'Vecnet message available.\nFind msg_{n} in thread thr_1'), text('a reminder'))
+            self.assertEqual(call['input']['command'], 'fetch')
+            fetched.append(call['id'])
+            self.assertIn(f'inbox {n}', self.say(result(call, f'inbox {n}'))['text'])
+            call = self.say(text('ACK: acknowledge the first waiting message.'))
+            self.assertEqual(call['input']['command'], 'ack')
+            self.assertIn('Acknowledged', self.say(result(call, 'acked'))['text'])
+        self.assertEqual(fetched, ['toolu_e2e_fetch_1', 'toolu_e2e_fetch_2'])
 
 
 class TmuxTests(unittest.TestCase):
@@ -367,6 +465,7 @@ class PageTests(unittest.TestCase):
                     fetch_pairs=1, tool_use_id='toolu_1', lifecycle=[harness.ADMISSION, *harness.CLAIM_EVENTS])
         hold = claims['hold'] | dict(state='held', disposition='held')
         crash = claims['crash'] | dict(state='uncertain', disposition='uncertain', reason='restart_may_have_written')
+        waited = [dict(marker=f'UNREAD-{n}-E2E-test', message_id=f'msg_{n}', delivery_id=f'dly_{n}') for n in ('acked', 'waiting')]
         results = dict(build=dict(commit='test-commit', claude='2.1.322'), enrollment=dict(phase='registered'),
                        admission=dict(binding_key=scope, generation=generation), positive=positive,
                        hold=hold, crash=crash | dict(final_state='uncertain'),
@@ -381,8 +480,10 @@ class PageTests(unittest.TestCase):
                        canary_off=claims['canary_off'] | dict(mode='legacy', canary_opt_in=False,
                                                               fenced='fence-0000', claims_for_wake=0),
                        kill_switch=claims['kill_switch'] | dict(adapter_events=0, mode='legacy', canary_opt_in=True),
+                       unread_config=dict(unread='config', pointers=dict(acked=0, waiting=1), unreadable_seconds=14.0,
+                                          acked=waited[0], waiting=waited[1], first_frame=2),
                        teardown=dict(private_server_stopped=True, raw_disposition='disposed'))
-        self.put('98-summary.json', dict(results=results, nonce='test', frames=2, run_dir=str(self.run)))
+        self.put('98-summary.json', dict(results=results, nonce='test', frames=3, run_dir=str(self.run)))
         self.put('00-run-meta.json', harness.run_meta('test', 'vecnet-test-test', 'c', '2.1.322',
                                                       '2026-11-19T00:00:00+00:00'))
         self.put('32-runtime-snapshot.json', dict(bindings=[dict(binding_key=scope, generation=generation,
@@ -410,7 +511,18 @@ class PageTests(unittest.TestCase):
                           rejected, rebased,
                           crash_attempt, dict(msg='claude_delivery_uncertain_restart', scope=scope),
                           dict(msg='claude_delivery_blocked_pending_limit', scope=scope, limit=128), fence]
-        self.log_rows = [admission, baselined, *life[1:], *control_events]
+        paused = [dict(msg='claude_delivery_binding_unread', scope=scope, unread='config'),
+                  dict(msg='claude_delivery_binding_recovered', scope=scope, admitted=True),
+                  *(dict(msg=event, scope=scope, deliveryId='dly_waiting') for event in harness.CLAIM_EVENTS)]
+        paused[-1].update(exit=0, state='released', disposition='attempted')
+        self.log_rows = [admission, baselined, *life[1:], *control_events, *paused]
+        pointer = 'Vecnet message available.\nFind msg_waiting in thread thr_test'
+        self.put('110-unread-acks.json', [dict(owner=recipient, scope='*', seq=11, epoch=2)])
+        self.put('111-unread-config.json', dict(
+            unreadable_seconds=14.0, acked=waited[0], waiting=waited[1], acked_cursor='e2.11', events=paused,
+            transcript_rows=[dict(type='queue-operation', operation='enqueue', content=pointer),
+                             dict(type='user', origin=dict(kind='peer', body=pointer))]))
+        self.put('112-unread-deliveries.json', dict(deliveries=[]))
         for filename, events in [('50-daemon.log', self.log_rows), ('51-daemon-chain.txt', life)]:
             (self.evidence / filename).write_text(''.join(json.dumps(e) + '\n' for e in events))
         (self.evidence / '81-crash-attempting.txt').write_text(json.dumps(crash_attempt) + '\ndaemon exit rc=137\n')
@@ -433,9 +545,10 @@ class PageTests(unittest.TestCase):
         self.stub_requests(observations, observations)  # Messages API repeats history.
         self.acknowledgement = states[0]
         (self.frames / 'index.json').write_text(json.dumps([
-            dict(n=n, t=n, file=f'frame-{n:04d}.txt') for n in range(2)]))
+            dict(n=n, t=n, file=f'frame-{n:04d}.txt') for n in range(3)]))
         (self.frames / 'frame-0000.txt').write_text(harness.PREVIEW)
         (self.frames / 'frame-0001.txt').write_text(body + '\nWAKE-E2E-test: wake')
+        (self.frames / 'frame-0002.txt').write_text('Acknowledged.\n' + harness.PREVIEW)
         (self.evidence / '21-enrol-claude-rx.txt').write_text('credentials saved; claude setup registered: fixture\n')
         (self.evidence / '23-runtime-stage.txt').write_text('Automatic enrollment staged the embedded delivery runtime\n')
         (self.evidence / '99-teardown.txt').write_text('private server: no server running\n')
@@ -566,6 +679,14 @@ class PageTests(unittest.TestCase):
         self.put('75-rebaseline.json', doc)
         self.assert_failed_build('rejected-cursor rebaseline')
 
+    def test_unreadable_config_gate(self):
+        path = self.evidence / '111-unread-config.json'
+        good = json.loads(path.read_text())
+        for change in (dict(unreadable_seconds=3), dict(acked_cursor='e2.12'), dict(transcript_rows=[]), dict(events=good['events'][:2])):
+            with self.subTest(change=change):
+                self.put(path.name, good | change)
+                self.assert_failed_build('unreadable config')
+
     def test_rebaseline_in_the_old_epoch_withholds_proof(self):
         doc = json.loads((self.evidence / '75-rebaseline.json').read_text())
         self.put('75-rebaseline.json', doc | {'stored_after': 'e1.9'})
@@ -573,12 +694,12 @@ class PageTests(unittest.TestCase):
 
     def test_api_key_dialog_value_is_masked_in_published_frames(self):
         index = json.loads((self.frames / 'index.json').read_text())
-        (self.frames / 'frame-0002.txt').write_text('Detected a custom API key\n  ANTHROPIC_API_KEY: sk-ant-...dummy-e2e-key\n')
-        (self.frames / 'index.json').write_text(json.dumps(index + [dict(n=2, t=2, file='frame-0002.txt')]))
+        (self.frames / 'frame-0003.txt').write_text('Acknowledged.\n' + harness.PREVIEW + '\nDetected a custom API key\n  ANTHROPIC_API_KEY: sk-ant-...dummy-e2e-key\n')
+        (self.frames / 'index.json').write_text(json.dumps(index + [dict(n=3, t=3, file='frame-0003.txt')]))
         summary = json.loads((self.evidence / '98-summary.json').read_text())
-        self.put('98-summary.json', summary | dict(frames=3))
+        self.put('98-summary.json', summary | dict(frames=4))
         built = self.build()
         self.assertEqual(built.returncode, 0, built.stderr)
-        text = (self.page / 'assets/frames/frame-0002.txt').read_text()
+        text = (self.page / 'assets/frames/frame-0003.txt').read_text()
         self.assertIn('ANTHROPIC_API_KEY: <redacted>', text)
         self.assertNotIn('dummy-e2e-key', text)
