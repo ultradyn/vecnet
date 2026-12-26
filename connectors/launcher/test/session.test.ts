@@ -268,6 +268,25 @@ for (const [name, change] of [['another text', { finalText: 'y'.repeat(100 * 102
     assert.deepEqual(s.replies().map(r => [r.content.text[0], r.metadata!['launch.turn_id'], r.attachments![0].sha256]), [[s.texts[1][0], 'turnId' in change ? 'other' : 'long', '2'.repeat(64)]]);
   });
 }
+for (const [name, end, size] of [['', '', 27_000_000], [' and that its backend had cut', '\n[truncated: 99000000 bytes]', 99_000_000]] as const) {
+  test(`a text that redaction makes longer than the hub takes${name} is cut once more, says so, and is uploaded once`, async t => {
+    const s = await unrecorded(t); s.from(ev => ({ ...ev, finalText: 'Bearer \u2713\n'.repeat(1_500_000) + end }));
+    await s.pass(3); assert.equal(s.texts.length, 2); const file = s.texts[1], last = `\n[truncated: ${size} bytes]`;
+    assert.ok(Buffer.byteLength(file) <= 25 * 1024 * 1024); assert.ok(Buffer.byteLength(file) > 25 * 1024 * 1024 - 100); assert.equal(file.slice(-last.length), last);
+    assert.ok(file.startsWith('Bearer [redacted]\nBearer [redacted]\n')); assert.equal(file.includes('\u2713'), false);
+    await s.heal(); assert.equal(s.texts.length, 2); assert.deepEqual(s.replies()[0].attachments!.map(a => [a.sha256, a.size]), [['2'.repeat(64), Buffer.byteLength(file)]]);
+    assert.ok(s.replies()[0].content.text.endsWith(`\n[truncated: ${Buffer.byteLength(file)} bytes; full text attached]`));
+  });
+}
+test('a long text is redacted in pieces with the same result as in one', async t => {
+  const s = await setup(t), MiB = 1024 * 1024, secrets = ['Bearer \n\t hidden-1', 'bearer hidden-2', 'x=BEARER hidden-3 y', 'Bearer Bearer hidden-4 hidden', 'whsec_auth=Bearer hidden-5', 'whsec_auth=Bearer\\ word',
+    'https://example.invalid/hidden-6?a=b)c', 'whsec_hidden+7/x= z', 'vn_live_hidden-8', '\u{1f600}\u{1f600} ✓ https://user:hidden-9@example.invalid', 'Bearer'];
+  const file = (text: string) => turnReply(s.job, 1, finished('long', text), [], redactText).file!.toString();
+  for (const secret of secrets) for (let at = MiB - secret.length - 2; at <= MiB + 2; at++) {
+    const text = 'a b '.repeat(MiB / 4 + 8).slice(0, at) + ' ' + secret + ' the end'; assert.ok(file(text) === redactText(text).text, `${JSON.stringify(secret)} at ${at - MiB}`);
+  }
+  for (const text of ['x'.repeat(3 * MiB) + ' Bearer hidden', 'Bearer \n'.repeat(MiB), secrets.join('\n').repeat(12_000)]) assert.ok(file(text) === redactText(text).text, text.slice(0, 20));
+});
 test('an upload that expires in less than a minute is not used', async t => {
   let now = () => 0; const ends = () => new Date(now() + 90_000).toISOString();
   const s = await unrecorded(t, () => ({ blob_id: 'blo_1', retention_class: '1h', expires_at: ends() })); now = s.clock.now;

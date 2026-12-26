@@ -69,18 +69,42 @@ const sha256 = (s: string | Buffer) => createHash('sha256').update(s).digest('he
 const hash = (s: string) => sha256(s).slice(0, 24);
 export const WRAPUP_PROMPT = '[vecnet] This session is idle and is about to be settled. Commit any work you want to keep on the current branch, ' +
   'then reply with a short summary of what you did and anything left unfinished.';
-export function turnReply(job: JobRow, n: number, ev: Finished, consumed: string[], redact: typeof redactText, attached = true): { req: SendRequest; fullText?: string } {
-  const full = redact(ev.finalText).text;
-  const size = Buffer.byteLength(full);
+/** The hub takes no larger file. */
+const FILE_CAP = 25 * 1024 * 1024;
+/** A text is redacted in pieces of about so many characters: the copies that this makes of a whole long one can take over 100 MiB. */
+const PIECE = 1024 * 1024;
+/** What goes out of a turn's text, in UTF-8. Redaction can make it longer than a file may be, so it is cut after that. */
+function sentText(text: string, redact: typeof redactText): Buffer {
+  if (text.length <= PIECE) return Buffer.from(redact(text).text);
+  // glibc returns a freed block to the system at once only from 32 MiB up. What is not written takes no memory.
+  const data = Buffer.allocUnsafeSlow(33 * 1024 * 1024);
+  // A piece ends with a word. Redaction reads no two words together, except Bearer and its value.
+  const wordEnd = /(?<=\S)(?<!bearer)(?=\s)/gi;
+  let size = 0, written = 0;
+  for (let from = 0, to = 0; from < text.length; from = to) {
+    wordEnd.lastIndex = from + PIECE; to = wordEnd.exec(text)?.index ?? text.length;
+    const piece = redact(text.slice(from, to)).text;
+    if (written === size) written += data.write(piece, written); // Else it is full, far behind the cut.
+    size += Buffer.byteLength(piece);
+  }
+  if (size <= FILE_CAP) return data.subarray(0, size);
+  // A text that its backend has cut already names its whole size.
+  const end = /\n\[truncated: \d+ bytes\]$/.exec(text.slice(-64))?.[0] ?? `\n[truncated: ${size} bytes]`;
+  let at = FILE_CAP - end.length;
+  while ((data[at] & 0xc0) === 0x80) at--; // Not inside a character.
+  return data.subarray(0, at + data.write(end, at));
+}
+export function turnReply(job: JobRow, n: number, ev: Finished, consumed: string[], redact: typeof redactText, attached = true): { req: SendRequest; file?: Buffer } {
+  const full = sentText(ev.finalText, redact), size = full.length;
   const key = `vl.tr.${job.jobId}.${hash(ev.turnId)}`;
   return {
     req: { idempotency_key: key, kind: 'message', thread_id: job.threadId, in_reply_to: job.launchMessageId,
-      priority: job.input.reply_priority ?? 'wake_idle', content: { text: size > REPLY_CAP ? shortened(full, size, attached) : full },
+      priority: job.input.reply_priority ?? 'wake_idle', content: { text: size > REPLY_CAP ? shortened(full.subarray(0, REPLY_CAP).toString(), size, attached) : full.toString() },
       metadata: { 'launch.turn': ev.outcome, 'launch.turn_id': ev.turnId, 'launch.job_id': job.jobId,
         'launch.consumed': consumed.slice(0, 100), ...(consumed.length > 100 ? { 'launch.consumed_truncated': consumed.length - 100 } : {}),
         ...(job.backend === 'paseo' ? { 'launch.final_text': 'best_effort' } : {}),
       },
-    }, ...(size > REPLY_CAP && attached ? { fullText: full } : {}),
+    }, ...(size > REPLY_CAP && attached ? { file: full } : {}),
   };
 }
 
@@ -479,9 +503,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     // Upload outside the synchronous transaction. A crash here may orphan a
     // content-addressed blob, but can never publish a reply without its turn row.
     if (uploaded) reply.req.attachments = [uploaded.attachment];
-    else if (reply.fullText !== undefined) {
-      const bytes = Buffer.from(reply.fullText), began = clock.now(), { signal } = upload ??= startUpload(ev, cursor);
-      delete reply.fullText; // The upload can take a minute, and needs only the bytes.
+    else if (reply.file) {
+      const bytes = reply.file, began = clock.now(), { signal } = upload ??= startUpload(ev, cursor);
       upload.endsIn(Math.max(UPLOAD_LEAST_MS, Math.min(UPLOAD_LIMIT_MS, spare())));
       try {
         // The lane and the reply wait for this. The tries outlast a restart of the hub.
@@ -531,7 +554,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   /** Forgets the finished upload unless it is that of this turn and can still be used. */
   function checkUploaded(ev: Finished) {
-    if (uploaded && (uploaded.turnId !== ev.turnId || !(clock.now() < uploaded.until) || uploaded.sha256 !== sha256(redactText(ev.finalText).text))) uploaded = undefined;
+    if (uploaded && (uploaded.turnId !== ev.turnId || !(clock.now() < uploaded.until) || uploaded.sha256 !== sha256(sentText(ev.finalText, redactText)))) uploaded = undefined;
   }
   /** Records the finished turn that the lane has in its hands, before the session ends. A long text that
    * is not uploaded yet goes out without its file. A turn that is held for an unsure input stays held
