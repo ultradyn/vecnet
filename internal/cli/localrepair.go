@@ -375,10 +375,10 @@ func codexHookBinary(command string) string {
 }
 
 // codexHooksWork reports that raw's vecnet handlers are up to date and none
-// names a missing executable.
+// names a missing executable or, on Windows, one with which the project's can run.
 func codexHooksWork(raw []byte, bin string) bool {
 	owners := codexHookOwners(raw, bin)
-	return len(owners) > 0 && !slices.ContainsFunc(owners, func(o codexHookOwner) bool { return !o.current || o.gone() })
+	return len(owners) > 0 && !slices.ContainsFunc(owners, func(o codexHookOwner) bool { return !o.current || o.gone() || o.bare() })
 }
 func hasOwnedCodexHooks(raw []byte, bin string) bool { return len(codexHookOwners(raw, bin)) > 0 }
 
@@ -391,12 +391,18 @@ func (o codexHookOwner) gone() bool {
 	return err != nil || !st.Mode().IsRegular()
 }
 
+// bare reports that Windows can run a program of the project for the handler,
+// because it names its own without an absolute path, or no .exe.
+func (o codexHookOwner) bare() bool {
+	return hookInstallOS == "windows" && (!filepath.IsAbs(o.binary) || !hookExe(o.binary))
+}
+
 // codexHooksOfOtherCopy reports that raw's vecnet handlers are up to date and
 // all run an existing vecnet other than bin.
 func codexHooksOfOtherCopy(raw []byte, bin string) bool {
 	owners := codexHookOwners(raw, bin)
 	return len(owners) > 0 && !slices.ContainsFunc(owners, func(o codexHookOwner) bool {
-		return !o.current || o.binary == bin || !filepath.IsAbs(o.binary) || o.gone()
+		return !o.current || o.binary == bin || !filepath.IsAbs(o.binary) || o.gone() || o.bare()
 	})
 }
 
@@ -420,7 +426,7 @@ func (a *app) enrollmentKeepsHooks(path, bin string) bool {
 	file := localHookFiles(projects)[path]
 	if file.kept {
 		owners := codexHookOwners(raw, bin)
-		return len(owners) > 0 && !slices.ContainsFunc(owners, codexHookOwner.gone)
+		return len(owners) > 0 && !slices.ContainsFunc(owners, func(o codexHookOwner) bool { return o.gone() || o.bare() })
 	}
 	return (file.own || !file.older) && codexHooksOfOtherCopy(raw, bin)
 }

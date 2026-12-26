@@ -57,6 +57,8 @@ Every installed command handler has `"timeout": 5` seconds as an outer bound. Pr
 }
 ```
 
+On Windows the installer writes the absolute path of `vecnet.exe`, because Windows can run a `vecnet.exe` that someone put in the project for a bare name. Hooks that you add by hand need that path too, and never npm's `vecnet.cmd`. The [Windows guide](../WINDOWS.md#hooks-and-mcp-servers) has the rule, the quoting for a hand-written hook, and the commands that replace an older installation.
+
 The `SessionStart` hook only registers the session root for native delivery ([Claude passive status](claude.md)): it prints nothing, claims nothing and contacts no hub. The two delivery hooks are unchanged.
 
 To write a different settings file, pass its path explicitly; global settings also require `--settings` (§13.9):
@@ -103,6 +105,8 @@ To register the relay by hand, or for another profile layout:
 ```sh
 claude mcp add --scope local vecnet-P -- vecnet --net P mcp
 ```
+
+On Windows, write the absolute path of `vecnet.exe` after `--` here too, in double quotes, for the same reason as in the [hooks](../WINDOWS.md#hooks-and-mcp-servers).
 
 With an explicit config file, add `--env VECNET_CONFIG=/abs/path/config.toml` after the name (before it, the variadic option would swallow the name). Any other MCP client runs `vecnet --net P mcp` as a stdio server the same way. The relay refuses an operator profile.
 
@@ -236,6 +240,7 @@ Hooks that lack an event, point at an executable that is gone, or sit in a file 
 
 - **Out of date.** No file the session reads has a handler for an event the installer writes, for example `SessionStart` after an upgrade. For a file with consistent handler flags, the warning gives a repair command such as `vecnet hook install --profile P --mcp --settings-only --write --settings <file>`. The quoted `--settings` path pins the repair to that file, even from another directory or a linked worktree. `--mcp --settings-only` preserves MCP hints without changing local MCP registration. If handlers in that file disagree on flags, the warning instead tells you to add the missing hooks by hand without changing the existing ones.
 - **Cannot run.** `… cannot run: /path/to/vecnet does not exist`. A handler names an absolute executable that is gone, typically a build in a removed worktree. Follow the repair command if one is printed. For a renamed executable or mixed flags, update the executable in the affected handlers directly.
+- **No absolute path, or no `.exe` (Windows).** `… start vecnet without an absolute path: Windows can run a program of that name in the project instead`, or `… start C:\…\vecnet.cmd, which is no .exe: it can run a node.exe in the project`. An earlier version wrote that name. Run the printed command. If the hooks name an MCP server, run it in the project without `--settings-only`, as the warning says, to replace that server too: the check does not see it.
 - **Wired to the wrong event.** `the Claude Code hooks for profile P in <file> are wired to the wrong event: the UserPromptSubmit handler passes --event session-start. Correct the handler to pass --event user-prompt, or remove it and re-run …`. The handler sits under one event group but invokes another, and the hook honors the command's event over the group's, so it runs that event's behavior and delivers nothing for its own group. The re-run alone does not end the warning: the installer replaces only its own exact form for the group, so it keeps the mismatched handler (adding the group's own handler beside it) — correct the handler's `--event` to the group's, or, if the warning offers a repair command, remove the handler and run that command to add the group's handler.
 - **Not loaded.** `the Claude Code hooks for profile P in <config dir>/settings.local.json never run: Claude Code never loads a settings.local.json kept inside its own configuration directory …`, or, where the home directory reads that file, `… do not run in this session: … only a session started in <home> reads it …`. The hooks were installed into Claude Code's configuration directory instead of a project. The home directory reads it when the configuration directory is `~/.claude` itself (the default), and also when `~/.claude` is a symlink to a configuration directory of another name, such as `~/.claude-api`: then the file is the home directory's own project settings, which a session started anywhere else does not read. With any other configuration directory no session reads it at all. To install the hooks for the current session, run `hook install` from its project directory. Otherwise remove the profile's handlers from that file. Those are the two ways to end the warning: no command removes handlers, and once the session's own file holds the profile's hooks, a copy left in the configuration directory is no longer reported.
 
