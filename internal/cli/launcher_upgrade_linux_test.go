@@ -51,10 +51,36 @@ func TestLauncherUpgradesFromAGroupWritablePackage(t *testing.T) {
 	if err = target.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// Somebody who may write there has changed a file and the list that names it.
+	files, _, err := launcherAssets("embedded")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info struct {
+		Launcher struct {
+			Entry  string            `json:"entry"`
+			Assets map[string]string `json:"assets"`
+		} `json:"launcher"`
+	}
+	info.Launcher.Entry, info.Launcher.Assets = "connectors/launcher/src/main.ts", map[string]string{}
+	files[info.Launcher.Entry] = []byte("// planted\n")
+	for name, raw := range files {
+		info.Launcher.Assets[name] = launcherHash(raw)
+		path := filepath.Join(filepath.Dir(dir), filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(dir), "BUILD_INFO.json"), launcherManagedJSON(info), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for path := program; path != base; path = filepath.Dir(path) {
 		launcherTestChmod(t, path, 0o775)
 	}
-	tests := []string{"TestLauncherManagedRepairPreservesServiceIntent", "TestLauncherManagedInstallationRecordsDefaultCLISelection"}
+	tests := []string{"TestLauncherInstallTakesTheFilesOfTheRunningProgram", "TestLauncherManagedRepairPreservesServiceIntent", "TestLauncherManagedInstallationRecordsDefaultCLISelection"}
 	cmd := exec.CommandContext(t.Context(), program, "-test.v", "-test.run", "^("+strings.Join(tests, "|")+")$")
 	cmd.Env = append(os.Environ(), child+"=1")
 	out, err := cmd.CombinedOutput()
@@ -65,6 +91,23 @@ func TestLauncherUpgradesFromAGroupWritablePackage(t *testing.T) {
 		if !strings.Contains(string(out), "--- PASS: "+name+" ") {
 			t.Errorf("%s did not run:\n%s", name, out)
 		}
+	}
+}
+
+// The package or the checkout around the program can hold other files than those
+// that it was built with. Only an explicit choice takes those.
+func TestLauncherInstallTakesTheFilesOfTheRunningProgram(t *testing.T) {
+	f, _, _ := launcherInstalledFixture(t)
+	if code, _, errs := f.run(t, "install", "--write"); code != 0 {
+		t.Fatal(errs)
+	}
+	files, _, err := launcherAssets("embedded")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := launcherTestMeta(t, f)
+	if meta.Source != "embedded" || !meta.SourceDefault || !bytes.Equal(launcherTestRead(t, meta.Runtime.Entry), files["connectors/launcher/src/main.ts"]) {
+		t.Fatalf("installed files from %s", meta.Source)
 	}
 }
 

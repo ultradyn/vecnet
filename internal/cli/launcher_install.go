@@ -533,9 +533,14 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	if err != nil {
 		return fmt.Errorf("launcher credential must be an owner-private regular file (0600 on Unix): %w", err)
 	}
-	source, err := launcherSource(o.str("source"))
-	if err != nil {
-		return err
+	// The program that runs carries the files that belong to it. Those in its package
+	// can be of another version by now, and others may be able to write there.
+	binDefault := !o.has("vecnet-bin") && a.getenv("VECNET_BIN") == ""
+	source := "embedded"
+	if !binDefault || o.has("source") {
+		if source, err = launcherSource(o.str("source")); err != nil {
+			return err
+		}
 	}
 	files, hash, err := launcherAssets(source)
 	if err != nil {
@@ -571,7 +576,6 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 		return err
 	}
 	defer releaseNode()
-	binDefault := !o.has("vecnet-bin") && a.getenv("VECNET_BIN") == ""
 	publicBin, private := bin, []byte(nil)
 	if binDefault && runtime.GOOS == "linux" {
 		// The running program is copied, so who may write to its package directory
