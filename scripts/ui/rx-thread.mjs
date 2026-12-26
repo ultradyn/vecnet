@@ -221,9 +221,10 @@ try {
     await shot('rx08-thread-error');
     await page.unroute('**/v1/reactions');
 
-    // On a narrow screen the open picker shows over the fixed Details button,
-    // also in the light theme, whose filters make layers of their own.
-    await page.setViewportSize({ width: 390, height: 800 });
+    // On the narrowest screen the open picker reaches the fixed Details button
+    // and shows over it, also in the light theme, whose filters make layers of
+    // their own.
+    await page.setViewportSize({ width: 320, height: 800 });
     for (const theme of ['dark', 'light']) {
       await page.evaluate(name => { document.documentElement.dataset.theme = name; }, theme);
       const top = await page.evaluate(id => {
