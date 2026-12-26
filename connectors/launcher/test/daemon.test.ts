@@ -1427,7 +1427,8 @@ for (const what of ['settle', 'cancel'] as const) for (const fault of ['one writ
       : [failWrites(h, 'INSERT ON outbox', `NEW.key LIKE 'vl.rc.${d.delivery_id}%' AND ${later}`), failWrites(h, 'UPDATE ON ingress', later)];
     // The commit that ends the job writes both before it.
     await h.push('delivery', d); await until(() => h.inspect(l => l.job(jobId)!.state === 'ended'), 'the end'); await settle();
-    if (fault === 'the launcher dies') { h.daemon.crash(); for (const heal of heals) heal(); await h.restart(); } else for (const heal of heals) heal();
+    // A post that the crash cuts off would go out again with its key.
+    if (fault === 'the launcher dies') { await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the posts noted as sent'); h.daemon.crash(); for (const heal of heals) heal(); await h.restart(); } else for (const heal of heals) heal();
     for (let n = 0; n < 5; n++) { h.clock.advance(30_000); await settle(10); }
     await until(() => finals(h, d).length > 0, 'the receipt'); await settle(); assert.deepEqual(finals(h, d), ['processed undefined']); assert.equal(h.statuses(jobId).length, 3);
     assert.equal(h.inspect(l => l.queued(9).length), 0);
