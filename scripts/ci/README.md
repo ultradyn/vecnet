@@ -84,6 +84,9 @@ longest Windows lanes fall from 58s and 54s to 54s and 45s on x64, and from 49s 
 than keeping the larger in all four cases, probably because times of single runs
 vary: a tenth of the roots over half a second took at least 44% longer in the
 second run than in the first.
+The hints of 67 newer tests, those of hooks and claims on a slow line, come from a
+development machine and not from CI: the slowest of three passes, for Windows under
+Wine. These tests consist mostly of fixed waits. The next refresh may raise them.
 The file retains source/run/attempt, log SHA256 and metadata receipts. Placement
 estimates do not establish native throughput or waive the strict acceptance gates.
 
