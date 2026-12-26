@@ -408,8 +408,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   /** Whether the end waits for a turn that has ended and that the stream has yet to give. The first answer of the backend starts
    * the 10 s: throws while there is none, as the session cannot be ended then either. */
   async function unread(ended: Ended): Promise<boolean> {
-    if (unrecorded || !handle) return false;
+    if (unrecorded) return false;
     const orderly = ended === 'settled' || ended === 'deadline' || ended === 'idle_wrapup';
+    // Until its session is back nobody can say whether the last turn has ended. A cancel does not wait for that.
+    if (!handle) return orderly && deps.caps.resume !== 'none' && job().sessionRef !== null && store.get('awaitingTurn') === '1';
     if (promptOpen) {
       // The turn of a launch prompt whose answer was lost. The stream would send the prompt again, so it stays off until this is known.
       if (!orderly || !handle.promptTaken || unreadUntil !== undefined && clock.now() >= unreadUntil) return false;
@@ -447,7 +449,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     try {
       if (job().state !== 'ended') adopt();
       // The stream that reports the exit has given all turns before it, and a cancel has looked before.
-      if (ended !== 'session_exited' && ended !== 'cancel' && !ending!.result && await unread(ended)) { store.set('ending', JSON.stringify(ending)); tryAgain(1000); }
+      if (ended !== 'session_exited' && ended !== 'cancel' && !ending!.result && await unread(ended)) waitUnread();
       else if (!jobOver) await finishEnd(again);
     } catch (error) {
       if (!ending) throw error;
@@ -832,7 +834,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (job().state === 'ended' || !closing()) return;
       adopt();
       const over = begun()?.result !== undefined;
-      if (!over && await unread(store.get('cancel') ? 'cancel' : begun()!.ended)) tryAgain(1000);
+      if (!over && await unread(store.get('cancel') ? 'cancel' : begun()!.ended)) waitUnread();
       else if (jobOver) return;
       else if (!over && store.get('cancel')) {
         await endWait(true); // The reply does not wait for a backend that cannot be reached.
@@ -840,6 +842,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         await end('cancel', 'cancel');
       } else await finishEnd(true);
     } catch { endLater(); }
+  }
+  /** The end waits for a turn. When the session comes back it goes on at once, so until then it is not looked at every second. */
+  function waitUnread() {
+    if (ending) store.set('ending', JSON.stringify(ending));
+    tryAgain(handle ? 1000 : 30_000);
   }
   function tryAgain(ms: number) {
     if (!stopped) cancelRetry ??= clock.timer(ms, () => { cancelRetry = undefined; void serial(endNow).catch(() => {}); });

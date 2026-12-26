@@ -1347,6 +1347,40 @@ test('one failed ledger call anywhere in the start of a job: it is started once 
   }
   assert.ok(nth > 10, `${nth} places`); assert.ok(failed <= 2, `${failed} failed`); // The branch is read and written before the backend is asked.
 });
+/** A job whose turn has ended while the launcher was down, and whose backend cannot be asked for its session until `back()`. */
+async function sessionAway(t: TestContext, caps: Partial<BackendCapabilities> = {}) {
+  const h = await harness(t, { backend: createFakeBackend({ clock: fakeClock(T0), caps }) }), job = await launched(h), reattach = h.backend.reattach.bind(h.backend);
+  h.daemon.crash(); h.backend.finishTurn(job.jobId, 'the result'); h.backend.reattach = async () => { throw new Error('unreachable'); }; await h.restart(); await settle();
+  return { h, ...job, back() { h.backend.reattach = reattach; }, end: () => h.statuses(job.jobId).slice(2).map(x => [x.state, (x.output as Record<string, unknown>).ended ?? (x.output as Record<string, unknown>).error]) };
+}
+for (const seconds of [5, 40]) {
+  test(`a settle while the backend is away for ${seconds} s behind a restart waits for the session, and posts the result of its finished turn`, async t => {
+    const s = await sessionAway(t), { h, thread, jobId } = s, first = control(thread, jobId, 'settle'), second = control(thread, jobId, 'settle');
+    await h.push('delivery', first); await tick(h, seconds * 500); await h.push('delivery', second); await tick(h, seconds * 500); assert.deepEqual([finals(h, first), finals(h, second), s.end()], [[], [], []]);
+    if (seconds === 40) { await h.restart(); await settle(); } // The settle is in the ledger.
+    s.back(); for (let n = 0; n < 60 && !s.end().length; n++) await tick(h, 2000, 5); assert.deepEqual(s.end(), [['succeeded', 'settled']]); assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the result']);
+    await until(() => [first, second, s.d].every(d => finals(h, d).length === 1), 'the receipts'); for (let n = 0; n < 5; n++) await tick(h, 60_000, 5);
+    assert.deepEqual([first, second, s.d].map(d => finals(h, d)), [['processed undefined'], ['processed undefined'], ['processed undefined']]); assert.equal(s.end().length, 1); assert.equal(h.backend.sessions()[0].settles, 1);
+  });
+}
+test('a settle that waits for its session is kept over a restart although the ledger did not take it at first', async t => {
+  const s = await sessionAway(t), { h, thread, jobId } = s, heal = failWrites(h, 'INSERT ON kv', "NEW.key = 'ending'"), stop = control(thread, jobId, 'settle'); await h.push('delivery', stop); await settle(); await tick(h, 1000); heal();
+  for (let n = 0; n < 8; n++) await tick(h, 5000, 5); await h.restart(); s.back(); for (let n = 0; n < 60 && !s.end().length; n++) await tick(h, 2000, 5);
+  assert.deepEqual(s.end(), [['succeeded', 'settled']]); assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the result']); await until(() => finals(h, stop).length > 0, 'the receipt'); assert.deepEqual(finals(h, stop), ['processed undefined']);
+});
+test('a settle whose backend stays away ends with the job at its deadline, with one receipt', async t => {
+  const s = await sessionAway(t), { h, thread, jobId } = s, stop = control(thread, jobId, 'settle'), late = message(thread, REQUESTER, 'go on'); await h.push('delivery', stop); await h.push('delivery', late); await until(() => finals(h, late).length > 0, 'the refusal');
+  for (let n = 0; n < 24 * 60 && !s.end().length; n++) await tick(h, 60_000, 2); const job = h.inspect(l => l.job(jobId)!); assert.ok(h.clock.now() < job.deadlineAt);
+  assert.deepEqual(s.end(), [['failed', 'outcome_unknown']]); await until(() => finals(h, stop).length > 0, 'the receipt'); assert.deepEqual([finals(h, stop), finals(h, late)], [['processed undefined'], ['failed session_ended']]);
+  s.back(); await until(() => { h.clock.advance(600_000); return h.backend.sessions()[0].settles === 1; }, 'the end of the late session'); assert.equal(s.end().length, 1);
+});
+for (const [name, what, caps, idle] of [['a cancel', 'cancel', {}, false], ['a settle of a session that cannot come back', 'settle', { resume: 'none' }, false], ['a settle of an idle session', 'settle', {}, true]] as Array<[string, 'settle' | 'cancel', Partial<BackendCapabilities>, boolean]>) {
+  test(`${name} ends the job at once while the backend is away behind a restart`, async t => {
+    const s = await sessionAway(t, caps), { h, thread, jobId } = s;
+    if (idle) { s.back(); await until(() => { h.clock.advance(5000); return h.replies(thread).length === 1; }, 'the result'); await settle(); h.backend.reattach = async () => { throw new Error('unreachable'); }; await h.restart(); await settle(); }
+    const d = control(thread, jobId, what); await h.push('delivery', d); await until(() => finals(h, d).length > 0, 'the receipt'); assert.deepEqual(s.end().map(([state]) => state), [what === 'cancel' ? 'cancelled' : 'succeeded']); assert.deepEqual(finals(h, d), ['processed undefined']);
+  });
+}
 for (const before of ['', 'a message, '] as const) {
   test(`a launcher that died while it ended a session which cannot come back: ${before}then a settle ends the job at once, with one receipt`, async t => {
     const backend = createFakeBackend({ clock: fakeClock(T0), caps: { resume: 'none' } }), launchIt = backend.launch.bind(backend);
