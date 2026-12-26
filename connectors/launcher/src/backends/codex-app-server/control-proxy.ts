@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { readdirSync, realpathSync, statSync } from 'node:fs';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { Duplex } from 'node:stream';
-import { cliEnvironment, commandInvocation, localPlatform, terminateProcess } from '../../backend.ts';
+import { cliEnvironment, commandInvocation, localPlatform, terminateProcess, windowsPathEntries } from '../../backend.ts';
 import { connectStreamWebSocket } from './ws.ts';
 import type { WsConn, WsOptions } from './ws.ts';
 
@@ -34,14 +34,15 @@ export function nativeCodexBinary(home: string, env: NodeJS.ProcessEnv = process
     }
     const arch = process.arch === 'arm64' ? 'arm64' : 'x64', triple = arch === 'arm64' ? 'aarch64' : 'x86_64';
     const roaming = new Set<string>();
-    const appdata = value(env, 'APPDATA'); if (appdata) roaming.add(appdata);
+    const appdata = value(env, 'APPDATA'); if (appdata && isAbsolute(appdata)) roaming.add(appdata);
     for (const user of [value(env, 'HOME'), value(env, 'USERPROFILE')]) if (user && isAbsolute(user)) roaming.add(join(user, 'AppData', 'Roaming'));
     for (const appdata of roaming) {
       const npm = join(appdata, 'npm', 'node_modules', '@openai');
       candidates.push(join(npm, 'codex', 'node_modules', '@openai', `codex-win32-${arch}`, 'vendor', `${triple}-pc-windows-msvc`, 'codex', 'codex.exe'));
       candidates.push(join(npm, 'codex', 'vendor', `${triple}-pc-windows-msvc`, 'codex', 'codex.exe'));
     }
-    for (const dir of (value(env, 'PATH') ?? '').split(delimiter)) if (dir) candidates.push(join(dir.replace(/^"(.*)"$/, '$1'), 'codex.exe'));
+    // An entry that depends on the working directory could name a file of a workspace.
+    for (const dir of windowsPathEntries(value(env, 'PATH') ?? '')) if (isAbsolute(dir)) candidates.push(join(dir, 'codex.exe'));
   }
   for (const path of candidates) {
     try {
