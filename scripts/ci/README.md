@@ -278,9 +278,10 @@ Acceptance restores the same verified archive; the GitHub Release CLI uses
 explicit `GH_REPO` without requiring a checkout. Source producers retain all
 build and test inputs and the tag/master ancestry check.
 
-The installed package is tested in two files that run beside each other:
+The installed package is tested in two files, each in a step of its own:
 `package.test.mjs` (commands, wrapper, messages) and `package-launcher.test.mjs`
-(launcher install). Each installs the tarball for itself. Both print the time of
+(launcher install). Each installs the tarball for itself, on the slow system disk
+of the Windows runners. Beside each other they took up to 53s there. Both print the time of
 each phase to stderr as it ends, so a step that is cut off still shows how far it
 got and what was slow.
 

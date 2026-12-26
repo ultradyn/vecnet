@@ -193,6 +193,16 @@ test('every system runs each Node group exactly once',()=>{
  }
 });
 
+test('each test of the packed release has a step of its own on every system',()=>{
+ const jobs=jobsOf(workflowText('release.yml')),steps=stepsOf(jobs.get('test-artifact-windows'));
+ assert.match(jobs.get('test-artifact-windows'),/^    steps: &package-steps$/m);
+ assert.match(jobs.get('test-artifact-linux'),/^    steps: \*package-steps$/m);
+ // Each installs the package on the slow system disk of the Windows runners. Beside each other they took up to 53 s.
+ const runs=steps.filter(step=>/scripts\/npm\/package\S*\.test\.mjs/.test(step));
+ assert.deepEqual(runs.map(step=>field(step,'run')),['package','package-launcher'].map(name=>`node scripts/ci/budget.mjs 53000 node --test scripts/npm/${name}.test.mjs`));
+ for(const step of runs){assert.equal(field(step,'timeout-minutes'),'1');assert.equal(field(step,'if'),undefined);}
+});
+
 test('the Go cache workflow runs only for a push to master or by hand on master',()=>{
  const {text,jobs}=saver();
  const triggers=text.match(/^on:\n((?: .*\n)+)/m)?.[1];

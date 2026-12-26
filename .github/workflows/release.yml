@@ -642,9 +642,12 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/npm-tool.mjs use 12.0.1
-      - name: Test same packed bytes on native platform
+      - name: Test commands of the same packed bytes on native platform
         timeout-minutes: 1
-        run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 scripts/npm/package.test.mjs scripts/npm/package-launcher.test.mjs
+        run: node scripts/ci/budget.mjs 53000 node --test scripts/npm/package.test.mjs
+      - name: Test launcher of the same packed bytes on native platform
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node --test scripts/npm/package-launcher.test.mjs
 
   test-artifact-linux:
     name: test-artifact (${{ matrix.runner }})
