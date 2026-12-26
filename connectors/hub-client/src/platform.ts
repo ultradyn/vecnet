@@ -113,7 +113,7 @@ export function terminateProcess(child: ChildProcess, signal: NodeJS.Signals = '
   const fallback = () => { if (!exited) try { child.kill(signal); } catch { /* already exited */ } };
   if (process.platform === 'win32') {
     const killer = spawn(join(systemRoot(process.env), 'System32', 'taskkill.exe'),
-      ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); // One that hangs would keep this process alive.
     killer.once('error', fallback);
     killer.once('close', code => { if (code !== 0) fallback(); });
   } else if (group) {

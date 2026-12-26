@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
+import type { SpawnOptions } from 'node:child_process';
 import { once } from 'node:events';
 import fs, { copyFileSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -196,6 +197,19 @@ test('process termination kills an owned subprocess tree', { timeout: 10000 }, a
   terminateProcess(child, 'SIGKILL', true); await closed;
   const before = readFileSync(heartbeat, 'utf8'); await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(readFileSync(heartbeat, 'utf8'), before);
+});
+test('a taskkill that does not end is given up on Windows, and the command itself is ended', { timeout: 20000 }, async t => {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { windowsHide: true, stdio: 'ignore' });
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!, { spawn: start } = childProcess; let limit: number | undefined;
+  const mocked = t.mock.method(childProcess, 'spawn', (_file: string, _args: string[], options: SpawnOptions) => {
+    limit = options.timeout; return start(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { ...options, timeout: limit && limit / 50 });
+  });
+  const restore = () => { Object.defineProperty(process, 'platform', platform); mocked.mock.restore(); syncBuiltinESMExports(); };
+  t.after(() => { restore(); child.kill('SIGKILL'); });
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' }); syncBuiltinESMExports();
+  const ended = once(child, 'exit').then(() => 'ended'); terminateProcess(child); restore();
+  assert.equal(await Promise.race([ended, new Promise(resolve => { setTimeout(resolve, 5000, 'still runs').unref(); })]), 'ended');
+  assert.equal(limit, 5000);
 });
 test('an exited process is not ended by its id on Windows, where a new process may have it', async t => {
   const child = spawn(process.execPath, ['-e', '0'], { windowsHide: true, stdio: 'ignore' });
