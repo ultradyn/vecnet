@@ -222,6 +222,7 @@ type hookInstallState struct {
 	swapped    []hookSwappedEvent
 	flags      hookInstallFlags
 	mixedFlags bool
+	server     bool // some handler names an MCP server
 }
 
 type hookInstallFlags struct{ autoAck, mcp bool }
@@ -239,6 +240,7 @@ func (s *hookInstallState) absorb(o hookInstallState) {
 		s.mixedFlags = true
 	}
 	s.mixedFlags = s.mixedFlags || o.mixedFlags
+	s.server = s.server || o.server
 	for _, event := range o.events {
 		if !slices.Contains(s.events, event) {
 			s.events = append(s.events, event)
@@ -301,7 +303,7 @@ func claudeSettingsInstall(raw []byte, profile string) (hookInstallState, bool) 
 				if m == nil || m[2] != profile {
 					continue
 				}
-				one := hookInstallState{binaries: []string{hookOwnedBinary(m)}, flags: hookInstallFlags{autoAck: m[4] != "", mcp: m[5] != ""}}
+				one := hookInstallState{binaries: []string{hookOwnedBinary(m)}, flags: hookInstallFlags{autoAck: m[4] != "", mcp: m[5] != ""}, server: m[5] != ""}
 				// The hook honors the command's --event over the group
 				// Claude Code fires: a handler under one of the installer's
 				// keys whose command names another event runs that event's
@@ -437,9 +439,13 @@ func hookBareProgramProblem(state hookInstallState, profile, file, repair string
 	if len(starts) == 0 {
 		return ""
 	}
-	advice := "Write the absolute path of an .exe in the affected handlers, in single quotes"
+	// The MCP server got the same executable, and the audit does not see it.
+	advice, server := "Write the absolute path of an .exe in the affected handlers, in single quotes", ", and register the MCP server with it too"
 	if repair != "" {
-		advice = "With vecnet installed, re-run " + repair
+		advice, server = "With vecnet installed, re-run "+repair, "; run it in the project without --settings-only to replace the MCP server too"
+	}
+	if state.server {
+		advice += server
 	}
 	return fmt.Sprintf("the Claude Code hooks for profile %s in %s %s. %s", profile, file, strings.Join(starts, ", and "), advice)
 }
