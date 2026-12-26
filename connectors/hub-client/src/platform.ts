@@ -78,7 +78,9 @@ export function commandInvocation(argv: readonly string[], env: Environment = pr
   const line = [file.replace(cmdMeta, '^$1'), ...argv.slice(1).map(batchArgument)].join(' ');
   // cmd's 8191-character limit includes its wrapper.
   if (line.length > 8000) throw new Error(`The command with its quoting is too long for the batch file ${name}. ${instead}`);
-  return { file: shell, args: ['/d', '/s', '/v:off', '/c', '"' + line + '"'], windowsVerbatimArguments: true };
+  // The shims of npm, pnpm and yarn start a bare "node", and cmd.exe would take one in the working directory before that of
+  // PATH. The variable must be there while the shim runs, so the program behind the shim inherits it.
+  return { file: shell, args: ['/d', '/s', '/v:off', '/c', `"set NoDefaultCurrentDirectoryInExePath=1&${line}"`], windowsVerbatimArguments: true };
 }
 
 /** Let 'close' follow the end of the command itself. A process that it started, such as the
