@@ -93,7 +93,10 @@ func (h *Hub) CreatePeer(ctx context.Context, c auth.Caller, req CreatePeerReque
 	var result *CreatePeerResult
 	var cut *APIError
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
-		var err error
+		err := h.credentialStands(ctx, tx, c)
+		if err != nil {
+			return err
+		}
 		result, err = h.createPeerTx(ctx, tx, c, req)
 		var ce *cutError
 		if errors.As(err, &ce) {
@@ -291,6 +294,9 @@ func (h *Hub) SetOwnPeerDisabled(ctx context.Context, c auth.Caller, peerID stri
 	var cut *APIError
 	var changed bool
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if err := h.credentialStands(ctx, tx, c); err != nil {
+			return err
+		}
 		refuse := func(api *APIError) error {
 			err := provisionRefused(ctx, tx, c, "peer_patch_refused", api, nil)
 			var ce *cutError
