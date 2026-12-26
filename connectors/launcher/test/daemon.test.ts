@@ -362,6 +362,32 @@ test('a backend check that never ends gets another one, and does not stop the ch
   await until(() => JSON.stringify(h.presence().at(-1)?.quota).includes('"slow":"ok"'), 'ready after the second check');
 });
 
+test('a check that was given up changes nothing when it fails after all, neither while the next one is out nor after its answer', async t => {
+  const { h, slow, running, accepted, state } = await twoWaiting(t), { launch: start, reattach } = slow, fresh = createFakeBackend({ id: 'slow' }), other = h.backend.health.bind(h.backend);
+  const fail: (() => void)[] = []; let up = false, asked = 0, launches = 0, beats = 0;
+  slow.capabilities = () => ++asked < 3 ? new Promise((_, reject) => { fail.push(() => reject(new Error('late'))); }) : fresh.capabilities();
+  slow.health = () => up ? fresh.health() : Promise.reject(new Error('not up'));
+  slow.launch = (...args) => { launches++; return start(...args); };
+  slow.reattach = (...args) => up ? reattach(...args) : Promise.resolve({ found: 'none' });
+  h.backend.health = () => { beats++; return other(); };
+  const shown = () => (h.presence().at(-1)!.quota as { backends: Record<string, string> }).backends.slow;
+  const heartbeat = async () => { const before = beats; h.clock.advance(300_000); await until(() => beats > before, 'the heartbeat'); h.clock.advance(10_000); await settle(); };
+  const restart = h.restart({ backends: new Map([['slow', slow], ['fake', h.backend]]) });
+  await until(() => beats === 1, 'checked at the start'); h.clock.advance(10_000); await restart;
+  await heartbeat(); assert.equal(asked, 1); await heartbeat(); assert.equal(asked, 2, 'the first check is given up');
+
+  fail[0](); await settle(); await tick(h);
+  for (const id of [running, accepted]) { assert.equal(state(id).reattachPending, true); assert.equal(state(id).terminal, null); }
+  assert.equal(launches, 0);
+  await heartbeat(); assert.equal(asked, 2, 'no third check beside the second'); assert.equal(shown(), 'down');
+
+  up = true; await heartbeat(); assert.equal(asked, 3, 'the second check is given up');
+  await until(() => shown() === 'ok', 'the answer of the third check'); await tick(h);
+  await until(() => h.statuses(accepted).some(s => s.state === 'running') && !state(running).reattachPending, 'both jobs go on');
+  assert.equal(launches, 1);
+  up = false; fail[1](); await settle(); assert.equal(shown(), 'ok');
+});
+
 test('the launcher starts on a ledger whose indexes cannot be made, and logs it', async t => {
   const h = await harness(t), exec = DatabaseSync.prototype.exec;
   DatabaseSync.prototype.exec = function (sql) { if (/CREATE INDEX IF/.test(sql)) throw Object.assign(new Error('database or disk is full'), { errcode: 13 }); exec.call(this, sql); };
