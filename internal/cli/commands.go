@@ -112,7 +112,8 @@ messaging:
        private local installation inventory; forgetting leaves hooks and ownership intact
   repair [--status] [--yes] [--json]
        reconcile all registered managed files/runtime and retry pending enrollment; --status reads the last result
-       --yes also ends active launcher sessions when it upgrades a launcher; without it repair asks, or refuses outside a terminal
+       --yes also ends active launcher sessions when it upgrades a launcher; without it repair asks,
+       and outside a terminal it refuses if it knows of such a session; a launcher that does not say how many it has is restarted with a warning
   hook rebind [--profile P] [--client pi|claude]
        hand off the profile's hook to this agent session (run from its tool)
   codex bind [--thread UUID] [--codex-home DIR] [--ttl DUR] [--idle-dormant DUR] [--attended] [--renew]

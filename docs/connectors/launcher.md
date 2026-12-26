@@ -431,8 +431,8 @@ A launcher that is not running when an upgrade comes, or while one is pending, g
 
 - **Stopped** (`inactive`): it stays stopped.
 - **Failed** (`failed`): it stays stopped, and its failed state is reset. It had ended for good, for example with code 3, or systemd had to kill it when you stopped it, and you may be running it by hand.
-- **Between two starts** (`activating`, `auto-restart`): it is meant to run, so the new version is started. So is that of an enabled unit with `Result=start-limit-hit`, which was started too often within 10 s.
-- **Down because a restart by the repair itself failed**: the next repair starts it, unless you have disabled it since.
+- **Between two starts** (`activating`, `auto-restart`): it is meant to run, so the new version is started. So is that of an enabled unit with `Result=start-limit-hit`, which was started too often within 10 s. A release that ends at once and that you start by hand again and again can end up as `failed` instead, and then it stays stopped.
+- **Down because a restart by the repair itself failed or was cut off**: the next repair starts it, unless you have disabled it since. The repair cannot tell this from a launcher that you stopped soon after such a restart, or from one whose upgrade by 0.3.0 is still pending, so it can start that one too. Disable the unit to keep it down.
 - **Started by you while its upgrade was pending**: it counts as running, and is asked for its sessions as described below.
 
 `vecnet repair --status` says when a failed launcher, or one that you stopped while its upgrade was pending, was left stopped. `vecnet repair --yes` does not start it either; `vecnet --net PROFILE launcher install --write --start` does. Whether the unit is enabled stays as you have set it. For Windows see [Windows client](../WINDOWS.md#launchers).
