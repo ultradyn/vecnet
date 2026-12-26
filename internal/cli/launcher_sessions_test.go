@@ -272,7 +272,7 @@ func TestLauncherAutomaticRepairDoesNotWaitForever(t *testing.T) {
 			f, a, project, art, state := launcherUpgradeFixture(t, true)
 			launcherTestSpeaks(t, 100*time.Millisecond, nil)
 			var notes []string
-			a.repairNote = func(note string) { notes = append(notes, note) }
+			a.repairUnasked = func(u launcherUnasked) { notes = append(notes, u.Reason) }
 			tc.prepare(t, f)
 			var deferred *launcherDeferredError
 			if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) || !strings.Contains(err.Error(), "tries again after about 10 minutes") {
@@ -406,7 +406,7 @@ func TestLauncherAutomaticRepairLetsALauncherSpeak(t *testing.T) {
 				launcherTestSpeaks(t, time.Minute, func() { waited = true; launcherTestSessions(t, f, tc.sessions) })
 			}
 			var notes []string
-			a.repairNote = func(note string) { notes = append(notes, note) }
+			a.repairUnasked = func(u launcherUnasked) { notes = append(notes, u.Reason) }
 			launcherTestStatus(t, f, func(s *launcherSessions) {
 				s.Sessions, s.WrittenAt = 1, s.WrittenAt-60*time.Hour.Milliseconds()
 				if tc.dead {
@@ -486,6 +486,113 @@ func TestLauncherAutomaticRepairIgnoresTimesToCome(t *testing.T) {
 				t.Fatalf("silent since %v: %v", d.Since, err)
 			}
 		})
+	}
+}
+
+// Whoever misses a session looks days later. The report says until then that the
+// launcher was restarted unasked, but not once a later version has replaced it.
+func TestLauncherRepairSaysForDaysThatItRestartedUnasked(t *testing.T) {
+	f, a, project, art, _ := launcherUpgradeFixture(t, true)
+	launcherTestSpeaks(t, 100*time.Millisecond, nil)
+	silent := func() { launcherTestStatus(t, f, func(s *launcherSessions) { s.PID = 1 << 30; s.WrittenAt = 1 }) }
+	repair := func() string {
+		t.Helper()
+		var out, errs bytes.Buffer
+		if code := RunContext(t.Context(), []string{"repair", "--background"}, strings.NewReader(""), &out, &errs, func(k string) string { return f.env[k] }); code != 0 {
+			t.Fatalf("exit %d: %s", code, &errs)
+		}
+		if code := RunContext(t.Context(), []string{"repair", "--status"}, strings.NewReader(""), &out, &errs, func(k string) string { return f.env[k] }); code != 0 {
+			t.Fatalf("exit %d: %s", code, &errs)
+		}
+		return out.String()
+	}
+	older := func(age time.Duration) {
+		t.Helper()
+		report, err := a.lastLocalRepair()
+		if err != nil || len(report.Unasked) != 1 {
+			t.Fatalf("%+v %v", report, err)
+		}
+		report.Unasked[0].At = time.Now().Add(-age)
+		if err := a.writeLocalState("repair-status.json", mustLocalJSON(report)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	silent()
+	var deferred *launcherDeferredError
+	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+		t.Fatalf("not deferred: %v", err)
+	}
+	launcherTestDeferredFor(t, art, 25*time.Hour)
+	const said = "had not said for 24 hours how many it has"
+	for pass := range 3 {
+		if got := repair(); strings.Count(got, said) != 1 || !strings.Contains(got, "ready") {
+			t.Fatalf("pass %d: %s", pass, got)
+		}
+	}
+	older(6 * 24 * time.Hour)
+	if got := repair(); !strings.Contains(got, said) {
+		t.Fatalf("after six days: %s", got)
+	}
+	older(8 * 24 * time.Hour)
+	if got := repair(); strings.Contains(got, said) {
+		t.Fatalf("after eight days: %s", got)
+	}
+
+	silentAgain := func(version string) {
+		t.Helper()
+		localVersion = version
+		launcherTestBinary(t, []byte("the program of "+version))
+		silent()
+		projects, err := a.localProjects()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range projects {
+			for _, v := range p.Artifacts {
+				if v.Path == art.Path {
+					art = v
+				}
+			}
+		}
+		if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+			t.Fatalf("not deferred: %v", err)
+		}
+		launcherTestDeferredFor(t, art, 25*time.Hour)
+	}
+	silentAgain("0.3.1")
+	if got := repair(); strings.Count(got, said) != 1 || !strings.Contains(got, "to 0.3.1") {
+		t.Fatalf("0.3.1: %s", got)
+	}
+	launcherTestSessions(t, f, 0)
+	localVersion = "0.3.2"
+	launcherTestBinary(t, []byte("the program of 0.3.2"))
+	if got := repair(); strings.Contains(got, said) {
+		t.Fatalf("after the next upgrade: %s", got)
+	}
+}
+
+// A launcher that says its number after all at the last check is not restarted, and
+// the report does not say that it was.
+func TestLauncherRepairSaysNothingOfARestartThatDidNotCome(t *testing.T) {
+	f, a, project, art, state := launcherUpgradeFixture(t, true)
+	launcherTestSpeaks(t, 100*time.Millisecond, nil)
+	a.repairUnasked = func(u launcherUnasked) { t.Errorf("said: %s", u.Reason) }
+	launcherTestSessions(t, f, 1)
+	status := filepath.Join(f.paths.State, launcherStatusFile)
+	if err := os.Rename(status, filepath.Join(state, "one")); err != nil {
+		t.Fatal(err)
+	}
+	var deferred *launcherDeferredError
+	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+		t.Fatalf("not deferred: %v", err)
+	}
+	launcherTestDeferredFor(t, art, 25*time.Hour)
+	launcherTestOnRestart(t, state, "on-reload", `/bin/cp -p "$state/one" "$status"`)
+	if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) || deferred.sessions != 1 {
+		t.Fatalf("not deferred for the session: %v", err)
+	}
+	if strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+		t.Fatal("restarted")
 	}
 }
 

@@ -550,7 +550,7 @@ func (a *app) lastLocalRepair() (localRepairReport, error) {
 // digest stop this copy from scheduling the same repair again.
 func (a *app) reportKeptRuntime(kept *localruntime.KeptError) error {
 	last, _ := a.lastLocalRepair()
-	report := localRepairReport{Temporary: last.Temporary, Deferred: last.Deferred, localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
+	report := localRepairReport{Temporary: last.Temporary, Deferred: last.Deferred, Unasked: last.Unasked, localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
 		Runtime: &localRepairRuntime{Version: kept.Installed.Version, Release: kept.Installed.Release, Unit: kept.Installed.Unit}}
 	if !kept.Active {
 		report.State = "pending"
@@ -1105,6 +1105,8 @@ func (a *app) cmdLocalRepair(args []string) error {
 			notes = append(notes, note)
 		}
 	}
+	var unasked []launcherUnasked
+	a.repairUnasked = func(u launcherUnasked) { unasked = append(unasked, u) }
 	automatic := o.has("background")
 	if automatic {
 		// An explicit repair, or one by a newer copy, may have run since this
@@ -1184,7 +1186,7 @@ func (a *app) cmdLocalRepair(args []string) error {
 	}
 	temporary := localTemporary()
 	last, _ := a.lastLocalRepair()
-	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: digest, AttemptedAt: attempted, Deferred: deferred, Temporary: last.Temporary}
+	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: digest, AttemptedAt: attempted, Deferred: deferred, Temporary: last.Temporary, Unasked: a.unaskedStill(append(last.Unasked, unasked...))}
 	if installed, err := localruntime.Read(platform.Home(a.getenv)); err == nil {
 		result.Runtime = &localRepairRuntime{Version: installed.Version, Release: installed.Release, Unit: installed.Unit}
 	}
@@ -1238,6 +1240,9 @@ func (a *app) printLocalRepair(report localRepairReport) {
 	fmt.Fprintln(a.stdout)
 	for _, d := range report.Deferred {
 		fmt.Fprintf(a.stdout, "deferred: %s: %s\n", d.Root, d.Reason)
+	}
+	for _, u := range report.Unasked {
+		fmt.Fprintln(a.stdout, u.Reason)
 	}
 }
 func mustLocalJSON(v any) []byte { raw, _ := json.Marshal(v); return raw }
@@ -1441,6 +1446,9 @@ type localRepairReport struct {
 	// Earlier is the result of the last complete attempt, if this one left
 	// registered work alone. A failure in it is part of State and Reason.
 	Earlier *localSetupResult `json:"earlier,omitempty"`
+	// Unasked are launchers that were restarted although it was not known which
+	// sessions that ends. A user who misses one later finds the reason here.
+	Unasked []launcherUnasked `json:"unasked,omitempty"`
 }
 type localRepairAttempt struct {
 	Version      string    `json:"version"`

@@ -10,8 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/selfupdate"
 )
 
 // The launcher says in its state directory how many sessions end with it, and
@@ -40,6 +43,29 @@ var (
 	launcherSpeakLimit = 40 * time.Second
 	launcherSpeakPause = func(ctx context.Context) bool { return sleepCtx(ctx, 500*time.Millisecond) }
 )
+
+// launcherUnaskedKept is for how long the report names such a restart.
+const launcherUnaskedKept = 7 * 24 * time.Hour
+
+type launcherUnasked struct {
+	Launcher string    `json:"launcher"` // path of its record
+	Version  string    `json:"version"`
+	At       time.Time `json:"at"`
+	Reason   string    `json:"reason"`
+}
+
+// unaskedStill leaves out what is over: after seven days, and once a later version
+// has replaced that launcher.
+func (a *app) unaskedStill(all []launcherUnasked) []launcherUnasked {
+	projects, _ := a.localProjects()
+	return slices.DeleteFunc(all, func(u launcherUnasked) bool {
+		return time.Since(u.At).Abs() >= launcherUnaskedKept || slices.ContainsFunc(projects, func(p localProject) bool {
+			return slices.ContainsFunc(p.Artifacts, func(art localArtifact) bool {
+				return art.Path == u.Launcher && selfupdate.Newer(art.Version, u.Version)
+			})
+		})
+	})
+}
 
 type launcherSessions struct {
 	Schema       int    `json:"schema"`

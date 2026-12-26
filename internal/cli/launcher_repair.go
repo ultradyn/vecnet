@@ -890,7 +890,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	// job until this returns.
 	var drain launcherDrainRequest
 	defer drain.end()
-	waited := false
+	waited, unasked := false, "" // why it is restarted without a number
 	mayRestart := func() error {
 		if automatic {
 			if err := launcherStillDeferred(root, target.Raw); err != nil {
@@ -910,8 +910,8 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 					}
 					overdue, err = launcherDefer(root, target.Raw, says)
 				}
-				if overdue && a.repairNote != nil {
-					a.repairNote(fmt.Sprintf("the upgrade of launcher %s went on without knowing which sessions it ends, because the launcher had not said for %.0f hours how many it has: %s", meta.Profile, launcherUnknownLimit.Hours(), says.why))
+				if unasked = ""; overdue {
+					unasked = says.why
 				}
 				return err
 			}
@@ -1149,6 +1149,9 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			}
 		}
 		if !started {
+			if unasked != "" && a.repairUnasked != nil {
+				a.repairUnasked(launcherUnasked{artifact.Path, target.Meta.Version, intent.RestartAt, fmt.Sprintf("launcher %s was restarted on %s for its upgrade to %s, and it is not known which sessions that ended, because it had not said for %.0f hours how many it has: %s", meta.Profile, intent.RestartAt.Local().Format("2006-01-02 15:04"), target.Meta.Version, launcherUnknownLimit.Hours(), unasked)})
+			}
 			if err = a.launcherManagerRestart(target.Meta); err != nil {
 				return done, err
 			}
