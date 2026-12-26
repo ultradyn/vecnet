@@ -232,8 +232,8 @@ What an admitted scope does:
   where it was, also with the wakes that came in meanwhile, but first it reads
   the inbox from the hub's acked cursor: a wake whose message was acked in the
   meantime is not sent. The wakes wait for that check, but not for long: when it
-  has failed twice, has taken 15 seconds, or needs more than 5 reads of at most
-  200 events, the host logs `claude_delivery_ack_check_given_up` once and sends
+  has failed twice or taken 15 seconds since its last answer, or needs more than
+  5 reads of at most 200 events, the host logs `claude_delivery_ack_check_given_up` once and sends
   them all in their order, so one whose message was already acked can come once
   more. A runtime snapshot that fails as a whole leads to no such check, so that
   can happen after it too.
