@@ -406,8 +406,8 @@ export default definePlugin<CodexConfig>({
         throw new Error('input_unresolved');
       }
       /** One turn/start or turn/steer. Only a clear refusal allows another. */
-      private async sendInput(method: string, clientId: string, params: Obj, refused: () => void): Promise<Obj> {
-        const r = await rpc(); unanswered.add(clientId);
+      private async sendInput(r: CodexRpc, method: string, clientId: string, params: Obj, refused: () => void): Promise<Obj> {
+        unanswered.add(clientId);
         try { return await r.call<Obj>(method, { threadId: this.ref.id, clientUserMessageId: clientId, ...params }, 15000); }
         catch (e) { if (e instanceof CodexRpcError && !e.ambiguous) { unanswered.delete(clientId); refused(); } throw e; }
       }
@@ -482,19 +482,22 @@ export default definePlugin<CodexConfig>({
         } catch { try { r.respond(id, method === 'item/tool/requestUserInput' ? { answers: {} } : { decision: 'decline' }); } catch { /* connection closed */ } }
         finally { if (this.pending.get(id) === controller) this.pending.delete(id); }
       }
-      async startInitial() {
+      /** Sends nothing once `stop` has ended: the job is to end. */
+      async startInitial(stop?: AbortSignal) {
         if (this.o.initialSent) return;
         if (!this.o.prompt) throw new Error('Codex initial instructions unavailable');
         const clientId = this.o.tag + '-initial';
         if (!this.o.initialSending) await this.ensure();
         else if (await this.takenBy(clientId)) { this.initialDone(); return; }
         // A settle or cancel does not wait for this lookup, and nothing may run after it.
-        while (ending.has(this.ref.id)) await ending.get(this.ref.id);
-        if (this.o.settled || this.o.archiving || this.closed.signal.aborted) return;
+        let r = await rpc();
+        while (ending.has(this.ref.id)) { await ending.get(this.ref.id); r = await rpc(); }
+        // Nothing waits between this look and the request.
+        if (this.o.settled || this.o.archiving || this.closed.signal.aborted || stop?.aborted) return;
         const again = this.o.initialSending;
         this.o.initialSending = true;
         try { save(this.o); } catch (e) { this.o.initialSending = again; throw e; } // Nothing was sent.
-        const result = await this.sendInput('turn/start', clientId, { input: [{ type: 'text', text: this.o.prompt }] },
+        const result = await this.sendInput(r, 'turn/start', clientId, { input: [{ type: 'text', text: this.o.prompt }] },
           () => { this.o.initialSending = false; save(this.o); });
         unanswered.delete(clientId); this.notice('turn/started', { turn: result.turn });
         try { this.initialDone(); } catch { /* The ledger has the prompt as on its way, so a restart looks for its turn. */ }
@@ -530,7 +533,7 @@ export default definePlugin<CodexConfig>({
         ctx.store.set('sending:' + clientId, this.ref.id);
         // A server rejection confirms no input was accepted. Transport failures
         // retain the marker until history proves receipt or absence.
-        const result = await this.sendInput(mode === 'steer' ? 'turn/steer' : 'turn/start', clientId, params,
+        const result = await this.sendInput(await rpc(), mode === 'steer' ? 'turn/steer' : 'turn/start', clientId, params,
           () => { ctx.store.delete('sending:' + clientId); ctx.store.delete('consumed:' + clientId); });
         const turnId = obj(result.turn).id ?? result.turnId;
         if (typeof turnId !== 'string') throw new Error('Codex returned no turn id');
@@ -542,7 +545,7 @@ export default definePlugin<CodexConfig>({
         let last = from.last;
         // The launcher gave up on the prompt, so it must never be sent later.
         if (from.withoutPrompt) this.initialDone();
-        try { if (!this.o.settled) await this.startInitial(); }
+        try { if (!this.o.settled) await this.startInitial(signal); }
         catch (e) {
           if (e instanceof PromptNeverTaken) {
             yield { cursor: after ?? { value: '{}' }, event: { type: 'process_exited', at: ctx.now().toISOString(), code: null, resumable: false, reason: e.message } };

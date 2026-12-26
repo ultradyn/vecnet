@@ -140,7 +140,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   let chain: Promise<void> = Promise.resolve(), letGo: (() => void) | undefined; // Ends the wait for the work that runs.
   let stopped = false;
   let controller: AbortController | undefined;
-  let pump: Promise<void> | undefined;
+  let pump: Promise<void> | undefined, hush: AbortController | undefined; // Hush ends one stream, not the others.
   let sendGeneration = 0;
   // A backend can already be idle while the saved lane still has a running
   // turn. Replay that completion before assigning a counter to any new send.
@@ -434,6 +434,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     // The first end counts. Only one that would still ask for a wrap-up turn, or that a cancel overtakes, gives way.
     const again = ending !== undefined && (ending.result !== undefined || ended !== 'cancel' && (ending.ended !== 'idle_wrapup' || ended === 'idle_wrapup'));
     if (!again) ending = { mode, ended, extra };
+    holdPrompt();
     try {
       if (job().state !== 'ended') adopt();
       // The stream that reports the exit has given all turns before it, and a cancel has looked before.
@@ -450,7 +451,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (!e) return;
     const { mode, ended, extra } = e;
     const asks = !e.result && mode === 'wrapup' && ended === 'idle_wrapup' && job().input.idle?.wrapup_turn === true, w = asks ? wrapup() : undefined;
-    const running = () => { if (again) store.delete('ending'); ending = undefined; };
+    const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); };
     if (w?.state === 'sent') { running(); return; }          // the wrap-up turn is still running
     const cut = await endWait(again);
     if (asks && !w && !store.get('cancel') && await startWrapup(extra)) { running(); return; }
@@ -464,6 +465,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         if (goesOn) try { store.delete('ending'); } catch { goesOn = false; }
         if (goesOn) {
           ending = undefined;
+          startPump(); // It may have the launch prompt to send.
           if (cut) scheduleRecovery(); // Input that waited behind the text is sent after all.
         }
         throw error;
@@ -735,13 +737,15 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   function streamLater() {
     if (!stopped) streamRetry ??= clock.timer(backoff(streamAttempts++), () => { streamRetry = undefined; startPump(); });
   }
+  /** The job is to end, so the stream must not send the launch prompt any more. One that has sent it goes on. */
+  function holdPrompt() { if (promptOpen && !promptHere) hush?.abort(); }
   function startPump() {
     if (!handle || pump || stopped || known()?.state === 'ended') return;
     // The stream begins with the launch prompt, which must not go out any more, or with the turn that the end records first.
     try { if ((promptOpen || unrecorded) && closing()) return; } catch { streamLater(); return; }
     if (unrecorded) { unrecorded = undefined; missed = true; } // It comes again, and two copies of a long text are too many.
     streamRetry?.cancel(); streamRetry = undefined;
-    const next = handle, signal = controller!.signal, generation = sendGeneration;
+    const next = handle, own = hush = new AbortController(), signal = AbortSignal.any([controller!.signal, own.signal]), generation = sendGeneration;
     let failed = false;
     pump = (async () => {
       for await (const item of next.turns(job().turnCursor ? { value: job().turnCursor! } : undefined, signal)) {
@@ -766,12 +770,12 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (waitedOut('launch', error) && unresolved(error) && error.cursor) await serial(() => skipLaunchPrompt(error.cursor!)).catch(() => {});
     }).finally(() => {
       pump = undefined;
-      if (signal.aborted || stopped || known()?.state === 'ended') return;
+      if (controller!.signal.aborted || stopped || known()?.state === 'ended') return;
       // A failed stream resumes from the last committed cursor on Clock
       // backoff. A wake can race the old iterator returning after a resumable
       // exit; start its replacement only after the old iterator has closed.
       if (failed) streamLater();
-      else if (sendGeneration > generation) startPump();
+      else if (own.signal.aborted || sendGeneration > generation) startPump(); // It waits while the job is to end.
     });
   }
   async function deliveryControl(id: string, command: ControlDecision['command'], from: string) {
@@ -996,7 +1000,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       try {
         await serial(async () => {
           if (stopped || job().state === 'ended') return;
-          store.set('cancel', by);
+          store.set('cancel', by); holdPrompt();
           await endNow();
         });
       } finally { cancelling--; }

@@ -2524,6 +2524,36 @@ for (const lost of ['before Codex took them', 'after Codex took them', 'before C
     await until(() => s.receipts(d.delivery_id).length > 0, 'the receipt'); assert.deepEqual(s.receipts(d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed' }]);
   });
 }
+/** A job whose launch prompt got no answer, while Codex holds its answer to the lookup of that prompt. */
+async function promptLookup(t: TestContext, restart = false) {
+  const s = await daemonHarness(t), { f, h } = s, d = launch(h.clock.now(), s.input), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+  f.daemon.failNext('turn/start', 'drop'); f.daemon.setMethodUnavailable('thread/turns/list', { code: -32603, message: 'broken' });
+  await h.push('delivery', d); await until(() => f.methods('turn/start').length === 1 && h.statuses(jobId).some(x => x.state === 'running'), 'the prompt'); if (restart) await s.restart();
+  for (let n = 0; n < 4; n++) { h.clock.advance(1000); await settle(20); }
+  const lookup = f.daemon.holdNextResponse('thread/turns/list'); let looks = false; void lookup.received.then(() => { looks = true; }); f.daemon.setMethodUnavailable('thread/turns/list');
+  await until(() => { h.clock.advance(250); return looks; }, 'the lookup'); await settle(30);
+  return { s, f, h, d, jobId, thread, lookup, over: () => h.statuses(jobId).filter(x => ['succeeded', 'failed', 'cancelled'].includes(x.state)).map(x => x.state) };
+}
+for (const how of ['cancel', 'settle'] as const) for (const look of ['is slow', 'is refused once', 'is slow, behind a restart of the launcher'] as const) {
+  if (how === 'settle' && look === 'is refused once') continue; // A settle that Codex refuses is given up.
+  test(`a lost launch prompt is not sent again behind a stored ${how} whose first request to Codex ${look}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const p = await promptLookup(t, look.endsWith('launcher')), { s, f, h } = p, next = look === 'is refused once' ? undefined : f.daemon.holdNextResponse('thread/turns/list');
+    if (!next) f.daemon.failNext('thread/turns/list', { code: -32603, message: 'busy' });
+    const { d } = await askEnd(s, how, p); await (next ? next.received : until(() => /session (?:cancel failed|end not finished)/.test(h.log.text()), 'the failed try'));
+    p.lookup.release(); await settle(100); assert.equal(f.methods('turn/start').length, 1); next?.release();
+    for (let n = 0; n < 60 && !p.over().length; n++) { h.clock.advance(1000); await settle(10); }
+    assert.deepEqual(p.over(), [how === 'cancel' ? 'cancelled' : 'succeeded']); assert.equal(f.methods('turn/start').length, 1); assert.equal(s.thread().archived, true);
+    await until(() => s.receipts(d!.delivery_id).length > 0 && s.receipts(p.d.delivery_id).length > 0, 'the receipts'); assert.deepEqual([s.receipts(d!.delivery_id), s.receipts(p.d.delivery_id)].map(r => r.map(x => x.state)), [['processed'], ['failed']]);
+  });
+}
+test('a lost launch prompt goes out once more when Codex refuses the settle that held it back', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const p = await promptLookup(t), { s, f, h } = p; f.daemon.failNext('thread/archive', { code: -32603, message: 'cannot archive' });
+  const { d } = await askEnd(s, 'settle', p); await until(() => f.methods('thread/archive').length === 1, 'the settle'); await until(() => s.receipts(d!.delivery_id).length > 0, 'the refusal'); assert.deepEqual(s.receipts(d!.delivery_id).map(r => r.state), ['failed']);
+  p.lookup.release(); await s.pass(() => f.methods('turn/start').length === 2, 'the prompt'); f.daemon.complete(s.thread().turns[0].id, [final('the result')]);
+  await s.pass(() => h.replies(p.thread).length > 0 && s.receipts(p.d.delivery_id).length > 0, 'the result'); assert.deepEqual(s.receipts(p.d.delivery_id).map(r => r.state), ['processed']);
+  const again = await askEnd(s, 'settle', p); await s.pass(() => p.over().length > 0, 'the end'); assert.deepEqual(p.over(), ['succeeded']); assert.equal(f.methods('turn/start').length, 2); await until(() => s.receipts(again.d!.delivery_id).length > 0, 'the receipt');
+});
+
 /** Every statement of the ledger fails for `ms`, also those of the backend, from the moment on in which Codex has a request. */
 async function ledgerAway(s: Awaited<ReturnType<typeof daemonHarness>>, method: string, ms: number) {
   const proto = DatabaseSync.prototype as unknown as Record<string, (...args: unknown[]) => unknown>, own = { prepare: proto.prepare, exec: proto.exec }, { store } = s.f.ctx, kept = { ...store };
