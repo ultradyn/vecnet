@@ -179,9 +179,10 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     ownershipChanged = true; stopWatch();
     return false;
   }
+  let unverifiedTold = false; // Once for each outage: the checks go on every few seconds.
   function unverified() {
     authenticatedConfig = undefined; stopWatch();
-    log.warn('codex_binding_auth_unverified', { threadId: b.threadId });
+    if (!unverifiedTold) { unverifiedTold = true; log.warn('codex_binding_auth_unverified', { threadId: b.threadId }); }
     // Without a watch no wake announces itself, so do not wait for the heartbeat.
     // After a refused credential (watchStopped) only a config change or a renewal helps.
     if (!watchStopped) scheduleDeliveryRetry();
@@ -1316,6 +1317,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       const result = obj(await runHook(['verify', ...ownerArgs(owner)], false, 'codex'));
       if (result.verified !== true || signature !== configSignature()) throw new Error('ownership_unverified');
       authenticatedConfig = signature;
+      if (unverifiedTold) { unverifiedTold = false; log.warn('codex_binding_auth_recovered', { threadId: b.threadId }); }
     } catch { unverified(); return; }
     // The binding can be live again from here on, as after an outage or a renewal, and
     // perhaps no other event follows. connect() opens the watch itself, after recovery.

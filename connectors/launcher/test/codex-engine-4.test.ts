@@ -1687,6 +1687,18 @@ for (const fault of ['cannot be opened once', 'is not valid for a while', 'is no
   await connected(h, 10); assert.deepEqual(sentIds(h), ['vecnet_w1', 'vecnet_w2'], 'each wake is sent once');
 });
 
+test('a binding that cannot be verified is told of once, and once when it can be again', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const h = await harness(t), path = authorityOf(h), good = readFileSync(path, 'utf8');
+  const told = () => h.log.entries.filter(e => e.msg.startsWith('codex_binding_auth_')), one = (msg: string) => ({ level: 'warn', msg, meta: { threadId } });
+  const pair = [one('codex_binding_auth_unverified'), one('codex_binding_auth_recovered')];
+  const live = async () => { for (let i = 0; i < 40 && !h.engine.liveness().live; i++) await h.tick(1000); assert.deepEqual(h.engine.liveness(), { live: true }); };
+  writeFileSync(path, '{'); h.engine.setOverLimit(false); for (let i = 0; i < 90; i++) await h.tick(1000);
+  assert.deepEqual(told(), pair.slice(0, 1)); writeFileSync(path, good); await live(); assert.deepEqual(told(), pair);
+  await h.tick(minute); await h.tick(minute); assert.equal(told().length, 2, 'a check that goes well says nothing');
+  beside(h, { verifyFailure: true }); await h.tick(minute); for (let i = 0; i < 30; i++) await h.tick(1000);
+  assert.deepEqual(told(), [...pair, pair[0]]); beside(h, {}); await live(); assert.deepEqual(told(), [...pair, ...pair]);
+});
+
 test('a damaged row beside the release of an earlier binding still disables the binding', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const h = await harness(t, { status: active });
   h.plan.releaseFailure = true; h.save(); h.fake.failNext('turn/steer', { code: -32603, message: 'internal error' }); await h.wake();
