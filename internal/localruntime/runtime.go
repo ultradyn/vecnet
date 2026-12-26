@@ -797,6 +797,9 @@ func unstartable(path string) string {
 			return c[1]
 		}
 	}
+	if strings.ContainsFunc(path, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		return "a control character"
+	}
 	return ""
 }
 

@@ -398,7 +398,8 @@ func TestSystemdFindsNode(t *testing.T) {
 // systemd starts no program with one of these characters in its path, so nothing is
 // installed for such a Node, and the error names the way out.
 func TestNodeThatSystemdDoesNotStartIsRefused(t *testing.T) {
-	for dir, name := range map[string]string{`a "q" b`: `a quote (")`, "it's": "an apostrophe (')", `b\s`: `a backslash (\)`} {
+	for dir, name := range map[string]string{`a "q" b`: `a quote (")`, "it's": "an apostrophe (')", `b\s`: `a backslash (\)`,
+		"a tab\there": "a control character", "del\x7fete": "a control character"} {
 		for _, from := range []string{"VECNET_NODE", "PATH"} {
 			t.Run(from+" "+dir, func(t *testing.T) {
 				o, _ := fixture(t)

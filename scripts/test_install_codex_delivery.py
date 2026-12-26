@@ -49,18 +49,19 @@ class Installation(unittest.TestCase):
                     'python3', str(SCRIPT), '--binary', str(node), '--node', str(node), '--install-cli',
                 ], env={**os.environ, 'HOME': str(home)}, capture_output=True, text=True)
 
-            for directory, name in (('a "q" b', 'a quote (")'), ("it's", "an apostrophe (')"), ('b\\s', 'a backslash (\\)')):
+            for directory, name in (('a "q" b', 'a quote (")'), ("it's", "an apostrophe (')"), ('b\\s', 'a backslash (\\)'),
+                                    ('a tab\there', 'a control character'), ('del\x7fete', 'a control character')):
                 node = Path(temporary) / directory / 'node'
                 node.parent.mkdir()
                 node.write_text(f'#!/bin/sh\nexec "{shutil.which("node")}" "$@"\n')
                 node.chmod(0o700)
-                link = Path(temporary) / f'link{len(directory)}'  # the unit names what it points to
+                link = node.parent.with_name(f'link to {len(name)} {len(directory)}')  # the unit names what it points to
                 link.symlink_to(node)
                 for given in (node, link):
                     with self.subTest(given=given.name, directory=directory):
                         result = install(given)
                         self.assertEqual(result.returncode, 2, result.stdout)
-                        for want in (name, str(node), 'nothing was installed', 'Pass a Node'):
+                        for want in (name, repr(str(node)) if 'control' in name else str(node), 'nothing was installed', 'Pass a Node'):
                             self.assertIn(want, result.stderr)
                         self.assertEqual(list(home.iterdir()), [])
 
