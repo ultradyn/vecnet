@@ -6,7 +6,7 @@ import { createRuntimeStatusReporter } from '../src/codex/runtime-status.ts';
 import type { RuntimeSnapshot, RuntimeStatusPost } from '../src/codex/runtime-status.ts';
 import type { Binding } from '../src/codex/engine.ts';
 import { runtimeStatusPost } from '../src/codex/runtime-status.ts';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -114,6 +114,27 @@ test('runtime POST helper aborts a stuck child and treats failure as best effort
   assert.equal(await pending, false);
   assert.equal(await runtimeStatusPost(join(dir, 'missing'), {})(e.binding, e.engine.runtimeStatus(), new AbortController().signal), false);
 });
+
+// The npm command is a wrapper, and what it started can outlive it with the output still open.
+for (const [what, tail, want] of [['ends by itself', '', true], ['is refused', `process.stdout.write('{"refused":"reason"}', () => process.exit(2));`, 'reason_refused'],
+  ['is cancelled', 'setInterval(() => {}, 1000);', false]] as const) {
+  test(`runtime POST helper does not wait for a process that holds the output when the command ${what}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'vn-status-held-')), file = join(dir, 'pid');
+    const holder = () => existsSync(file) ? Number(readFileSync(file, 'utf8')) : 0;
+    const alive = () => { try { process.kill(holder(), 0); return true; } catch { return false; } };
+    t.after(async () => { if (holder() && alive()) process.kill(holder(), 'SIGKILL'); await removeTree(dir); });
+    const bin = nodeCommand(join(dir, 'vecnet'), `const { spawn } = require('node:child_process'), { writeFileSync, renameSync } = require('node:fs');
+const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { detached: true, windowsHide: true, stdio: ['ignore', 'inherit', 'ignore'] });
+writeFileSync(${JSON.stringify(file + '.new')}, String(holder.pid)); renameSync(${JSON.stringify(file + '.new')}, ${JSON.stringify(file)}); holder.unref(); ${tail}`);
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter((v): v is [string,string] => v[1] !== undefined)), HOME: dir, PATH: process.env.PATH || '' };
+    const e = entry(1), controller = new AbortController(), pending = runtimeStatusPost(bin, env)(e.binding, e.engine.runtimeStatus(), controller.signal);
+    while (!holder()) await new Promise(resolve => setTimeout(resolve, 10));
+    if (!want) controller.abort();
+    assert.equal(await pending, want);
+    // taskkill ends the whole tree while the command still runs.
+    if (want || process.platform !== 'win32') assert.ok(alive(), 'it waited for the holder');
+  });
+}
 
 for (const duringStop of [false, true]) {
   test(`runtime reporter fences all writes on singleton loss${duringStop ? ' during graceful stop' : ''}`, async () => {
