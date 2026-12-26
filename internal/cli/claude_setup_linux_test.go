@@ -238,8 +238,8 @@ func TestClaudeSetupSessionStartRefusesAtOnce(t *testing.T) {
 // On the real clock: the wait for a row that never comes ends within a second,
 // and the first prompt still registers the session.
 func TestClaudeSetupSessionStartGivesUp(t *testing.T) {
-	if claudeRowWait > time.Second || claudeRowWait+claudeRowEvery >= hookBudgetProduct {
-		t.Fatalf("waits %s for the row, want at most 1s and less than the hook's %s", claudeRowWait, hookBudgetProduct)
+	if claudeRowWait > 800*time.Millisecond || claudeRowWait+claudeRowEvery >= hookBudgetProduct {
+		t.Fatalf("waits %s for the row, want at most 800ms, which leaves time to register within a second, and less than the hook's %s", claudeRowWait, hookBudgetProduct)
 	}
 	ended, end := context.WithCancel(t.Context())
 	end()
@@ -254,7 +254,7 @@ func TestClaudeSetupSessionStartGivesUp(t *testing.T) {
 	if out.Stdout != "" || out.Stderr != "" || f.storedBindingCount(t) != 0 {
 		t.Fatalf("a start without a row: %+v, %d rows", out, f.storedBindingCount(t))
 	}
-	// Every wait is at least claudeRowEvery long, so more would be over a second.
+	// Every wait is at least claudeRowEvery long, so more would be over claudeRowWait.
 	if most := int(claudeRowWait / claudeRowEvery); out.Waits > most {
 		t.Errorf("waited %d times for the row in %s, want at most %d", out.Waits, out.Took, most)
 	}
