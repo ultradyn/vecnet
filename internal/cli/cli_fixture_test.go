@@ -323,8 +323,14 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+	home, err := isolateCLITests()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hide the real clients and settings: %v\n", err)
+		os.RemoveAll(home)
+		os.Exit(1)
+	}
 	code := m.Run()
-	for _, dir := range []string{cliFixtureSnapshotDir, launcherFixtureNodeDir} {
+	for _, dir := range []string{cliFixtureSnapshotDir, launcherFixtureNodeDir, home} {
 		if dir == "" {
 			continue
 		}
