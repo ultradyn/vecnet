@@ -823,12 +823,14 @@ func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 	for name, tc := range map[string]struct {
 		fails string // what the restart does at first
 		cut   bool   // the repair ended with it, before it could say anything
-		runs  bool   // and the restart went on without it
+		runs  bool   // the new version runs then, without a restart by the next repair
+		want  int
 	}{
-		"it did not happen":              {"exit 1", false, false},
-		"it ended the launcher":          {`printf failed > "$state/active"; exit 1`, false, false},
-		"it was cut off before it":       {"exit 1", true, false},
-		"it was cut off after the start": {"exit 1", true, true},
+		"it did not happen":                {"exit 1", false, false, 1},
+		"it did not happen, its user does": {"exit 1", false, true, 0},
+		"it ended the launcher":            {`printf failed > "$state/active"; exit 1`, false, false, 1},
+		"it was cut off before it":         {"exit 1", true, false, 1},
+		"it was cut off after the start":   {"exit 1", true, true, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			localPolicyBudget(t)
@@ -891,10 +893,10 @@ func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 			launcherTestOnRestart(t, state, "on-show", `/bin/cp '`+report+`' "$state/report"`)
 			before := strings.Count(launcherTestCommands(t, state), "--user restart ")
 			for pass := range 3 {
-				if code, _ := run("--background"); code != 0 || lines() != 1 {
+				if code, _ := run("--background"); code != 0 || lines() != tc.want {
 					t.Fatalf("pass %d: exit %d, %d lines", pass, code, lines())
 				}
-				if n := strings.Count(string(launcherTestRead(t, filepath.Join(state, "report"))), said); n != 1 {
+				if n := strings.Count(string(launcherTestRead(t, filepath.Join(state, "report"))), said); n != tc.want {
 					t.Fatalf("pass %d: %d lines while it waited", pass, n)
 				}
 			}
