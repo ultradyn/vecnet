@@ -24,7 +24,7 @@ export function timeAgo(value, now = Date.now()) {
 }
 
 export function buildInfoLine(info, now = Date.now()) {
-  const at = new Date(info?.commit_date);
+  const at = new Date(info?.commit_date ?? NaN);
   const date = Number.isFinite(at.getTime()) ? [at.toISOString().slice(0, 10), timeAgo(at, now)] : [];
   // A build from npm carries only its version.
   return ['vecnet ' + (info?.version || 'dev'), info?.commit, ...date].filter(part => part && part !== 'unknown').join(' · ');
