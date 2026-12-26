@@ -323,6 +323,46 @@ func TestClaudeDeliveriesCapOldestSettled(t *testing.T) {
 	}
 }
 
+// Claude Code can hold a wake for approval, and drop it when it is denied or not
+// answered. vecnet sees none of that, so the list must not read like a proof.
+func TestClaudeDeliveriesSaysWhatItCannotKnow(t *testing.T) {
+	const note = "note: state=released disposition=attempted means that the wake was handed to Claude Code; whether the session took it is not known; the message stays in the inbox until it is acknowledged\n"
+	fields := func(state, disposition string) map[string]any {
+		return map[string]any{"state": state, "disposition": disposition}
+	}
+	for _, c := range []struct {
+		name string
+		rows []map[string]any
+		want bool
+	}{
+		{"handed over", []map[string]any{fields("released", "attempted")}, true},
+		{"among others", []map[string]any{fields("held", "held"), fields("released", "attempted"), fields("released", "attempted")}, true},
+		{"never written", []map[string]any{fields("released", "released"), fields("refused", "refused"), fields("held", "held"), fields("uncertain", "uncertain")}, false},
+		{"no rows", nil, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			home, env := claudeStatusFixture(t)
+			rows := map[string]string{}
+			for i, over := range c.rows {
+				over["deliveryId"] = fmt.Sprintf("dly_%026d", i)
+				rows[claudeDeliveryClaimKey(over["deliveryId"].(string))] = claudeDeliveryClaimJSON(t, over)
+			}
+			claudeDeliveryLedger(t, home, rows)
+			code, out, errs := claudeStatusRun(t, env, "--net", "p", "claude", "deliveries")
+			if code != 0 || errs != "" {
+				t.Fatalf("exit %d, stderr %q", code, errs)
+			}
+			if strings.Count(out, "delivery: ") != len(c.rows) || strings.HasSuffix(out, note) != c.want || strings.Contains(out, "note:") != c.want || strings.Count(out, note) > 1 {
+				t.Errorf("want %d rows and the note at the end: %v\n%s", len(c.rows), c.want, out)
+			}
+			_, out, _ = claudeStatusRun(t, env, "--net", "p", "claude", "deliveries", "--json")
+			if strings.Contains(out, "not known") || !json.Valid([]byte(out)) {
+				t.Errorf("--json changed: %s", out)
+			}
+		})
+	}
+}
+
 // TestClaudeDeliveriesEmptyWithoutLedger pins the passive default: with no
 // delivery activity recorded the listing is empty, not an error.
 func TestClaudeDeliveriesEmptyWithoutLedger(t *testing.T) {

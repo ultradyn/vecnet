@@ -448,7 +448,9 @@ func (a *app) cmdClaudeDeliveries(args []string) error {
 	if result.Corrupt > 0 {
 		fmt.Fprintf(&out, "corrupt: %d unreadable claim row(s)\n", result.Corrupt)
 	}
+	handed := false
 	for _, row := range result.Deliveries {
+		handed = handed || row.State == "released" && row.Disposition == "attempted"
 		when := time.UnixMilli(row.UpdatedAt).UTC().Format(time.RFC3339)
 		// The delivery host's read-only hub ack observation, shown only when
 		// set: it is never inferred here.
@@ -462,6 +464,11 @@ func (a *app) cmdClaudeDeliveries(args []string) error {
 	}
 	if result.TruncatedSettled > 0 {
 		fmt.Fprintf(&out, "truncated: %d oldest settled row(s) hidden (the claim tombstones are retained)\n", result.TruncatedSettled)
+	}
+	if handed {
+		// Claude Code tells nobody whether it showed a message, held it for
+		// approval or dropped it.
+		fmt.Fprintln(&out, "note: state=released disposition=attempted means that the wake was handed to Claude Code; whether the session took it is not known; the message stays in the inbox until it is acknowledged")
 	}
 	fmt.Fprint(a.stdout, out.String())
 	return nil

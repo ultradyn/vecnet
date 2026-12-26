@@ -144,7 +144,10 @@ vecnet --net P claude resolve <delivery-id> --expect-generation G --retry --conf
 owns (`delivery.sqlite` beside the bindings authority): opaque ids, states,
 dispositions and reasons for the addressed scope — never message bodies,
 credentials or scope coordinates. At most 256 rows are shown; only the oldest
-settled rows are hidden and the truncation is noted.
+settled rows are hidden and the truncation is noted. `state=released
+disposition=attempted` means that the wake was handed to Claude Code; whether
+the session took it is not known; the message stays in the inbox until it is
+acknowledged.
 
 The ledger is a live SQLite database the delivery daemon writes to. Opening
 `delivery.sqlite` read-write while the daemon runs — for example a plain
