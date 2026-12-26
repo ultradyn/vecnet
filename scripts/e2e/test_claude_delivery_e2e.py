@@ -377,7 +377,7 @@ class PageTests(unittest.TestCase):
                        baseline=dict(stored_cursor='e1.2', head_cursor='e1.2', backlog_cursor='e1.1'),
                        backlog=claims['backlog'] | dict(pointer_frames=0),
                        rebaseline=dict(events=['claude_delivery_cursor_rejected', 'claude_delivery_scope_baselined'],
-                                       stored_after='e1.9'),
+                                       stored_before='e1.5', stored_after='e2.9'),
                        canary_off=claims['canary_off'] | dict(mode='legacy', canary_opt_in=False,
                                                               fenced='fence-0000', claims_for_wake=0),
                        kill_switch=claims['kill_switch'] | dict(adapter_events=0, mode='legacy', canary_opt_in=True),
@@ -455,9 +455,9 @@ class PageTests(unittest.TestCase):
         self.put('34-status-canary.json', dict(version=1, owner='registered', mode='canary', generation=generation,
                                                pending_count=0, blocked_pending_limit=False,
                                                canary_opt_in=True, build_check='disabled'))
-        self.put('75-rebaseline.json', dict(stored_before='e1.5', corrupted_to=harness.FOREIGN_CURSOR,
+        self.put('75-rebaseline.json', dict(stored_before='e1.5', rebuilt_epoch=2,
                                             real_cli_refusal='cursor_purged: cursor is from another epoch or below retention',
-                                            stored_after='e1.9', events=[rejected, rebased]))
+                                            stored_after='e2.9', events=[rejected, rebased]))
         self.put('95-off-deliveries.json', dict(deliveries=[dict(delivery_id='fence-0000', state='released',
                                                                  reason='fenced_scope_not_admitted'), hold]))
         self.put('96-off-status.json', dict(mode='legacy', canary_opt_in=False, build_check='disabled'))
@@ -564,6 +564,11 @@ class PageTests(unittest.TestCase):
         doc = json.loads((self.evidence / '75-rebaseline.json').read_text())
         doc['events'] = doc['events'] * 2
         self.put('75-rebaseline.json', doc)
+        self.assert_failed_build('rejected-cursor rebaseline')
+
+    def test_rebaseline_in_the_old_epoch_withholds_proof(self):
+        doc = json.loads((self.evidence / '75-rebaseline.json').read_text())
+        self.put('75-rebaseline.json', doc | {'stored_after': 'e1.9'})
         self.assert_failed_build('rejected-cursor rebaseline')
 
     def test_api_key_dialog_value_is_masked_in_published_frames(self):

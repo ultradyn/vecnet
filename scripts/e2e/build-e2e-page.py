@@ -141,10 +141,9 @@ def verify_proof(run):
 
     with gate("rejected-cursor rebaseline"):
         rb = read_json("75-rebaseline.json")
-        require(rb["corrupted_to"] == harness.FOREIGN_CURSOR
-                and rb["real_cli_refusal"].startswith("cursor_purged: ")
-                and rb["stored_after"] != harness.FOREIGN_CURSOR
-                and harness.cursor_seq(rb["stored_after"])[0] == harness.cursor_seq(rb["stored_before"])[0])
+        require(rb["real_cli_refusal"].startswith("cursor_purged: ")
+                and harness.cursor_seq(rb["stored_after"])[0] == rb["rebuilt_epoch"] == harness.REBUILT_EPOCH
+                and harness.cursor_seq(rb["stored_before"])[0] != harness.REBUILT_EPOCH)
         require([e["msg"] for e in rb["events"]] == results["rebaseline"]["events"]
                 == ["claude_delivery_cursor_rejected", "claude_delivery_scope_baselined"]
                 and all(e["scope"] == scope for e in rb["events"]))
@@ -492,7 +491,7 @@ def build_page(run, page_dir, summary, meta, index):
                 <dt>Pre-admission backlog is never pointered</dt>
                 <dd>Wake <code>{E(results['backlog']['delivery_id'])}</code> was sent before the canary record existed. The first admission baselined at the hub head past it (<a href="assets/33-baseline.json">baseline</a>), it never entered the claim lifecycle, and no frame or transcript row carries a pointer for it. It stays on the legacy inbox path, so it remains readable and unacked.</dd>
                 <dt>A rejected stored cursor rebaselines</dt>
-                <dd>The scope's stored cursor was rewritten to the foreign-epoch <code>{E(harness.FOREIGN_CURSOR)}</code>, which the real CLI refuses with <code>cursor_purged</code>. The restarted daemon logged one <code>claude_delivery_cursor_rejected</code>, then one <code>claude_delivery_scope_baselined</code> at <code>{E(results['rebaseline']['stored_after'])}</code>, and no retry loop followed (<a href="assets/75-rebaseline.json">record</a>).</dd>
+                <dd>The hub came back with its event log under a new epoch, so it refuses the scope's stored cursor <code>{E(results['rebaseline']['stored_before'])}</code> with <code>cursor_purged</code>. The running daemon logged one <code>claude_delivery_cursor_rejected</code>, then one <code>claude_delivery_scope_baselined</code> at <code>{E(results['rebaseline']['stored_after'])}</code>, and no retry loop followed (<a href="assets/75-rebaseline.json">record</a>).</dd>
                 <dd>Delivery <code>{E(hold['delivery_id'])}</code> quarantined <code>{E(hold['state'])}</code>/<code>{E(hold['disposition'])}</code>; no native pointer in any captured frame, no transcript row, still readable in the inbox (<a href="assets/71-hold-inbox.json">inbox read</a>), never acked.</dd>
                 <dt>SIGKILL between <code>attempting</code> and the write</dt>
                 <dd>The canary crash seam killed the daemon after <code>attempting</code> was durable and before any byte could leave (exit 137). No captured frame contains a native pointer for this control message. The replacement host recovered the claim to <code>{E(crash['final_state'])}</code> (<code>{E(crash['reason'])}</code>) and never resent: the parsed claim is unchanged after a later reconcile tick and the transcript holds zero rows for the marker (<a href="assets/82-crash-claim.json">claim record</a>).</dd>

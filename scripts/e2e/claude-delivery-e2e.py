@@ -14,8 +14,8 @@ against a real Claude Code interactive session, with no test-env provision:
 Controls in the same run: no CLAUDE_CODE_VERSION in the disposable Claude
 process and status `build_check: "disabled"` (no provision); a wake sent
 before the baseline is never pointered; a hold-priority message stays
-inbox-only; a stored cursor from a foreign epoch rebaselines once at the
-head; a SIGKILL of the daemon between `attempting` and the write (canary
+inbox-only; when the hub's log is rebuilt under a new epoch, the running
+daemon's stored cursor is refused and it rebaselines once at the head; a SIGKILL of the daemon between `attempting` and the write (canary
 crash seam) restarts to `uncertain` with no resend; the 129th staged pending
 message latches `blocked_pending_limit` with no send; canary disable drains
 reserved rows to `fenced_scope_not_admitted` with no new claim; and the
@@ -248,7 +248,7 @@ CANARY_ENV = "VECNET_CLAUDE_DELIVERY_CANARY"
 CANARY_ENABLE = "vecnet --net claude-rx claude canary enable"
 SCOPE_KEY = "claude-claims:scope:"
 CLAIM_KEY = "claude-claims:claim:"
-FOREIGN_CURSOR = "e999999.0"  # another epoch: what a rebuilt hub log leaves behind
+REBUILT_EPOCH = 2  # a fresh hub has 1
 
 
 TMUX_DIR = re.compile(r"/tmp/tmux-test\.[A-Za-z0-9_]{8}")
@@ -912,19 +912,34 @@ class Harness:
             raise Fail(f"cannot parse hub init output: {out!r}")
         self.operator_secret = secret.group(1)
         self.evidence_write("10-hub-init.txt", out.replace(self.operator_secret, "<redacted>"))
-        self.tmux("new-window", "-d", "-n", "hub",
-                  f"sh -c '{self.bin}/vecnet-hub --listen 127.0.0.1:0 --data-dir {self.hubdir} "
-                  f"> {self.logs}/hub.log 2>&1; echo $? > {self.logs}/hub.rc'")
-        self.hub_url = wait_until(self._hub_url, "hub listening", timeout=30)
+        self.hub_url = self.start_hub("127.0.0.1:0")
         log(f"hub up at {self.hub_url}")
 
-    def _hub_url(self):
-        try:
-            text = (self.logs / "hub.log").read_text()
-        except FileNotFoundError:
-            return None
-        m = re.search(r"listening on http://(\S+)", text)
-        return f"http://{m.group(1)}" if m else None
+    def start_hub(self, listen: str) -> str:
+        """Start the hub on the run's data directory; returns its URL."""
+        hub_log = self.logs / "hub.log"
+        before = len(hub_log.read_text()) if hub_log.exists() else 0
+        self.tmux("new-window", "-d", "-n", "hub",
+                  f"sh -c 'echo $$ > {self.logs}/hub.pid; exec {self.bin}/vecnet-hub --listen {listen} "
+                  f"--data-dir {self.hubdir} >> {hub_log} 2>&1'")
+        found = wait_until(lambda: re.search(r"listening on (http://\S+)", hub_log.read_text()[before:]),
+                           "hub listening", timeout=30)
+        return found[1]
+
+    def rebuild_hub_log(self) -> None:
+        """What a hub does whose event log was rebuilt: the same hub, address and messages, another epoch."""
+        self.stop_process(int((self.logs / "hub.pid").read_text()), "hub")
+        rc, out = self.in_netns(f"sqlite3 {self.hubdir}/hub.db \"UPDATE meta SET value='{REBUILT_EPOCH}' WHERE key='epoch'\"",
+                                name="hub-epoch")
+        if rc != 0:
+            raise Fail(f"changing the hub's epoch failed: {out}")
+        if (url := self.start_hub(self.hub_url.removeprefix("http://"))) != self.hub_url:
+            raise Fail(f"the hub came back at {url}, not at {self.hub_url}")
+
+    def stop_process(self, pid: int, name: str) -> None:
+        """End one of the run's processes; the pid is one of the sandbox's own."""
+        self.in_netns(f"kill -TERM {pid}; for i in $(seq 40); do kill -0 {pid} || break; sleep 0.25; done; "
+                      f"kill -KILL {pid}", name=f"stop-{name}")
 
     def api(self, path: str, body: dict, bearer: str = None) -> dict:
         auth = f"-H 'Authorization: Bearer {bearer}'" if bearer else ""
@@ -1168,6 +1183,11 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
         if not seam:
             wait_until(lambda: (self.logs / "daemon.log").exists(), "daemon log", timeout=20)
 
+    def wait_baselined(self, tag: str) -> None:
+        """Every daemon start baselines at the head: only what is sent after this is its to deliver."""
+        wait_until(lambda: any(e.get("msg") == "claude_delivery_scope_baselined"
+                               for e in self.daemon_events(self.log_marks[tag])), f"the baseline of {tag}", timeout=60)
+
     def stop_daemon(self) -> None:
         if not self.daemon_window:
             return
@@ -1182,9 +1202,7 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
         # sqlite ledger cleanly), then force if needed.
         self.tmux("kill-window", "-t", f"svc:{tag}", check=False)
         if pid and pid > 1:
-            # The pid is one of the sandbox's own.
-            self.in_netns(f"kill -TERM {pid}; for i in $(seq 40); do kill -0 {pid} || break; sleep 0.25; done; "
-                          f"kill -KILL {pid}", name=f"stop-{tag}")
+            self.stop_process(pid, tag)
         time.sleep(1.0)
 
     def launch_claude(self) -> None:
@@ -1438,9 +1456,8 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
 
     def crash_control(self) -> None:
         log("phase 8: SIGKILL between attempting and write -> uncertain, no resend")
-        # Stop the live daemon first: a running watch would deliver the crash
-        # message before the seam daemon can take it.
-        self.stop_daemon()
+        self.start_daemon(seam=True, tag="daemon-seam")
+        self.wait_baselined("daemon-seam")
         self.crash_marker = "CRASH-E2E-" + secrets.token_hex(8)
         rc, out = self.cli(["--net", "sender", "send", self.claude_peer,
                             f"{self.crash_marker}: crash window control.", "--wake", "--json"],
@@ -1450,7 +1467,6 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
         self.evidence_write("80-crash-send.json", out)
         receipt = parse_json_output(out)
         self.crash_delivery = receipt["deliveries"][0]["delivery_id"]
-        self.start_daemon(seam=True, tag="daemon-seam")
         rcfile = self.logs / "daemon-seam.rc"
         wait_until(lambda: rcfile.exists(), "seam daemon self-kill", timeout=120)
         rc_text = rcfile.read_text().strip()
@@ -1538,6 +1554,8 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
         self.evidence_write("91-cap-seed.json", json.dumps(
             {"seeded": len(claim_rows), "scope": self.binding_key,
              "generation": self.generation}, indent=2))
+        self.start_daemon(tag="daemon3")
+        self.wait_baselined("daemon3")
         self.cap_marker = "CAP-E2E-" + secrets.token_hex(8)
         rc, out = self.cli(["--net", "sender", "send", self.claude_peer,
                             f"{self.cap_marker}: must not be sent natively.", "--wake", "--json"],
@@ -1547,7 +1565,6 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
         self.evidence_write("90-cap-send.json", out)
         receipt = parse_json_output(out)
         self.cap_delivery = receipt["deliveries"][0]["delivery_id"]
-        self.start_daemon(tag="daemon3")
         wait_until(lambda: self._daemon_line("claude_delivery_blocked_pending_limit"),
                    "blocked_pending_limit log line", timeout=120)
         time.sleep(3)
@@ -1574,38 +1591,39 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
             f"{self.cap_delivery} unstaged")
 
     def rebaseline_control(self) -> None:
-        log("phase 7b: a hub-rejected stored cursor rebaselines at the head")
-        self.stop_daemon()
+        log("phase 7b: a stored cursor that the hub refuses rebaselines at the head")
         before = self.kv_get(SCOPE_KEY + self.binding_key)
-        if not before:
-            raise Fail("no stored scope cursor to corrupt")
-        rc, probe = self.cli(["--net", "claude-rx", "inbox", "--json", "--no-display-proof", "--since", FOREIGN_CURSOR],
+        if not before or cursor_seq(before["cursor"])[0] == REBUILT_EPOCH:
+            raise Fail(f"no stored cursor of the first epoch: {before}")
+        mark = len((self.logs / "daemon.log").read_text())
+        # Not a restart of the daemon: each start reads the head before any stored
+        # cursor. It stands still while the hub is away, so that the refusal is
+        # the first thing it meets.
+        pid = int((self.logs / f"{self.daemon_window}.pid").read_text())
+        if self.in_netns(f"kill -STOP {pid}", name="daemon-stop")[0] != 0:
+            raise Fail("the daemon did not stand still")
+        self.rebuild_hub_log()
+        rc, probe = self.cli(["--net", "claude-rx", "inbox", "--json", "--no-display-proof", "--since", before["cursor"]],
                              name="foreign-cursor-read")
         if rc != 2 or "cursor_purged: " not in probe:
-            raise Fail(f"the real hub did not refuse a foreign-epoch cursor: rc={rc} {probe[:200]!r}")
-        corrupted = dict(before, cursor=FOREIGN_CURSOR)
-        value = json.dumps(corrupted).replace("'", "''")
-        self.ledger_sql(f"UPDATE kv SET value='{value}' WHERE ns='claude' AND key='{SCOPE_KEY}{self.binding_key}';",
-                        "corrupt-cursor")
-        if self.kv_get(SCOPE_KEY + self.binding_key).get("cursor") != FOREIGN_CURSOR:
-            raise Fail("cursor corruption did not land")
-        self.start_daemon(tag="daemon-rb")
-        mark = self.log_marks["daemon-rb"]
+            raise Fail(f"the real hub did not refuse a cursor of another epoch: rc={rc} {probe[:200]!r}")
+        if self.in_netns(f"kill -CONT {pid}", name="daemon-cont")[0] != 0:
+            raise Fail("the daemon did not go on")
         wait_until(lambda: any(e.get("msg") == "claude_delivery_scope_baselined" for e in self.daemon_events(mark)),
                    "rebaseline after a rejected cursor", timeout=60)
         time.sleep(13)  # one more reload tick: a retry loop would log again
         events = self.daemon_events(mark)
         picked = check_rebaseline(events, self.binding_key, self.generation)
         after = self.kv_get(SCOPE_KEY + self.binding_key)
-        if after.get("cursor") == FOREIGN_CURSOR or cursor_seq(after["cursor"])[0] != cursor_seq(before["cursor"])[0]:
-            raise Fail(f"rebaseline did not store a real head cursor: {after}")
+        if cursor_seq(after["cursor"])[0] != REBUILT_EPOCH:
+            raise Fail(f"rebaseline did not store a cursor of the rebuilt log: {after}")
         self.evidence_write("75-rebaseline.json", json.dumps({
-            "stored_before": before["cursor"], "corrupted_to": FOREIGN_CURSOR,
+            "stored_before": before["cursor"], "rebuilt_epoch": REBUILT_EPOCH,
             "real_cli_refusal": probe.strip().splitlines()[-1], "stored_after": after["cursor"],
             "events": [e for e in events if e.get("msg") in
                        ("claude_delivery_cursor_rejected", "claude_delivery_scope_baselined")]}, indent=2))
-        self.record("rebaseline", {"events": picked, "stored_after": after["cursor"]})
-        log(f"rebaseline control complete: {FOREIGN_CURSOR} -> {after['cursor']}")
+        self.record("rebaseline", {"events": picked, "stored_before": before["cursor"], "stored_after": after["cursor"]})
+        log(f"rebaseline control complete: {before['cursor']} -> {after['cursor']}")
 
     def canary_off_control(self) -> None:
         log("phase 9b: canary disable -> legacy, no claim, reserved rows drained")
