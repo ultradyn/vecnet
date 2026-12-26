@@ -25,7 +25,7 @@ test('weighted dynamic files and case shards conserve new files without duplicat
 });
 
 test('a hosted Linux group runs three files at once, every other place two',()=>{
- assert.deepEqual(['linux','win32','darwin'].map(p=>nodeWorkers(p,{GITHUB_ACTIONS:'true'})),[3,2,2]);
+ assert.deepEqual(['linux','win32','darwin'].map(p=>nodeWorkers(p,{GITHUB_ACTIONS:'true'})),[3,3,2]);
  assert.equal(nodeWorkers('linux',{}),2);
 });
 test('discovered inventory splits only the measured large files, each shard in its own group',()=>{
@@ -38,7 +38,8 @@ test('discovered inventory splits only the measured large files, each shard in i
  const paseo='connectors/launcher/test/backends/paseo.test.ts';
  const daemon='connectors/launcher/test/daemon.test.ts';
  const split={
-  windows:{[paseo]:4,[windowsFile]:4,[daemon]:4,'connectors/launcher/test/dispatch.test.ts':2},
+  windows:{[paseo]:4,[windowsFile]:4,[daemon]:4,'connectors/launcher/test/dispatch.test.ts':2,
+   'connectors/launcher/test/acp-workspace.test.ts':4,'connectors/launcher/test/worktrees.test.ts':4},
   // Windows skips the tests of the Codex engine files.
    linux:{[paseo]:4,[daemon]:4,'connectors/launcher/test/codex-engine-3.test.ts':2,'connectors/launcher/test/codex-engine-4.test.ts':4,
     'connectors/launcher/test/codex-engine-system-error.test.ts':4},
