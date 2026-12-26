@@ -247,7 +247,7 @@ Sending a frame is not a receipt; the hub's undelivered and dead-letter timers k
 
 ### 2.4 `POST /v1/ack`
 
-Body `{cursor}`. Acknowledges every entry of the caller's log up to and including `cursor`. Every `delivery` entry at or before the cursor that is not yet `accepted` becomes `accepted` (this is how `hold` deliveries reach `accepted`) [T10]. MCP `vecnet_ack(cursor)` is the same operation [T06].
+Body `{cursor}`. Acknowledges every entry of the caller's log up to and including `cursor`. Every `delivery` entry at or before the cursor that is not yet `accepted` becomes `accepted` (this is how `hold` deliveries reach `accepted`) [T10]. When the credential ends after the request was let in and before the ack is stored, the answer is 403 `forbidden` and nothing changes. MCP `vecnet_ack(cursor)` is the same operation [T06].
 
 ### 2.5 `POST /v1/receipts`
 

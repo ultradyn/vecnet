@@ -98,10 +98,14 @@ func streamOwners(ctx context.Context, q streamOwnerQuery, c auth.Caller, peerFi
 // change appends an accepted receipt Event, by the recipient, to the
 // sender's log (none for a hub-authored message, whose sender is no peer). A cursor past the newest event is 422 invalid_value; one
 // from another epoch is eventlog.ErrCursorPurged. Acking the same cursor
-// twice changes nothing the second time.
+// twice changes nothing the second time. A credential that ended meanwhile is
+// 403 forbidden.
 func (h *Hub) Ack(ctx context.Context, c auth.Caller, peerFilter string, cur eventlog.Cursor) error {
 	var notify []string
 	err := h.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if err := h.credentialStands(ctx, tx, c); err != nil {
+			return err
+		}
 		owners, ackOwner, ackScope, err := streamOwners(ctx, tx, c, peerFilter)
 		if errors.Is(err, ErrPeerDisabled) {
 			return E(http.StatusForbidden, "forbidden", "the peer is disabled")
@@ -164,6 +168,17 @@ func (h *Hub) Ack(ctx context.Context, c auth.Caller, peerFilter string, cur eve
 		h.Log.Notify(notify...)
 	}
 	return nil
+}
+
+// credentialStands is 403 forbidden when c's credential has ended since the
+// request was let in: its body may follow much later, and the operator may stop
+// the peer or rotate the credential in between.
+func (h *Hub) credentialStands(ctx context.Context, tx *sql.Tx, c auth.Caller) error {
+	err := h.Auth.Recheck(ctx, tx, c)
+	if errors.Is(err, auth.ErrUnauthenticated) {
+		return E(http.StatusForbidden, "forbidden", "the credential ended while this request was open, so nothing was changed")
+	}
+	return err
 }
 
 // acceptedDelivery is one delivery an ack moved to accepted.
