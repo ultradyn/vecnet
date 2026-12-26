@@ -456,6 +456,11 @@ for (const opens of [false, true]) {
     s.others[1].leave(); assert.equal(s.deps.uploads.enter().open, true); assert.equal(s.deps.uploads.enter().open, opens); // Its place in the line is free.
   });
 }
+test('a long text also waits when the deadline is further away than a timer of Node can be', async t => {
+  const s = await waitingUpload(t), timer = s.clock.timer, delays: number[] = []; s.ledger.updateJob('job_one', { deadlineAt: 40 * 86_400_000 });
+  s.clock.timer = (ms, fn) => { delays.push(ms); return timer(ms, fn); };
+  await s.emit(s.event('long')); assert.deepEqual(s.turns(), []); assert.deepEqual(delays, [2 ** 31 - 1]);
+});
 for (const [how, act] of [['the stop of the launcher', (_: SessionLane, stopping: AbortController) => stopping.abort()], ['a cancel behind other deliveries', (lane: SessionLane) => lane.endUpload()]] as const) {
   test(`${how} ends the wait of a long text at once`, async t => {
     const stopping = new AbortController(), s = await waitingUpload(t, { attach: false }); s.deps.stopping = stopping.signal; s.lane.attach(s.handle); await tick();
