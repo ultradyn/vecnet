@@ -22,6 +22,9 @@ reserved rows to `fenced_scope_not_admitted` with no new claim; and the
 `VECNET_CLAUDE_DELIVERY_CANARY=0` kill switch constructs no adapter. Then the
 binding's config file cannot be read for 14 seconds while two wakes wait, and
 the session acks the first of them: afterwards only the other one arrives, once.
+Last, two sessions that skip permission prompts get a wake each: one without
+`crossSessionInbound`, where it is recorded what the person is asked and what
+the model gets, and one with "accept" in the user settings, which must get it.
 
 Nothing here touches a user hub identity, a user session or a paid provider:
 the hub is a fresh loopback child, credentials are freshly enrolled, the
@@ -373,6 +376,11 @@ def claude_launch_env(home, cconfig, sockdir, run, cfg):
             "DISABLE_AUTOUPDATER=1", "TERM=xterm-256color", f"VECNET_CONFIG={cfg}"]
 
 
+def claude_command(sockdir, bypass=False):
+    return [LAB_CLAUDE, "--messaging-socket-path", f"{sockdir}/claude.sock",
+            *(["--dangerously-skip-permissions"] if bypass else [])]
+
+
 def daemon_env(home, cfg, vecnet_bin, seam=False, kill_switch=False):
     """The disposable daemon env. The canary env var is never an enable: it is
     absent, or exactly `0` for the kill-switch control."""
@@ -497,6 +505,33 @@ def check_previews(frames, later):
     after = [text.rpartition("Acknowledged.")[2].count(PREVIEW) for text in frames[later:] if "Acknowledged." in text]
     if max(before, default=0) != 1 or max(after, default=0) != 1 or after[-1] != 1:
         raise Fail("expected one collapsed pointer preview, and one more after the unreadable config")
+
+
+def start_hook_missed(snapshot, caller):
+    """The new session is not registered: the binding still names the process
+    of the session before it. The start hook tries once, and Claude Code can
+    run it before it has written the session's own row."""
+    binding = next((b for b in snapshot.get("bindings", []) if b.get("scope", {}).get("caller") == caller), {})
+    return binding.get("state") == "blocked" and binding.get("reason") == "claimed claude process is not live"
+
+
+HELD = "Held message from another session"
+
+
+def bypass_outcome(dialog, requests, rows, claim, in_inbox):
+    """What became of one pointer in a session that skips permission prompts.
+    `requests` are the bodies that the model got, `rows` the transcript."""
+    message_id = claim["message_id"]
+    asked = sum(any(has_pointer(text, message_id) for text in strings_in(json.loads(body))) for body in requests)
+    turns = sum(row.get("type") == "user" and has_pointer((row.get("origin") or {}).get("body"), message_id) for row in rows)
+    if dialog and not asked and not turns:
+        outcome = "held for approval"
+    elif not dialog and asked and turns == 1:
+        outcome = "delivered"
+    else:
+        raise Fail(f"{message_id} was neither held nor delivered once: dialog {dialog}, model requests {asked}, turns {turns}")
+    return {"outcome": outcome, "model_requests": asked, "turns": turns,
+            "claim": f"{claim['state']}/{claim['disposition']}", "in_inbox": in_inbox}
 
 
 def deliver_window_ms(attempting_at: str, disposition_at: str) -> int:
@@ -832,6 +867,11 @@ class Harness:
             return probe.stderr.strip() if probe.returncode and ended else None
         return wait_until(gone, "the private tmux server to end", timeout=20, interval=0.2)
 
+    def window(self, name: str, command: str) -> None:
+        """A window for one of the run's helpers. Without a session of its own to
+        go to, it would open in the client's, and end with the client."""
+        self.tmux("new-window", "-d", "-t", "svc:", "-n", name, command)
+
     def pane_text(self) -> str:
         return self.tmux("capture-pane", "-t", self.session, "-p", "-S", "-3000", check=False)
 
@@ -846,7 +886,7 @@ class Harness:
         script.write_text(f"{{ {snippet}\n}} > {out} 2>&1\nprintf '%s' $? > {rcfile}\n")
         script.chmod(0o755)
         rcfile.unlink(missing_ok=True)
-        self.tmux("new-window", "-d", "-n", tag[:40], f"sh {script}")
+        self.window(tag[:40], f"sh {script}")
         wait_until(lambda: rcfile.exists(), f"netns command {tag}", timeout=timeout, interval=0.2)
         rc = int((rcfile.read_text().strip() or "1"))
         text = out.read_text() if out.exists() else ""
@@ -943,9 +983,9 @@ class Harness:
                    "private tmux server inside netns", timeout=20)
         if server.poll() is not None:
             raise Fail(f"the sandbox did not start: {(d / 'logs/tmux-entry.out').read_text().strip()}")
-        self.tmux("new-window", "-d", "-n", "proxy",
+        self.window("proxy",
                   f"python3 {d}/proxy.py {PROXY_PORT} {d} {d}/logs/proxy-observed.jsonl > {d}/logs/proxy.out 2>&1")
-        self.tmux("new-window", "-d", "-n", "stub",
+        self.window("stub",
                   f"python3 {d}/stub.py {STUB_PORT} {d}/logs/stub-observed.jsonl "
                   f"{shlex.join([self.fetch_cmd, self.enrol_cmd, self.ack_cmd])} > {d}/logs/stub.out 2>&1")
         rc, out = 1, ""
@@ -980,7 +1020,7 @@ class Harness:
         """Start the hub on the run's data directory; returns its URL."""
         hub_log = self.logs / "hub.log"
         before = len(hub_log.read_text()) if hub_log.exists() else 0
-        self.tmux("new-window", "-d", "-n", "hub",
+        self.window("hub",
                   f"sh -c 'echo $$ > {self.logs}/hub.pid; exec {self.bin}/vecnet-hub --listen {listen} "
                   f"--data-dir {self.hubdir} >> {hub_log} 2>&1'")
         found = wait_until(lambda: re.search(r"listening on (http://\S+)", hub_log.read_text()[before:]),
@@ -1238,7 +1278,7 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
         rcfile.unlink(missing_ok=True)
         log_path = self.logs / "daemon.log"
         self.log_marks[tag] = len(log_path.read_text()) if log_path.exists() else 0
-        self.tmux("new-window", "-d", "-n", tag,
+        self.window(tag,
                   f"sh -c 'sh {script} >> {self.logs}/daemon.log 2>&1; echo $? > {rcfile}'")
         self.daemon_window = tag
         if not seam:
@@ -1258,20 +1298,19 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
         # An exit receipt (e.g. from the crash seam) means the pid is stale.
         if pidfile.exists() and not (self.logs / f"{tag}.rc").exists():
             pid = int(pidfile.read_text().strip() or 0)
-        # The window kill alone is not enough: node survives the pane. Stop
-        # the recorded process itself (SIGTERM drains the host and closes the
-        # sqlite ledger cleanly), then force if needed.
-        self.tmux("kill-window", "-t", f"svc:{tag}", check=False)
+        # Not by closing its window: SIGTERM drains the host and closes the
+        # sqlite ledger cleanly, and the window ends with it.
         if pid and pid > 1:
             self.stop_process(pid, tag)
         time.sleep(1.0)
 
+    def open_claude(self, sockdir: Path, bypass: bool = False) -> None:
+        env = " ".join(claude_launch_env(self.home, self.cconfig, sockdir, self.run, self.cfg))
+        self.tmux("new-session", "-d", "-s", self.session, "-x", "200", "-y", "50", "-c", str(self.workdir),
+                  f"sh -c 'env {env} {' '.join(claude_command(sockdir, bypass))}; echo EXIT=$?; sleep 100000'")
+
     def launch_claude(self) -> None:
-        env = " ".join(claude_launch_env(self.home, self.cconfig, self.sockdir, self.run, self.cfg))
-        cmd = (f"sh -c 'env {env} {LAB_CLAUDE} --messaging-socket-path "
-               f"{self.sockdir}/claude.sock; echo EXIT=$?; sleep 100000'")
-        self.tmux("new-session", "-d", "-s", self.session, "-x", "200", "-y", "50",
-                  "-c", str(self.workdir), cmd)
+        self.open_claude(self.sockdir)
         self.start_frame_capture()
         wait_until(lambda: "Yes, I trust this folder" in self.pane_text(),
                    "folder trust dialog", timeout=120)
@@ -1833,6 +1872,97 @@ export PATH={self.bin}:/usr/bin:/bin VECNET_NODE={LAB_NODE}
         log(f"unreadable config control complete: {seconds} s, {waiting['delivery_id']} sent once, "
             f"{acked['delivery_id']} not sent")
 
+    def bypass_control(self) -> None:
+        log("phase 12: sessions that skip permission prompts")
+        self.stop_process(int((self.logs / "claude.pid").read_text()), "claude")
+        self.record("bypass", {"unset": self.bypass_session("unset"), "accept": self.bypass_session("accept")})
+        if self.results["bypass"]["accept"]["outcome"] != "delivered":
+            raise Fail('the pointer was held although the user settings say "accept"')
+
+    def bypass_session(self, inbound: str) -> dict:
+        path = self.cconfig / "settings.json"
+        settings = json.loads(path.read_text())
+        settings.pop("crossSessionInbound", None)
+        if inbound == "accept":
+            settings["crossSessionInbound"] = "accept"
+        # The hook that `vecnet hook install` writes to register a new session, and no other of its hooks.
+        settings["hooks"] = {"SessionStart": [{"hooks": [{
+            "type": "command", "command": f"{self.bin / 'vecnet'} hook --profile claude-rx --event session-start"}]}]}
+        path.write_text(json.dumps(settings, indent=2))
+        missed = 0
+        while (generation := self.start_bypass(f"{inbound}-{missed}")) is None:
+            missed += 1
+            log(f"the start hook did not register session {missed} of {inbound}; starting another one")
+            if missed == 4:
+                raise Fail("no start hook registered its session")
+        wait_until(lambda: any(e.get("msg") == "claude_delivery_scope_baselined" and e.get("generation") == generation
+                               for e in self.daemon_events()), "the baseline of the new session", timeout=60)
+        marker = f"BYPASS-{inbound.upper()}-E2E-" + secrets.token_hex(8)
+        rc, out = self.cli(["--net", "sender", "send", self.claude_peer, f"{marker}: to a session without permission prompts.",
+                            "--wake", "--json"], name=f"send-bypass-{inbound}")
+        if rc != 0:
+            raise Fail(f"send to the {inbound} session failed: {out}")
+        receipt = parse_json_output(out)
+        ids = {"message_id": receipt["message_id"], "delivery_id": receipt["deliveries"][0]["delivery_id"]}
+        wait_until(lambda: self._daemon_line("claude_delivery_disposition", ids["delivery_id"]), "the disposition", timeout=60)
+        wait_until(lambda: self._asks() or marker in self.pane_text(), "the pointer in the session", timeout=60)
+        time.sleep(5)  # a pointer that is asked about must not reach the model meanwhile
+        result = ids | {"start_hooks_missed": missed} | self._bypass_seen(inbound, ids, marker)
+        if result["outcome"] == "held for approval":
+            result["preselected"] = re.search(r"❯\s*(\w+)", self.screen()[self.screen().index(HELD):])[1]
+            self.select_option("Down", r"❯\s*Deliver this message to Claude", "approval of the held message")
+            wait_until(lambda: marker in self.pane_text(), "the approved pointer to be fetched", timeout=60)
+            result["after_approval"] = self._bypass_seen(f"{inbound}-approved", ids, marker)
+        self.stop_bypass()
+        log(f"skipped prompts, crossSessionInbound {inbound}: {result['outcome']}, claim {result['claim']}")
+        return result
+
+    def start_bypass(self, name: str):
+        """Start a session without permission prompts; returns its generation, or None if its start hook missed it."""
+        sockdir = self.run / f"sock-{name}"
+        sockdir.mkdir(mode=0o700)
+        self.session = f"vecnet-test-{self.nonce}-{name}"
+        self.open_claude(sockdir, bypass=True)
+        warning, prompt = "Yes, I accept", "bypass permissions on"
+        if wait_until(lambda: next((s for s in (warning, prompt) if s in self.screen()), None),
+                      "a session without permission prompts", timeout=120) == warning:  # asked once per config directory
+            self.select_option("Down", r"❯\s*Yes, I accept", "acceptance of the warning")
+            wait_until(lambda: prompt in self.screen(), "the prompt after the warning")
+        try:
+            return wait_until(self._admitted_binding, "admission of the new session", timeout=20, interval=2.0)["generation"]
+        except Fail:
+            rc, out = self.cli(["claude", "runtime-snapshot", "--json"], name=f"snapshot-{name}")
+            if rc != 0 or not start_hook_missed(parse_json_output(out), self.claude_peer):
+                raise
+        self.stop_bypass()
+        return None
+
+    def stop_bypass(self) -> None:
+        rows = [json.loads(path.read_text()) for path in (self.cconfig / "sessions").glob("*.json")]
+        self.stop_process(max(rows, key=lambda row: row["startedAt"])["pid"], self.session)
+
+    def screen(self) -> str:
+        """What a person sees now, without the scrollback."""
+        return self.tmux("capture-pane", "-t", self.session, "-p")
+
+    def _asks(self) -> bool:
+        return HELD in self.screen()
+
+    def _bypass_seen(self, name: str, ids: dict, marker: str) -> dict:
+        self.evidence_write(f"120-bypass-{name}-screen.txt", self.screen())
+        rc, out = self.cli(["--net", "claude-rx", "claude", "deliveries", "--json"], name=f"deliveries-bypass-{name}")
+        claim = next(c for c in parse_json_output(out)["deliveries"] if c["delivery_id"] == ids["delivery_id"])
+        rc, inbox = self.cli(["--net", "claude-rx", "inbox", "--json", "--no-display-proof"], name=f"inbox-bypass-{name}")
+        rows = [row for path in (self.cconfig / "projects").rglob("*.jsonl")
+                for row in map(json.loads, path.read_text().splitlines())
+                if any(has_pointer(text, ids["message_id"]) for text in strings_in(row))]
+        requests = [json.loads(line)["body"] for line in (self.logs / "stub-observed.jsonl").read_text().splitlines()
+                    if ids["message_id"] in line]
+        seen = bypass_outcome(self._asks(), requests, rows, claim, marker in inbox)
+        self.evidence_write(f"121-bypass-{name}.json", json.dumps(seen | {"claim_row": claim, "transcript_rows": [
+            row for row in rows if row.get("type") in ("queue-operation", "user")]}, indent=2))
+        return seen
+
     def no_ack_evidence(self) -> None:
         log("phase 10: hub shows no ack for any delivered cursor")
         self.hub_query("73-hub-acks.json", "SELECT * FROM acks")
@@ -1930,8 +2060,9 @@ def main() -> int:
         h.kill_switch_control()
         h.no_ack_evidence()
         h.unread_config_control()
-        h.stop_daemon()
         h.stop_frame_capture()
+        h.bypass_control()
+        h.stop_daemon()
         h.finalize_proof()
     except Exception as e:  # noqa: BLE001
         import traceback

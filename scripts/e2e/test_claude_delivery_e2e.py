@@ -209,6 +209,41 @@ class UnreadConfigTests(unittest.TestCase):
                 harness.check_previews(frames, 2)
 
 
+class BypassTests(unittest.TestCase):
+    """What a session that skips permission prompts did with one pointer, as far as the proof may say it."""
+
+    def setUp(self):
+        self.claim = dict(delivery_id='dly_1', message_id='msg_1', state='released', disposition='attempted')
+        body = 'Vecnet message available.\nFind msg_1 in thread thr_1'
+        self.rows = [dict(type='queue-operation', operation='enqueue', content=body),
+                     dict(type='user', origin=dict(kind='peer', body=body))]
+        self.request = json.dumps(dict(messages=[dict(role='user', content=body)]))
+
+    def seen(self, **change):
+        held = dict(dialog=True, requests=[], rows=[], claim=self.claim, in_inbox=True)
+        return harness.bypass_outcome(**(held | change))
+
+    def test_held_and_delivered_are_told_apart(self):
+        self.assertEqual(self.seen(), dict(outcome='held for approval', model_requests=0, turns=0, claim='released/attempted',
+                                           in_inbox=True))
+        delivered = self.seen(dialog=False, requests=[self.request, self.request], rows=self.rows)
+        self.assertEqual((delivered['outcome'], delivered['model_requests'], delivered['turns']), ('delivered', 2, 1))
+
+    def test_only_a_binding_of_a_dead_session_is_a_missed_start(self):
+        row = dict(state='blocked', reason='claimed claude process is not live', scope=dict(caller='peer_1'))
+        self.assertTrue(harness.start_hook_missed(dict(bindings=[row]), 'peer_1'))
+        for bad in (dict(bindings=[]), dict(bindings=[row | dict(state='registered')]), dict(bindings=[row | dict(scope=dict(caller='peer_2'))]),
+                    dict(bindings=[row | dict(reason='claude messaging socket is unavailable')])):
+            with self.subTest(snapshot=bad):
+                self.assertFalse(harness.start_hook_missed(bad, 'peer_1'))
+
+    def test_what_fits_neither_is_not_given_a_name(self):
+        for change in (dict(dialog=False), dict(requests=[self.request]), dict(rows=self.rows),
+                       dict(dialog=False, requests=[self.request]), dict(dialog=False, requests=[self.request], rows=self.rows * 2)):
+            with self.subTest(change=change), self.assertRaises(harness.Fail):
+                self.seen(**change)
+
+
 class StubTests(unittest.TestCase):
     """The scripted model answers what came last, however long the conversation is."""
 
@@ -345,6 +380,11 @@ class ClientTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(harness.Fail, r'2\.1\.322 or 2\.1\.357.*--claude'):
                 harness.client_version(text)
 
+    def test_a_session_skips_prompts_only_when_told_to(self):
+        self.assertEqual(harness.claude_command('/s'), ['/lab/claude', '--messaging-socket-path', '/s/claude.sock'])
+        self.assertEqual(harness.claude_command('/s', bypass=True),
+                         ['/lab/claude', '--messaging-socket-path', '/s/claude.sock', '--dangerously-skip-permissions'])
+
     def test_the_default_client_is_the_installed_one(self):
         with tempfile.TemporaryDirectory() as tmp:
             installed = Path(tmp).resolve() / 'claude'
@@ -466,6 +506,7 @@ class PageTests(unittest.TestCase):
         hold = claims['hold'] | dict(state='held', disposition='held')
         crash = claims['crash'] | dict(state='uncertain', disposition='uncertain', reason='restart_may_have_written')
         waited = [dict(marker=f'UNREAD-{n}-E2E-test', message_id=f'msg_{n}', delivery_id=f'dly_{n}') for n in ('acked', 'waiting')]
+        delivered = dict(outcome='delivered', model_requests=2, turns=1, claim='released/attempted', in_inbox=True)
         results = dict(build=dict(commit='test-commit', claude='2.1.322'), enrollment=dict(phase='registered'),
                        admission=dict(binding_key=scope, generation=generation), positive=positive,
                        hold=hold, crash=crash | dict(final_state='uncertain'),
@@ -482,6 +523,9 @@ class PageTests(unittest.TestCase):
                        kill_switch=claims['kill_switch'] | dict(adapter_events=0, mode='legacy', canary_opt_in=True),
                        unread_config=dict(unread='config', pointers=dict(acked=0, waiting=1), unreadable_seconds=14.0,
                                           acked=waited[0], waiting=waited[1], first_frame=2),
+                       bypass=dict(accept=delivered, unset=dict(
+                           outcome='held for approval', model_requests=0, turns=0, claim='released/attempted', in_inbox=True,
+                           preselected='Deny', after_approval=delivered)),
                        teardown=dict(private_server_stopped=True, raw_disposition='disposed'))
         self.put('98-summary.json', dict(results=results, nonce='test', frames=3, run_dir=str(self.run)))
         self.put('00-run-meta.json', harness.run_meta('test', 'vecnet-test-test', 'c', '2.1.322',
@@ -523,6 +567,12 @@ class PageTests(unittest.TestCase):
             transcript_rows=[dict(type='queue-operation', operation='enqueue', content=pointer),
                              dict(type='user', origin=dict(kind='peer', body=pointer))]))
         self.put('112-unread-deliveries.json', dict(deliveries=[]))
+        for name, seen in (('unset', results['bypass']['unset']), ('unset-approved', results['bypass']['unset']['after_approval']),
+                           ('accept', results['bypass']['accept'])):
+            pointer = 'Vecnet message available.\nFind msg_bypass in thread thr_test'
+            self.put(f'121-bypass-{name}.json', seen | dict(claim_row=dict(message_id='msg_bypass'), transcript_rows=[
+                dict(type='user', origin=dict(kind='peer', body=pointer))] * seen['turns']))
+            (self.evidence / f'120-bypass-{name}-screen.txt').write_text(harness.HELD if name == 'unset' else harness.PREVIEW)
         for filename, events in [('50-daemon.log', self.log_rows), ('51-daemon-chain.txt', life)]:
             (self.evidence / filename).write_text(''.join(json.dumps(e) + '\n' for e in events))
         (self.evidence / '81-crash-attempting.txt').write_text(json.dumps(crash_attempt) + '\ndaemon exit rc=137\n')
@@ -686,6 +736,15 @@ class PageTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.put(path.name, good | change)
                 self.assert_failed_build('unreadable config')
+
+    def test_skipped_prompts_gate(self):
+        path = self.evidence / '121-bypass-accept.json'
+        good = path.read_text()
+        path.write_text(json.dumps(json.loads(good) | dict(transcript_rows=[])))
+        self.assert_failed_build('skipped permission prompts')
+        path.write_text(good)
+        (self.evidence / '120-bypass-unset-screen.txt').write_text('an empty prompt')
+        self.assert_failed_build('skipped permission prompts')
 
     def test_rebaseline_in_the_old_epoch_withholds_proof(self):
         doc = json.loads((self.evidence / '75-rebaseline.json').read_text())

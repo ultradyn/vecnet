@@ -259,6 +259,18 @@ def verify_proof(run):
         require(ack["owner"] == recipient and f"e{ack['epoch']}.{ack['seq']}" == unread["acked_cursor"])
         harness.verify_control_frames(paths, unread["acked"]["message_id"], unread["acked"]["marker"])
 
+    with gate("skipped permission prompts"):
+        bypass = results["bypass"]
+        for name, result in ((name, result) for inbound in ("unset", "accept") for name, result in (
+                (inbound, bypass[inbound]), (f"{inbound}-approved", bypass[inbound].get("after_approval"))) if result):
+            seen, screen = read_json(f"121-bypass-{name}.json"), text(f"120-bypass-{name}-screen.txt")
+            require(all(result[key] == seen[key] for key in ("outcome", "model_requests", "turns", "claim", "in_inbox")))
+            require((harness.HELD in screen) == (seen["outcome"] == "held for approval"))
+            turns = [row for row in seen["transcript_rows"] if row["type"] == "user"
+                     and harness.has_pointer((row.get("origin") or {}).get("body"), seen["claim_row"]["message_id"])]
+            require(len(turns) == seen["turns"] == (1 if seen["outcome"] == "delivered" else 0))
+        require(bypass["accept"]["outcome"] == "delivered")
+
     with gate("enrollment and teardown"):
         if "enrollment" in results:
             require("credentials saved; claude setup registered:" in text("21-enrol-claude-rx.txt")
@@ -425,6 +437,8 @@ def build_page(run, page_dir, summary, meta, index):
                     "91-cap-seed.json", "92-cap-deliveries.json", "93-cap-status.json",
                     "98-summary.json", "99-teardown.txt"):
         publish(run / "evidence" / ev_name, assets / ev_name)
+    for path in sorted((run / "evidence").glob("12?-bypass-*")):
+        publish(path, assets / path.name)
 
     player_data = {"frames": frame_data, "chain": chain}
     (assets / "player-data.json").write_text(json.dumps(player_data))
@@ -513,8 +527,10 @@ def build_page(run, page_dir, summary, meta, index):
                 <dd>With the canary re-enabled but the daemon started with <code>=0</code>, no delivery adapter was constructed: there were zero <code>claude_delivery_*</code> log lines, and wake <code>{E(results['kill_switch']['delivery_id'])}</code> got no claim and no pointer. Status stays <code>legacy</code>, with the opt-in present and the host "has not admitted" reason (<a href="assets/101-kill-status.json">status</a>).</dd>
                 <dt>A config file that cannot be read for {E(str(results['unread_config']['unreadable_seconds']))} s</dt>
                 <dd>Two wakes came in meanwhile, and the session itself acked the first. Once the file could be read again, only <code>{E(results['unread_config']['waiting']['delivery_id'])}</code> was sent, once; <code>{E(results['unread_config']['acked']['delivery_id'])}</code> was not (<a href="assets/111-unread-config.json">record</a> · <a href="assets/110-unread-acks.json">the session's ack</a> · <a href="assets/112-unread-deliveries.json">deliveries</a>).</dd>
+                <dt>Sessions that skip permission prompts</dt>
+                <dd>Without <code>crossSessionInbound</code>: {E(results['bypass']['unset']['outcome'])} (<a href="assets/120-bypass-unset-screen.txt">what the person sees</a>), with {E(str(results['bypass']['unset']['model_requests']))} requests to the model, while <code>claude deliveries</code> says {E(results['bypass']['unset']['claim'])}. With <code>"accept"</code> in the user settings: {E(results['bypass']['accept']['outcome'])} (<a href="assets/121-bypass-accept.json">record</a>).</dd>
                 <dt>No acknowledgement by the delivery</dt>
-                <dd>Before that last control, the hub's <code>acks</code> table is empty and all {len(results['no_ack']['deliveries'])} deliveries remain <code>queued</code>: the adapter, the hooks, the inbox reads and the fetch never ack (<a href="assets/73-hub-acks.json">acks</a> · <a href="assets/74-hub-delivery-states.json">states</a>).</dd>
+                <dd>Before the last two controls, the hub's <code>acks</code> table is empty and all {len(results['no_ack']['deliveries'])} deliveries remain <code>queued</code>: the adapter, the hooks, the inbox reads and the fetch never ack (<a href="assets/73-hub-acks.json">acks</a> · <a href="assets/74-hub-delivery-states.json">states</a>).</dd>
               </dl>
             </section>
             <section class="workspace-section prose" id="evidence" aria-labelledby="evidence-title">
