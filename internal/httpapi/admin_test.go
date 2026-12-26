@@ -706,7 +706,7 @@ func TestDotHoldsNoBearer(t *testing.T) {
 		t.Fatalf("left-over bearer before the link: %d %s", resp.StatusCode, raw)
 	}
 	if err := env.Hub.DB.Tx(ctx, func(tx *sql.Tx) error {
-		_, err := env.Hub.BindDotPrincipalTx(ctx, tx, p.PeerID)
+		_, _, err := env.Hub.BindDotPrincipalTx(ctx, tx, p.PeerID)
 		return err
 	}); err != nil {
 		t.Fatal(err)
