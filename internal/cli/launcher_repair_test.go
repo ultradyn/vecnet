@@ -91,7 +91,7 @@ case "$2" in
   if [ "$active" = active ]; then echo "MainPID=$(/bin/cat "$state/pid")"; else echo MainPID=0; fi
   if [ -f "$state/on-show" ]; then . "$state/on-show"; fi
   ;;
- daemon-reload) if [ -f "$state/fail-reload" ]; then exit 1; fi ;;
+ daemon-reload) if [ -f "$state/on-reload" ]; then . "$state/on-reload"; fi; if [ -f "$state/fail-reload" ]; then exit 1; fi ;;
  restart) if [ -f "$state/fail-restart" ]; then printf failed > "$state/active"; exit 1; fi; printf active > "$state/active"
   if [ -f "$state/on-restart" ]; then . "$state/on-restart"; else
    umask 077; /bin/mkdir -p "${status%%/*}"

@@ -19,6 +19,8 @@ const (
 	launcherDrainFile  = "drain.json"
 	// The launcher writes its status at least every 30 s.
 	launcherStatusAge = 90 * time.Second
+	// The launcher obeys a request for 60 s.
+	launcherDrainRenew = 30 * time.Second
 	// A deferral is remembered beside the record of its launcher, because passes for
 	// other reasons can come every 30 s. Ordinary use has a pass after 10 minutes,
 	// which must not find it a few seconds too young.
@@ -129,40 +131,63 @@ func launcherReadSessions(root *launcherRoot) (says launcherSays, pid int) {
 	return says, status.PID
 }
 
-// launcherAskDrain asks a running launcher to take no new job, and returns what it
-// says after that: the launcher announces a job before it looks for a request, so
-// that no job starts unseen. end takes the request back.
-func launcherAskDrain(config []byte) (says launcherSays, end func()) {
-	end = func() {}
+// launcherDrainRequest is the request to one launcher to take no new job. It
+// stands from the first ask to end: a launcher that finds none goes on at once.
+type launcherDrainRequest struct {
+	dir string
+	pid int // 0 before one was written
+}
+
+// ask makes or renews the request, and returns what the launcher says after that:
+// it announces a job before it looks for a request, so that no job starts unseen.
+func (d *launcherDrainRequest) ask(config []byte) launcherSays {
 	dir, err := launcherStateDir(config)
 	var root *launcherRoot
 	if err == nil {
 		root, err = launcherOpenDir(dir, dir, false)
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		return launcherSays{sessions: -1, why: "this version does not say how many"}, end
+		return launcherSays{sessions: -1, why: "this version does not say how many"}
 	}
 	if err != nil {
-		return launcherSays{sessions: -1, why: err.Error()}, end
+		return launcherSays{sessions: -1, why: err.Error()}
 	}
+	defer root.Close()
 	says, pid := launcherReadSessions(root)
 	if pid == 0 {
-		root.Close()
-		return says, end
+		return says
 	}
-	if err = launcherDurableWrite(root, launcherDrainFile, launcherManagedJSON(launcherDrain{1, pid, time.Now().UnixMilli()}), 0o600); err != nil {
-		root.Close()
+	if err = launcherWriteDrain(root, pid); err != nil {
 		if says.why == "" {
 			says.why = "it could not be asked to take no new job: " + err.Error()
 		}
-		return says, end
+		return says
 	}
-	end = func() {
-		_ = root.Remove(launcherDrainFile)
+	d.dir, d.pid = dir, pid
+	says, _ = launcherReadSessions(root)
+	return says
+}
+
+// renew has the request count from now on.
+func (d *launcherDrainRequest) renew() {
+	d.open(func(root *launcherRoot) { _ = launcherWriteDrain(root, d.pid) })
+}
+
+// end takes the request back.
+func (d *launcherDrainRequest) end() {
+	d.open(func(root *launcherRoot) { _ = root.Remove(launcherDrainFile) })
+}
+func (d *launcherDrainRequest) open(do func(*launcherRoot)) {
+	if d.pid == 0 {
+		return
+	}
+	if root, err := launcherOpenDir(d.dir, d.dir, false); err == nil {
+		do(root)
 		root.Close()
 	}
-	says, _ = launcherReadSessions(root)
-	return says, end
+}
+func launcherWriteDrain(root *launcherRoot, pid int) error {
+	return launcherDurableWrite(root, launcherDrainFile, launcherManagedJSON(launcherDrain{1, pid, time.Now().UnixMilli()}), 0o600)
 }
 
 // launcherEndsSessions tells the user of an explicit repair what the restart of a

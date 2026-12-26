@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // npm makes its directories and the program group-writable under umask 002. The
@@ -425,5 +428,70 @@ func TestLauncherRunsOnlyWithItsOwnFilesAndProgram(t *testing.T) {
 	}
 	if launcherRuns(os.Getpid(), target.Meta) || launcherRuns(0, target.Meta) {
 		t.Error("another process counted as the launcher")
+	}
+}
+
+// launcherTestDrainEvents returns a function that lists what happened to the drain
+// and status files of the launcher since then, in order.
+func launcherTestDrainEvents(t *testing.T, f launcherFixture) func() []string {
+	t.Helper()
+	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unix.Close(fd) })
+	if _, err := unix.InotifyAddWatch(fd, f.paths.State, unix.IN_MOVED_TO|unix.IN_DELETE|unix.IN_CLOSE_WRITE); err != nil {
+		t.Fatal(err)
+	}
+	return func() (events []string) {
+		raw := make([]byte, 1<<16)
+		n, err := unix.Read(fd, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for raw = raw[:n]; len(raw) >= unix.SizeofInotifyEvent; {
+			mask, size := binary.NativeEndian.Uint32(raw[4:]), binary.NativeEndian.Uint32(raw[12:])
+			name := string(bytes.TrimRight(raw[unix.SizeofInotifyEvent:unix.SizeofInotifyEvent+size], "\x00"))
+			raw = raw[unix.SizeofInotifyEvent+size:]
+			switch {
+			case name == launcherDrainFile && mask&unix.IN_MOVED_TO != 0:
+				events = append(events, "asked")
+			case name == launcherDrainFile && mask&unix.IN_DELETE != 0:
+				events = append(events, "taken back")
+			case name == launcherStatusFile && mask&unix.IN_CLOSE_WRITE != 0:
+				events = append(events, "restarted")
+			}
+		}
+		return events
+	}
+}
+
+// A launcher that finds no request goes on with new jobs at once, so the request
+// stands without a gap until the restart, which would end them.
+func TestLauncherRepairAsksForNoNewJobUntilTheRestart(t *testing.T) {
+	for _, automatic := range []bool{true, false} {
+		t.Run(fmt.Sprintf("automatic=%t", automatic), func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, true)
+			drain := filepath.Join(f.paths.State, launcherDrainFile)
+			launcherTestOnRestart(t, state, "on-reload", `/bin/cp '`+drain+`' "$state/at-reload"`)
+			script := launcherTestRead(t, filepath.Join(f.env["PATH"], "systemctl"))
+			script = bytes.Replace(script, []byte(" restart) "), []byte(` restart) /bin/cp '`+drain+`' "$state/at-restart"; `), 1)
+			if err := os.WriteFile(filepath.Join(f.env["PATH"], "systemctl"), script, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			events := launcherTestDrainEvents(t, f)
+			if _, err := a.repairLauncherArtifactFor(project, art, automatic); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"at-reload", "at-restart"} {
+				var d launcherDrain
+				if err := json.Unmarshal(launcherTestRead(t, filepath.Join(state, name)), &d); err != nil || d.Schema != 1 || d.PID != os.Getpid() || time.Since(time.UnixMilli(d.WrittenAt)).Abs() > launcherDrainRenew {
+					t.Fatalf("%s: %+v %v", name, d, err)
+				}
+			}
+			if got := events(); !slices.Equal(got, []string{"asked", "asked", "asked", "restarted", "taken back"}) {
+				t.Fatalf("%v", got)
+			}
+		})
 	}
 }

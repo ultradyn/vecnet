@@ -882,20 +882,32 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		return done, errors.New("launcher config changed; review and reinstall explicitly")
 	}
 	// mayRestart asks what a restart ends. From then on the launcher takes no new
-	// job, until this returns or 60 s are over.
-	release := func() {}
-	defer func() { release() }()
+	// job until this returns.
+	var drain launcherDrainRequest
+	defer drain.end()
 	mayRestart := func() error {
-		release()
-		says, end := launcherAskDrain(config)
-		release = end
-		if automatic {
-			return launcherDefer(root, target.Raw, says)
+		for {
+			asked := time.Now()
+			says := drain.ask(config)
+			if automatic {
+				return launcherDefer(root, target.Raw, says)
+			}
+			if a.launcherEnds == nil {
+				return nil
+			}
+			if err := a.launcherEnds(meta.Profile, says); err != nil {
+				return err
+			}
+			// The request can run out while the user thinks about it.
+			if time.Since(asked) < launcherDrainRenew {
+				return nil
+			}
 		}
-		if a.launcherEnds == nil {
-			return nil
-		}
-		return a.launcherEnds(meta.Profile, says)
+	}
+	// Each reload can take a good part of the time for which one request holds.
+	reload := func(intent *launcherRepairIntent) error {
+		drain.renew()
+		return a.launcherManagerReload(meta, intent)
 	}
 	unitRoot, err := launcherOpenDir(filepath.Dir(meta.UnitPath), filepath.Dir(meta.UnitPath), false)
 	if err != nil {
@@ -1049,7 +1061,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			if err = launcherPublishCAS(root, "install.json", back.OldManifest, back.NewManifest); err != nil {
 				return done, err
 			}
-			if err = a.launcherManagerReload(meta, &back); err != nil {
+			if err = reload(&back); err != nil {
 				return done, err
 			}
 			intent = &launcherRepairIntent{Schema: 1, OldMetadata: oldRaw, NewMetadata: target.Raw, OldManifest: intent.OldManifest, NewManifest: target.Manifest, OldUnit: intent.OldUnit, NewUnit: target.Unit, WasActive: intent.WasActive, Enabled: intent.Enabled}
@@ -1068,7 +1080,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if err = launcherPublishCAS(root, "install.json", intent.OldManifest, intent.NewManifest); err != nil {
 		return done, err
 	}
-	if err = a.launcherManagerReload(meta, intent); err != nil {
+	if err = reload(intent); err != nil {
 		return done, err
 	}
 	if intent.WasActive {
