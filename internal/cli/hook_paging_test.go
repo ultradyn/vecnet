@@ -987,51 +987,52 @@ func hookOverTLS(t *testing.T, env map[string]string, h http.HandlerFunc) (url s
 // The hub sends a page as one HTTP chunk. A read that stops inside it gets the
 // last bytes together with the error, and the next one an error of the closed
 // connection. Neither is a failure of the hub.
-func TestHookKeepsWhatArrivedOfOneChunk(t *testing.T) {
-	for _, tls := range []bool{false, true} {
-		for _, first := range []bool{true, false} {
-			for _, whole := range []int{3, 20} {
-				t.Run(fmt.Sprintf("tls=%t first=%t whole=%d", tls, first, whole), func(t *testing.T) {
-					h := (&pagingHub{}).deliveries(30, "text")
-					h.answer = func(n int, w http.ResponseWriter, r *http.Request) bool {
-						if first && n == 1 {
-							return false
-						}
-						raw, _ := json.Marshal(pollBody{Events: h.events, NextCursor: "e1.30"})
-						part, _ := json.Marshal(pollBody{Events: h.events[:whole]})
-						conn, _, err := w.(http.Hijacker).Hijack()
-						if err != nil {
-							t.Error(err)
-							return true
-						}
-						defer conn.Close()
-						fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s", len(raw), raw[:len(part)+20])
-						_, _ = conn.Read(make([]byte, 1)) // until the client gives up
+func TestHookKeepsWhatArrivedOfOneChunk(t *testing.T)        { testHookOneChunk(t, false) }
+func TestHookKeepsWhatArrivedOfOneChunkOverTLS(t *testing.T) { testHookOneChunk(t, true) }
+
+func testHookOneChunk(t *testing.T, tls bool) {
+	for _, first := range []bool{true, false} {
+		for _, whole := range []int{3, 20} {
+			t.Run(fmt.Sprintf("first=%t whole=%d", first, whole), func(t *testing.T) {
+				h := (&pagingHub{}).deliveries(30, "text")
+				h.answer = func(n int, w http.ResponseWriter, r *http.Request) bool {
+					if first && n == 1 {
+						return false
+					}
+					raw, _ := json.Marshal(pollBody{Events: h.events, NextCursor: "e1.30"})
+					part, _ := json.Marshal(pollBody{Events: h.events[:whole]})
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error(err)
 						return true
 					}
-					env, path := hookFixture(t, h.serve)
-					if tls {
-						hookOverTLS(t, env, h.serve)
-					}
-					if !first {
-						seedHook(t, path, "e1.0")
-					}
-					wait := 500 * time.Millisecond
-					if first {
-						wait = 2 * time.Second // what is counted must arrive before it
-					}
-					endHookPollsAfter(t, wait)
-					out, _ := runHook(t, env, "--event", "user-prompt")
-					want, cursor := fmt.Sprintf("at least %d unacked", whole), "e1.30"
-					if !first {
-						shown := min(whole, hookMaxItems)
-						want, cursor = fmt.Sprintf("vecnet: %d new message(s)", shown), fmt.Sprintf("e1.%d", shown)
-					}
-					if s := readHookState(t, path); !strings.Contains(out, want) || s.PollCursor != cursor {
-						t.Fatalf("out=%q cursor=%q, want %q and %s", out, s.PollCursor, want, cursor)
-					}
-				})
-			}
+					defer conn.Close()
+					fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s", len(raw), raw[:len(part)+20])
+					_, _ = conn.Read(make([]byte, 1)) // until the client gives up
+					return true
+				}
+				env, path := hookFixture(t, h.serve)
+				if tls {
+					hookOverTLS(t, env, h.serve)
+				}
+				if !first {
+					seedHook(t, path, "e1.0")
+				}
+				wait := 500 * time.Millisecond
+				if first {
+					wait = 2 * time.Second // what is counted must arrive before it
+				}
+				endHookPollsAfter(t, wait)
+				out, _ := runHook(t, env, "--event", "user-prompt")
+				want, cursor := fmt.Sprintf("at least %d unacked", whole), "e1.30"
+				if !first {
+					shown := min(whole, hookMaxItems)
+					want, cursor = fmt.Sprintf("vecnet: %d new message(s)", shown), fmt.Sprintf("e1.%d", shown)
+				}
+				if s := readHookState(t, path); !strings.Contains(out, want) || s.PollCursor != cursor {
+					t.Fatalf("out=%q cursor=%q, want %q and %s", out, s.PollCursor, want, cursor)
+				}
+			})
 		}
 	}
 }

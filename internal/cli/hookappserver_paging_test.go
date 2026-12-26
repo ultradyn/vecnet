@@ -728,35 +728,42 @@ func (f *appHookFixture) runEnded(t *testing.T, nonce, priorities string) string
 	return out.String()
 }
 
+// farHubClaim is so far from the hub that a claim asks for a whole page first.
+func farHubClaim(t *testing.T) *appHookFixture {
+	t.Helper()
+	f := newAppHookFixture(t)
+	for range 40 {
+		f.add(t, "hold", "later", "")
+	}
+	f.add(t, "wake", "one", "")
+	f.mu.Lock()
+	f.identityWait = 700 * time.Millisecond
+	f.mu.Unlock()
+	endHookPollsAfter(t, 500*time.Millisecond)
+	return f
+}
+
+// waitingClaim has two messages that waited, with others between them, and a new one. A
+// read that brings nothing is late after wait.
+func waitingClaim(t *testing.T, wait time.Duration) *appHookFixture {
+	t.Helper()
+	f := newAppHookFixture(t)
+	for i := range 80 {
+		f.add(t, map[bool]string{true: "wake_idle", false: "hold"}[i%40 == 0], "text", "")
+	}
+	for f.state(t).AppCursor != "e1.80" {
+		f.run(t, "c0", "wake")
+	}
+	f.add(t, "wake", "new", "")
+	endHookPollsAfter(t, wait)
+	return f
+}
+
 // A claim whose time ended without one event of a whole page leaves a mark. The next
 // ones ask for a small page first, until one reaches the end of the log.
 func TestHookAppServerAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T) {
-	far := func(t *testing.T) *appHookFixture {
-		f := newAppHookFixture(t)
-		for range 40 {
-			f.add(t, "hold", "later", "")
-		}
-		f.add(t, "wake", "one", "")
-		f.mu.Lock()
-		f.identityWait = 700 * time.Millisecond
-		f.mu.Unlock()
-		endHookPollsAfter(t, 500*time.Millisecond)
-		return f
-	}
-	waiting := func(t *testing.T) *appHookFixture {
-		f := newAppHookFixture(t)
-		for i := range 80 {
-			f.add(t, map[bool]string{true: "wake_idle", false: "hold"}[i%40 == 0], "text", "")
-		}
-		for f.state(t).AppCursor != "e1.80" {
-			f.run(t, "c0", "wake")
-		}
-		f.add(t, "wake", "new", "")
-		endHookPollsAfter(t, 2*time.Second)
-		return f
-	}
 	t.Run("new messages", func(t *testing.T) {
-		f := far(t)
+		f := farHubClaim(t)
 		if out := f.runEnded(t, "c1", "wake"); out != "" || !slices.Equal(f.asked, []string{"e1.0 500"}) || !f.marked(t) {
 			t.Fatalf("polls=%q output=%q state=%s", f.asked, out, f.bytes(t))
 		}
@@ -776,8 +783,28 @@ func TestHookAppServerAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T)
 			t.Fatalf("after the end of the log: polls=%q state=%s", f.asked, f.bytes(t))
 		}
 	})
+	t.Run("a hook's mark is its own", func(t *testing.T) {
+		f := waitingClaim(t, 2*time.Second)
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(f.bytes(t), &fields); err != nil {
+			t.Fatal(err)
+		}
+		fields["poll_short"], fields["poll_small"] = json.RawMessage("true"), json.RawMessage("true")
+		raw, _ := json.Marshal(fields)
+		f.seed(t, string(raw))
+		f.answerWith(nil)
+		f.run(t, "c2", "wake,wake_idle")
+		if s := readHookState(t, f.path); f.asked[0] != "e1.0" || !s.PollShort || !s.PollSmall || s.AppSmall {
+			t.Fatalf("polls=%q state=%+v", f.asked, s)
+		}
+	})
+}
+
+// The same for messages that waited. An answer that must come in time has more of it here
+// than a late one has below.
+func TestHookAppServerAsksForASmallPageOfWhatWaited(t *testing.T) {
 	t.Run("messages that waited", func(t *testing.T) {
-		f := waiting(t)
+		f := waitingClaim(t, 2*time.Second)
 		if out := f.runEnded(t, "c1", "wake,wake_idle"); out != "" || !slices.Equal(f.asked, []string{"e1.0"}) || !f.marked(t) {
 			t.Fatalf("polls=%q output=%q state=%s", f.asked, out, f.bytes(t))
 		}
@@ -788,8 +815,30 @@ func TestHookAppServerAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T)
 			t.Fatalf("polls=%q output=%q state=%s", f.asked, out, f.bytes(t))
 		}
 	})
+	t.Run("a part in time", func(t *testing.T) {
+		f := waitingClaim(t, 2*time.Second)
+		f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+			if n == 1 {
+				hookPartOf(w, r, f.events, 3)
+			}
+			return n == 1
+		})
+		// The save would drop a mark again, so this looks before it.
+		marked, previous := false, hookAfterPoll
+		defer func() { hookAfterPoll = previous }()
+		hookAfterPoll = func() { marked = marked || f.marked(t) }
+		out, _ := runHook(t, f.env, f.claimArgs("c1", "wake,wake_idle")...)
+		if !strings.Contains(out, `"deliveries":["dly_1"]`) || marked || f.marked(t) {
+			t.Fatalf("output=%q marked=%t state=%s", out, marked, f.bytes(t))
+		}
+	})
+}
+
+// A claim that ends in time leaves the mark as it was, or takes it away, also when its
+// page was late.
+func TestHookAppServerMarkAfterALatePage(t *testing.T) {
 	t.Run("late, but in time", func(t *testing.T) {
-		f := waiting(t)
+		f := waitingClaim(t, 500*time.Millisecond)
 		f.answerWith(func(n int, _ http.ResponseWriter, _ *http.Request) bool {
 			if n == 1 {
 				f.untilMarked(t)
@@ -802,8 +851,8 @@ func TestHookAppServerAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T)
 		}
 	})
 	t.Run("late, and the page comes before the mark", func(t *testing.T) {
-		f := waiting(t)
-		marks, previous := make(chan func(), 1), hookLate
+		f := waitingClaim(t, 500*time.Millisecond)
+		marks, previous := make(chan func(), 8), hookLate // room for more than the one that is right
 		defer func() { hookLate = previous }()
 		hookLate = func(mark func()) { marks <- mark }
 		f.answerWith(func(n int, _ http.ResponseWriter, r *http.Request) bool {
@@ -826,25 +875,8 @@ func TestHookAppServerAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T)
 			t.Fatalf("state=%s, want %s", f.bytes(t), before)
 		}
 	})
-	t.Run("a part in time", func(t *testing.T) {
-		f := waiting(t)
-		f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
-			if n == 1 {
-				hookPartOf(w, r, f.events, 3)
-			}
-			return n == 1
-		})
-		// The save would drop a mark again, so this looks before it.
-		marked, previous := false, hookAfterPoll
-		defer func() { hookAfterPoll = previous }()
-		hookAfterPoll = func() { marked = marked || f.marked(t) }
-		out, _ := runHook(t, f.env, f.claimArgs("c1", "wake,wake_idle")...)
-		if !strings.Contains(out, `"deliveries":["dly_1"]`) || marked || f.marked(t) {
-			t.Fatalf("output=%q marked=%t state=%s", out, marked, f.bytes(t))
-		}
-	})
 	t.Run("a late failure", func(t *testing.T) {
-		f := waiting(t)
+		f := waitingClaim(t, 500*time.Millisecond)
 		before := string(f.bytes(t))
 		f.answerWith(func(_ int, w http.ResponseWriter, _ *http.Request) bool {
 			f.untilMarked(t)
@@ -858,7 +890,7 @@ func TestHookAppServerAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T)
 	})
 	t.Run("a failure keeps the mark as it was", func(t *testing.T) {
 		for _, small := range []bool{false, true} {
-			f := waiting(t)
+			f := waitingClaim(t, 500*time.Millisecond)
 			if small {
 				f.runEnded(t, "c1", "wake,wake_idle")
 			}
@@ -871,21 +903,6 @@ func TestHookAppServerAsksForASmallPageAfterAWholeOneThatDidNotFit(t *testing.T)
 			if !got.Retry || f.marked(t) != small || string(f.bytes(t)) != before {
 				t.Fatalf("small=%t: output=%q state=%s, want %s", small, out, f.bytes(t), before)
 			}
-		}
-	})
-	t.Run("a hook's mark is its own", func(t *testing.T) {
-		f := waiting(t)
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(f.bytes(t), &fields); err != nil {
-			t.Fatal(err)
-		}
-		fields["poll_short"], fields["poll_small"] = json.RawMessage("true"), json.RawMessage("true")
-		raw, _ := json.Marshal(fields)
-		f.seed(t, string(raw))
-		f.answerWith(nil)
-		f.run(t, "c2", "wake,wake_idle")
-		if s := readHookState(t, f.path); f.asked[0] != "e1.0" || !s.PollShort || !s.PollSmall || s.AppSmall {
-			t.Fatalf("polls=%q state=%+v", f.asked, s)
 		}
 	})
 }
