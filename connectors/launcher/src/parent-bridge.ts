@@ -31,7 +31,10 @@ export interface ParentBridge {
 const TIMEOUT = 'no answer from requester; use your best judgement and say what you assumed';
 const SECRET = 'secrets cannot be provided through vecnet';
 const hash = (id: string) => createHash('sha256').update(id).digest('hex').slice(0,24);
+const ASKED_AGAIN = 'The agent asked again in a newer message, after the launcher had lost its connection to the agent.';
 type Alarm = { cancel(): void };
+/** A card on the hub, an approval or a question, for notes under it. */
+interface Card { id: string; jobId: string; to: string; thread: string | null; message: string | null; parent?: string }
 interface LiveQuestion { promise: Promise<QuestionAnswer>; finish(answer: QuestionAnswer): void; request: AgentQuestion }
 interface LiveApproval {
   promise: Promise<PermissionDecision>; finish(answer: PermissionDecision): void;
@@ -89,6 +92,26 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     outbox.enqueue('receipt',`vl.rc.${d.delivery_id}.processed`,{delivery_id:d.delivery_id,state:'processed',...(note ? {note} : {})},'parent-bridge');
     outbox.kick();
   }
+  function card(row: ApprovalRow | QuestionRow): Card {
+    const job=ledger.job(row.jobId), approval='approvalId' in row;
+    const message=approval ? row.requestMessageId : row.messageId;
+    // The hub refuses a reply to a message over 24 hours old, and the daemon
+    // ends a session whose job thread refuses a post as expired. The first
+    // message of the thread lives as long as the session.
+    const root=approval && row.route==='operator' ? kv.get(`opener.${row.jobId}`) : job?.launchMessageId;
+    return {id:approval ? row.approvalId : row.questionId,jobId:row.jobId,to:approval ? row.addressee : job?.requester ?? '',
+      thread:approval ? row.threadId : job?.threadId ?? null,message,parent:clock.now()-row.createdAt<20*3600000 ? message ?? root : root};
+  }
+  /** Says under a replaced card that it no longer counts. One still in the outbox gets the note from onSent. */
+  function noteReplaced(old: Card) {
+    if (!kv.get(`replaced.${old.id}`) || !old.message || !old.thread) return;
+    // The new card wakes its reader, so this only has to be read with it.
+    send({idempotency_key:`vl.nt.replaced.${old.id}`,kind:'message',priority:'hold',thread_id:old.thread,...(old.parent ? {in_reply_to:old.parent} : {}),
+      recipients:[old.to],content:{text:`${ASKED_AGAIN} Please answer that one: an answer to this one has no effect.`}},old.jobId);
+  }
+  function replace(old: ApprovalRow | QuestionRow, by: string) {
+    const c=card(old);kv.set(`replaced.${c.id}`,by);noteReplaced(c);
+  }
   function authorized(job: JobRow, sender: string) {
     return sender === job.requester || dir.isOperator(sender) || job.input.relay_from?.includes(sender) === true;
   }
@@ -97,7 +120,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   }
   function finishQuestion(row: QuestionRow, answer: QuestionAnswer, state: QuestionRow['state']) {
     if (ledger.question(row.questionId)?.state !== 'open') return;
-    ledger.updateQuestion(row.questionId,{state,answeredBy:answer.answeredBy});
+    ledger.updateQuestion(row.questionId,{state,answeredBy:answer.answeredBy,...(state==='answered' ? {answers:answer.answers} : {})});
     questions.get(row.questionId)?.finish(answer);
     questions.delete(row.questionId);
   }
@@ -111,10 +134,17 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       note(job,'secret_question',SECRET);
       return Promise.resolve({answers:Object.fromEntries(request.questions.map(q=>[q.id,SECRET])),answeredBy:'timeout'});
     }
-    const questionId = `q.${job.jobId}.${hash(request.requestId)}`;
-    const live = questions.get(questionId); if (live) return live.promise;
-    const prior = ledger.question(questionId);
-    if (prior) return Promise.resolve(questionAnswer(prior,TIMEOUT));
+    // An abandoned question was never answered, so its replay is a new one.
+    let name = `${job.jobId}.${hash(request.requestId)}`, abandoned: QuestionRow | undefined, n = 2;
+    for (;;n++) {
+      const live = questions.get(`q.${name}`); if (live) return live.promise;
+      const prior = ledger.question(`q.${name}`);
+      if (!prior) break;
+      if (prior.answers) return Promise.resolve({answers:prior.answers,answeredBy:prior.answeredBy!});
+      if (prior.state !== 'abandoned') return Promise.resolve(questionAnswer(prior,TIMEOUT));
+      abandoned = prior;name = `${job.jobId}.${hash(request.requestId)}.${n}`;
+    }
+    const questionId = `q.${name}`;
     const published = request.questions.map(q=>({id:q.id,...(q.header === undefined ? {} : {header:redactText(q.header).text}),
       text:redactText(q.text).text,options:(q.options ?? []).map(o=>redactText(o.label).text),allow_other:q.allowOther}));
     const message = boundedQuestion({v:1,question_id:questionId,blocking:request.blocking,questions:published});
@@ -125,15 +155,18 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     let resolve!: (answer: QuestionAnswer) => void;
     const promise = new Promise<QuestionAnswer>(done=>{resolve=done;});
     let alarm: Alarm | undefined;
-    const abort = () => timeoutQuestion(questionId);
+    const abort = () => finishQuestion(row,questionAnswer(row,TIMEOUT),'abandoned');
     questions.set(questionId,{request,promise,finish(answer) {alarm?.cancel();signal.removeEventListener('abort',abort);resolve(answer);}});
     const row: QuestionRow = {questionId,jobId:job.jobId,messageId:null,blocking:request.blocking,questions:request.questions,
       state:'open',answeredBy:null,createdAt:clock.now(),expiresAt:clock.now()+cfg.questions.blocking_timeout_ms};
     ledger.tx(() => {
+      if (abandoned) replace(abandoned,questionId);
       ledger.putQuestion(row);
-      send({...jobMessage(job),kind:'message',idempotency_key:`vl.q.${job.jobId}.${hash(request.requestId)}`,...message},job.jobId);
+      // A connection that drops again and again must not wake the requester each time.
+      const repeated = n>3 && abandoned && clock.now()-abandoned.createdAt<60_000;
+      send({...jobMessage(job),...(repeated ? {priority:'wake_idle'} : {}),kind:'message',idempotency_key:`vl.q.${name}`,...message},job.jobId);
     });
-    if (request.blocking) alarm = clock.timer(cfg.questions.blocking_timeout_ms,abort);
+    if (request.blocking) alarm = clock.timer(cfg.questions.blocking_timeout_ms,()=>timeoutQuestion(questionId));
     signal.addEventListener('abort',abort,{once:true});
     if (signal.aborted) abort();
     return promise;
@@ -222,6 +255,10 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   }
   function escalate(row: ApprovalRow, live: LiveApproval) { operatorPrompt(row,live); }
   function requestPermission(job: JobRow, workspaceRoot: string, req: PermissionRequest, signal: AbortSignal): Promise<PermissionDecision> {
+    if (req.permission.kind==='edit' && req.permission.fidelity.paths==='enforced' && !req.permission.paths?.length) {
+      note(job,'files_unknown','The agent asked to change files, but the launcher could not find out which files, so it denied the request. Ask the agent to try the change again.');
+      throw new PermissionRefused('files unknown');
+    }
     const context = {machineId:cfg.host,jobId:job.jobId,permissionMode:job.permissionMode,preset:job.preset,backend:job.backend,workspaceRoot,home:deps.home};
     const canonical = canonicalPermission({...req.permission,options:req.options},context);
     const initial = finishPermission(canonical,context);
@@ -258,11 +295,13 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       authority:{addressee,operator,relayFrom:job.input.relay_from ?? []},options:req.options,defaultOnExpiry:req.defaultOnExpiry })).digest('hex');
     const requestKey = `request.v2.${job.jobId}.${identity}`;
     const priorId = kv.get(requestKey), prior = priorId ? ledger.approval(priorId) : undefined;
+    const abandoned: ApprovalRow[] = [];
     if (prior) {
-      let row = prior;
-      while (row.escalatedTo) {const next=ledger.approval(row.escalatedTo);if (!next) break;row=next;}
+      let row = prior;abandoned.push(row);
+      while (row.escalatedTo) {const next=ledger.approval(row.escalatedTo);if (!next) break;row=next;abandoned.push(row);}
       const live=approvals.get(row.approvalId);if (live) return live.promise;
-      return Promise.resolve({optionId:row.decision ?? row.defaultOnExpiry,decidedBy:row.decidedBy ?? 'expired'});
+      // Nobody answered an abandoned request, so its replay asks again.
+      if (row.state!=='abandoned') return Promise.resolve({optionId:row.decision ?? row.defaultOnExpiry,decidedBy:row.decidedBy ?? 'expired'});
     }
     const id = newApprovalId(clock.now());
     let resolve!: (answer: PermissionDecision) => void;
@@ -276,6 +315,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       addressee,backendRequestId:req.requestId,options,defaultOnExpiry:req.defaultOnExpiry,permission,state:'open',decidedBy:null,decidedVia:null,decision:null,escalatedTo:null,
       createdAt:clock.now(),expiresAt:clock.now()+(route.to==='operator' ? cfg.approvals.operator_expires_ms : route.parentExpiresMs),decidedAt:null};
     ledger.tx(() => {
+      for (const old of abandoned) replace(old,id);
       ledger.putApproval(row);kv.set(requestKey,id);approvals.set(id,live);alarms.set(id,trackTimer(row,live));
       if (route.to==='operator') dispatchOperator(id);
       else send({...jobMessage(job),idempotency_key:`vl.ar.${id}`,kind:'approval_request',content:{text:live.card.text},metadata:{'launch.permission':permission},
@@ -291,7 +331,9 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     if (typeof res.message_id !== 'string' || typeof res.thread_id !== 'string') return;
     const req = row.payload as SendRequest;
     const questionId = (req.metadata?.['launch.question'] as {question_id?: string} | undefined)?.question_id;
-    if (questionId && ledger.question(questionId)) ledger.updateQuestion(questionId,{messageId:res.message_id});
+    if (questionId && ledger.question(questionId)) {
+      ledger.updateQuestion(questionId,{messageId:res.message_id});noteReplaced(card(ledger.question(questionId)!));
+    }
     const id=req.approval_request?.approval_id, approval=id ? ledger.approval(id) : undefined;
     if (id && approval) {
       ledger.tx(() => {
@@ -302,6 +344,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
           }
           releaseOperator(approval.jobId,id);
         }
+        noteReplaced(card(ledger.approval(id)!));
       });
     }
   });
@@ -320,14 +363,10 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     if (row.threadId === null) return row.route==='operator' && d.message.sender===row.addressee;
     return d.message.thread_id===row.threadId;
   }
-  /** Tells whoever sent d, where they sent it, that their answer changed nothing. Once per approval and person. */
-  function answerLost(row: ApprovalRow, d: Delivery, purpose: 'late' | 'superseded' | 'answered', text: string) {
-    // The hub refuses a reply to a message over 24 hours old, and the daemon
-    // ends a session whose job thread refuses a post as expired. The first
-    // message of the thread lives as long as the session.
-    const root=row.route==='operator' ? kv.get(`opener.${row.jobId}`) : ledger.job(row.jobId)?.launchMessageId;
-    const parent=clock.now()-row.createdAt<20*3600000 ? row.requestMessageId ?? root : root;
-    if (d.message.sender!=='hub') send({idempotency_key:`vl.nt.${purpose}.${row.approvalId}.${d.message.sender}`,kind:'message',priority:'wake',
+  /** Tells whoever sent d, where they sent it, that their answer changed nothing. Once per card and person. */
+  function answerLost(row: ApprovalRow | QuestionRow, d: Delivery, purpose: 'late' | 'superseded' | 'answered', text: string) {
+    const {id,parent}=card(row);
+    if (d.message.sender!=='hub') send({idempotency_key:`vl.nt.${purpose}.${id}.${d.message.sender}`,kind:'message',priority:'wake',
       thread_id:d.message.thread_id,...(parent ? {in_reply_to:parent} : {}),recipients:[d.message.sender],content:{text}},row.jobId);
     receipt(d);
   }
@@ -335,15 +374,18 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   function repeats(row: ApprovalRow, sender: string, label: string): boolean {
     return row.decidedBy===sender && row.options.some(o=>o.optionId===row.decision && o.label===label);
   }
-  const DENIED: Partial<Record<ApprovalRow['state'], string>> = {
-    expired:'The request had expired, so the launcher had already denied it.',
-    abandoned:'The turn that asked had ended or the launcher had restarted, so the request was already denied.',
-  };
+  /** Why a closed card takes no answer, when nobody had answered it. */
+  function unanswered(row: ApprovalRow | QuestionRow): string | undefined {
+    if (row.state==='expired') return 'The request had expired, so the launcher had already denied it.';
+    if (row.state!=='abandoned') return;
+    return kv.get(`replaced.${card(row).id}`) ? `${ASKED_AGAIN} Please answer that one.` :
+      'The turn that asked had ended, or the launcher had lost its connection to the agent. If the agent still waits for an answer, you will be asked again.';
+  }
   /** For a reply to a card that is closed. The person's own answer may be the one that counted, so only the reply is said to be lost. */
   function replyLost(row: ApprovalRow, d: Delivery) {
     let last=row;
     for (let next=ledger.approval(row.escalatedTo ?? '');next;next=ledger.approval(next.escalatedTo ?? '')) last=next;
-    const why=DENIED[last.state] ?? (last.state==='open' ? 'The operator has been asked to answer this request.' : 'This request was already answered.');
+    const why=unanswered(last) ?? (last.state==='open' ? 'The operator has been asked to answer this request.' : 'This request was already answered.');
     answerLost(row,d,row.state==='superseded' || row.state==='escalated' ? 'superseded' : row.state==='decided' ? 'answered' : 'late',`${why} Your reply was not passed on.`);
   }
   const bridge: ParentBridge = {
@@ -367,8 +409,8 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       const sender=d.message.sender;
       if (!(sender===row.addressee || (sender==='hub' && response.decision==='expired'))) {receipt(d,'not_relayed');return 'consumed';}
       if (row.state!=='open') {
-        const denied=DENIED[row.state];
-        if (denied) answerLost(row,d,'late',`Your answer was not applied. ${denied}`);
+        const why=unanswered(row);
+        if (why) answerLost(row,d,'late',`Your answer was not applied. ${why}`);
         // The answer that escalated the request can arrive again.
         else if ((row.state==='superseded' && !repeats(row,sender,response.decision)) || (row.state==='escalated' && response.decision!=='escalate')) answerLost(row,d,'superseded','This approval was superseded. Your answer was not applied.');
         else if (row.state==='decided' && !repeats(row,sender,response.decision)) replyLost(row,d);
@@ -416,7 +458,12 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
         const job=ledger.job(q.jobId);
         if (!job || d.message.thread_id!==job.threadId) return 'unrelated';
         if (!authorized(job,d.message.sender)) {receipt(d,'not_relayed');return 'consumed';}
-        if (q.state!=='open') {receipt(d);return 'consumed';}
+        if (q.state!=='open') {
+          const why=unanswered(q);
+          if (why) answerLost(q,d,'late',`Your answer was not applied. ${why}`);
+          else receipt(d);
+          return 'consumed';
+        }
         const structured=parseAnswers(d.message.metadata);
         function answers(values: Record<string,string>): Record<string,string> | undefined {
           if (Object.keys(values).length!==q!.questions.length) return;

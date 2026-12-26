@@ -174,6 +174,35 @@ func (r *Resolver) Resolve(ctx context.Context, bearer string) (Caller, error) {
 	return Caller{}, ErrUnauthenticated
 }
 
+// Recheck repeats in tx the authentication that c came from, for a request that
+// waited since: nil while its credential still lets a request in, and
+// ErrUnauthenticated once it does not. Every Caller of a request from outside
+// carries a credential; for one that does not there is nothing to repeat.
+func (r *Resolver) Recheck(ctx context.Context, tx *sql.Tx, c Caller) error {
+	switch {
+	case c.OAuth != (OAuthCredential{}):
+		_, err := store.ReadOAuthAccessToken(ctx, tx, c.OAuth.TokenHash)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && !r.now().Before(c.OAuth.ExpiresAt)) {
+			return ErrUnauthenticated
+		}
+		if err != nil {
+			return fmt.Errorf("auth: recheck: %w", err)
+		}
+	case c.CredentialID != "":
+		var stands bool
+		if err := tx.QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM credentials c WHERE c.cred_id = ? AND c.revoked_at IS NULL
+			   AND (c.kind != 'peer' OR EXISTS (SELECT 1 FROM peers p WHERE p.peer_id = c.subject_id AND p.disabled = 0)))`,
+			c.CredentialID).Scan(&stands); err != nil {
+			return fmt.Errorf("auth: recheck: %w", err)
+		}
+		if !stands {
+			return ErrUnauthenticated
+		}
+	}
+	return nil
+}
+
 // IssueEnrolToken stores a one-time enrolment token for peerID inside tx and
 // returns its plaintext ("vn_enrol_…"), once, with its expiry. ttl <= 0
 // means DefaultEnrolTTL; the caller bounds it by MaxEnrolTTL.

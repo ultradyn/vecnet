@@ -316,6 +316,37 @@ func TestBlockedThread(t *testing.T) {
 			})
 		}
 	})
+	t.Run("held for a stopped peer", func(t *testing.T) {
+		// The hub holds these pushes on purpose: no retry is due until the
+		// operator enables the peer again.
+		for _, archive := range []bool{false, true} {
+			f := newDashFixture(t, 503)
+			f.send(t, "")
+			f.step(t, 1)
+			if got := health(t, f.env).Blocked; len(got) != 1 {
+				t.Fatalf("blocked before the stop: %+v", got)
+			}
+			stop := f.env.Hub.SetPeerDisabled
+			if archive {
+				stop = f.env.Hub.SetPeerArchived
+			}
+			if err := stop(context.Background(), f.recipient, true); err != nil {
+				t.Fatal(err)
+			}
+			if got := health(t, f.env).Blocked; len(got) != 0 {
+				t.Fatalf("archive=%v: held push listed as blocked: %+v", archive, got)
+			}
+			if archive {
+				continue
+			}
+			if err := stop(context.Background(), f.recipient, false); err != nil {
+				t.Fatal(err)
+			}
+			if got := health(t, f.env).Blocked; len(got) != 1 {
+				t.Fatalf("blocked again once enabled: %+v", got)
+			}
+		}
+	})
 	t.Run("inflight and expired but unterminated rows serialize", func(t *testing.T) {
 		f := newDashFixture(t, 503)
 		first := f.send(t, "")
@@ -389,6 +420,21 @@ func TestPeersRowCarriesCreatedBy(t *testing.T) {
 	}
 	if got := peerRows(t, env)[created.Peer.PeerID].Peer.CreatedBy; got == nil || *got != prn {
 		t.Fatalf("disabled created_by: %v", got)
+	}
+}
+
+// An unknown date is null in the operator's rows too, never an empty string.
+func TestPeersRowUnknownEnrolledAt(t *testing.T) {
+	env := testhub.Start(t)
+	known, _ := env.NewPeer("session", "known")
+	unknown, _ := env.NewPeer("session", "unknown")
+	dashExec(t, env, `UPDATE peers SET enrolled_at = '' WHERE peer_id = ?`, unknown)
+	rows := peerRows(t, env)
+	if at := rows[known].Peer.EnrolledAt; at == nil || *at == "" {
+		t.Errorf("known enrolled_at = %v", at)
+	}
+	if at := rows[unknown].Peer.EnrolledAt; at != nil {
+		t.Errorf("unknown enrolled_at = %q, want null", *at)
 	}
 }
 

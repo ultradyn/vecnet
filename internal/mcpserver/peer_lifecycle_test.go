@@ -50,3 +50,13 @@ func TestMergedPeerToolsAuthorityAndValueOrder(t *testing.T) {
 		toolFails(t, env, env.OperatorSecret, name, args, "not_found")
 	}
 }
+
+func TestPeerLifecycleEnableArchived(t *testing.T) {
+	env := testhub.Start(t)
+	peer, _ := env.NewPeer("session", "target")
+	var done map[string]any
+	toolOK(t, env, env.OperatorSecret, "vecnet_peer_lifecycle", map[string]any{"peer_id": peer, "action": "archive"}, &done)
+	toolFails(t, env, env.OperatorSecret, "vecnet_peer_lifecycle", map[string]any{"peer_id": peer, "action": "enable"}, "invalid_value")
+	toolOK(t, env, env.OperatorSecret, "vecnet_peer_lifecycle", map[string]any{"peer_id": peer, "action": "unarchive"}, &done)
+	toolOK(t, env, env.OperatorSecret, "vecnet_peer_lifecycle", map[string]any{"peer_id": peer, "action": "enable"}, &done)
+}

@@ -11,6 +11,7 @@ import { planInput } from '../input-plan.ts';
 import { redactingLog } from '../redact.ts';
 import { openCodexRpc, CodexRpcError } from './rpc.ts';
 import type { CodexRpc } from './rpc.ts';
+import { readInTurn } from '../backends/codex-app-server/rpc.ts';
 import { cliEnvironment, commandInvocation, terminateProcess, userHome } from '../../../hub-client/src/platform.ts';
 import { createWatchPool, spawnWatchChild } from '../delivery/watch-pool.ts';
 import type { WatchPool, WatchRequest } from '../delivery/watch-pool.ts';
@@ -77,15 +78,6 @@ const tooLarge = (e: unknown) => e instanceof CodexRpcError && e.message === 're
 const timedOut = (e: unknown) => e instanceof CodexRpcError && e.message === 'response_timeout';
 /** Go could not settle a receipt. The proof is kept, with a retry of its own. */
 class SettlementDeferred extends Error {}
-
-// A full history page can be 64 MiB, and every engine shares this process's
-// memory, so they read such pages in turn.
-let fullPage: Promise<unknown> = Promise.resolve();
-function readFullPage<T>(read: () => Promise<T>): Promise<T> {
-  const next = fullPage.then(read);
-  fullPage = next.then(() => {}, () => {}); // Drops the page itself.
-  return next;
-}
 
 /** One serial delivery lane. Only Go renders peer input and claims delivery ids. */
 export function createEngine(b: Binding, d: EngineDeps): Engine {
@@ -947,10 +939,13 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
   }
   const turnTime = (at: unknown) => dateTime(typeof at === 'number' ? at * 1000 : typeof at === 'string' ? Date.parse(at) : undefined);
   const holds = (turn: RecordValue, key: string) => Array.isArray(turn.items) && turn.items.some((item: RecordValue) => item.type === 'userMessage' && item.clientId === key);
-  const historyPage = (limit: number, cursor?: string) => readFullPage(() => {
-    if (!running) throw new Error('engine_stopped'); // Do not hold up stop().
-    return call('thread/turns/list', buildTurnsPage(b.threadId, cursor, limit));
-  });
+  /** Pages that wait for their turn. stop() ends the wait, but not a read that has begun. */
+  const waitingPages = new Set<AbortController>();
+  function historyPage(limit: number, cursor?: string): Promise<RecordValue> {
+    if (!running) return Promise.reject(new Error('engine_stopped'));
+    const wait = new AbortController(); waitingPages.add(wait);
+    return readInTurn(() => { waitingPages.delete(wait); return call('thread/turns/list', buildTurnsPage(b.threadId, cursor, limit)); }, wait.signal);
+  }
   /** One look at the newest turns. False is no proof: the read may have failed. */
   async function recorded(key: string): Promise<boolean> {
     for (const limit of [5, 1]) {
@@ -1387,6 +1382,8 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
       if (!running) return;
       running = false; debounce?.cancel(); gap?.cancel(); reconnect?.cancel(); minute?.cancel(); watchRetry?.cancel(); deliveryRetry?.cancel(); warmCheck?.cancel(); historyRetry?.cancel(); scanRetry?.cancel(); failedRetry?.cancel(); failedRetry = undefined;
       cancelCompletionRecovery();
+      for (const wait of waitingPages) wait.abort(new Error('engine_stopped'));
+      waitingPages.clear();
       settlementRetry?.cancel(); settlementRetry = undefined; settlementRetryIndex = 0;
       // close() rejects the pending status RPC before stop drains the lane.
       completionProbe?.close();

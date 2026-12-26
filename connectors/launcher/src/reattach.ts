@@ -21,6 +21,7 @@ function resumingHandle(handle: SessionHandle, job: JobRow, deps: LaunchDeps): S
     },
     interrupt:reason => handle.interrupt(reason),activity:() => handle.activity(),
     ...(handle.park ? {park:() => handle.park!()} : {}),settle:mode => handle.settle(mode),
+    ...(handle.promptArrival ? {promptArrival:() => handle.promptArrival!()} : {}),
   };
 }
 function lost(job: JobRow, deps: LaunchDeps, reason?: string): ReattachOutcome {
@@ -60,7 +61,8 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
         known.backend === backend.id && proof.backend === known.backend && proof.host === known.host && proof.id === known.id &&
         Object.keys(known.extra ?? {}).length === Object.keys(proof.extra ?? {}).length &&
         Object.entries(known.extra ?? {}).every(([key,value]) => proof.extra?.[key] === value)) {
-      deps.ledger.kv('launch-failure').set(job.jobId,JSON.stringify({ reason:`native pre-input launch refused: ${refusal.reason}`,
+      deps.ledger.kv('launch-failure').set(job.jobId,JSON.stringify({ reason:refusal.reason === 'no_rollout' ? 'the launch instructions never reached Codex; launch again if the work is still needed' :
+        `native pre-input launch refused: ${refusal.reason}`,
         ...(current.branch ? {branch:current.branch} : {}) }));
       const outcome = await recoverFailedLaunch(current,backend,deps,false);
       return {job:deps.ledger.job(job.jobId)!,outcome};

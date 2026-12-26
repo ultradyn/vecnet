@@ -170,8 +170,9 @@ exact-root reads and summary-history reads through both adapters. A disposable
 root also passed resume-policy validation, untrusted model-context delivery,
 turn completion and exact client-message receipt recovery. These checks do not
 cover every launcher mode or the full enrollment path. One existing root's latest
-full turn exceeded 27 MB. Receipt recovery reads full turns and accepts replies up
-to 64 MiB; the launcher's native Codex backend still stops at 4 MiB.
+full turn exceeded 27 MB. Receipt recovery and the launcher's native Codex backend read
+full turns and accept replies up to 64 MiB. A larger reply fails only its own
+request, and the connection stays open.
 
 ## Lifecycle and limits
 
