@@ -540,8 +540,8 @@ test('package tests and extra Windows jobs do not delay the Go test wave',()=>{
  }
  // Linux guards, web UI and Wave-1 connector jobs need no target binary and finish before the Go wave saturates.
  for(const name of ['test-node-linux','test-node-ui','test-node-linux-extra'])assert.deepEqual(needs(name),[],name);
- // Linux package tests run right after build while runners are idle before Go compiles finish.
- assert.deepEqual(needs('test-artifact-linux'),['build']);
+ // Linux package tests wait for build and test-go-linux so they do not take runners from long Windows jobs.
+ assert.deepEqual(needs('test-artifact-linux'),['build','test-go-linux']);
  // Windows package tests and extra connector jobs wait until every Go producer and the short x64 Node milestone have finished.
  assert.deepEqual(needs('test-artifact-windows'),['build','test-compile-linux','test-compile-windows-arm','test-compile-windows-x64','test-node-windows-x64']);
  assert.deepEqual(needs('test-node-windows-extra'),['build','target','test-compile-linux','test-compile-windows-arm','test-compile-windows-x64','test-node-windows-x64']);

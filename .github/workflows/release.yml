@@ -829,11 +829,11 @@ jobs:
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node --test scripts/npm/package-launcher.test.mjs
 
-  # Short Linux package tests run right after build while runners are idle
-  # before the Go test wave starts.
+  # Short Linux package tests wait for build and test-go-linux so they do not
+  # take runners from long Windows jobs while the Go wave is draining.
   test-artifact-linux:
     name: test-artifact (${{ matrix.runner }})
-    needs: build
+    needs: [build, test-go-linux]
     strategy:
       fail-fast: false
       matrix:
