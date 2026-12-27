@@ -64,9 +64,15 @@ func InsertRouteAttempt(ctx context.Context, db *DB, a RouteAttemptInsert, now t
 			return err
 		}
 		stage = "prune"
+		// Keep the newest accepted attempt of the route past the 7-day / 1,000-row
+		// telemetry window so idle-peer archival still sees a working push route
+		// up to agents.auto_archive_after; RouteAttempts applies its own window
+		// and cap so this extra row does not enter route statistics.
 		_, err = tx.ExecContext(ctx, `DELETE FROM route_attempts WHERE route_id=? AND id NOT IN (
 			SELECT id FROM route_attempts WHERE route_id=? AND at>=? ORDER BY at DESC,id DESC LIMIT 1000
-		)`, a.RouteID, a.RouteID, now.UTC().Add(-168*time.Hour).Format(routeAttemptTimeFormat))
+		) AND id IS NOT (
+			SELECT id FROM route_attempts WHERE route_id=? AND outcome='ok' ORDER BY at DESC,id DESC LIMIT 1
+		)`, a.RouteID, a.RouteID, now.UTC().Add(-168*time.Hour).Format(routeAttemptTimeFormat), a.RouteID)
 		if err != nil {
 			return err
 		}

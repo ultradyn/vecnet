@@ -611,3 +611,119 @@ func TestRouteAttemptWriterNormalizationAndPrivacy(t *testing.T) {
 	a1Count(t, db.DB, `SELECT count(*) FROM route_attempts WHERE delivery_id='retry'`, 1)
 	a1Count(t, db.DB, `SELECT count(*) FROM route_attempts`, 31)
 }
+
+func TestRouteAttemptsPruneKeepsNewestOK(t *testing.T) {
+	ctx := context.Background()
+	db := a1bDB(t)
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	fmtAt := func(d time.Duration) string { return now.Add(d).Format(routeAttemptTimeFormat) }
+	failClass := "http_5xx"
+	status503 := 503
+
+	// 1. Older than 7 days: keep only the newest ok attempt, drop older ok and old fail.
+	if _, err := db.Exec(`INSERT INTO route_attempts(id,route_id,delivery_id,at,outcome,error_class,body_bytes,latency_ms) VALUES
+		(10,'route_old','d1',?,'ok',NULL,1,1),
+		(11,'route_old','d2',?,'ok',NULL,1,1),
+		(12,'route_old','d3',?,'fail','http_5xx',1,1)`,
+		fmtAt(-12*24*time.Hour), fmtAt(-10*24*time.Hour), fmtAt(-9*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := InsertRouteAttempt(ctx, db, RouteAttemptInsert{
+		RouteID: "route_old", DeliveryID: "d4", At: fmtAt(-24 * time.Hour),
+		Outcome: "fail", HTTPStatus: &status503, ErrorClass: &failClass,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	a1Count(t, db.DB, `SELECT count(*) FROM route_attempts WHERE route_id='route_old' AND id=10`, 0)
+	a1Count(t, db.DB, `SELECT count(*) FROM route_attempts WHERE route_id='route_old' AND id=11`, 1)
+	a1Count(t, db.DB, `SELECT count(*) FROM route_attempts WHERE route_id='route_old' AND id=12`, 0)
+	a1Count(t, db.DB, `SELECT count(*) FROM route_attempts WHERE route_id='route_old'`, 2)
+
+	// Windowed RouteAttempts read excludes the >7d preserved ok row.
+	if err := db.ReadSnapshot(ctx, func(q *sql.Conn) error {
+		rows, err := RouteAttempts(ctx, q, "route_old", fmtAt(-168*time.Hour), fmtAt(0), 1000)
+		if err != nil {
+			return err
+		}
+		if len(rows) != 1 || rows[0].DeliveryID != "d4" {
+			t.Fatalf("route_old 168h read = %+v, want only d4", rows)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A newer ok supersedes the 10-day-old ok so the old one is pruned.
+	if err := InsertRouteAttempt(ctx, db, RouteAttemptInsert{
+		RouteID: "route_old", DeliveryID: "d5", At: fmtAt(-time.Hour), Outcome: "ok",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	a1Count(t, db.DB, `SELECT count(*) FROM route_attempts WHERE route_id='route_old' AND id=11`, 0)
+	a1Count(t, db.DB, `SELECT count(*) FROM route_attempts WHERE route_id='route_old'`, 2)
+
+	// 2. More than 1,000 later failures: keep the newest ok row alongside the 1,000 newest failures.
+	if _, err := db.Exec(`INSERT INTO route_attempts(id,route_id,delivery_id,at,outcome,body_bytes,latency_ms) VALUES (20,'route_busy','ok1',?,'ok',1,1)`, fmtAt(-48*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1005)
+		INSERT INTO route_attempts(id,route_id,delivery_id,at,outcome,http_status,error_class,body_bytes,latency_ms)
+		SELECT 100+i,'route_busy','f'||i,?,'fail',503,'http_5xx',1,1 FROM n`, fmtAt(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := InsertRouteAttempt(ctx, db, RouteAttemptInsert{
+		RouteID: "route_busy", DeliveryID: "flast", At: fmtAt(-time.Minute),
+		Outcome: "fail", HTTPStatus: &status503, ErrorClass: &failClass,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	a1Count(t, db.DB, `SELECT count(*) FROM route_attempts WHERE route_id='route_busy' AND id=20`, 1)
+	a1Count(t, db.DB, `SELECT count(*) FROM route_attempts WHERE route_id='route_busy'`, 1001)
+
+	// Capped RouteAttempts read still returns only the 1,000 newest failures, not the preserved ok.
+	if err := db.ReadSnapshot(ctx, func(q *sql.Conn) error {
+		rows, err := RouteAttempts(ctx, q, "route_busy", fmtAt(-168*time.Hour), fmtAt(0), 1000)
+		if err != nil {
+			return err
+		}
+		if len(rows) != 1000 {
+			t.Fatalf("route_busy read count = %d, want 1000", len(rows))
+		}
+		for _, r := range rows {
+			if r.ID == 20 {
+				t.Fatalf("route_busy 1000-row read unexpectedly included preserved ok row 20")
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify the prune DELETE uses route_attempts_route_at (no full table scan).
+	planRows, err := db.QueryContext(ctx, `EXPLAIN QUERY PLAN DELETE FROM route_attempts WHERE route_id=? AND id NOT IN (
+		SELECT id FROM route_attempts WHERE route_id=? AND at>=? ORDER BY at DESC,id DESC LIMIT 1000
+	) AND id IS NOT (
+		SELECT id FROM route_attempts WHERE route_id=? AND outcome='ok' ORDER BY at DESC,id DESC LIMIT 1
+	)`, "route_busy", "route_busy", fmtAt(-168*time.Hour), "route_busy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer planRows.Close()
+	var planLines []string
+	for planRows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := planRows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		planLines = append(planLines, detail)
+	}
+	if err := planRows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	plan := strings.Join(planLines, "\n")
+	t.Logf("prune query plan:\n%s", plan)
+	if strings.Contains(plan, "SCAN route_attempts") {
+		t.Fatalf("prune DELETE scanned route_attempts without index:\n%s", plan)
+	}
+}

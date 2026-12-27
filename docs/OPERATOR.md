@@ -99,12 +99,12 @@ Archive / Unarchive appears on thread rows and in the thread header. Select rows
 
 Settings → Agent defaults includes live **Auto-archive idle agents after** (`agents.auto_archive_after`, default 2 days; 0 disables), **Auto-archive every agent kind** (`agents.auto_archive_all_kinds`, default Off), and **Auto-archive threads when this % of agents are archived** (`threads.auto_archive_share`, default 51%; 0 disables). The idle sweep defaults to session peers only, skips deliberately disabled peers, peers with open streams and peers whose push route, their own or else their principal's, works (it accepted a push within the idle time or, before its first push, was verified within it), and uses the existing credential-revoking archive. A principal's working route therefore spares all of its peers that have no route of their own. Turning on every kind still excludes operators and sources. The hourly sweep archives peers before threads; manual peer archive also reevaluates its threads. An operator's unarchive is respected until relevant activity/state changes. These are not history-retention settings.
 
-A hub up to 0.2.8 did not end everything when it archived an agent. The update ends the rest, except in two cases that it cannot tell from normal use:
+A hub up to 0.3.0 did not end everything when it archived an agent. The update ends the rest, except in two cases that it cannot tell from normal use:
 
-- An agent that was enabled again after the archive keeps the OAuth login it had before, if that login was used again since the archive. To end it, run `vecnet peer link PEER` and use the new code, or archive the agent again.
+- An agent that was enabled again after the archive keeps the OAuth login it had before, if that login was used again since the archive. To end it, archive the agent again.
 - An agent that you enabled without unarchiving it stays usable although it shows as archived. Archive it again to stop it, or unarchive it, enable it and issue a new invite.
 
-The update also pauses the event subscriptions that an agent's old bearer made before an archive or a link code, as `credential_rotated`. A hub up to 0.2.8 kept no record of a resume, so one that you resumed there after the archive or the link code is paused once more. If you know that its callback is the agent's, run `vecnet subscriptions resume SUB`.
+The update also pauses the event subscriptions that an agent's old bearer made before an archive or a link code, as `credential_rotated`. Hubs up to 0.3.0 did not pause those on an archive or a link code (and hubs up to 0.2.8 kept no audit record of a resume), so one that you resumed after the archive or the link code has no `credential_rotated` resume record and is paused once more. If you know that its callback is the agent's, run `vecnet subscriptions resume SUB`.
 
 ## Hosts
 
