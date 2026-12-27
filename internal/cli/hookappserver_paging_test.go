@@ -524,6 +524,95 @@ func TestHookAppServerCutReplayStopsUnderCoarseClock(t *testing.T) {
 	})
 }
 
+// Once any poll in a claim reaches its read timer, a later fast poll within the
+// same 15.625 ms Windows clock tick must not clear that lateness and launch
+// another read after the claim has deliveries or a purged replay to save.
+func TestHookAppServerStickyLateStopsUnderCoarseClock(t *testing.T) {
+	const step = 15625 * time.Microsecond
+	// 1502 ms with hookPollShare=2/3 puts t.last at 1001.33 ms (1.33 ms past
+	// tick 64 = 1000 ms), leaving ~14.3 ms before tick 65 so even a 20 ms setup
+	// keeps hookReadNow() below t.last when Poll 1 cuts and Poll 2 finishes.
+	const budget = 1502 * time.Millisecond
+
+	runWithBudget := func(t *testing.T, f *appHookFixture, nonce, priorities string) (appHookOutput, string) {
+		t.Helper()
+		setHookBudget(t, budget)
+		setCoarseHookReadClock(t, step)
+		out, errs := runHook(t, f.env, f.claimArgs(nonce, priorities)...)
+		var got appHookOutput
+		if e := json.Unmarshal([]byte(out), &got); e != nil {
+			t.Fatalf("app-server JSON %q: %v; stderr=%q", out, e, errs)
+		}
+		return got, out
+	}
+
+	t.Run("missing replay then fast second replay then newer wake", func(t *testing.T) {
+		f := newAppHookFixture(t)
+		for range 40 {
+			f.add(t, "wake_idle", "text", "")
+		}
+		f.add(t, "wake", "newer", "")
+		f.seed(t, `{"poll_cursor":"e1.0","app_cursor":"e1.40","replay":[{"ID":"dly_lost","After":"e1.0","Priority":"wake"},{"ID":"dly_30","After":"e1.29","Priority":"wake_idle"}]}`)
+		f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+			if n == 1 {
+				hookPartOf(w, r, f.events, 2)
+			}
+			return n == 1
+		})
+		got, out := runWithBudget(t, f, "c1", "wake,wake_idle")
+		appHookIDs(t, got, "dly_30")
+		if s := f.state(t); !got.Again || len(f.asked) != 2 || s.AppCursor != "e1.40" {
+			t.Fatalf("started poll %d (%q) after poll 1 already hit cut timer; output=%q state=%+v", len(f.asked), f.asked, out, s)
+		}
+	})
+
+	t.Run("unreached replay behind non-matching events then fast second replay then newer wake", func(t *testing.T) {
+		f := newAppHookFixture(t)
+		f.add(t, "hold", "h1", "")
+		f.add(t, "hold", "h2", "")
+		f.add(t, "wake_idle", "waiting1", "") // dly_3 at e1.3
+		for range 26 {
+			f.add(t, "hold", "filler", "")
+		}
+		f.add(t, "wake_idle", "waiting2", "") // dly_30 at e1.30
+		f.add(t, "wake", "newer", "")         // dly_31 at e1.31
+		f.seed(t, `{"poll_cursor":"e1.0","app_cursor":"e1.30","replay":[{"ID":"dly_3","After":"e1.0","Priority":"wake_idle"},{"ID":"dly_30","After":"e1.29","Priority":"wake_idle"}]}`)
+		f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+			if n == 1 {
+				hookPartOf(w, r, f.events, 2)
+			}
+			return n == 1
+		})
+		got, out := runWithBudget(t, f, "c1", "wake,wake_idle")
+		if slices.Contains(got.Deliveries, "dly_31") {
+			t.Fatalf("newer dly_31 overtook waiting dly_3; deliveries=%v polls=%q", got.Deliveries, f.asked)
+		}
+		appHookIDs(t, got, "dly_30")
+		if s := f.state(t); !got.Again || len(f.asked) != 2 || s.AppCursor != "e1.30" {
+			t.Fatalf("output=%q state=%+v polls=%q", out, s, f.asked)
+		}
+	})
+
+	t.Run("missing replay then purged replay then newer wake", func(t *testing.T) {
+		f := newAppHookFixture(t)
+		f.add(t, "hold", "h1", "")
+		f.add(t, "hold", "h2", "")
+		f.add(t, "wake", "newer", "")
+		f.seed(t, `{"poll_cursor":"e1.0","app_cursor":"e1.2","replay":[{"ID":"dly_lost","After":"e1.0","Priority":"wake"},{"ID":"dly_gone","After":"purged","Priority":"wake"}]}`)
+		f.purged["purged"] = true
+		f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+			if n == 1 {
+				hookPartOf(w, r, f.events, 1)
+			}
+			return n == 1
+		})
+		got, out := runWithBudget(t, f, "c1", "wake,wake_idle")
+		if s := f.state(t); !got.Again || got.Retry || len(got.Deliveries) != 0 || len(f.asked) != 2 || s.AppCursor != "e1.2" || len(s.Replay) != 1 || s.Replay[0].ID != "dly_lost" {
+			t.Fatalf("output=%q state=%+v polls=%q", out, s, f.asked)
+		}
+	})
+}
+
 // Every answer takes as long as over a distant hub. Whatever a claim has time for,
 // it takes the messages in the order of the log.
 func TestHookAppServerKeepsLogOrderWhenAnswersAreSlow(t *testing.T) {

@@ -286,6 +286,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 	claimed := []envelope.Event{}
 	var marking sync.Mutex // holds back the save while the mark is written
 	marked := false
+	readLate := false // once any poll reaches its read timer, do not start another once there is work to save
 	read := func(r hookRead) (hookEvents, error) {
 		r.by = readTime.save
 		over := false
@@ -308,12 +309,13 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 		marking.Lock()
 		over = true
 		marking.Unlock()
+		readLate = readLate || page.late
 		if e == nil {
 			answered = page.took
 		}
 		return polled(page, e)
 	}
-	mayRead := func() bool { return readTime.more(len(claimed) > 0, answered) }
+	mayRead := func() bool { return !readLate && readTime.more(len(claimed) > 0, answered) }
 	err = codexUpdateState(a.ctx, path, true, func(s *hookState) error {
 		if s.bind(id) {
 			fmt.Fprintln(a.stderr, "vecnet: app-server: state belonged to another hub or peer; starting afresh")
@@ -327,7 +329,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			start := time.Now()
 			page, e := read(hookRead{})
 			if hookPurged(e) {
-				if oldest, ok := oldestCursor(e); ok && readTime.more(true, time.Since(start)) {
+				if oldest, ok := oldestCursor(e); ok && !readLate && readTime.more(true, time.Since(start)) {
 					page, e = read(hookRead{after: oldest})
 				}
 			}
@@ -503,10 +505,10 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 				}
 				after = ev.Cursor
 			}
-			// A read that reached its time limit used up the share for reading, even
-			// if a coarse clock has not ticked past t.last yet. Leave the empty-work
-			// case alone so a claim can still get past a missing replay reference.
-			if page.late && (len(claimed) > 0 || moved) {
+			// Once any read reached its time limit, the share for reading is spent
+			// even if a coarse clock has not ticked past t.last yet. Leave the
+			// empty-work case alone so a claim can still get past a missing replay ref.
+			if readLate && (len(claimed) > 0 || moved) {
 				waiting = true
 				break
 			}
@@ -545,6 +547,9 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			if oldest == "" {
 				a.appServerBound(s)
 				return a.ctx.Err()
+			}
+			if readLate && (len(claimed) > 0 || oldest != after) {
+				return finish(true)
 			}
 			after = oldest
 			page, e = read(first())
@@ -601,7 +606,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			if page.NextCursor == start && !page.cut {
 				page.more = false // a full page that leads nowhere: another claim would get it too
 			}
-			if page.cut || page.late || len(claimed) == hookMaxItems || !page.more || !mayRead() {
+			if page.cut || len(claimed) == hookMaxItems || !page.more || !mayRead() {
 				break
 			}
 			after = page.NextCursor
