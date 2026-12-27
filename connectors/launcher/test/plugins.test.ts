@@ -155,6 +155,45 @@ test('exec keeps the answer of a command that ended before the limit and left su
   assert.deepEqual(await running, { code: 0, stdout: 'answer', stderr: '' });
 });
 
+test('exec does not signal a gone process group at its limit, but still kills a surviving in-group descendant', groups, async t => {
+  const kill = process.kill.bind(process);
+  const sigkills: number[] = [];
+  const mocked = t.mock.method(process, 'kill', (pid: number, signal?: string | number) => {
+    if (pid < 0 && signal === 'SIGKILL') sigkills.push(pid);
+    return kill(pid, signal);
+  });
+  t.after(() => mocked.mock.restore());
+
+  // 1. Detached helper outside the process group: group is already empty when command exits, so limit must not SIGKILL -pid.
+  const f = execLab(t), running = f.start('process.exit(0);');
+  const cmdPid = await f.started();
+  while (process.getActiveResourcesInfo().includes('ProcessWrap')) await new Promise(resolve => setTimeout(resolve, 10));
+  f.clock.advance(1000);
+  assert.deepEqual(await running, { code: 0, stdout: 'answer', stderr: '' });
+  assert.deepEqual(sigkills, [], `expected no SIGKILL to gone group -${cmdPid}`);
+
+  // 2. Non-detached descendant still inside the process group: limit must still SIGKILL -pid to end it.
+  const clock = fakeClock(0), ledger = openLedger(':memory:', clock), dir = tmp(t), pidFile = join(dir, 'child.pid');
+  t.after(() => { clock.advance(1000); ledger.close(); });
+  const ctx = pluginContext({ host: 'h', log: memoryLog(), ledger, id: 'fake', clock });
+  const inGroup = ctx.exec([process.execPath, '-e', `const { spawn } = require('node:child_process'), fs = require('node:fs');
+    const worker = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: ['ignore', 'inherit', 'inherit'] });
+    fs.writeFileSync(${JSON.stringify(pidFile + '.new')}, process.pid + ' ' + worker.pid); fs.renameSync(${JSON.stringify(pidFile + '.new')}, ${JSON.stringify(pidFile)});
+    process.exit(0);`], { timeoutMs: 1000 });
+  for (let i = 0; i < 3000 && !existsSync(pidFile); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  const [leaderPid, workerPid] = readFileSync(pidFile, 'utf8').split(' ').map(Number);
+  t.after(() => { try { kill(workerPid, 'SIGKILL'); } catch { /* ended */ } });
+  while (process.getActiveResourcesInfo().includes('ProcessWrap')) await new Promise(resolve => setTimeout(resolve, 10));
+  clock.advance(1000);
+  assert.equal((await inGroup).code, 0);
+  assert.deepEqual(sigkills, [-leaderPid], 'surviving in-group member must still receive SIGKILL');
+  for (let i = 0; i < 200; i++) {
+    try { kill(workerPid, 0); } catch { break; }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.throws(() => kill(workerPid, 0), { code: 'ESRCH' });
+});
+
 test('exec keeps the answer of a command that ended in time when the launcher stood still past the limit', states, async t => {
   const f = execLab(t), running = f.start('process.exit(0);');
   until(() => existsSync(f.pids)); until(() => ended(Number(readFileSync(f.pids, 'utf8').split(' ')[0])));

@@ -81,12 +81,12 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         const command = commandInvocation(argv, env, opts.cwd);
         const child = spawn(command.file, command.args, { ...command, env, cwd: opts.cwd, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
         const out: Buffer[] = [], err: Buffer[] = [];
-        let size = 0, settled = false, cut = false, drained = false;
+        let size = 0, settled = false, cut = false, drained = false, groupGone = false;
         const kill = () => {
           // Code 0 means that the whole output was read: callers take an empty "git status" for a clean workspace. Only a worker
           // that outlives its command and has written nothing since is missed: it looks like a helper that only holds the pipes.
           cut ||= !drained;
-          terminateProcess(child, 'SIGKILL', true);
+          if (!groupGone) terminateProcess(child, 'SIGKILL', true);
           // A process that left the group can still hold these, and 'close' would wait for it.
           child.stdout?.destroy(); child.stderr?.destroy(); // Absent when no file descriptor was left.
         };
@@ -113,7 +113,14 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         // Node can see the exit before it reads the output, and it reads only a part of a large one in each turn. A full turn
         // in which nothing came in shows that the pipes are empty.
         const drain = (): void => { const before = size; turns(2, () => { if (size === before) drained = true; else drain(); }); };
-        child.on('exit', drain);
+        child.on('exit', () => {
+          // Once the leader is reaped and no member remains in its group, no process can join that pgid unless the id is reused.
+          if (process.platform !== 'win32' && child.pid) {
+            try { process.kill(-child.pid, 0); }
+            catch (e) { if ((e as NodeJS.ErrnoException).code === 'ESRCH') groupGone = true; }
+          }
+          drain();
+        });
         child.stdout.on('data', collect(out));
         child.stderr.on('data', collect(err));
         child.on('close', code => finish(() => resolve({
