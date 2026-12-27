@@ -217,6 +217,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (saved) { const before = JSON.parse(saved) as Ending; if (!ending || before.result) ending = before; }
     return ending;
   }
+  /** A cancel can also wait in the ingress queue (e.g. behind a message or a failed write). */
+  function queuedCancel(): boolean {
+    try { const current = job(); return ledger.queued(500).some(row => cancelsJob(row.delivery.message, current)); } catch { return false; }
+  }
+  const hasCancel = () => store.get('cancel') !== undefined || queuedCancel();
   /** Nothing goes to the agent any more: the job is cancelled, or its end has begun. */
   const closing = () => !!store.get('cancel') || begun() !== undefined;
   /** The process has exited for good, and the stream has yet to say so. Not for a session that somebody settled: T3 reports no exit
@@ -502,8 +507,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (jobOver) return;
     let cancelled = false;
     try {
-      // A stored cancel decides how the job ends: it overtakes any other end, pushes nothing and starts no wrap-up turn.
-      cancelled = store.get('cancel') !== undefined;
+      // A stored or queued cancel decides how the job ends: it overtakes any other end, pushes nothing and starts no wrap-up turn.
+      cancelled = hasCancel();
       // The stream that reports the exit has given all turns before it, and endNow() has already checked unread('cancel').
       const checkUnread = ended !== 'session_exited' && ended !== 'cancel';
       if (cancelled) { mode = 'cancel'; ended = 'cancel'; extra = {}; }
@@ -524,7 +529,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (job().state === 'ended') { ending = undefined; return; }
     let e = begun();
     if (!e) return;
-    if (store.get('cancel') !== undefined && e.ended !== 'cancel') e = ending = { ...e, mode: 'cancel', ended: 'cancel', extra: {} };
+    if (hasCancel() && e.ended !== 'cancel') e = ending = { ...e, mode: 'cancel', ended: 'cancel', extra: {} };
     const { mode, ended, extra } = e;
     const asks = !e.result && mode === 'wrapup' && ended === 'idle_wrapup' && job().input.idle?.wrapup_turn === true, w = asks ? wrapup() : undefined;
     const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); if (!wrapupSure) scheduleRecovery(); };
@@ -591,12 +596,12 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     try { await endWait(true); } catch (error) { if (expiries++ < 3) throw error; }
     if (jobOver) return;
     const e = begun();
-    if (e?.result) recordEnd(store.get('cancel') !== undefined ? { ...e, mode: 'cancel', ended: 'cancel', extra: {} } : e, e.result); // The session is over, so its end is known.
+    if (e?.result) recordEnd(hasCancel() ? { ...e, mode: 'cancel', ended: 'cancel', extra: {} } : e, e.result); // The session is over, so its end is known.
     else {
       ledger.tx(() => {
         // The agent may still run: retryPending settles the session when its backend answers again.
         markPending(jobId, deps);
-        if (store.get('cancel') !== undefined) deps.jobs.report(jobId, 'cancelled', { branch: job().branch, workspace_kept: true });
+        if (hasCancel()) deps.jobs.report(jobId, 'cancelled', { branch: job().branch, workspace_kept: true });
         else deps.jobs.report(jobId, 'failed', unknownEnd(job()));
         store.delete('ending'); store.delete('cancel');
       });
@@ -616,8 +621,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   function startUpload(ev: Finished, cursor: string): Upload {
     const limit = new AbortController(); let alarm: ReturnType<Clock['timer']> | undefined;
     // A cancel can also wait in the ingress, behind a message that waits for this lane.
-    if (cancelling || store.get('cancel')) limit.abort();
-    else try { const current = job(); if (ledger.queued(500).some(row => cancelsJob(row.delivery.message, current))) limit.abort(); } catch { /* The reply does not depend on this look. */ }
+    if (cancelling || hasCancel()) limit.abort();
     return {
       ev, cursor, signal: AbortSignal.any([limit.signal, controller?.signal, deps.stopping].filter(s => s !== undefined)),
       end() { limit.abort(); },
@@ -1101,7 +1105,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       } finally { cancelling--; }
     },
     endUpload() { upload?.end(); },
-    park: () => serial(async () => { if (!stopped && job().state !== 'ended' && !closing() && handle?.park) { await handle.park(); if (!jobOver) ledger.updateJob(jobId, { sessionKind: 'parked', parkedAt: clock.now() }); } }),
+    park: () => serial(async () => { if (!stopped && job().state !== 'ended' && !closing() && !queuedCancel() && handle?.park) { await handle.park(); if (!jobOver) ledger.updateJob(jobId, { sessionKind: 'parked', parkedAt: clock.now() }); } }),
     settle: (mode, ended, extra) => serial(() => end(mode, ended, extra)),
     expire,
     activity: () => serial(async () => ({ ...(await handle?.activity().catch(error => { if (error instanceof SessionKept) return { ...noActivity(), kept: true as const }; throw error; }) ?? noActivity()), ...(upload ? { turnRunning: true } : {}), launcherBuffered: ledger.inputs(jobId, ['buffered', 'sending']).length, lastRelayAt: Number(store.get('lastRelayAt') ?? initial.lastActivityAt) })),

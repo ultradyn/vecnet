@@ -1846,3 +1846,38 @@ for (const by of ['idle clock', 'deadline'] as const) {
     assert.equal(git('-C', origin, 'for-each-ref', '--format=%(refname:short)'), '');
   });
 }
+
+for (const fault of ['once on cancel store', 'stays queued while retrying'] as const) {
+  test(`a cancel admitted to ingress decides how the job ends when the wrap-up turn finishes (${fault})`, async t => {
+    const root = mkdtempSync(join(tmpdir(), 'launcher-cancel-queued-'));
+    t.after(() => removeTree(root));
+    const repo = join(root, 'repo'), origin = join(root, 'origin.git');
+    const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...a],
+      { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' } }).trim();
+    git('init', '-q', '--bare', origin); git('init', '-q', '-b', 'master', repo);
+    git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'base'); git('-C', repo, 'remote', 'add', 'origin', origin);
+    const h = await harness(t, { cfg: { projects: { repo: { repo_root: repo, base_ref: 'master' } },
+      idle: { park_after_ms: '10h', settle_opaque_ms: '1h', settle_observable_ms: '1h', check_every_ms: '60s', deadline_margin_ms: '5m' } } });
+    const { jobId, thread } = await launched(h, { idle: { wrapup_turn: true }, deliver: { push_branch: true } });
+    git('-C', repo, 'branch', 'launch/' + jobId);
+    h.backend.finishTurn(jobId, 'the result');
+    await until(() => h.replies(thread).length === 1, 'the result');
+    for (let k = 0; k < 80 && !h.backend.sessions()[0].sent.length; k++) { h.clock.advance(60_000); await settle(3); }
+    assert.equal(h.backend.sessions()[0].sent.length, 1, 'the wrap-up turn');
+    const stop = control(thread, jobId, 'cancel');
+    const heals = [failWrites(h, 'INSERT ON kv', "NEW.key = 'cancel'")];
+    if (fault === 'stays queued while retrying') heals.push(failWrites(h, 'UPDATE ON ingress'));
+    await h.push('delivery', stop);
+    await until(() => h.log.entries.some(e => e.msg === 'ingress row failed'), 'the failed cancel write');
+    await settle(20);
+    for (const heal of heals) heal();
+    h.backend.finishTurn(jobId, 'the summary');
+    const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    for (let k = 0; k < 40 && !over().length; k++) { h.clock.advance(1000); await settle(5); }
+    await until(() => over().length > 0 && finals(h, stop).length > 0, 'the end and cancel receipt');
+    assert.deepEqual(over().map(s => [s.state, (s.output as Record<string, unknown>).ended, (s.output as Record<string, unknown>).pushed]), [['cancelled', undefined, undefined]]);
+    assert.deepEqual(finals(h, stop), ['processed undefined']);
+    assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the result', 'the summary']);
+    assert.equal(git('-C', origin, 'for-each-ref', '--format=%(refname:short)'), '');
+  });
+}
