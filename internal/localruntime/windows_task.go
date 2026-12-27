@@ -137,6 +137,27 @@ func encodePowerShell(script string) string {
 	}
 	return base64.StdEncoding.EncodeToString(b)
 }
+
+// PowerShellStart begins a script for Windows PowerShell that uses commands of these
+// modules, and of no others. By itself PowerShell searches all module directories for
+// the first command that is not built in, which took 15 to 38 s on machines with many
+// modules. The files are named, because a bare name is looked up in the directories of
+// the user first.
+func PowerShellStart(modules ...string) string {
+	return "$ErrorActionPreference='Stop';$PSModuleAutoLoadingPreference='None';" + powerShellImport(modules...)
+}
+func powerShellImport(modules ...string) string {
+	files := make([]string, len(modules))
+	for i, name := range modules {
+		files[i] = `"$PSHOME\Modules\` + name + `\` + name + `.psd1"`
+	}
+	return "Import-Module " + strings.Join(files, ",") + "\n"
+}
+
+// PowerShellLimit is for one call of the Task Scheduler. The first start of PowerShell
+// has taken over 8 s.
+const PowerShellLimit = 20 * time.Second
+
 func taskCommand(ctx context.Context, o Options, op string, definition windowsTask, expected string) (taskState, error) {
 	input, _ := json.Marshal(struct {
 		Op         string      `json:"op"`
@@ -148,9 +169,16 @@ func taskCommand(ctx context.Context, o Options, op string, definition windowsTa
 	if e != nil {
 		return taskState{}, e
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	call, cancel := context.WithTimeout(ctx, PowerShellLimit)
 	defer cancel()
-	b, e := o.Run(ctx, ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShell(script))
+	began := time.Now()
+	b, e := o.Run(call, ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShell(script))
+	if e != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return taskState{}, fmt.Errorf("managed delivery setup ran out of time, the last %.1f s of it in Task Scheduler %s; setup pending, retry repair", time.Since(began).Seconds(), op)
+	}
+	if e != nil && call.Err() != nil && ctx.Err() == nil {
+		return taskState{}, fmt.Errorf("managed delivery Task Scheduler %s had no answer after %.0f s; setup pending, retry repair", op, time.Since(began).Seconds())
+	}
 	if e != nil {
 		return taskState{}, fmt.Errorf("managed delivery Task Scheduler %s failed; setup pending, retry repair", op)
 	}
@@ -295,9 +323,7 @@ func waitTask(ctx context.Context, o Options, d windowsTask, running bool) (task
 // COM is called in a short-lived, hidden PowerShell process through Options.Run,
 // preserving an isolated service boundary for tests. Untrusted values are JSON
 // data, not interpolated code. Mutations compare the exact inspected XML again.
-const taskScript = `$ErrorActionPreference='Stop'
-$ProgressPreference='SilentlyContinue'
-[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
+var taskScript = "$ProgressPreference='SilentlyContinue'\n" + PowerShellStart("Microsoft.PowerShell.Utility", "Microsoft.PowerShell.Management") + `[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
 $i=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($inputData)) | ConvertFrom-Json
 $d=$i.definition
 $s=New-Object -ComObject Schedule.Service
@@ -339,7 +365,7 @@ if($i.op -eq 'verify') {
  } while([DateTime]::UtcNow -lt $deadline)
  if(!$p){throw 'delivery child did not acknowledge startup'}
  $instances=@($s.GetRunningTasks(1) | Where-Object {$_.Path -eq ('\'+$d.name)});if($instances.Count -ne 1){throw 'ambiguous running instance'}
- $child=Get-CimInstance Win32_Process -Filter ('ProcessId='+$v.pid)
+ ` + powerShellImport("CimCmdlets") + ` $child=Get-CimInstance Win32_Process -Filter ('ProcessId='+$v.pid)
  if(!$child -or $child.ParentProcessId -ne $instances[0].EnginePID){throw 'delivery acknowledgement is not the scheduled child'}
  Start-Sleep -Milliseconds 500
  $t=$f.GetTask($d.name)

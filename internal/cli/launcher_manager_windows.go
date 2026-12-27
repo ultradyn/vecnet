@@ -18,6 +18,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/XertroV/vecnet/internal/localruntime"
 	"github.com/XertroV/vecnet/internal/platform"
 	"golang.org/x/sys/windows"
 )
@@ -162,9 +163,10 @@ func (c *launcherScheduler) command(ctx context.Context, op string, task launche
 	// Keep data on stdin: nested encoded host arguments otherwise exceed the
 	// Windows 32 KiB CreateProcess command-line limit during registration.
 	script := "$ProgressPreference='SilentlyContinue';$launcherInput=[Console]::In.ReadToEnd()\n" + launcherSchedulerScript
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	call, cancel := context.WithTimeout(ctx, localruntime.PowerShellLimit)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, c.powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand", launcherEncodePowerShell(script))
+	began := time.Now()
+	cmd := exec.CommandContext(call, c.powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand", launcherEncodePowerShell(script))
 	cmd.Stdin = strings.NewReader(base64.StdEncoding.EncodeToString(data))
 	platform.Background(cmd)
 	cmd.WaitDelay = 100 * time.Millisecond
@@ -174,6 +176,9 @@ func (c *launcherScheduler) command(ctx context.Context, op string, task launche
 	if err != nil {
 		if ctx.Err() != nil {
 			return launcherSchedulerReply{}, fmt.Errorf("launcher Task Scheduler %s: %w", op, ctx.Err())
+		}
+		if call.Err() != nil {
+			return launcherSchedulerReply{}, fmt.Errorf("launcher Task Scheduler %s had no answer after %.0f s", op, time.Since(began).Seconds())
 		}
 		return launcherSchedulerReply{}, fmt.Errorf("launcher Task Scheduler %s failed: %w: %s", op, err, strings.TrimSpace(stderr.String()))
 	}
@@ -298,8 +303,7 @@ func (c *launcherScheduler) Restart(ctx context.Context, name string) error {
 
 // Task values are transported as JSON data. No command, path, environment or
 // argument is interpolated as PowerShell code. Every mutation CASes inspected XML.
-const launcherSchedulerScript = `$ErrorActionPreference='Stop'
-[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
+var launcherSchedulerScript = localruntime.PowerShellStart("Microsoft.PowerShell.Utility") + `[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
 $i=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($launcherInput))|ConvertFrom-Json
 $d=$i.task
 $s=New-Object -ComObject Schedule.Service;$s.Connect();$f=$s.GetFolder('\')
@@ -350,14 +354,13 @@ else{$p=ProjectTask $t;@{engine_pid=$engine;instance=$instance;exists=$true;safe
 // the next one. The host is in another one, so that a scheduler stop also ends a Node
 // that is not in its job yet. That handle stays open: closing it ends the host.
 //
-// Every character here takes 2.7 of the command line, whose length is limited. So the
-// structures are arrays, laid out as on 64-bit Windows, the only one vecnet is built
-// for: 144 bytes of job limits with the flags at 16 (0x2000, kill on close), 104 of
-// STARTUPINFO, which begins with its size, and PROCESS_INFORMATION, the handles of
-// process and thread and then both ids. The process flags are no window, a Unicode
-// environment and suspended.
-const launcherWindowsHost = `$ErrorActionPreference='Stop'
-$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($launcherData))|ConvertFrom-Json
+// Every character here takes 2.7 of the command line, whose length is limited. So it
+// does without the module of Join-Path and Test-Path, and the structures are arrays,
+// laid out as on 64-bit Windows, the only one vecnet is built for: 144 bytes of job
+// limits with the flags at 16 (0x2000, kill on close), 104 of STARTUPINFO, which begins
+// with its size, and PROCESS_INFORMATION, the handles of process and thread and then
+// both ids. The process flags are no window, a Unicode environment and suspended.
+var launcherWindowsHost = localruntime.PowerShellStart("Microsoft.PowerShell.Utility") + `$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($launcherData))|ConvertFrom-Json
 Add-Type -TypeDefinition @"
 using System;using System.Runtime.InteropServices;using System.Text;
 public static class VecnetLauncherJob {
@@ -387,10 +390,10 @@ public static class VecnetLauncherJob {
 }
 "@
 function QuoteArg([string]$s){return '"'+[regex]::Replace([regex]::Replace($s,'(\\*)"','$1$1\"'),'(\\+)$','$1$1')+'"'}
-$dir=Split-Path -Parent $d.args[4];$requestPath=Join-Path $dir 'launcher-start.json';$ack=Join-Path $dir 'launcher-active.json'
+$file=$d.args[4]-replace'[^\\]+$','launcher-';$ack=$file+'active.json';$file+='start.json'
 $hash=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Convert]::FromBase64String($launcherData))).Replace('-','').ToLowerInvariant()
 $request=@{schema=1;token=[Guid]::NewGuid().ToString('N');task=$d.name;definition_sha256=$hash}
-if(Test-Path -LiteralPath $requestPath){$r=[IO.File]::ReadAllText($requestPath)|ConvertFrom-Json;if($r.schema -eq 1 -and $r.task -ceq $d.name -and $r.definition_sha256 -ceq $hash){$request=$r}}
+if([IO.File]::Exists($file)){$r=[IO.File]::ReadAllText($file)|ConvertFrom-Json;if($r.schema -eq 1 -and $r.task -ceq $d.name -and $r.definition_sha256 -ceq $hash){$request=$r}}
 $created=[Diagnostics.Process]::GetCurrentProcess().StartTime.ToFileTimeUtc().ToString()
 $boot=@{args=$d.args;request=$request;host_pid=$PID;host_created=$created;ack=$ack}|ConvertTo-Json -Compress -Depth 8
 $command=(QuoteArg $d.executable)+' --disable-warning=ExperimentalWarning --input-type=module --eval '+(QuoteArg $launcherBootstrap)
@@ -411,17 +414,22 @@ while($true){
 exit $code
 `
 
+var launcherTaskNamesScript = "$ProgressPreference='SilentlyContinue';" + localruntime.PowerShellStart("Microsoft.PowerShell.Utility") + `[Console]::OutputEncoding=New-Object Text.UTF8Encoding($false);$s=New-Object -ComObject Schedule.Service;$s.Connect();$names=@($s.GetFolder('\').GetTasks(1)|Where-Object {$_.Name -match '^vecnet-launcher-p-[0-9a-f]{16}$'}|ForEach-Object {$_.Name});ConvertTo-Json -InputObject $names -Compress`
+
 func launcherNativeProfileTasks(ctx context.Context) ([]string, error) {
 	system, err := windows.GetSystemDirectory()
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	call, cancel := context.WithTimeout(ctx, localruntime.PowerShellLimit)
 	defer cancel()
-	script := "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=New-Object Text.UTF8Encoding($false);$s=New-Object -ComObject Schedule.Service;$s.Connect();$names=@($s.GetFolder('\\').GetTasks(1)|Where-Object {$_.Name -match '^vecnet-launcher-p-[0-9a-f]{16}$'}|ForEach-Object {$_.Name});ConvertTo-Json -InputObject $names -Compress"
-	cmd := exec.CommandContext(ctx, filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", launcherEncodePowerShell(script))
+	cmd := exec.CommandContext(call, filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand", launcherEncodePowerShell(launcherTaskNamesScript))
 	platform.Background(cmd)
+	began := time.Now()
 	raw, err := cmd.Output()
+	if err != nil && call.Err() != nil && ctx.Err() == nil {
+		return nil, fmt.Errorf("cannot inspect Windows launcher tasks: Task Scheduler had no answer after %.0f s; run `vecnet repair` again", time.Since(began).Seconds())
+	}
 	if err != nil {
 		return nil, fmt.Errorf("cannot inspect Windows launcher tasks: %w", err)
 	}

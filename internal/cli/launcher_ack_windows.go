@@ -169,6 +169,9 @@ func (c *launcherScheduler) waitForStart(ctx context.Context, before launcherSch
 	for {
 		final, err := c.inspect(ctx, def.Name)
 		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("launcher startup acknowledgement pending: %w", ctx.Err())
+			}
 			return err
 		}
 		if !final.Exists || final.Task != before.Task || final.Enabled != before.Enabled {

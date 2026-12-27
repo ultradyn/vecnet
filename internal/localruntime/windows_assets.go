@@ -11,10 +11,9 @@ package localruntime
 // once. When Node itself cannot be started, for example while an installer replaces
 // it, only delivery that ran before is retried. Another program can have the
 // acknowledgement open for a moment, so it is read again.
-const windowsHost = `param([Parameter(Mandatory=$true)][string]$Node,[Parameter(Mandatory=$true)][string]$HomePath,[Parameter(Mandatory=$true)][string]$WindowsRoot,[Parameter(Mandatory=$true)][string]$ReleasePath)
-$ErrorActionPreference='Stop'
+var windowsHost = `param([Parameter(Mandatory=$true)][string]$Node,[Parameter(Mandatory=$true)][string]$HomePath,[Parameter(Mandatory=$true)][string]$WindowsRoot,[Parameter(Mandatory=$true)][string]$ReleasePath)
 $ProgressPreference='SilentlyContinue'
-$source=@"
+` + PowerShellStart("Microsoft.PowerShell.Utility", "Microsoft.PowerShell.Management") + `$source=@"
 using System;
 using System.Runtime.InteropServices;
 public static class VecnetDeliveryJob {

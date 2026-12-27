@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/localruntime"
 	"github.com/XertroV/vecnet/internal/platform"
 	"golang.org/x/sys/windows"
 )
@@ -984,7 +985,7 @@ func launcherTestHost(t *testing.T, module string) (def launcherTaskDefinition, 
 func launcherTestQuickHost(t *testing.T, def launcherTaskDefinition) string {
 	t.Helper()
 	script, dir := launcherTaskHost(def), filepath.Dir(def.Args[4])
-	for _, change := range [][2]string{{"Start-Sleep -Seconds $wait", "[Console]::Out.WriteLine('waits '+$wait);Start-Sleep -Milliseconds (10*$wait)"}, {".TotalMinutes -ge 10", ".TotalMinutes -ge 0 -and (Test-Path -LiteralPath '" + filepath.Join(dir, "long") + "')"}} {
+	for _, change := range [][2]string{{"Start-Sleep -Seconds $wait", "[Console]::Out.WriteLine('waits '+$wait);Start-Sleep -Milliseconds (10*$wait)"}, {".TotalMinutes -ge 10", ".TotalMinutes -ge 0 -and [IO.File]::Exists('" + filepath.Join(dir, "long") + "')"}} {
 		if strings.Count(script, change[0]) != 1 {
 			t.Fatalf("the script does not have %q once", change[0])
 		}
@@ -1030,9 +1031,12 @@ if(run===1)child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detac
 if(run===2)try{process.kill(runs[0].child,0);left=true;}catch{left=false;}
 setTimeout(()=>{if(run===4)writeFileSync(join(dir,'long'),'');appendFileSync(log,JSON.stringify({pid:process.pid,child,left,began,ended:Date.now(),env:Object.keys(process.env).map(k=>k.toUpperCase()).sort(),path:process.env.PATH,args:process.argv.slice(1),cwd:process.cwd()})+'\n');process.exit([1,7,1,1,3][run-1]??9);},100);
 `)
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	out, err := launcherTestScript(t, ctx, launcherTestQuickHost(t, def)).CombinedOutput()
+	cmd := launcherTestScript(t, ctx, launcherTestQuickHost(t, def))
+	var errs bytes.Buffer
+	cmd.Stderr = &errs // Windows PowerShell writes its progress there as XML
+	out, err := cmd.Output()
 	type run struct {
 		PID, Child   int
 		Left         *bool
@@ -1051,7 +1055,7 @@ setTimeout(()=>{if(run===4)writeFileSync(join(dir,'long'),'');appendFileSync(log
 	}
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 3 || len(runs) != 5 {
-		t.Fatalf("%d runs, want 5, of which the last ends for good with code 3: %v: %s", len(runs), err, out)
+		t.Fatalf("%d runs, want 5, of which the last ends for good with code 3: %v: %s", len(runs), err, &errs)
 	}
 	if runs[1].Left == nil || *runs[1].Left {
 		t.Error("a process of the first run was still there in the second one")
@@ -1146,6 +1150,30 @@ setTimeout(()=>{if(first)renameSync(process.execPath,process.execPath+'.away');p
 	}
 }
 
+// Windows PowerShell can take half a minute to search all modules for a command, so a
+// script may only use what is built in or comes from the modules that it imports.
+func TestLauncherWindowsScriptsImportTheirCommands(t *testing.T) {
+	launcherTestNeedsPowerShell(t)
+	check := string(launcherTestRead(t, filepath.Join("..", "localruntime", "testdata", "powershell-commands.ps1")))
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for name, tc := range map[string]struct{ script, want string }{
+		"the scheduler script":     {launcherSchedulerScript, ""},
+		"the script of the task":   {launcherWindowsHost, ""},
+		"the names of the tasks":   {launcherTaskNamesScript, ""},
+		"a command of another one": {launcherWindowsHost + "\nJoin-Path a b", "Join-Path"},
+	} {
+		cmd := launcherTestScript(t, t.Context(), check)
+		wg.Go(func() {
+			var errs bytes.Buffer
+			cmd.Stdin, cmd.Stderr = strings.NewReader(tc.script), &errs
+			if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != tc.want {
+				t.Errorf("%s: %q, want %q: %v %s", name, out, tc.want, err, &errs)
+			}
+		})
+	}
+}
+
 // The scheduler shows a task as running also while its script waits. And whoever ends
 // the script, as the scheduler does, ends its launcher.
 func TestLauncherWindowsHostBetweenTwoRuns(t *testing.T) {
@@ -1157,7 +1185,7 @@ const end=join(dirname(fileURLToPath(import.meta.url)),'end');setInterval(()=>{i
 		t.Fatal(err)
 	}
 	defer root.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	until := func(what string, done func() bool) {
 		t.Helper()
@@ -1216,7 +1244,9 @@ const end=join(dirname(fileURLToPath(import.meta.url)),'end');setInterval(()=>{i
 
 // Only a real Task Scheduler shows what a stop does and that the task goes on between
 // two runs. The name of this task is not that of a launcher, because other tests list
-// those meanwhile. CI allows 50 s, so the script waits a tenth of a second and not ten.
+// those meanwhile. CI allows 50 s for all tests of a process, so the script waits a tenth
+// of a second and not ten, and this gives up after 18, or earlier when the tests before
+// it have used the time.
 func TestLauncherWindowsScheduledTaskStartsTheLauncherAgain(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" && os.Getenv("VECNET_TEST_WINDOWS_LAUNCHER_TASK") != "1" {
 		t.Skip("set VECNET_TEST_WINDOWS_LAUNCHER_TASK=1 to register a task of this user for a moment")
@@ -1231,9 +1261,21 @@ const dir=dirname(fileURLToPath(import.meta.url)),first=!existsSync(join(dir,'ru
 	task := scheduler.definition(def)
 	task.Name = "vecnet-test-" + launcherTempName("")
 	task.Arguments = launcherHostArguments + launcherEncodePowerShell(launcherTestQuickHost(t, def))
-	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	began, limit := time.Now(), 18*time.Second
+	last := began.Add(30 * time.Second)
+	if end, ok := t.Deadline(); ok && end.Add(-10*time.Second).Before(last) { // which the cleanup needs
+		last = end.Add(-10 * time.Second)
+		limit = min(limit, last.Sub(began)-6*time.Second)
+	}
+	ctx, cancel := context.WithDeadline(t.Context(), last)
 	defer cancel()
-	began := time.Now()
+	// ask runs a small script about the folder $f of the scheduler.
+	ask := func(script string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		out, err := launcherTestScript(t, ctx, "$ProgressPreference='SilentlyContinue';"+localruntime.PowerShellStart("Microsoft.PowerShell.Utility")+`$s=New-Object -ComObject Schedule.Service;$s.Connect();$f=$s.GetFolder('\');`+script).Output()
+		return string(out), err
+	}
 	call := func(op string, before launcherSchedulerReply) launcherSchedulerReply {
 		t.Helper()
 		reply, err := scheduler.command(ctx, op, task, before.XML, true)
@@ -1250,10 +1292,7 @@ const dir=dirname(fileURLToPath(import.meta.url)),first=!existsSync(join(dir,'ru
 		return reply
 	}
 	t.Cleanup(func() {
-		script := fmt.Sprintf("$s=New-Object -ComObject Schedule.Service;$s.Connect();$f=$s.GetFolder('\\');foreach($t in @($f.GetTasks(1)|Where-Object {$_.Name -eq '%[1]s'})){$t.Stop(0);$f.DeleteTask('%[1]s',0)}", task.Name)
-		cmd := exec.Command(scheduler.powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", launcherEncodePowerShell(script))
-		platform.Background(cmd)
-		if out, err := cmd.CombinedOutput(); err != nil {
+		if out, err := ask(fmt.Sprintf("foreach($t in @($f.GetTasks(1)|Where-Object {$_.Name -eq '%[1]s'})){$t.Stop(0);$f.DeleteTask('%[1]s',0)}", task.Name)); err != nil {
 			t.Errorf("the task %s may still be there: %v %s", task.Name, err, out)
 		}
 	})
@@ -1262,39 +1301,29 @@ const dir=dirname(fileURLToPath(import.meta.url)),first=!existsSync(join(dir,'ru
 		t.Fatalf("registered as %+v", state)
 	}
 	state = call("restart", state)
-	asked := time.Now()
-	lastResult := func() string {
-		t.Helper()
-		script := fmt.Sprintf("$s=New-Object -ComObject Schedule.Service;$s.Connect();[Console]::Out.Write($s.GetFolder('\\').GetTask('%s').LastTaskResult)", task.Name)
-		out, err := launcherTestScript(t, ctx, script).Output()
-		if err != nil {
-			t.Fatalf("the last result of the task: %v %s", err, out)
+	var second uint32
+	for {
+		raw, _ := os.ReadFile(filepath.Join(dir, "runs.txt"))
+		lines := strings.Fields(string(raw))
+		if len(lines) >= 2 {
+			fmt.Sscan(lines[1], &second)
+			break
 		}
-		return string(out)
-	}
-	runs := func(n int) (last uint32) {
-		t.Helper()
-		for {
-			raw, _ := os.ReadFile(filepath.Join(dir, "runs.txt"))
-			if lines := strings.Fields(string(raw)); len(lines) >= n {
-				fmt.Sscan(lines[n-1], &last)
-				return last
-			}
-			late := time.Since(began) > 32*time.Second || !sleepCtx(ctx, 100*time.Millisecond)
-			if n == 1 && (late || time.Since(asked) > 5*time.Second) {
-				asked = time.Now()
-				if result := lastResult(); result == "267011" { // SCHED_S_TASK_HAS_NOT_RUN
-					t.Skip("the scheduler does not run a task of this user, who may have no interactive session")
-				} else if late {
-					t.Fatalf("the task did not start the launcher; its last result is %s", result)
-				}
-			} else if late {
-				t.Fatalf("no run %d; state %d", n, call("inspect", launcherSchedulerReply{}).State)
-			}
+		if time.Since(began) < limit && sleepCtx(ctx, 100*time.Millisecond) {
+			continue
 		}
+		asked := time.Now()
+		result, err := ask(fmt.Sprintf("[Console]::Out.Write($f.GetTask('%s').LastTaskResult)", task.Name))
+		took := time.Since(asked)
+		switch {
+		case err == nil && result == "267011": // SCHED_S_TASK_HAS_NOT_RUN
+			t.Skip("the scheduler does not run a task of this user, who may have no interactive session")
+		case err == nil && result == "267009" && (took > 4*time.Second || limit < 12*time.Second): // SCHED_S_TASK_RUNNING
+			t.Skipf("this machine is too slow now: a small script took %s, and after %s the one of the task still runs, with %d starts of the launcher", took, time.Since(began), len(lines))
+		}
+		t.Fatalf("%d starts of the launcher; the last result of the task is %s %v, which took %s to ask", len(lines), result, err, took)
 	}
-	runs(1)
-	second := runs(2)
+	t.Logf("the second start after %s", time.Since(began).Round(time.Millisecond))
 	state = call("inspect", launcherSchedulerReply{})
 	if child, err := launcherIsChild(second, state.EnginePID); state.State != 4 || err != nil || !child {
 		t.Fatalf("the second run is not one of the task: %t %v, state %d", child, err, state.State)
@@ -1872,7 +1901,7 @@ func TestLauncherWindowsKnowsEveryReleasedHost(t *testing.T) {
 	// Every text that a release has registered, oldest first, and then the current one.
 	released := []string{
 		"45f04ae3fb1d468f19165d5e7b64d0ef9d4241de45cb7f4db91eca719f59baa5", // 0.2.5 to 0.3.0
-		"3d8ea6dfc90df0b06b005431d137c8dee3c6bfee2f88b7978d4cb760087b0523", // starts the launcher again
+		"98829dedd116be3a9c1babaedfc0e418205e5d155337a3d3efe4cd132381a8b2", // starts the launcher again
 	}
 	if got := launcherHash([]byte(launcherTestEarlierHost(t))); got != released[0] {
 		t.Fatalf("the fixture is not what 0.2.5 registered: %s", got)

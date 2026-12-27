@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -40,10 +41,12 @@ func TestShellQuoteInBothShellsOfWindows(t *testing.T) {
 	check := func(shell string, cmd *exec.Cmd) {
 		t.Helper()
 		cmd.Env = append(os.Environ(), "PATH="+filepath.Dir(node)+";"+os.Getenv("PATH"))
-		out, err := cmd.CombinedOutput()
+		var errs strings.Builder
+		cmd.Stderr = &errs
+		out, err := cmd.Output()
 		var got []string
 		if err != nil || json.Unmarshal(out, &got) != nil || !slices.Equal(got, want) {
-			t.Errorf("%s: %v\n%s\ngave %s\nwant %q", shell, err, line, out, want)
+			t.Errorf("%s: %v\n%s\ngave %s\nwant %q\n%s", shell, err, line, out, want, &errs)
 		}
 	}
 	cmd := exec.Command(filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe"))
