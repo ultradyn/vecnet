@@ -27,8 +27,27 @@ type launcherTaskDefinition struct {
 }
 type launcherTaskState struct {
 	Exists, Active, Enabled bool
-	Definition              launcherTaskDefinition
+	// Waiting is set for an active task whose launcher ended with an error and has
+	// not been started again yet.
+	Waiting    bool
+	Definition launcherTaskDefinition
 }
+
+// status is the state in the words of systemd.
+func (s launcherTaskState) status() (active, enabled string) {
+	active, enabled = "inactive", "disabled"
+	if s.Active {
+		active = "active"
+	}
+	if s.Waiting {
+		active = "activating"
+	}
+	if s.Enabled {
+		enabled = "enabled"
+	}
+	return active, enabled
+}
+
 type launcherTaskController interface {
 	Inspect(context.Context, string) (launcherTaskState, error)
 	Register(context.Context, launcherTaskDefinition, bool) error
@@ -113,7 +132,7 @@ func launcherWindowsManagerExec(state launcherManagerState, meta launcherManaged
 	want, err := launcherExpectedTask(meta)
 	return err == nil && reflect.DeepEqual(actual, want)
 }
-func (a *app) launcherWindowsManagerInspect(meta launcherManaged, _ bool) (launcherManagerState, error) {
+func (a *app) launcherWindowsManagerInspect(meta launcherManaged, recovering bool) (launcherManagerState, error) {
 	expected, err := launcherExpectedTask(meta)
 	if err != nil {
 		return launcherManagerState{}, err
@@ -132,15 +151,71 @@ func (a *app) launcherWindowsManagerInspect(meta launcherManaged, _ bool) (launc
 	if err = launcherValidateTask(state.Definition); err != nil {
 		return launcherManagerState{}, err
 	}
-	active, enabled := "inactive", "disabled"
-	if state.Active {
-		active = "active"
-	}
-	if state.Enabled {
-		enabled = "enabled"
+	active, enabled := state.status()
+	if !recovering {
+		// Where an installation is only looked at, or a repair is done with it.
+		if state.Waiting {
+			return launcherManagerState{}, fmt.Errorf("the launcher does not stay up: it ended with an error and is about to be started again; to restart it at once, run %s", launcherInstallCommand(meta, true))
+		}
+		if state.Enabled && !state.Active && a.repairNote != nil && !launcherStoppedMeanwhile(meta) {
+			a.repairNote("launcher " + meta.Profile + " " + launcherStopped(meta))
+		}
 	}
 	return launcherManagerState{Active: active, Enabled: enabled, Fragment: meta.UnitPath, Exec: string(launcherManagedJSON(state.Definition))}, nil
 }
+
+// launcherInstallPending names the two tasks that an unfinished installation can
+// leave: the one that it found and the one that it was about to register.
+type launcherInstallPending struct {
+	Schema int                    `json:"schema"`
+	Live   launcherTaskDefinition `json:"live"`
+	New    launcherTaskDefinition `json:"new"`
+}
+
+const launcherInstallPendingFile = "install-pending.json"
+
+// launcherEndedError is about a launcher that ended right after its start, as it would
+// after the next one.
+type launcherEndedError string
+
+func (e launcherEndedError) Error() string { return string(e) }
+
+const errLauncherEnded = launcherEndedError("the launcher ended with an error right after its start; its task goes on and starts it again")
+
+// launcherTaskIsOurs reports whether vecnet wrote this definition for the profile.
+// After an installation or an upgrade that failed, the unit file can be ahead of the
+// task or behind it: then managed.json or the note of either still has the definition.
+func launcherTaskIsOurs(root *launcherRoot, p launcherPaths, live launcherTaskDefinition) bool {
+	if raw, err := launcherManagedRead(root, filepath.Base(p.Unit)); err == nil {
+		if def, err := launcherDecodeTask(raw); err == nil && reflect.DeepEqual(def, live) {
+			return true
+		}
+	}
+	if raw, err := launcherManagedRead(root, "managed.json"); err == nil {
+		var meta launcherManaged
+		if launcherDecode(raw, &meta) == nil && launcherValidateMetadata(meta, filepath.Join(filepath.Dir(p.Manifest), "managed.json")) == nil {
+			if def, err := launcherExpectedTask(meta); err == nil && reflect.DeepEqual(def, live) {
+				return true
+			}
+		}
+	}
+	if raw, err := launcherManagedRead(root, "repair-pending.json"); err == nil {
+		var intent launcherRepairIntent
+		if launcherDecode(raw, &intent) == nil && intent.Checksum == intent.checksum() {
+			for _, unit := range [][]byte{intent.OldUnit, intent.NewUnit} {
+				if def, err := launcherDecodeTask(unit); err == nil && reflect.DeepEqual(def, live) {
+					return true
+				}
+			}
+		}
+	}
+	raw, err := launcherManagedRead(root, launcherInstallPendingFile)
+	var pending launcherInstallPending
+	return err == nil && launcherDecode(raw, &pending) == nil && pending.Schema == 1 && (reflect.DeepEqual(pending.Live, live) || reflect.DeepEqual(pending.New, live))
+}
+
+// launcherWindowsPrepareInstall runs under the install lock, before the first file
+// is published. What it returns registers the task and checks it.
 func (a *app) launcherWindowsPrepareInstall(p launcherPaths, raw []byte, enable, start bool) (func() error, error) {
 	def, err := launcherDecodeTask(raw)
 	if err != nil {
@@ -155,21 +230,24 @@ func (a *app) launcherWindowsPrepareInstall(p launcherPaths, raw []byte, enable,
 		return nil, err
 	}
 	if before.Exists {
-		oldRaw, e := launcherReadPath(p.Unit, true)
-		if e != nil {
-			return nil, errors.New("launcher task already exists without private ownership evidence; preserve task")
+		root, err := launcherOpenDir(filepath.Dir(p.Unit), filepath.Dir(p.Unit), false)
+		if err != nil {
+			return nil, err
 		}
-		old, e := launcherDecodeTask(oldRaw)
-		if e != nil || !reflect.DeepEqual(old, before.Definition) {
+		defer root.Close()
+		if !launcherTaskIsOurs(root, p, before.Definition) {
 			return nil, errors.New("launcher task differs from installed definition; preserve custom task")
 		}
+		if err = launcherDurableWrite(root, launcherInstallPendingFile, launcherManagedJSON(launcherInstallPending{1, before.Definition, def}), 0o600); err != nil {
+			return nil, err
+		}
 	}
-	return func() error {
+	apply := func() error {
 		now, e := ctl.Inspect(a.localRegistryContext(), def.Name)
 		if e != nil {
 			return e
 		}
-		if !reflect.DeepEqual(before, now) {
+		if now.Exists != before.Exists || now.Enabled != before.Enabled || !reflect.DeepEqual(now.Definition, before.Definition) {
 			return errors.New("launcher task changed during installation")
 		}
 		enabled := enable || before.Exists && before.Enabled
@@ -185,8 +263,28 @@ func (a *app) launcherWindowsPrepareInstall(p launcherPaths, raw []byte, enable,
 		if e != nil {
 			return e
 		}
-		if !final.Exists || !reflect.DeepEqual(final.Definition, def) || final.Enabled != enabled || (start && !final.Active) || (!start && !before.Active && final.Active) {
+		if start && final.Waiting {
+			return errLauncherEnded
+		}
+		if !final.Exists || !reflect.DeepEqual(final.Definition, def) || final.Enabled != enabled || (start && !final.Active) || (!start && !now.Active && final.Active) {
 			return errors.New("launcher task final installation verification failed")
+		}
+		return nil
+	}
+	return func() error {
+		err := apply()
+		if ended := launcherEndedError(""); errors.As(err, &ended) {
+			// The check needs a finished installation, but no launcher that runs.
+			flags, missing := a.commandSelection()
+			return fmt.Errorf("%w; to find the cause, run the same command without --start, and then vecnet%s launcher check%s", err, flags, missing)
+		}
+		if err != nil {
+			return fmt.Errorf("%w; the launcher is not completely installed, so run the same launcher install --write command again", err)
+		}
+		// One that stays only names tasks that are vecnet's own.
+		if root, err := launcherOpenDir(filepath.Dir(p.Unit), filepath.Dir(p.Unit), false); err == nil {
+			_ = root.Remove(launcherInstallPendingFile)
+			root.Close()
 		}
 		return nil
 	}, nil
@@ -238,7 +336,7 @@ func (a *app) launcherWindowsManagerRestart(meta launcherManaged) error {
 }
 func (a *app) launcherWindowsStatus(p launcherPaths, configured, installed bool, m launcherInstall) error {
 	active, enabled := "unknown", "unknown"
-	managerError := ""
+	managerError, note := "", ""
 	if installed {
 		ctl, err := newLauncherTaskController(a)
 		if err == nil {
@@ -249,12 +347,17 @@ func (a *app) launcherWindowsStatus(p launcherPaths, configured, installed bool,
 				if !state.Exists {
 					active, enabled = "not-found", "not-found"
 				} else {
-					active, enabled = "inactive", "disabled"
-					if state.Active {
-						active = "active"
-					}
-					if state.Enabled {
-						enabled = "enabled"
+					active, enabled = state.status()
+					switch {
+					case state.Waiting:
+						note = "the launcher ended with an error and is about to be started again"
+					case state.Enabled && !state.Active:
+						var meta launcherManaged
+						raw, e := launcherReadPath(filepath.Join(filepath.Dir(p.Manifest), "managed.json"), true)
+						if e != nil || launcherDecode(raw, &meta) != nil {
+							meta = launcherManaged{Profile: p.Name, Node: m.Node, SourceDefault: true, PublicBinDefault: true}
+						}
+						note = "the launcher " + launcherStopped(meta)
 					}
 				}
 			}
@@ -264,7 +367,31 @@ func (a *app) launcherWindowsStatus(p launcherPaths, configured, installed bool,
 			managerError = fmt.Sprint(err)
 		}
 	}
-	return a.emitValue(map[string]any{"profile": p.Name, "configured": configured, "installed": installed, "config_path": p.Config, "unit": p.Unit, "manager": "windows-task-scheduler", "active": active, "enabled": enabled, "runtime": m, "manager_error": managerError})
+	report := map[string]any{"profile": p.Name, "configured": configured, "installed": installed, "config_path": p.Config, "unit": p.Unit, "manager": "windows-task-scheduler", "active": active, "enabled": enabled, "runtime": m, "manager_error": managerError}
+	if note != "" {
+		report["note"] = note
+	}
+	return a.emitValue(report)
+}
+
+// launcherStopped is about an enabled launcher whose task does not run. A repair does
+// not start it, because its user may have stopped it.
+func launcherStopped(meta launcherManaged) string {
+	return "is enabled but not running; it starts at the next logon; to start it now, run " + launcherInstallCommand(meta, true)
+}
+
+// launcherStoppedMeanwhile reports whether the launcher ran when its pending upgrade
+// began. The repair that ends that upgrade says itself that the launcher stays stopped.
+func launcherStoppedMeanwhile(meta launcherManaged) bool {
+	dir := filepath.Dir(meta.ManifestPath)
+	root, err := launcherOpenDir(dir, dir, false)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	raw, err := launcherManagedRead(root, "repair-pending.json")
+	var intent launcherRepairIntent
+	return err == nil && launcherDecode(raw, &intent) == nil && intent.WasActive
 }
 
 func launcherNodeOutput(ctx context.Context, node string) ([]byte, error) {

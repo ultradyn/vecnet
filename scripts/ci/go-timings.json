@@ -1902,7 +1902,11 @@
         "TestWindowsSavedSetupLeavesHooksWithoutAProgram": 0.05,
         "TestWindowsSavedSetupNamesTheInstalledProgram": 0.29,
         "TestWindowsSettingsKeepOtherPrograms": 0.01,
-        "TestWindowsSettingsNameAnAbsoluteProgram": 0.34
+        "TestWindowsSettingsNameAnAbsoluteProgram": 0.34,
+        "TestCommandsAreForTheShellsOfThisSystem": 0.01,
+        "TestPrintedCommandsOnWindows": 0.01,
+        "TestShellQuoteForPOSIX": 0.01,
+        "TestShellQuoteForWindows": 0.01
       },
       "github.com/XertroV/vecnet/internal/httpapi": {
         "TestDrainInterruptsBackpressuredSend": 1,
@@ -5088,7 +5092,7 @@
         "TestBackgroundRepairLeavesHooksInstalledMeanwhile": 0.72,
         "TestEnrollmentForMissingDirectoryWaitsForExplicitRepair": 0.9,
         "TestEnrollmentKeepsHooksOfAnotherBuild": 0.66,
-        "TestUserHooksOfDeletedProjectFollowTheirRecord": 2.58,
+        "TestUserHooksOfDeletedProjectFollowTheirRecord": 8.78,
         "TestPendingEnrollmentSaysThatRepairReplacesRuntime": 4.13,
         "TestRepairFromWorktreeLeavesSavedSetup": 0.09,
         "TestPrefsInterruptedRequest": 0.01,
@@ -5618,7 +5622,34 @@
         "TestWindowsSavedSetupLeavesHooksWithoutAProgram": 0.3,
         "TestWindowsSavedSetupNamesTheInstalledProgram": 2.56,
         "TestWindowsSettingsKeepOtherPrograms": 0.01,
-        "TestWindowsSettingsNameAnAbsoluteProgram": 1.56
+        "TestWindowsSettingsNameAnAbsoluteProgram": 1.56,
+        "TestCommandsAreForTheShellsOfThisSystem": 0.01,
+        "TestLauncherWindowsEnabledLauncherThatIsStoppedIsReported": 6.42,
+        "TestLauncherWindowsExecutableBehindALink": 0.07,
+        "TestLauncherWindowsHostBetweenTwoRuns": 2.03,
+        "TestLauncherWindowsHostEndsWithTheLauncher": 2.93,
+        "TestLauncherWindowsHostStartsAnEndedLauncherAgain": 8.89,
+        "TestLauncherWindowsHostWaitsForANodeThatIsReplaced": 10.01,
+        "TestLauncherWindowsHostWaitsOnlyWithoutItsNode": 0.34,
+        "TestLauncherWindowsInstallAfterUpgradesAndSetup": 2.44,
+        "TestLauncherWindowsInstallAfterUpgradesThatDidNotFinish": 2.12,
+        "TestLauncherWindowsInstallAfterUpgradesWithAnotherPath": 5.36,
+        "TestLauncherWindowsInstallAgainAfterAFailedRegistration": 3.15,
+        "TestLauncherWindowsInstallBesideATaskThatStartsOrEnds": 1.03,
+        "TestLauncherWindowsInstallOfALauncherThatEnds": 1.46,
+        "TestLauncherWindowsKnowsEveryReleasedHost": 0.01,
+        "TestLauncherWindowsLauncherThatDoesNotStayUp": 5.82,
+        "TestLauncherWindowsPathThatIsTooLongForTheTask": 0.78,
+        "TestLauncherWindowsRefusedExecutableOnThePath": 0.01,
+        "TestLauncherWindowsScheduledTaskStartsTheLauncherAgain": 16.25,
+        "TestLauncherWindowsScriptsImportTheirCommands": 11.08,
+        "TestLauncherWindowsStartWhileItsFileIsOpen": 3.09,
+        "TestLauncherWindowsStoppedLauncherIsReportedOnce": 4.57,
+        "TestLauncherWindowsTaskOfAnEarlierReleaseIsRecognized": 0.21,
+        "TestPrintedCommandsOnWindows": 0.01,
+        "TestShellQuoteForPOSIX": 0.01,
+        "TestShellQuoteForWindows": 0.01,
+        "TestShellQuoteInBothShellsOfWindows": 0.89
       },
       "github.com/XertroV/vecnet/internal/hub": {
         "TestHistoryGCImplicitLoopParent": 9.87,
@@ -6286,7 +6317,16 @@
         "TestWindowsUpgradeRecoversAfterFourInterruptions": 0.46,
         "TestWindowsUpgradeRecoversAfterTwoInterruptions": 0.41,
         "TestWindowsUpgradeRemovesTheStartOfTheOldRelease": 0.73,
-        "TestWindowsUpgradesKeepTwoReleases": 0.29
+        "TestWindowsUpgradesKeepTwoReleases": 0.29,
+        "TestWindowsDeliveryStartWhileItsFileIsOpen": 2.85,
+        "TestWindowsHostEndsWithDeliveryThatDoesNotStart": 7.81,
+        "TestWindowsHostStartsEndedDeliveryAgain": 9.06,
+        "TestWindowsNodeEnded": 0.11,
+        "TestWindowsRepairLeavesAStartingTaskAlone": 0.35,
+        "TestWindowsRepairOfDeliveryThatKeepsEnding": 0.74,
+        "TestWindowsScheduledTaskStartsDeliveryAgain": 10.58,
+        "TestWindowsScriptsImportTheirCommands": 5.33,
+        "TestWindowsTaskSchedulerWithoutAnAnswer": 0.01
       },
       "github.com/XertroV/vecnet/internal/blob": {
         "TestR2HeadDownloadPersistedGrant": 0.93,
@@ -9573,6 +9613,97 @@
               "id": 160837990073,
               "name": "test-go-windows-x64 (5)",
               "sha256": "2804b0fc627955e505cd52821dacecdab8fc42a7fac67742c9e5c55b7fcc6645"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "roots without a hint take the maximum complete PASS time of this run; a hint is raised to it when that is more than twice the hint and 2 s; hints of launcher tests that no longer exist are dropped; no other field changed",
+      "linux": {
+        "added": 4,
+        "raised": 0
+      },
+      "windows": {
+        "added": 36,
+        "raised": 1
+      },
+      "dropped": [],
+      "sources": [
+        {
+          "sha": "380bd3b335d2d71fb93c18be9f45468af6f5c03b",
+          "run": 52072107351,
+          "attempt": 1,
+          "logs": [
+            {
+              "id": 161009495632,
+              "name": "test-go-linux (0)",
+              "sha256": "d78ffa369ed0aac1ecc4a55a3cdaf99ac689651f74bf2b990b81e5152454e317"
+            },
+            {
+              "id": 161009495732,
+              "name": "test-go-linux (1)",
+              "sha256": "8b60dd4604ab1a7f5afc654e7d7eb7ab3ca751a17f0ca2800444cd53619d066b"
+            },
+            {
+              "id": 161009396096,
+              "name": "test-go-windows-arm (0)",
+              "sha256": "89e22a96c269d8090e06019aa1ce8e2aa8eac6a98f071017b435e9b3078c192a"
+            },
+            {
+              "id": 161009396106,
+              "name": "test-go-windows-arm (1)",
+              "sha256": "9a951cc7b11414b29f174a4001fea7727db3db5e09aafd8e990e112013f47e21"
+            },
+            {
+              "id": 161009396113,
+              "name": "test-go-windows-arm (2)",
+              "sha256": "92283085953e98237f8f3983fdb263a94cdeb13972f73bd3b1906c725f0050a0"
+            },
+            {
+              "id": 161009396145,
+              "name": "test-go-windows-arm (3)",
+              "sha256": "787fe6479e11750c2c4a73c7eadbba92f507bb2b74b344a03b065c72a543819c"
+            },
+            {
+              "id": 161009396082,
+              "name": "test-go-windows-arm (4)",
+              "sha256": "e3f66404e6753b736c76ef9408c8cb53f8044f402849cd794e00dfbb1e2f2cc3"
+            },
+            {
+              "id": 161009396075,
+              "name": "test-go-windows-arm (5)",
+              "sha256": "a3915f722b4e85b44cf6d710f52b292f539dace6531a07c7c34454273139345b"
+            },
+            {
+              "id": 161009447686,
+              "name": "test-go-windows-x64 (0)",
+              "sha256": "cb8b6d7ee9a0917c8d983827aff6c9a14d547a88ec5e3f2435847d4291ba405f"
+            },
+            {
+              "id": 161009447690,
+              "name": "test-go-windows-x64 (1)",
+              "sha256": "d64113df55373c87e497a54eda3b285e3bff3a8a31e253b5b70df89cf503d263"
+            },
+            {
+              "id": 161009447651,
+              "name": "test-go-windows-x64 (2)",
+              "sha256": "7453deddc2c5f871e6608b5bd558a563a0f0d7240d2a1e3d7bd820809f18c5fa"
+            },
+            {
+              "id": 161009447744,
+              "name": "test-go-windows-x64 (3)",
+              "sha256": "e7ad13ae3d0ebe4d25971298bb890f911f8fd2fd726d198373d13c8d5c2a2df9"
+            },
+            {
+              "id": 161009447671,
+              "name": "test-go-windows-x64 (4)",
+              "sha256": "4233f2d97852b798db694e2b485b2bf967a52e3e9911ad8be1ec57b8b964c4bf"
+            },
+            {
+              "id": 161009447632,
+              "name": "test-go-windows-x64 (5)",
+              "sha256": "abea48ef682753c0fe7e847fee3d631791e2dc22fd2a30fd8516d1a8da99c363"
             }
           ]
         }

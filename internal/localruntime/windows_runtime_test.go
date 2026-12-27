@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -30,6 +31,7 @@ type windowsTestHost struct {
 	calls    []string
 	fail     string
 	conflict bool
+	started  func(windowsTask) // what the task does when it starts
 }
 
 func decodeTaskInput(args []string) (struct {
@@ -89,6 +91,9 @@ func (h *windowsTestHost) run(ctx context.Context, name string, args ...string) 
 		h.task = taskState{Exists: true, Safe: true, Enabled: true, State: 3, XML: "owned-test-xml", Definition: in.Definition}
 	case "start":
 		h.task.State = 4
+		if h.started != nil {
+			h.started(in.Definition)
+		}
 	case "stop":
 		h.task.State = 3
 	case "enable":
@@ -324,6 +329,178 @@ func TestWindowsRepairBacksUpAndRestarts(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+// windowsTestProcess starts a program that runs until end. Its process id is given to no
+// other process during the test.
+func windowsTestProcess(t *testing.T) (pid uint32, end func()) {
+	t.Helper()
+	sys, e := systemDirectory()
+	if e != nil {
+		t.Fatal(e)
+	}
+	c := exec.Command(filepath.Join(sys, "cmd.exe"), "/d", "/q")
+	platform.Background(c)
+	in, e := c.StdinPipe()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = c.Start(); e != nil {
+		t.Fatal(e)
+	}
+	end = sync.OnceFunc(func() { in.Close(); _ = c.Wait() })
+	t.Cleanup(end)
+	h, e := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(c.Process.Pid))
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { windows.CloseHandle(h) })
+	return uint32(c.Process.Pid), end
+}
+
+// windowsTestAck writes the acknowledgement of a start by this process.
+func windowsTestAck(t *testing.T, home, release string, pid uint32) {
+	t.Helper()
+	self, e := os.Executable()
+	if e != nil {
+		t.Fatal(e)
+	}
+	raw, e := json.Marshal(map[string]any{"schema": 1, "pid": pid, "release": release, "node": self})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(root(home), "delivery-active.json"), raw, 0600); e != nil {
+		t.Fatal(e)
+	}
+}
+
+// The process of an acknowledgement has gone only when that is certain.
+func TestWindowsNodeEnded(t *testing.T) {
+	self, e := os.Executable()
+	if e != nil {
+		t.Fatal(e)
+	}
+	ended, end := windowsTestProcess(t)
+	end()
+	other, _ := windowsTestProcess(t)
+	soon, earlier := time.Now().Add(time.Second), time.Now().Add(-time.Hour)
+	for name, tc := range map[string]struct {
+		pid   uint32
+		at    time.Time
+		ended bool
+	}{
+		"a Node that runs":                     {uint32(os.Getpid()), soon, false},
+		"one that runs, with a renamed file":   {other, soon, false},
+		"one that has ended":                   {ended, soon, true},
+		"no such process":                      {0x7ffffffc, soon, true},
+		"another program that got the id":      {other, earlier, true},
+		"no process id in the acknowledgement": {0, soon, false},
+	} {
+		if got := NodeEnded(tc.pid, self, tc.at); got != tc.ended {
+			t.Errorf("%s: ended %t", name, got)
+		}
+	}
+}
+
+// The script of the task goes on while delivery is down, so the state of the task alone
+// says that delivery runs. Every repair has to start it, and to say when it ends again.
+func TestWindowsRepairOfDeliveryThatKeepsEnding(t *testing.T) {
+	ended, end := windowsTestProcess(t)
+	end()
+	o, h := windowsFixture(t)
+	h.task.EnginePID = uint32(os.Getpid())
+	h.started = func(d windowsTask) {
+		h.task.EnginePID = uint32(os.Getpid())
+		windowsTestAck(t, o.Home, d.Directory, uint32(os.Getpid()))
+	}
+	ensureWindowsTest(t, o)
+	quiet := func() {
+		t.Helper()
+		h.calls = nil
+		if r, e := Preview(t.Context(), o); e != nil || r.Changed {
+			t.Errorf("the preview for delivery that runs: %+v %v", r, e)
+		}
+		if ensureWindowsTest(t, o).Changed || strings.Contains(strings.Join(h.calls, ","), "st") {
+			t.Errorf("a repair of delivery that runs: calls %v", h.calls)
+		}
+	}
+	quiet()
+	works := h.started
+	h.started = func(d windowsTask) { windowsTestAck(t, o.Home, d.Directory, ended) }
+	h.started(h.task.Definition)
+	if r, e := Preview(t.Context(), o); e != nil || !r.Changed {
+		t.Errorf("the preview: %+v %v", r, e)
+	}
+	older := o
+	older.Version, older.Automatic = "v0", true
+	var kept *KeptError
+	if _, e := Ensure(t.Context(), older); !errors.As(e, &kept) || kept.Active {
+		t.Errorf("an automatic repair by another version: %v, active: %t", e, kept != nil && kept.Active)
+	}
+	// The scheduler script also refuses when delivery ends before it has looked.
+	for _, h.fail = range []string{"", "verify"} {
+		h.calls = nil
+		if _, e := Ensure(t.Context(), o); e == nil || !strings.Contains(e.Error(), "ended with an error right after its start; its task goes on") {
+			t.Errorf("a repair: %v", e)
+		}
+		if calls := strings.Join(h.calls, ","); !strings.Contains(calls, "stop,") || !strings.Contains(calls, "start,") {
+			t.Errorf("a repair did not start delivery: %s", calls)
+		}
+	}
+	h.started, h.fail = works, ""
+	if !ensureWindowsTest(t, o).Changed {
+		t.Error("delivery was not started once it works again")
+	}
+	quiet()
+}
+
+// A start that is under way must not be interrupted, and neither delivery about which
+// nothing is known.
+func TestWindowsRepairLeavesAStartingTaskAlone(t *testing.T) {
+	o, h := windowsFixture(t)
+	r := ensureWindowsTest(t, o)
+	ended, end := windowsTestProcess(t)
+	end()
+	ack := filepath.Join(root(o.Home), "delivery-active.json")
+	for name, prepare := range map[string]func(){
+		"no acknowledgement": func() { _ = os.Remove(ack) },
+		"of an earlier logon": func() {
+			windowsTestAck(t, o.Home, r.Release, ended)
+			_ = os.Chtimes(ack, time.Time{}, time.Now().Add(-240*time.Hour))
+		},
+		"of another release":  func() { windowsTestAck(t, o.Home, filepath.Join(root(o.Home), "other"), ended) },
+		"not a whole file":    func() { _ = os.WriteFile(ack, []byte(`{"schema":1,`), 0600) },
+		"no id of the script": func() { windowsTestAck(t, o.Home, r.Release, ended); h.task.EnginePID = 0 },
+		"no process id in it": func() { windowsTestAck(t, o.Home, r.Release, 0) },
+	} {
+		h.task.EnginePID, h.calls = uint32(os.Getpid()), nil
+		prepare()
+		if ensureWindowsTest(t, o).Changed || strings.Contains(strings.Join(h.calls, ","), "st") {
+			t.Errorf("%s: calls %v", name, h.calls)
+		}
+	}
+}
+
+// PowerShell says nothing when it is stopped, so the refusal has to say that it was slow.
+func TestWindowsTaskSchedulerWithoutAnAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		o := Options{Home: t.TempDir(), Run: func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+			<-ctx.Done()
+			return nil, errors.New("exit status 1")
+		}}
+		if _, e := taskCommand(t.Context(), o, "register", windowsTask{}, ""); e == nil || !strings.Contains(e.Error(), "register had no answer after 20 s") {
+			t.Error(e)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		if _, e := taskCommand(ctx, o, "stop", windowsTask{}, ""); e == nil || !strings.Contains(e.Error(), "ran out of time, the last 3.0 s of it in Task Scheduler stop") {
+			t.Error(e)
+		}
+		o.Run = func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("exit status 1") }
+		if _, e := taskCommand(t.Context(), o, "register", windowsTask{}, ""); e == nil || !strings.Contains(e.Error(), "register failed") {
+			t.Error(e)
+		}
+	})
+}
 func TestWindowsReenableDoesNotRestart(t *testing.T) {
 	o, h := windowsFixture(t)
 	ensureWindowsTest(t, o)
@@ -403,6 +580,321 @@ func TestWindowsUnknownReleaseFailsBeforePending(t *testing.T) {
 	}
 	if Installed(o.Home) {
 		t.Fatal("unrecognized release authorized pending repair")
+	}
+}
+
+// Windows PowerShell can take half a minute to search all modules for a command, so a
+// script may only use what is built in or comes from the modules that it imports.
+func TestWindowsScriptsImportTheirCommands(t *testing.T) {
+	ps := windowsTestPowerShell(t)
+	check, e := os.ReadFile(filepath.Join("testdata", "powershell-commands.ps1"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for name, tc := range map[string]struct{ script, want string }{
+		"the task script":             {taskScript, ""},
+		"the script of the task":      {windowsHost, ""},
+		"no import":                   {"$PSModuleAutoLoadingPreference='None';Get-Date", "Get-Date"},
+		"a command of another one":    {PowerShellStart("Microsoft.PowerShell.Utility") + "Join-Path a b;Get-Date", "Join-Path"},
+		"a command before its import": {"Get-Date;" + PowerShellStart("Microsoft.PowerShell.Utility"), "Get-Date"},
+		"an import by name":           {PowerShellStart("Microsoft.PowerShell.Utility") + "Import-Module CimCmdlets", "not by its path: Import-Module CimCmdlets"},
+		"the search is on":            {strings.Replace(PowerShellStart("Microsoft.PowerShell.Utility"), "None", "All", 1), "searches for commands"},
+	} {
+		wg.Go(func() {
+			c := exec.CommandContext(t.Context(), ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShell(string(check)))
+			platform.Background(c)
+			var errs strings.Builder
+			c.Stdin, c.Stderr = strings.NewReader(tc.script), &errs
+			if b, e := c.Output(); e != nil || strings.TrimSpace(string(b)) != tc.want {
+				t.Errorf("%s: %q, want %q: %v %s", name, b, tc.want, e, &errs)
+			}
+		})
+	}
+}
+
+// windowsTestPowerShell returns the path of a PowerShell that runs.
+func windowsTestPowerShell(t *testing.T) string {
+	t.Helper()
+	ps, e := powershellPath()
+	if e != nil {
+		t.Fatal(e)
+	}
+	probe := exec.CommandContext(t.Context(), ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShell("[Console]::Out.Write(6*7)"))
+	platform.Background(probe)
+	if b, e := probe.Output(); e != nil || string(b) != "42" {
+		if os.Getenv("GITHUB_ACTIONS") == "true" {
+			t.Fatalf("PowerShell does not run: %v %q", e, b)
+		}
+		t.Skipf("no PowerShell here: %v %q", e, b)
+	}
+	return ps
+}
+
+// windowsTestScript prepares the script of the delivery task and the task, with the
+// given module in place of the one that starts delivery. The script names its
+// waits, which last a hundredth, and takes a run that leaves the file long for a long
+// one. runs reads what the module noted.
+func windowsTestScript(t *testing.T, module string) (d windowsTask, home string, runs func() []windowsTestRun) {
+	t.Helper()
+	windowsTestPowerShell(t)
+	node, e := exec.LookPath("node.exe")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if home, e = windowsHome(t.TempDir()); e != nil {
+		t.Fatal(e)
+	}
+	release := filepath.Join(root(home), strings.Repeat("c", 64))
+	if e = platform.MkdirAll(release, 0700); e != nil {
+		t.Fatal(e)
+	}
+	script := windowsHost
+	for _, change := range [][2]string{{"Start-Sleep -Seconds $wait", "[Console]::Out.WriteLine('waits '+$wait);Start-Sleep -Milliseconds (10*$wait)"}, {".TotalMinutes -ge 10", ".TotalMinutes -ge 0 -and (Test-Path -LiteralPath '" + filepath.Join(release, "long") + "')"}} {
+		if strings.Count(script, change[0]) != 1 {
+			t.Fatalf("the script does not have %q once", change[0])
+		}
+		script = strings.Replace(script, change[0], change[1], 1)
+	}
+	for name, text := range map[string]string{"windows-host.ps1": script, "windows-delivery.mjs": windowsTestModule + module} {
+		if e = atomicWrite(filepath.Join(release, name), []byte(text), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	raw, e := windowsDefinition(home, node, release)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = json.Unmarshal(raw, &d); e != nil {
+		t.Fatal(e)
+	}
+	return d, home, func() (runs []windowsTestRun) {
+		t.Helper()
+		log, _ := os.ReadFile(filepath.Join(release, "runs.txt"))
+		for line := range strings.Lines(string(log)) {
+			var run windowsTestRun
+			if e := json.Unmarshal([]byte(line), &run); e != nil {
+				t.Fatal(e)
+			}
+			wr, e := windowsRoot()
+			if e != nil {
+				t.Fatal(e)
+			}
+			if want := []string{filepath.Join(release, "windows-delivery.mjs"), home, wr}; !slices.EqualFunc(run.Args, want, strings.EqualFold) || !strings.EqualFold(run.Cwd, release) || run.Profile != "" || run.Home != home {
+				t.Fatalf("started with %+v, want the arguments %q", run, want)
+			}
+			runs = append(runs, run)
+		}
+		return runs
+	}
+}
+
+// runWindowsTestScript runs the script as the task does.
+func runWindowsTestScript(t *testing.T, module string) (code int, runs []windowsTestRun, waits []string, errs string) {
+	t.Helper()
+	d, _, noted := windowsTestScript(t, module)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	c := exec.CommandContext(ctx, d.Command)
+	c.SysProcAttr = &syscall.SysProcAttr{CmdLine: windowsQuote(d.Command) + " " + d.Arguments, HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	c.Env = append(os.Environ(), "VECNET_PROFILE=of the shell")
+	c.WaitDelay = time.Second
+	var said strings.Builder
+	c.Stderr = &said // Windows PowerShell writes its progress there as XML
+	output, _ := c.Output()
+	return c.ProcessState.ExitCode(), noted(), strings.Fields(strings.ReplaceAll(string(output), "waits", "")), said.String()
+}
+
+type windowsTestRun struct {
+	Child              int
+	Left               *bool
+	Began, Ended       int64
+	Args               []string
+	Cwd, Home, Profile string
+}
+
+// note acknowledges the start and notes the run. end does that too, unless it is told
+// not to acknowledge, and exits with the code.
+const windowsTestModule = `import{appendFileSync,readFileSync,writeFileSync}from'node:fs';import{spawn}from'node:child_process';import{join,dirname}from'node:path';import{fileURLToPath}from'node:url';
+const release=dirname(fileURLToPath(import.meta.url)),log=join(release,'runs.txt'),began=Date.now();
+let runs=[];try{runs=readFileSync(log,'utf8').trim().split('\n').map(line=>JSON.parse(line));}catch{}
+const run=runs.length+1;let left=null,child=0;
+const note=()=>{writeFileSync(join(dirname(release),'delivery-active.json'),JSON.stringify({schema:1,pid:process.pid,release,node:process.execPath}));write();};
+const end=(code,ack=true)=>{ack?note():write();process.exit(code);};
+const write=()=>appendFileSync(log,JSON.stringify({child,left,began,ended:Date.now(),args:process.argv.slice(1),cwd:process.cwd(),home:process.env.HOME,profile:process.env.VECNET_PROFILE??''})+'\n');
+`
+
+// The task runs this script once, so the script has to start delivery again that ended
+// with an error. Nothing of a run may be left when the next one starts.
+func TestWindowsHostStartsEndedDeliveryAgain(t *testing.T) {
+	code, runs, waits, errs := runWindowsTestScript(t, `if(run===1)child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore'}).pid;
+if(run===2)try{process.kill(runs[0].child,0);left=true;}catch{left=false;}
+setTimeout(()=>{if(run===4)writeFileSync(join(release,'long'),'');end([1,3,1,1,0][run-1]);},100);
+`)
+	if code != 0 || len(runs) != 5 {
+		t.Fatalf("exit %d after %d runs, want 5, of which the last ends in order: %s", code, len(runs), errs)
+	}
+	if runs[1].Left == nil || *runs[1].Left {
+		t.Error("a process of the first run was still there in the second one")
+	}
+	// The fourth run was a long one.
+	if !slices.Equal(waits, []string{"10", "20", "40", "10"}) {
+		t.Errorf("waited %q", waits)
+	}
+	if waited := runs[3].Began - runs[2].Ended; waited < 380 {
+		t.Errorf("the third wait lasted %d ms, want 400", waited)
+	}
+}
+
+// An upgrade checks its start, and has to see at once that a release does not start.
+func TestWindowsHostEndsWithDeliveryThatDoesNotStart(t *testing.T) {
+	if code, runs, _, errs := runWindowsTestScript(t, "end(7,false);"); code != 7 || len(runs) != 1 {
+		t.Fatalf("exit %d after %d runs: %s", code, len(runs), errs)
+	}
+}
+
+// Another program can have the file of the last start open while delivery replaces it:
+// vecnet that checks the start, or a virus scanner.
+func TestWindowsDeliveryStartWhileItsFileIsOpen(t *testing.T) {
+	node, e := exec.LookPath("node.exe")
+	if e != nil {
+		t.Fatal(e)
+	}
+	wr, e := windowsRoot()
+	if e != nil {
+		t.Fatal(e)
+	}
+	for name, tc := range map[string]struct {
+		held   time.Duration
+		starts bool
+	}{"for a moment": {600 * time.Millisecond, true}, "for good": {time.Minute, false}} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			release, ack := filepath.Join(root(home), strings.Repeat("d", 64)), filepath.Join(root(home), "delivery-active.json")
+			for path, text := range map[string]string{filepath.Join(release, "windows-delivery.mjs"): windowsBootstrap, filepath.Join(release, "connectors", "launcher", "src", "codex", "delivery-main.ts"): "", ack: ""} {
+				if e := platform.MkdirAll(filepath.Dir(path), 0700); e != nil {
+					t.Fatal(e)
+				}
+				if e := os.WriteFile(path, []byte(text), 0600); e != nil {
+					t.Fatal(e)
+				}
+			}
+			path, e := windows.UTF16PtrFromString(ack)
+			if e != nil {
+				t.Fatal(e)
+			}
+			handle, e := windows.CreateFile(path, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+			if e != nil {
+				t.Fatal(e)
+			}
+			let := sync.OnceFunc(func() { windows.CloseHandle(handle) })
+			defer let()
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			c := exec.CommandContext(ctx, node, "--disable-warning=ExperimentalWarning", "--experimental-strip-types", filepath.Join(release, "windows-delivery.mjs"), home, wr)
+			c.Dir = release
+			began := time.Now()
+			defer time.AfterFunc(tc.held, let).Stop()
+			out, e := c.CombinedOutput()
+			raw, readErr := os.ReadFile(ack)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if (e == nil) != tc.starts || (len(raw) > 0) != tc.starts {
+				t.Fatalf("after %s: %v, acknowledgement %q: %s", time.Since(began), e, raw, out)
+			}
+		})
+	}
+}
+
+// Only a real Task Scheduler shows that its task goes on between two runs. CI allows
+// 50 s for all tests of a process, so the script waits a tenth of a second and not ten,
+// and this gives up after 18, or earlier when the tests before it have used the time.
+func TestWindowsScheduledTaskStartsDeliveryAgain(t *testing.T) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" && os.Getenv("VECNET_TEST_NATIVE_SCHEDULER") != "1" {
+		t.Skip("set VECNET_TEST_NATIVE_SCHEDULER=1 to register a task of this user for a moment")
+	}
+	d, home, runs := windowsTestScript(t, `if(run===1)setTimeout(()=>end(1),300);else{note();setInterval(()=>{},1000);}`)
+	d.Name = "vecnet-test-" + strings.TrimPrefix(d.Name, "vecnet-codex-delivery-")
+	o := Options{Home: home, Getenv: os.Getenv}
+	native := windowsRunner(o)
+	said := ""
+	o.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		b, e := native(ctx, name, args...)
+		if e != nil {
+			said = fmt.Sprintf("%v: %s", e, b)
+		}
+		return b, e
+	}
+	began, limit := time.Now(), 18*time.Second
+	last := began.Add(30 * time.Second)
+	if end, ok := t.Deadline(); ok && end.Add(-10*time.Second).Before(last) { // which the cleanup needs
+		last = end.Add(-10 * time.Second)
+		limit = min(limit, last.Sub(began)-6*time.Second)
+	}
+	ctx, cancel := context.WithDeadline(t.Context(), last)
+	defer cancel()
+	// ask runs a small script about the folder $f of the scheduler.
+	ask := func(script string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		b, e := native(ctx, d.Command, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShell("$ProgressPreference='SilentlyContinue';"+PowerShellStart("Microsoft.PowerShell.Utility")+`$s=New-Object -ComObject Schedule.Service;$s.Connect();$f=$s.GetFolder('\');`+script))
+		return string(b), e
+	}
+	t.Cleanup(func() {
+		if b, e := ask(`foreach($t in @($f.GetTasks(1)|Where-Object {$_.Name -eq '` + d.Name + `'})){$t.Stop(0);$f.DeleteTask($t.Name,0)}`); e != nil {
+			t.Errorf("the task %s may still be there: %v %s", d.Name, e, b)
+		}
+	})
+	state, e := taskCommand(ctx, o, "register", d, "")
+	if e != nil {
+		for _, refusal := range []string{"0x80070005", "E_ACCESSDENIED", "Access is denied"} {
+			if strings.Contains(said, refusal) {
+				t.Skipf("this user may not register a task: %s", said)
+			}
+		}
+		t.Fatalf("%v: %s", e, said)
+	}
+	if state, e = taskCommand(ctx, o, "start", d, state.XML); e != nil {
+		if strings.Contains(said, "0x80041320") || strings.Contains(said, "0x800704DD") {
+			t.Skipf("this user has no session in which a task can run: %s", said)
+		}
+		t.Fatalf("%v: %s", e, said)
+	}
+	t.Logf("registered and started after %s", time.Since(began).Round(time.Millisecond))
+	for len(runs()) < 2 {
+		if time.Since(began) < limit {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		asked := time.Now()
+		result, e := ask(`[Console]::Out.Write($f.GetTask('` + d.Name + `').LastTaskResult)`)
+		took := time.Since(asked)
+		switch {
+		case e == nil && result == "267011": // SCHED_S_TASK_HAS_NOT_RUN
+			t.Skip("the scheduler does not run a task of this user, who may have no interactive session")
+		case e == nil && result == "267009" && (took > 4*time.Second || limit < 12*time.Second): // SCHED_S_TASK_RUNNING
+			t.Skipf("this machine is too slow now: a small script took %s, and after %s the one of the task still runs, with %d starts of delivery", took, time.Since(began), len(runs()))
+		}
+		t.Fatalf("%d runs; the last result of the task is %s %v, which took %s to ask; %s", len(runs()), result, e, took, said)
+	}
+	t.Logf("the second run after %s", time.Since(began).Round(time.Millisecond))
+	if e = verifyWindowsActivation(ctx, o, d); e != nil {
+		t.Fatalf("the second run is not one of the task: %v %s", e, said)
+	}
+	if state, e = inspectTask(ctx, o, d); e != nil || state.State != 4 || state.EnginePID == 0 || state.Waiting {
+		t.Fatalf("after the second start: %+v %v %s", state, e, said)
+	}
+	if _, e = taskCommand(ctx, o, "stop", d, state.XML); e != nil {
+		t.Fatalf("%v: %s", e, said)
+	}
+	if _, e = waitTask(ctx, o, d, false); e != nil {
+		t.Fatal(e)
+	}
+	time.Sleep(time.Second) // longer than the script waits
+	if n := len(runs()); n != 2 {
+		t.Fatalf("%d runs after the stop, want 2", n)
 	}
 }
 func TestWindowsNativeSchedulerBoundary(t *testing.T) {
