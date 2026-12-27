@@ -2,11 +2,14 @@ package cli_test
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/XertroV/vecnet/internal/hub"
 	"github.com/XertroV/vecnet/internal/onboarding"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
@@ -128,10 +131,9 @@ func TestUnknownKindErrorsNameAllowedValues(t *testing.T) {
 		if code != 2 {
 			t.Fatalf("peer add unknown kind = exit %d %q, want 2", code, errs)
 		}
-		for _, want := range []string{"session", "launcher", "dot", "grokbot", "openclaw", "pagchat-bot", "operator", "source"} {
-			if !strings.Contains(errs, want) {
-				t.Errorf("peer add stderr = %q, missing %q", errs, want)
-			}
+		wantPeerKinds := "allowed peer kinds: " + strings.Join(slices.Sorted(maps.Keys(hub.PeerKinds)), ", ")
+		if !strings.Contains(errs, wantPeerKinds) {
+			t.Errorf("peer add stderr = %q, want %q", errs, wantPeerKinds)
 		}
 
 		code, _, errs = op.run("peer", "invite", "--kind", "bogus", "--name", "n")
@@ -158,11 +160,75 @@ func TestUnknownKindErrorsNameAllowedValues(t *testing.T) {
 		}
 	})
 
+	t.Run("source add names allowed source kinds", func(t *testing.T) {
+		env := testhub.Start(t)
+		op := profileUser(t, env.URL, env.OperatorSecret)
+		target, _ := env.NewPeer("session", "Target")
+
+		code, _, errs := op.run("source", "add", "--kind", "bogus", "--name", "s1", "--route", target)
+		if code != 2 {
+			t.Fatalf("source add unknown kind = exit %d %q, want 2", code, errs)
+		}
+		if !strings.Contains(errs, "allowed source kinds: github") {
+			t.Errorf("source add stderr = %q, want allowed source kinds: github", errs)
+		}
+
+		// Confirm the named source kind is accepted by the hub.
+		code, _, errs = op.run("source", "add", "--kind", "github", "--name", "s1", "--route", target)
+		if code != 0 {
+			t.Fatalf("source add --kind github = exit %d %q, want 0", code, errs)
+		}
+	})
+
+	t.Run("principal limits names allowed provisionable peer kinds", func(t *testing.T) {
+		env := testhub.Start(t)
+		op := profileUser(t, env.URL, env.OperatorSecret)
+
+		code, out, errs := op.run("--json", "principal", "add", "--name", "Provisioner")
+		if code != 0 {
+			t.Fatalf("principal add = exit %d stdout %q stderr %q", code, out, errs)
+		}
+		var created struct {
+			PrincipalID string `json:"principal_id"`
+		}
+		if err := json.Unmarshal([]byte(out), &created); err != nil || created.PrincipalID == "" {
+			t.Fatalf("principal add json = %q err %v", out, err)
+		}
+
+		var prov []string
+		for k := range hub.PeerKinds {
+			if !hub.NeverProvisionable[k] {
+				prov = append(prov, k)
+			}
+		}
+		slices.Sort(prov)
+		wantHint := "allowed provisionable peer kinds: " + strings.Join(prov, ", ")
+
+		for _, bad := range []string{"bogus", "session", "grokbot,bogus"} {
+			code, _, errs = op.run("principal", "limits", created.PrincipalID, "--max-peers", "1", "--creates-per-hour", "1", "--kinds", bad)
+			if code != 2 {
+				t.Fatalf("principal limits --kinds %q = exit %d %q, want 2", bad, code, errs)
+			}
+			if !strings.Contains(errs, wantHint) {
+				t.Errorf("principal limits --kinds %q stderr = %q, want %q", bad, errs, wantHint)
+			}
+		}
+
+		code, _, errs = op.run("principal", "limits", created.PrincipalID, "--max-peers", "1", "--creates-per-hour", "1", "--kinds", strings.Join(prov, ","))
+		if code != 0 {
+			t.Fatalf("principal limits valid kinds = exit %d %q, want 0", code, errs)
+		}
+	})
+
 	t.Run("valid kind rejected on field kind gets no allowed-kinds hint", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/v1/hub/identity" {
 				w.WriteHeader(http.StatusNotFound)
 				return
+			}
+			field := "kind"
+			if strings.HasSuffix(r.URL.Path, "/limits") {
+				field = "kinds"
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnprocessableEntity)
@@ -170,7 +236,7 @@ func TestUnknownKindErrorsNameAllowedValues(t *testing.T) {
 				"error": map[string]any{
 					"code":    "invalid_value",
 					"message": "kind rejected for another policy reason",
-					"details": map[string]any{"field": "kind"},
+					"details": map[string]any{"field": field},
 				},
 			})
 		}))
@@ -181,6 +247,8 @@ func TestUnknownKindErrorsNameAllowedValues(t *testing.T) {
 			{"peer", "add", "--kind", "session", "--name", "n"},
 			{"peer", "invite", "--kind", "session", "--name", "n"},
 			{"notice", "post", "--kind", "maintenance", "--message", "hi"},
+			{"source", "add", "--kind", "github", "--name", "s1", "--route", "peer_01ARZ3NDEKTSV4RRFFQ69G5FAV"},
+			{"principal", "limits", "prn_01ARZ3NDEKTSV4RRFFQ69G5FAV", "--max-peers", "1", "--creates-per-hour", "1", "--kinds", "grokbot"},
 		} {
 			code, _, errs := op.run(args...)
 			if code != 2 {

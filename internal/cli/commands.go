@@ -2458,9 +2458,10 @@ func (a *app) cmdPrincipal(args []string) error {
 			return usageErr(usage)
 		}
 		id := o.pos[0]
-		body := map[string]any{"max_peers": max, "creates_per_hour": rate, "kinds": o.list("kinds")}
+		kinds := o.list("kinds")
+		body := map[string]any{"max_peers": max, "creates_per_hour": rate, "kinds": kinds}
 		if err := a.call(http.MethodPut, "/v1/admin/principals/"+pathEscape(id)+"/limits", body, nil); err != nil {
-			return err
+			return addUnknownKindHint(err, "kinds", kinds, "allowed provisionable peer kinds", allowedProvisionablePeerKinds)
 		}
 		// Read after the update so the warning reflects the operator's current policy.
 		if max > 0 {
@@ -2660,9 +2661,11 @@ func rejectForeignFlags(cmd string, o opts, allowed map[string]flagKind) error {
 // Known hub kind allowlists, kept in one place in the CLI for unknown-kind
 // hints and pinned against internal/hub in kind_errors_test.go.
 var (
-	allowedPeerKinds   = []string{"dot", "grokbot", "launcher", "openclaw", "operator", "pagchat-bot", "session", "source"}
-	allowedInviteKinds = []string{"grokbot", "launcher", "openclaw", "pagchat-bot", "session"}
-	allowedNoticeKinds = []string{"moving", "restart", "maintenance"}
+	allowedPeerKinds              = []string{"dot", "grokbot", "launcher", "openclaw", "operator", "pagchat-bot", "session", "source"}
+	allowedInviteKinds            = []string{"grokbot", "launcher", "openclaw", "pagchat-bot", "session"}
+	allowedProvisionablePeerKinds = []string{"grokbot", "launcher", "openclaw", "pagchat-bot"}
+	allowedSourceKinds            = []string{"github"}
+	allowedNoticeKinds            = []string{"moving", "restart", "maintenance"}
 )
 
 // addUnknownKindHint attaches a hint naming allowed when the hub rejects field

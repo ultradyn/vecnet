@@ -148,7 +148,7 @@ func (a *app) cmdSource(args []string) error {
 		}
 		var out map[string]any
 		if err := a.call(http.MethodPost, "/v1/admin/sources", body, &out); err != nil {
-			return err
+			return addUnknownKindHint(err, "kind", []string{o.str("kind")}, "allowed source kinds", allowedSourceKinds)
 		}
 		return a.emitObject(out, "source_id", "ingress_url", "secret")
 	case sub == "list" && len(o.pos) == 1:
