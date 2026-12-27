@@ -495,3 +495,85 @@ func TestMCPExpiredCallerExpiresAt(t *testing.T) {
 		}
 	})
 }
+
+func TestExpiredThreadUnreadableExpiryFallsBackCleanly(t *testing.T) {
+	t.Run("real hub with unreadable stored expires_at falls back without interpolating it", func(t *testing.T) {
+		env := testhub.Start(t)
+		_, aSec := env.NewPeer("session", "Alice")
+		b, bSec := env.NewPeer("session", "Bob")
+		alice := profileUser(t, env.URL, aSec)
+		bob := profileUser(t, env.URL, bSec)
+
+		sent := alice.send(b, "corrupted expiry", "--wake")
+		if _, err := env.Hub.DB.Exec(`UPDATE messages SET body = json_set(body, '$.loop.expires_at', 'not-a-timestamp') WHERE msg_id = ?`, sent.MessageID); err != nil {
+			t.Fatal(err)
+		}
+
+		code, _, errs := bob.run("reply", sent.MessageID, "--thread", sent.ThreadID, "hi", "--wake")
+		if code != 2 {
+			t.Fatalf("reply = exit %d %q, want 2", code, errs)
+		}
+		if strings.Contains(errs, "closed at not-a-timestamp") {
+			t.Errorf("reply interpolated unreadable expires_at: %q", errs)
+		}
+		if !strings.Contains(errs, "this thread is closed; start a new thread") || strings.Count(errs, "new thread") != 1 {
+			t.Errorf("reply stderr = %q, want single fallback closed-thread message", errs)
+		}
+
+		replies := relayOK(t, bob, []string{
+			relayInit("2025-11-25"),
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+			relayCall(2, "vecnet_reply", map[string]any{
+				"message_id": sent.MessageID, "text": "hi", "priority": "wake", "idempotency_key": "s3-mcp-reply",
+			}),
+		})
+		relayIDs(t, replies, 1, 2)
+		got := string(replies[1].Result)
+		if strings.Contains(got, "closed at not-a-timestamp") {
+			t.Errorf("MCP reply interpolated unreadable expires_at: %s", got)
+		}
+		if !strings.Contains(got, "this thread is closed; start a new thread") || strings.Count(got, "new thread") != 2 {
+			// Appears once in content[0].text and once in structuredContent.error.message.
+			t.Errorf("MCP reply = %s, want single fallback message in text and structuredContent", got)
+		}
+	})
+
+	t.Run("older hub with unreadable expires_at falls back without interpolating it", func(t *testing.T) {
+		const (
+			thrID = "thr_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+			msgID = "msg_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/hub/identity" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if r.Method == http.MethodPost && r.URL.Path == "/v1/messages" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"code":    "expired",
+						"message": "the parent message's expires_at has passed",
+						"details": map[string]any{"expires_at": "not-a-timestamp", "in_reply_to": msgID},
+					},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		u := profileUser(t, srv.URL, "vn_peer_testsecret")
+		code, _, errs := u.run("send", "--thread", thrID, "late", "--wake")
+		if code != 2 {
+			t.Fatalf("send = exit %d %q, want 2", code, errs)
+		}
+		if strings.Contains(errs, "closed at not-a-timestamp") {
+			t.Errorf("older-hub advice interpolated unreadable expires_at: %q", errs)
+		}
+		if !strings.Contains(errs, "this thread is closed;") || !strings.Contains(errs, "new thread") {
+			t.Errorf("older-hub stderr = %q, want fallback closed-thread advice", errs)
+		}
+	})
+}

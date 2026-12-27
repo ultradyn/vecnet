@@ -109,3 +109,59 @@ func TestExpiredThreadErrorExplainsClosedThreadAndNextStep(t *testing.T) {
 		t.Fatalf("operator reply = %d %s, want 202 (sender %s)", resp.StatusCode, raw, a)
 	}
 }
+
+func TestExpiredThreadUnreadableStoredExpiryFallsBackCleanly(t *testing.T) {
+	env := testhub.Start(t)
+	_, aSec := env.NewPeer("session", "Alice")
+	b, bSec := env.NewPeer("session", "Bob")
+
+	resp, raw := env.Do(aSec, http.MethodPost, "/v1/messages", map[string]any{
+		"recipients":      []string{b},
+		"content":         map[string]any{"text": "corrupted expiry"},
+		"priority":        "wake",
+		"idempotency_key": "exp-unreadable-1",
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("initial send = %d %s", resp.StatusCode, raw)
+	}
+	var sent struct {
+		MessageID string `json:"message_id"`
+		ThreadID  string `json:"thread_id"`
+	}
+	if err := json.Unmarshal(raw, &sent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.Hub.DB.Exec(`UPDATE messages SET body = json_set(body, '$.loop.expires_at', 'not-a-timestamp') WHERE msg_id = ?`, sent.MessageID); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, raw = env.Do(bSec, http.MethodPost, "/v1/messages", map[string]any{
+		"thread_id":       sent.ThreadID,
+		"in_reply_to":     sent.MessageID,
+		"content":         map[string]any{"text": "reply"},
+		"priority":        "wake",
+		"idempotency_key": "exp-unreadable-reply",
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 (%s)", resp.StatusCode, raw)
+	}
+	var body struct {
+		Error struct {
+			Code    string         `json:"code"`
+			Message string         `json:"message"`
+			Details map[string]any `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("unmarshal %s: %v", raw, err)
+	}
+	if body.Error.Code != "expired" {
+		t.Fatalf("code = %q, want expired", body.Error.Code)
+	}
+	if body.Error.Message != "this thread is closed; start a new thread" {
+		t.Errorf("message = %q, want %q", body.Error.Message, "this thread is closed; start a new thread")
+	}
+	if body.Error.Details["expires_at"] != "not-a-timestamp" || body.Error.Details["in_reply_to"] != sent.MessageID {
+		t.Errorf("details = %+v, want expires_at=not-a-timestamp and in_reply_to=%s", body.Error.Details, sent.MessageID)
+	}
+}

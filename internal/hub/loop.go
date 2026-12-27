@@ -79,7 +79,7 @@ func (h *Hub) buildLoopSnapshot(snapshot prefs.Snapshot, parent *envelope.Messag
 		}
 		if !operator && !pExp.After(now) {
 			msg := "this thread is closed; start a new thread"
-			if parent.Loop.ExpiresAt != "" {
+			if err == nil && parent.Loop.ExpiresAt != "" {
 				msg = "this thread closed at " + parent.Loop.ExpiresAt + "; start a new thread"
 			}
 			e := E(http.StatusUnprocessableEntity, "expired", msg)
