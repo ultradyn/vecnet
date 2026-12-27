@@ -445,7 +445,14 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   const shim=join(binDir,'t3-bridge.cmd'); await writeFile(shim,'@echo off\r\n');
   await f.update(s => { s.threads[0].thread.status='idle'; s.threads[0].thread.activeRunId=null; });
   const originalExec=f.ctx.exec;
-  let spawned=0;
+  let spawned=0, sendSpawns=0;
+  let stateLock: Promise<void>=Promise.resolve();
+  const locked=<T>(fn: () => Promise<T>): Promise<T> => {
+    const run=stateLock.then(fn,fn);
+    stateLock=run.then(() => {},() => {});
+    return run;
+  };
+  const updateState=(fn: Parameters<typeof f.update>[0]) => locked(() => f.update(fn));
   f.config.bridge_bin=shim;
   f.ctx.exec=async (argv,opts) => {
     const platform=Object.getOwnPropertyDescriptor(process,'platform')!;
@@ -453,7 +460,8 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
     try { commandInvocation(argv,{PATH:binDir,PATHEXT:'.COM;.EXE;.BAT;.CMD',SystemRoot:'C:\\Windows'},binDir); }
     finally { Object.defineProperty(process,'platform',platform); }
     spawned++;
-    return originalExec([fileURLToPath(new URL('../fixtures/fake-t3-bridge.mjs',import.meta.url)),...argv.slice(1)],opts);
+    if (argv.includes('t3_thread_send')) sendSpawns++;
+    return locked(() => originalExec([fileURLToPath(new URL('../fixtures/fake-t3-bridge.mjs',import.meta.url)),...argv.slice(1)],opts));
   };
   const b=await f.backend();
   const winPlatform=Object.getOwnPropertyDescriptor(process,'platform')!;
@@ -507,11 +515,11 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   t.after(() => lane.stop());
   lane.attach(h);
   await new Promise(r => setImmediate(r));
-  const sendsBeforeLane=spawned;
+  const sendsBeforeLane=sendSpawns;
   const d=threadDelivery('thr_1','req',prose,'wake');
   await lane.handleMessage(d);
   const receipts=() => ledger.pendingOutbox(100,f.clock.now()).filter(r => r.kind==='receipt').map(r => r.payload as ReceiptBody);
-  assert.equal(spawned,sendsBeforeLane,'refused message must never spawn the bridge');
+  assert.equal(sendSpawns,sendsBeforeLane,'refused message must never spawn the bridge');
   assert.equal(receipts().length,1);
   assert.equal(receipts()[0].delivery_id,d.delivery_id);
   assert.equal(receipts()[0].state,'failed');
@@ -522,19 +530,19 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   // Advancing the clock never retries the refused message.
   f.clock.advance(120_000);
   await new Promise(r => setImmediate(r));
-  assert.equal(spawned,sendsBeforeLane);
+  assert.equal(sendSpawns,sendsBeforeLane);
   // A 5,000-byte ordinary prose message chunks under the 4,000-byte win32 cap and dispatches part 1 cleanly instead of hitting the 8,000-char .cmd limit.
   const ordinary='The launcher forwards messages from the requester to the running session and waits for the turn to finish. '.repeat(50);
   assert.ok(Buffer.byteLength(ordinary,'utf8') > 5_000);
   const longOk=threadDelivery('thr_1','req',ordinary,'wake');
   await lane.handleMessage(longOk);
-  assert.ok(spawned > sendsBeforeLane);
+  assert.equal(sendSpawns,sendsBeforeLane+1);
   assert.equal(receipts().some(r => r.delivery_id===longOk.delivery_id && r.state==='failed'),false);
 
   // Two smaller messages (< 4,000 bytes together, so flushed as one batch) that exceed 8,000 quoted chars together are split and sent individually.
   const half='a "b" '.repeat(220); // 1,320 bytes (~4,400 quoted chars each; ~8,800 together > 8,000)
   assert.ok(Buffer.byteLength(half,'utf8') * 2 < 4_000);
-  await f.update(s => { s.threads[0].thread.status='running'; s.threads[0].thread.activeRunId='run-2'; });
+  await updateState(s => { s.threads[0].thread.status='running'; s.threads[0].thread.activeRunId='run-2'; });
   await h.activity(); // updates handle state to turn_running
   ledger.updateJob('job_t3win',{sessionKind:'turn_running'});
   const b1=threadDelivery('thr_1','req',half,'wake_idle'), b2=threadDelivery('thr_1','req',half,'wake_idle');
@@ -542,11 +550,11 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   await lane.handleMessage(b2);
   const sendsBeforeSplit=(await f.calls()).filter(x => x[3]==='t3_thread_send').length;
   // Transition idle to flush both as one batch, which exceeds 8,000 quoted chars and splits so b1 sends alone while b2 stays buffered.
-  await f.update(s => { s.threads[0].thread.status='idle'; s.threads[0].thread.activeRunId=null; });
+  await lane.stop();
+  await updateState(s => { s.threads[0].thread.status='idle'; s.threads[0].thread.activeRunId=null; });
   await h.activity();
   ledger.updateJob('job_t3win',{sessionKind:'idle'});
   ledger.kv('lane:job_t3win').set('awaitingTurn','0');
-  await lane.stop();
   const lane2=createLane(ledger.job('job_t3win')!,{
     ledger, outbox, jobs, clock:f.clock, log, self:'launcher',
     caps:winCaps,
@@ -563,6 +571,7 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   assert.equal(ledger.inputs('job_t3win',['sent']).some(r => r.deliveryId===b1.delivery_id),true);
   assert.equal(ledger.inputs('job_t3win',['buffered']).some(r => r.deliveryId===b2.delivery_id),true);
   assert.equal(receipts().some(r => r.delivery_id===b1.delivery_id || r.delivery_id===b2.delivery_id),false,'split batch items must not be failed');
+  await lane2.stop();
 
   // Launch, interrupt and settle pass CommandRefusedError directly (settle does not wrap it in SettleUnfinished).
   await assert.rejects(b.launch(spec({prompt:prose}),f.hooks),
