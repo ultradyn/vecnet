@@ -1,6 +1,9 @@
 import { nodeCommand, removeTree } from './fixtures/platform.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { createRuntimeStatusReporter } from '../src/codex/runtime-status.ts';
 import type { RuntimeSnapshot, RuntimeStatusPost } from '../src/codex/runtime-status.ts';
@@ -226,4 +229,48 @@ test('runtime POST helper tells a refused reason from other failures', async t =
     const e = entry(1);
     assert.equal(await runtimeStatusPost(bin, env)(e.binding, e.engine.runtimeStatus(), new AbortController().signal), want, `case ${n}`);
   }
+});
+
+test('runtimeStatusPost resolves false on real EMFILE or missing pipes', async t => {
+  const e = entry(1);
+  for (const mode of ['null-pipes', 'throw'] as const) {
+    const mocked = t.mock.method(childProcess, 'spawn', () => {
+      if (mode === 'throw') throw Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' });
+      const child = Object.assign(new EventEmitter(), { pid: undefined, stdin: undefined, stdout: undefined, stderr: undefined, exitCode: null, signalCode: null });
+      process.nextTick(() => { child.emit('error', Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' })); child.emit('close', -24); });
+      return child;
+    });
+    syncBuiltinESMExports();
+    try {
+      const ok = await runtimeStatusPost(process.execPath, { HOME: tmpdir(), PATH: process.env.PATH || '' })(
+        e.binding, e.engine.runtimeStatus(), new AbortController().signal);
+      assert.equal(ok, false, mode);
+    } finally { mocked.mock.restore(); syncBuiltinESMExports(); }
+  }
+  if (process.platform === 'win32') return;
+  const url = new URL('../src/codex/runtime-status.ts', import.meta.url).href;
+  const script = `
+    import { openSync, closeSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import { runtimeStatusPost } from ${JSON.stringify(url)};
+    const uncaught = [];
+    process.on('uncaughtException', e => uncaught.push(String(e)));
+    process.on('unhandledRejection', e => uncaught.push(String(e)));
+    const binding = { profile: 'p1', as: '', caller: 'peer_1', hub: 'https://hub.invalid', codexHome: '/private/codex',
+      threadId: 'thread1', configPath: '/private/config.toml', generation: '0'.repeat(31) + '1',
+      createdAt: 0, expiresAt: 1000000, attended: true, origin: 'explicit' };
+    const fds = [];
+    try { while (true) fds.push(openSync('/dev/null', 'r')); } catch {}
+    let ok, err = null;
+    try { ok = await runtimeStatusPost(process.execPath, { HOME: tmpdir(), PATH: process.env.PATH || '' })(binding, { state: 'idle', delivery: 'ready' }, new AbortController().signal); }
+    catch (e) { err = String(e); }
+    for (const fd of fds) closeSync(fd);
+    await new Promise(r => setTimeout(r, 50));
+    process.stdout.write(JSON.stringify({ ok, err, uncaught }));
+  `;
+  const res = childProcess.spawnSync('bash', ['-c', 'ulimit -n 64 && exec "$@"', '_',
+    process.execPath, '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script],
+    { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(JSON.parse(res.stdout), { ok: false, err: null, uncaught: [] });
 });

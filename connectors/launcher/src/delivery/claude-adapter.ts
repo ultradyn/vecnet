@@ -303,15 +303,17 @@ export function spawnClaudeInbox(env: NodeJS.ProcessEnv, clock: Clock, spawnChil
   return (coordinates, cursor, limit) => new Promise(resolve => {
     if (!claudeConfigPathValid(coordinates.config)) { resolve(undefined); return; } // Never the daemon default.
     const childEnv = claudeScopeEnv(baseEnv, coordinates);
-    let command;
-    try { command = commandInvocation([bin, ...claudeInboxArgs(coordinates, cursor, limit)], childEnv); }
-    catch { resolve(undefined); return; }
-    const child = spawnChild(command.file, command.args, { ...command, windowsHide: true, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    let command, child: ChildProcess;
+    try {
+      command = commandInvocation([bin, ...claudeInboxArgs(coordinates, cursor, limit)], childEnv);
+      child = spawnChild(command.file, command.args, { ...command, windowsHide: true, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch { resolve(undefined); return; }
     // stderr is read only to classify a cursor refusal; it is never logged.
     let out = '', err = '', settled = false;
     const finish = (value: ClaudeCandidatePage | undefined) => { if (!settled) { settled = true; timer.cancel(); resolve(value); } };
     const timer = clock.timer(FETCH_TIMEOUT, () => terminateProcess(child));
     child.once('error', () => finish(undefined));
+    if (!child.stdout || !child.stderr) { terminateProcess(child); finish(undefined); return; }
     closeAfterExit(child);
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => { if (out.length < 2_097_152) out += chunk; });
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { if (err.length < 4096) err += chunk; });

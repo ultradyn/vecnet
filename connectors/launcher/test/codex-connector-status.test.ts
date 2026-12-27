@@ -1,14 +1,14 @@
 import { symlinkSync, writePrivate, makePrivateDirectory, removeTree } from './fixtures/platform.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
+import childProcess, { spawn } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { mkdtempSync, readFileSync, existsSync, renameSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openStatusPublisher } from '../src/codex/connector-status.ts';
+import { openStatusPublisher, windowsLock } from '../src/codex/connector-status.ts';
 
 const moduleUrl = new URL('../src/codex/connector-status.ts', import.meta.url).href;
 test('readiness lock excludes another process and releases on process death', async t => {
@@ -103,4 +103,26 @@ test('startup publishes empty readiness before the authority directory exists', 
     });
     assert.equal(existsSync(path), false, 'readiness must never create authority');
   } finally { await publisher.close(); }
+});
+
+test('windowsLock resolves undefined instead of throwing when spawn returns missing pipes or throws', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'vn-cs-win-'));
+  t.after(() => removeTree(root));
+  const path = join(root, 'bindings.json.status.json.lock');
+  for (const mode of ['null-pipes', 'throw'] as const) {
+    const mockSpawn = t.mock.method(childProcess, 'spawn', () => {
+      if (mode === 'throw') throw Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' });
+      const child = Object.assign(new EventEmitter(), { pid: undefined, stdin: undefined, stdout: undefined, stderr: undefined, exitCode: null, signalCode: null, kill() {} });
+      process.nextTick(() => { child.emit('error', Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' })); child.emit('close', -24); });
+      return child;
+    });
+    syncBuiltinESMExports();
+    try {
+      const lease = await windowsLock(path, { PATH: process.env.PATH, VECNET_BIN: process.execPath }, () => {});
+      assert.equal(lease, undefined, mode);
+    } finally {
+      mockSpawn.mock.restore();
+      syncBuiltinESMExports();
+    }
+  }
 });

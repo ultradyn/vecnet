@@ -1764,6 +1764,43 @@ test('the inbox child reports a purged or malformed cursor as rejected, anything
   assert.equal(await run(CURSOR_ERRORS.purged, 2, ''), undefined, 'nor is a read from the acked cursor (no --since)');
 });
 
+test('spawnClaudeInbox resolves undefined on real EMFILE or missing pipes', async () => {
+  const coordinates = { profile: 'p', config: BIND_CONFIG, hubEndpoint: 'https://hub.example', caller: 'peer_A', recipient: 'peer_A' };
+  for (const code of ['EMFILE', 'ENOMEM']) {
+    const got = await spawnClaudeInbox({ HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: process.execPath }, fakeClock(1000),
+      (() => refusedStart(code)) as unknown as typeof spawn)(coordinates, undefined);
+    assert.equal(got, undefined, code);
+  }
+  if (process.platform === 'win32') return;
+  const { spawnSync } = await import('node:child_process');
+  const adapterUrl = new URL('../src/delivery/claude-adapter.ts', import.meta.url).href;
+  const fixUrl = new URL('../../hub-client/testing/fixtures.ts', import.meta.url).href;
+  const script = `
+    import { openSync, closeSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import { spawnClaudeInbox } from ${JSON.stringify(adapterUrl)};
+    import { fakeClock } from ${JSON.stringify(fixUrl)};
+    const uncaught = [];
+    process.on('uncaughtException', e => uncaught.push(String(e)));
+    process.on('unhandledRejection', e => uncaught.push(String(e)));
+    const fds = [];
+    try { while (true) fds.push(openSync('/dev/null', 'r')); } catch {}
+    let got, err = null;
+    try {
+      got = await spawnClaudeInbox({ HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: process.execPath }, fakeClock(1000))(
+        { profile: 'p', config: ${JSON.stringify(BIND_CONFIG)}, hubEndpoint: 'https://hub.example', caller: 'peer_A', recipient: 'peer_A' }, undefined);
+    } catch (e) { err = String(e); }
+    for (const fd of fds) closeSync(fd);
+    await new Promise(r => setTimeout(r, 50));
+    process.stdout.write(JSON.stringify({ got: got === undefined ? 'undefined' : got, err, uncaught }));
+  `;
+  const res = spawnSync('bash', ['-c', 'ulimit -n 64 && exec "$@"', '_',
+    process.execPath, '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script],
+    { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(JSON.parse(res.stdout), { got: 'undefined', err: null, uncaught: [] });
+});
+
 // Task 6 fix round: an operator resolution racing the ack read must never be
 // lost. The ack observation marks a copy, never the index row; a refused
 // (superseded) write refreshes the index from the kv; retirement re-reads

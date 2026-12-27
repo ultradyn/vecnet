@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { openDeliveryLease } from '../src/codex/connector-status.ts';
-import { createClaudeSnapshots, createClaudeStatus } from '../src/delivery/claude-status.ts';
+import { createClaudeSnapshots, createClaudeStatus, spawnClaudeSnapshot } from '../src/delivery/claude-status.ts';
 import type { ClaudeSnapshot } from '../src/delivery/claude-status.ts';
 import { until } from './daemon-harness.ts';
 
@@ -192,4 +195,45 @@ test('the status publisher takes no snapshot from the future after the clock was
   const snapshots = createClaudeSnapshots({ clock: { now: () => now }, run: async () => { runs++; return snapshot; } });
   await snapshots.fresh(); await snapshots.recent(); assert.equal(runs, 1);
   now -= 1; await snapshots.recent(); assert.equal(runs, 2); now -= 3_600_000; await snapshots.recent(); assert.equal(runs, 3);
+});
+
+test('spawnClaudeSnapshot resolves undefined on real EMFILE or missing pipes', async t => {
+  // Cross-platform stand-in: spawn returns a child without stdout (EMFILE shape) or throws.
+  for (const mode of ['null-pipes', 'throw'] as const) {
+    const mocked = t.mock.method(childProcess, 'spawn', () => {
+      if (mode === 'throw') throw Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' });
+      const child = Object.assign(new EventEmitter(), { pid: undefined, stdin: undefined, stdout: undefined, stderr: undefined, exitCode: null, signalCode: null });
+      process.nextTick(() => { child.emit('error', Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' })); child.emit('close', -24); });
+      return child;
+    });
+    syncBuiltinESMExports();
+    try {
+      const got = await spawnClaudeSnapshot({ HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: process.execPath })();
+      assert.equal(got, undefined, mode);
+    } finally { mocked.mock.restore(); syncBuiltinESMExports(); }
+  }
+  if (process.platform === 'win32') return;
+  // Real FD shortage under ulimit -n 64 in a child process.
+  const url = new URL('../src/delivery/claude-status.ts', import.meta.url).href;
+  const script = `
+    import { openSync, closeSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import { spawnClaudeSnapshot } from ${JSON.stringify(url)};
+    const uncaught = [];
+    process.on('uncaughtException', e => uncaught.push(String(e)));
+    process.on('unhandledRejection', e => uncaught.push(String(e)));
+    const fds = [];
+    try { while (true) fds.push(openSync('/dev/null', 'r')); } catch {}
+    let got, err = null;
+    try { got = await spawnClaudeSnapshot({ HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: process.execPath })(); }
+    catch (e) { err = String(e); }
+    for (const fd of fds) closeSync(fd);
+    await new Promise(r => setTimeout(r, 50));
+    process.stdout.write(JSON.stringify({ got: got === undefined ? 'undefined' : got, err, uncaught }));
+  `;
+  const res = childProcess.spawnSync('bash', ['-c', 'ulimit -n 64 && exec "$@"', '_',
+    process.execPath, '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script],
+    { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(JSON.parse(res.stdout), { got: 'undefined', err: null, uncaught: [] });
 });
