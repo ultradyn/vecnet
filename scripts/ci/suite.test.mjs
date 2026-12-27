@@ -6,8 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-const {nativeGoLanes}=await import('./schedule.mjs');
-const lanes=nativeGoLanes(process.platform);
+const {nativeGoLanes,nativeGoGroups}=await import('./schedule.mjs');
+const lanes=nativeGoLanes(process.platform),groups=nativeGoGroups(process.platform);
 const suite = fileURLToPath(new URL('./suite.mjs', import.meta.url));
 test('real Go discovery and every scheduled command execute all roots exactly once', { timeout: 50_000 }, async t => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'ci conserved Go '));
@@ -44,7 +44,7 @@ test('real Go discovery and every scheduled command execute all roots exactly on
   if(process.platform!=='win32')await writeFile(path.join(shim,'go'),'#!/bin/sh\necho unexpected-go-driver >&2\nexit 99\n',{mode:0o755});
 
   const passed = [], executions = [], homes = new Set(), hints = [];
-  for (let lane = 0; lane < lanes; lane++) for (let group = 0; group < 4; group++) {
+  for (let lane = 0; lane < lanes; lane++) for (let group = 0; group < groups; group++) {
     const output = execFileSync(process.execPath,[suite,'go',String(lane),String(group)],{cwd,encoding:'utf8',timeout:45000,env:{...env,GITHUB_ACTIONS:'true',PATH:shim+path.delimiter+process.env.PATH},maxBuffer:4*1024*1024});
     for(const line of output.split('\n')) { if(line.startsWith('{')) { const e=JSON.parse(line); const m=e.Output?.match(/PRIVATE_HOME=(.+)\n/); if(m)homes.add(m[1]); } }
     executions.push(...output.split('\n').filter(line => line.startsWith('ci-package ')));
@@ -55,7 +55,7 @@ test('real Go discovery and every scheduled command execute all roots exactly on
       if (event.Action === 'pass' && event.Test && !event.Test.includes('/')) passed.push(event.Test);
     }
   }
-  assert.ok(homes.size>lanes*4,'multiple private packet processes per partition');
+  assert.ok(homes.size>lanes*groups,'multiple private packet processes per partition');
   // No fixture root has a hint: one warning for the platform, and no failure.
   assert.deepEqual(hints,['::warning::Go timing hints: 404 of 404 roots (100.0%) have none; most in ci-fixture (403). Refresh scripts/ci/go-timings.json, see scripts/ci/README.md']);
   for(const home of homes)await assert.rejects(stat(home),{code:'ENOENT'});
@@ -81,7 +81,7 @@ test('real Go discovery and every scheduled command execute all roots exactly on
   // A real assertion failure in the compiled Go binary must make the whole
   // command RED; no compile/relink needed to exercise failure propagation.
   const {planGo}=await import('./schedule.mjs');
-  const scheduled=planGo(inventory,{}, {lanes}).findIndex(tasks=>tasks.some(p=>p.pkg==='ci-fixture/small'));
+  const scheduled=planGo(inventory,{}, {lanes,groups}).findIndex(tasks=>tasks.some(p=>p.pkg==='ci-fixture/small'));
   assert.throws(()=>execFileSync(process.execPath,[suite,'go',String(scheduled%lanes),String(Math.floor(scheduled/lanes))],{
     cwd,env:{...env,CI_SCHEDULE_FAIL:'1'},encoding:'utf8',stdio:'pipe',timeout:45000,
   }),error=>{

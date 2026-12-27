@@ -1,8 +1,9 @@
 # Release CI scheduling and acceptance
 
 The workflow preserves full native Linux x64 / Windows x64 / Windows ARM64
-Go, Node and E2E coverage. Two Linux and six Windows lanes per platform execute
-four complete whole-root groups each (8 Linux / 24 Windows partitions). Three independent
+Go, Node and E2E coverage. Five Linux lanes execute two complete whole-root
+groups each (10 Linux partitions) and five Windows lanes per platform execute
+five complete whole-root groups each (25 Windows partitions per platform). Three independent
 Linux producer jobs cross-compile platform-selected test packages once in six
 bounded groups, after cold-dependency stages; source/hash-bound bundles include
 native test2json. Consumers validate/copy to private physical temp, discover
@@ -102,7 +103,7 @@ ATTEMPT [INVENTORY_JSON]`. Without inventory the importer emits root costs only,
 not whole-package elapsed. Inventory JSON binds `sha`, `run`, `attempt` and a
 `platforms` map (`linux`, `windows-x64`, `windows-arm` → package/root arrays).
 The importer requires the exact Go lane names and unique job IDs of
-one complete geometry: historical 6+6+6 or current 2+6+6. Job metadata must
+one complete geometry: historical 6+6+6, historical 2+6+6 or current 5+5+5. Job metadata must
 match source/run/attempt and completion; the current archive also requires
 matching `run.json` and each indexed log's SHA256 and byte length. The output
 retains the raw log hashes. R12 supplies 2,557 Linux and 2,548 Windows observed
@@ -195,8 +196,8 @@ policy, not assuming the cold Release bin will pass or meet the budget.
 
 Each platform's consumers wait only for its matching producer, not the
 slowest of all three compile jobs. YAML step/strategy anchors share identical
-commands, not coverage exceptions. There are33 executed jobs including acceptance
-(32 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
+commands, not coverage exceptions. There are 34 executed jobs including acceptance
+(33 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
 in 351s, with a 60s Linux Node artifact download and a failing ARM Go group.
 The critical path was ARM Go lane 4, then acceptance; Linux Go started up to
 49s after its producer and also finished late. Replaying the same R12 PASS
@@ -620,14 +621,10 @@ native completion below 300 seconds and individual steps below 60 seconds
 are still required.
 
 The three Node platform jobs keep identical steps but expose completion
-milestones for package admission. Windows package gates wait for build, the
-ARM test producer and x64 Node completion; Linux package gates wait for build
-and the ARM test producer. Linux packages can run alongside their Node job:
-R31's Linux Node completion at +243s postponed package completion to +282s
-and acceptance preflight to +296s. Both package inputs were ready at +126s.
-Removing that unrelated dependency targets the measured tail; it does not
-establish a new native duration. This makes every ARM Go lane
-eligible before package
-gates claim runner slots, without adding jobs or test commands. Actual GitHub
-allocation, full native correctness and the strict overall budget remain
-required; the dependency graph does not guarantee a queue order.
+milestones for package admission. Windows package gates wait for build, all
+three Go test producers and x64 Node completion, so every Go lane is eligible
+before Windows package gates claim runner slots. Linux package gates wait only
+for build, letting the two short Linux package jobs run in the idle window
+before the Go test wave instead of racing with it. Actual GitHub allocation,
+full native correctness and the strict overall budget remain required; the
+dependency graph does not guarantee a queue order.

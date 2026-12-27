@@ -94,30 +94,30 @@ if(process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.
  const goJobs=rows=>rows.filter(row=>row.name.startsWith('test-go-'));
  const selected=goJobs(index),metadata=goJobs(jobs);
  // Explicit archive geometries, independent of the current scheduler policy.
- const names=linux=>['linux','windows-x64','windows-arm'].flatMap(platform=>
-  Array.from({length:platform==='linux'?linux:6},(_,lane)=>`test-go-${platform} (${lane})`));
+ const names=([linux,windows])=>['linux','windows-x64','windows-arm'].flatMap(platform=>
+  Array.from({length:platform==='linux'?linux:windows},(_,lane)=>`test-go-${platform} (${lane})`));
  const exact=(rows,expected)=>rows.length===expected.length&&
   new Set(rows.map(row=>row.name)).size===expected.length&&
   new Set(rows.map(row=>row.id)).size===expected.length&&
   rows.every(row=>Number.isSafeInteger(row.id)&&row.id>0&&expected.includes(row.name));
- const geometry=[2,6].map(names).find(expected=>exact(selected,expected)&&exact(metadata,expected));
- if(!geometry||(total_count!==undefined&&total_count!==jobs.length))throw new Error('expected exact full geometry (14 or 18 native Go logs)');
- const current=geometry.length===14;
+ const geometry=[[5,5],[2,6],[6,6]].map(names).find(expected=>exact(selected,expected)&&exact(metadata,expected));
+ if(!geometry||(total_count!==undefined&&total_count!==jobs.length))throw new Error('expected exact full geometry (14, 15 or 18 native Go logs)');
+ const bound=geometry.length!==18;
  // Historical 18-job indexes carry conclusions, but no run receipt or hashes.
- // The current archive also binds the separate run receipt and raw log bytes.
- if(current){
+ // Current archives also bind the separate run receipt and raw log bytes.
+ if(bound){
   const receipt=await readJSON('run.json');
   if(receipt.id!==run||receipt.head_sha!==sha||receipt.run_attempt!==attempt||receipt.status!=='completed')throw new Error('source/run binding mismatch');
  }
  for(const row of selected) {
   const job=metadata.find(job=>job.id===row.id);
   if(!job||job.name!==row.name||job.head_sha!==sha||job.run_id!==run||job.run_attempt!==attempt||job.status!=='completed'||
-   !['success','failure'].includes(job.conclusion)||((!current||row.conclusion!==undefined)&&job.conclusion!==row.conclusion))throw new Error('source/run/job binding mismatch');
+   !['success','failure'].includes(job.conclusion)||((!bound||row.conclusion!==undefined)&&job.conclusion!==row.conclusion))throw new Error('source/run/job binding mismatch');
  }
  const logs=await Promise.all(selected.map(async row=>{
   const data=await readFile(path.join(directory,`${row.id}.log`));
   const sha256=createHash('sha256').update(data).digest('hex');
-  if((current||row.sha256!==undefined||row.bytes!==undefined)&&(row.bytes!==data.length||row.sha256!==sha256))throw new Error(`native Go log hash/length mismatch: ${row.name}`);
+  if((bound||row.sha256!==undefined||row.bytes!==undefined)&&(row.bytes!==data.length||row.sha256!==sha256))throw new Error(`native Go log hash/length mismatch: ${row.name}`);
   return {id:row.id,name:row.name,sha256,log:data.toString('utf8')};
  }));
  let inventories={};
