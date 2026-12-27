@@ -1990,6 +1990,69 @@ func TestHookSteppedDownSingleItemMarksCutAndStopsAutoAck(t *testing.T) {
 	}
 }
 
+// TestHookMaxNonSpilled300RuneItemFitsPipeCap guards the invariant that
+// backlogCheck depends on: hookEventCut hardcodes hookTextRunes (300) instead
+// of re-running hookFitFirst against hookPipeAtomicBytes. Because the largest
+// non-spilled item of at most 300 runes fits within hookPipeAtomicBytes (and
+// hookMaxUnits) at textRunes=hookTextRunes for every hook client, hookFitFirst
+// only ever steps down items that are already hub-spilled or over 300 runes, so
+// backlogCheck cannot cumulatively --auto-ack an item that an earlier turn
+// stepped down and marked cut=true. If future wrapper text ever breaks this
+// guard, backlogCheck must evaluate the effective step-down bound too.
+func TestHookMaxNonSpilled300RuneItemFitsPipeCap(t *testing.T) {
+	id := strings.Repeat("x", 80)
+	item := hookItem{
+		Cursor:      id,
+		Thread:      id,
+		From:        id,
+		Name:        strings.Repeat(`"`, 32),
+		Message:     id,
+		Delivery:    id,
+		Kind:        strings.Repeat("x", 32),
+		Attachments: 1 << 30,
+		Text:        "\n" + strings.Repeat(`"`, hookTextRunes),
+	}
+	if hookItemCut(item, hookTextRunes) {
+		t.Fatalf("fixture must not be cut at hookTextRunes=%d", hookTextRunes)
+	}
+	hints := []struct {
+		name string
+		hint hookHint
+	}{
+		{"mixed_64q_80a_32q", newHookHint(strings.Repeat(`"`, 64), strings.Repeat("a", 80), "/x/"+strings.Repeat(`"`, 32))},
+		{"plain_64p_80a_32q", newHookHint(strings.Repeat("p", 64), strings.Repeat("a", 80), "/x/"+strings.Repeat(`"`, 32))},
+		{"mcp_24p_32q", newHookHintMCP(strings.Repeat("p", 24), "", "/x/"+strings.Repeat(`"`, 32), "vecnet-"+strings.Repeat("p", 24))},
+	}
+	clients := []struct {
+		name string
+		enc  func(string) []byte
+	}{
+		{"claude_user_prompt", func(c string) []byte { return hookOutput("user-prompt", c) }},
+		{"claude_post_tool", func(c string) []byte { return hookOutput("post-tool", c) }},
+		{"agy", agyHookOutput},
+		{"pi", func(c string) []byte { return piHookOutput(c, true) }},
+	}
+	for _, hc := range hints {
+		ctx := hookContextN(hc.hint, []hookItem{item}, hookPageLimit, true, false, hookTextRunes)
+		if !strings.Contains(ctx, " respaced=true ") || strings.Contains(ctx, " cut=true ") {
+			t.Fatalf("%s: expected worst-case non-cut respaced item, got %q", hc.name, ctx)
+		}
+		for _, cl := range clients {
+			raw := cl.enc(ctx)
+			units := utf16Len(ctx)
+			fits := func(c string) bool {
+				return utf16Len(c) <= hookMaxUnits && len(cl.enc(c)) <= hookPipeAtomicBytes
+			}
+			gotN := hookFitFirst(hc.hint, item, hookPageLimit, true, fits)
+			if len(raw) > hookPipeAtomicBytes || units > hookMaxUnits || gotN != hookTextRunes {
+				t.Fatalf("%s/%s: bytes=%d (cap %d) utf16=%d (cap %d) hookFitFirst=%d (want %d)",
+					hc.name, cl.name, len(raw), hookPipeAtomicBytes, units, hookMaxUnits, gotN, hookTextRunes)
+			}
+			t.Logf("%s/%s: bytes=%d (margin %d) utf16=%d", hc.name, cl.name, len(raw), hookPipeAtomicBytes-len(raw), units)
+		}
+	}
+}
+
 func TestHookAutoAckStopsBeforeCutMessage(t *testing.T) {
 	t.Run("stops before cut after respaced and stays unacked across later turns until agent acks", func(t *testing.T) {
 		var acks []string
