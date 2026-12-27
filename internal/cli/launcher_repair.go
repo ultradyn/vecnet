@@ -1266,14 +1266,15 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			}
 		}
 		if !started {
+			oldStart := procStart(state.PID)
 			if err = a.launcherManagerRestart(target.Meta); err != nil {
 				if launcherRestartCanceled(err, target.Meta) {
 					// systemd cancels our restart job when somebody else stops the unit.
 					restarted("", false)
 					err = errors.Join(err, save())
-				} else if now, e := a.launcherManagerInspect(target.Meta, true); e == nil && now.Active == "active" && now.PID == state.PID && intent.Unasked != "" {
-					// It still runs, and whoever restarts it later is not this repair.
-					intent.Unasked = ""
+				} else if now, e := a.launcherManagerInspect(target.Meta, true); e == nil && state.Active == "active" && now.Active == "active" && now.PID == state.PID && (oldStart == "" || procStart(now.PID) == oldStart) {
+					// It still runs, and whoever stops or restarts it later is not this repair.
+					restarted("", false)
 					err = errors.Join(err, save())
 				}
 				return done, err

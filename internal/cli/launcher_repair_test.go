@@ -2546,3 +2546,85 @@ func TestLauncherRepairClearsRestartingWhenRestartJobIsCanceled(t *testing.T) {
 	}
 }
 
+// When a failed restart changes nothing and the same process runs on, a later stop
+// by the user must leave the launcher stopped on the next repair.
+func TestLauncherRepairClearsRestartingWhenRestartLeavesSameProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		overdue   bool
+		userStops bool
+	}{
+		{"plain then user stops", false, true},
+		{"overdue then user stops", true, true},
+		{"plain and still running", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, true)
+			if err := os.WriteFile(filepath.Join(state, "enabled"), []byte("enabled"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.overdue {
+				if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+					t.Fatal(err)
+				}
+				oldDefer := launcherDeferred{Schema: 1, At: time.Now().Add(-launcherDeferral - time.Minute), Sessions: -1, Why: "this version does not say how many", Since: time.Now().Add(-launcherUnknownLimit - time.Hour)}
+				if err := os.WriteFile(filepath.Join(filepath.Dir(art.Path), launcherDeferredFile), launcherManagedJSON(oldDefer), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				oldSpeak := launcherSpeakLimit
+				launcherSpeakLimit = 0
+				t.Cleanup(func() { launcherSpeakLimit = oldSpeak })
+			}
+
+			var unasked []launcherUnasked
+			a.repairUnasked = func(u launcherUnasked) { unasked = append(unasked, u) }
+
+			if err := os.WriteFile(filepath.Join(state, "fail-restart"), []byte("Failed to restart: Connection timed out\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(state, "fail-restart-active"), []byte("active"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+				t.Fatal("failed restart counted as done")
+			}
+
+			var intent launcherRepairIntent
+			if err := json.Unmarshal(launcherTestRead(t, filepath.Join(filepath.Dir(art.Path), "repair-pending.json")), &intent); err != nil {
+				t.Fatal(err)
+			}
+			if intent.Restarting || intent.Unasked != "" {
+				t.Fatalf("no-effect restart left Restarting=%t Unasked=%q", intent.Restarting, intent.Unasked)
+			}
+
+			if err := os.Remove(filepath.Join(state, "fail-restart")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(state, "fail-restart-active")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.userStops {
+				if err := os.WriteFile(filepath.Join(state, "active"), []byte("inactive"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if err != nil || done.Version != "0.3.0" {
+				t.Fatalf("next repair failed: %+v %v", done, err)
+			}
+			wantActive := "active"
+			if tc.userStops {
+				wantActive = "inactive"
+			}
+			if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != wantActive {
+				t.Fatalf("after next repair active=%s, want %s", got, wantActive)
+			}
+			if len(unasked) != 0 {
+				t.Fatalf("unexpected unasked notice: %+v", unasked)
+			}
+		})
+	}
+}
+
