@@ -103,8 +103,14 @@ export interface ActivityReport {
  * launcher keeps the end, sends the session nothing more and tries again. After any other error the session goes on. */
 export class SettleUnfinished extends Error {}
 /** What reattach(), turns() and send() throw when the backend has the session with other permissions than those of its job. send() has
- * sent nothing then. */
-export class SessionRefused extends Error {}
+ * sent nothing then, unless `unconfirmed` is set (an earlier send got no answer and the policy changed before it could be checked). */
+export class SessionRefused extends Error {
+  readonly unconfirmed: boolean;
+  constructor(message: string, options?: { unconfirmed?: boolean }) {
+    super(message);
+    this.unconfirmed = options?.unconfirmed === true;
+  }
+}
 /** What reattach(), activity() and settle() throw when the backend answers that it will not give the session back, now or later: somebody else put it
  * away, or its record is gone. Nothing is left to wait for or to end. No answer, or one that is not clear, is another error. */
 export class SessionKept extends Error {}

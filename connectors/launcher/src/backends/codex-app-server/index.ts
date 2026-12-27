@@ -391,40 +391,80 @@ export default definePlugin<CodexConfig>({
         if (method === 'turn/started') { this.activeTurn = obj(p.turn).id; this.forgetChanges(id => id !== this.activeTurn); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'turn_running', turnId: this.activeTurn ?? '', since: this.lastActivity }; }
         if (method === 'turn/completed') { this.activeTurn = undefined; if (obj(p.turn).status === 'interrupted') this.interrupted = obj(p.turn).id; this.forgetChanges(id => id === obj(p.turn).id); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'idle', since: this.lastActivity }; this.wake('news'); }
       }
-      private async ensure(unpark = true) {
+      private async ensure(): Promise<CodexRpc>;
+      private async ensure(unpark: boolean): Promise<CodexRpc | undefined>;
+      private async ensure(unpark = true): Promise<CodexRpc | undefined> {
         if (this.o.parked && !unpark) return;
         const r = await rpc(), thread = r === this.subscribedTo ? undefined : await this.subscribe(r);
         if (this.o.parked) { this.o.parked = false; save(this.o); }
         if (thread) this.update(thread);
+        return r;
       }
       private async refresh() {
         await this.ensure(false);
         const thread = obj((await call('thread/read', { threadId: this.ref.id, includeTurns: false })).thread);
         this.update(thread); return thread;
       }
+      /** Resumes and verifies the thread for a lookup, applying the same terminal refusal rules as elsewhere. */
+      private async ensureForLookup(clientId: string): Promise<CodexRpc> {
+        try { return await this.ensure(); }
+        catch (e) {
+          if (clientId === this.o.tag + '-initial' && !this.o.initialSent && !unanswered.has(clientId)) {
+            if (noRollout(e, this.ref.id)) throw new PromptNeverTaken('the launch instructions never reached Codex; launch again if the work is still needed');
+            // A Codex that starts again forgets the policy of a thread without a turn.
+            if (e instanceof EffectivePolicyRefusal && await untouched(this.ref.id).catch(() => false)) throw new PromptNeverTaken(
+              `the launch instructions never reached Codex, which no longer has the permissions of this launch (${e.message}); launch again if the work is still needed`);
+          }
+          if (keeps(e, this.o)) throw sessionKept(e, this.o);
+          throw e;
+        }
+      }
       /** The turn that took an input whose send got no usable answer. Undefined
        * proves that Codex did not take it and will not take it later, so it can
        * be sent again. Throws input_unresolved when Codex answers without proof. */
       private async takenBy(clientId: string): Promise<{ id: string } | undefined> {
+        await this.ensureForLookup(clientId);
+        // On the connection that carried it, Codex may still get to it.
+        let absent = !unanswered.has(clientId), newest: string | undefined;
+        const look = (turn: Obj, unread: boolean) => ({ id: turn.id as string, held: holds(turn, clientId), doubt: unread || turn.status === 'inProgress' });
+        const terminal = (e: unknown) => {
+          if (clientId === this.o.tag + '-initial' && !this.o.initialSent && !unanswered.has(clientId) && noRollout(e, this.ref.id)) throw new PromptNeverTaken('the launch instructions never reached Codex; launch again if the work is still needed');
+          if (keeps(e, this.o)) throw sessionKept(e, this.o);
+        };
+        const probe = async () => {
+          const r = await this.ensureForLookup(clientId);
+          try {
+            const thread = obj((await r.call<Obj>('thread/read', { threadId: this.ref.id, includeTurns: false }, 15000)).thread);
+            this.update(thread); return thread;
+          } catch (e) { terminal(e); throw e; }
+        };
+        const listError = async (e: unknown): Promise<never> => {
+          if (this.closed.signal.aborted) throw e;
+          terminal(e);
+          if (e instanceof CodexRpcError) {
+            if (e.code !== -1) {
+              if (!connection) throw e;
+              if (!this.verified || this.subscribedTo !== connection) { await this.ensureForLookup(clientId); throw e; }
+              throw new Error('input_unresolved');
+            }
+            if (e.message === 'response_too_large' || e.message === 'response_timeout') {
+              await probe(); // Throws when Codex cannot be reached or refuses the session.
+              throw new Error('input_unresolved');
+            }
+          }
+          throw e;
+        };
         try {
-          await this.ensure();
-          // On the connection that carried it, Codex may still get to it.
-          let absent = !unanswered.has(clientId), newest: string | undefined;
-          const look = (turn: Obj, unread: boolean) => ({ id: turn.id as string, held: holds(turn, clientId), doubt: unread || turn.status === 'inProgress' });
           for await (const turn of wholeTurns(this.ref.id, look, this.closed.signal)) {
             if (turn.held) return turn;
             newest ??= turn.id;
             if (turn.doubt) absent = false;
           }
-          if (absent && obj((await this.refresh()).status).type === 'idle' && (await recentTurns(this.ref.id)).turns[0]?.id === newest) return;
-        } catch (e) {
-          if (!this.o.initialSent && !unanswered.has(clientId)) {
-            if (noRollout(e, this.ref.id)) throw new PromptNeverTaken('the launch instructions never reached Codex; launch again if the work is still needed');
-            // A Codex that starts again forgets the policy of a thread without a turn.
-            if (e instanceof EffectivePolicyRefusal && await untouched(this.ref.id)) throw new PromptNeverTaken(
-              `the launch instructions never reached Codex, which no longer has the permissions of this launch (${e.message}); launch again if the work is still needed`);
-          }
-          if (e instanceof CodexRpcError && e.code === -1) await this.refresh(); // Throws when Codex cannot be reached.
+        } catch (e) { await listError(e); }
+        if (absent && obj((await probe()).status).type === 'idle') {
+          let head: string | undefined;
+          try { head = (await recentTurns(this.ref.id)).turns[0]?.id; } catch (e) { await listError(e); }
+          if (head === newest) return;
         }
         throw new Error('input_unresolved');
       }
@@ -510,11 +550,15 @@ export default definePlugin<CodexConfig>({
         if (this.o.initialSent) return;
         if (!this.o.prompt) throw new Error('Codex initial instructions unavailable');
         const clientId = this.o.tag + '-initial';
-        if (!this.o.initialSending) await this.ensure();
-        else if (await this.takenBy(clientId)) { this.initialDone(); return; }
+        if (this.o.initialSending && await this.takenBy(clientId)) { this.initialDone(); return; }
         // A settle or cancel does not wait for this lookup, and nothing may run after it.
-        let r = await rpc();
-        while (ending.has(this.ref.id)) { await ending.get(this.ref.id); r = await rpc(); }
+        let r: CodexRpc;
+        for (;;) {
+          while (ending.has(this.ref.id)) await ending.get(this.ref.id);
+          if (this.o.settled || this.o.archiving || this.closed.signal.aborted || stop?.aborted) return;
+          r = await this.ensure();
+          if (!ending.has(this.ref.id)) break;
+        }
         // Nothing waits between this look and the request.
         if (this.o.settled || this.o.archiving || this.closed.signal.aborted || stop?.aborted) return;
         const again = this.o.initialSending;
@@ -544,7 +588,9 @@ export default definePlugin<CodexConfig>({
         const value = JSON.stringify(text);
         if (Buffer.byteLength(value) > MAX_TURN_INPUT_BYTES) throw new Error('input_too_large');
         if (unsure) {
-          const match = await this.takenBy(clientId);
+          let match: { id: string } | undefined;
+          try { match = await this.takenBy(clientId); }
+          catch (e) { if (e instanceof SessionRefused) throw new EffectivePolicyRefusal(e.message, { unconfirmed: true }); throw e; }
           if (match) {
             ctx.store.set('sent:' + clientId, match.id); ctx.store.delete('sending:' + clientId);
             return { mode, backendInputId: clientId, turnId: match.id };
@@ -558,11 +604,19 @@ export default definePlugin<CodexConfig>({
           if (active) params.expectedTurnId = active.id;
           else mode = 'start';
         }
+        let r: CodexRpc;
+        for (;;) {
+          while (ending.has(this.ref.id)) await ending.get(this.ref.id);
+          if (this.o.settled || this.o.archiving || this.closed.signal.aborted) throw new Error('Codex session settled');
+          r = await this.ensure();
+          if (!ending.has(this.ref.id)) break;
+        }
+        if (this.o.settled || this.o.archiving || this.closed.signal.aborted) throw new Error('Codex session settled');
         ctx.store.set('consumed:' + clientId, JSON.stringify(deliveries));
         ctx.store.set('sending:' + clientId, this.ref.id);
         // A server rejection confirms no input was accepted. Transport failures
         // retain the marker until history proves receipt or absence.
-        const result = await this.sendInput(await rpc(), mode === 'steer' ? 'turn/steer' : 'turn/start', clientId, params,
+        const result = await this.sendInput(r, mode === 'steer' ? 'turn/steer' : 'turn/start', clientId, params,
           () => { ctx.store.delete('sending:' + clientId); ctx.store.delete('consumed:' + clientId); });
         const turnId = obj(result.turn).id ?? result.turnId;
         if (typeof turnId !== 'string') throw new Error('Codex returned no turn id');
