@@ -2034,8 +2034,9 @@ func TestHookAutoAckStopsBeforeCutMessage(t *testing.T) {
 		seedHook(t, path, "e1.0")
 
 		// Turn 1: e1.1 (whole), e1.2 (respaced only), e1.3 (cut), e1.4 (whole).
-		// All four are shown; ack must stop at e1.2 (before cut e1.3).
-		out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		// All four are shown; ack must stop at e1.2 (before cut e1.3), and stderr
+		// names dly_3 and the ack command in one line.
+		out, errs := runHook(t, env, "--event", "user-prompt", "--auto-ack")
 		ctx := contextOf(t, out)
 		for _, want := range []string{"delivery=dly_1 ", "delivery=dly_2 ", "delivery=dly_3 ", "delivery=dly_4 "} {
 			if !strings.Contains(ctx, want) {
@@ -2044,6 +2045,9 @@ func TestHookAutoAckStopsBeforeCutMessage(t *testing.T) {
 		}
 		if !reflect.DeepEqual(acks, []string{"e1.2"}) {
 			t.Fatalf("turn 1 acks=%q, want [e1.2]", acks)
+		}
+		if strings.Count(errs, "\n") != 1 || !strings.Contains(errs, "dly_3") || !strings.Contains(errs, "vecnet --net p ack e1.3") {
+			t.Fatalf("turn 1 stderr=%q, want 1 line naming dly_3 and ack command", errs)
 		}
 		s := readHookState(t, path)
 		if s.PollCursor != "e1.4" || s.BacklogClear || !reflect.DeepEqual(s.Displayed, []string{"dly_1", "dly_2", "dly_3", "dly_4"}) {
@@ -2060,25 +2064,32 @@ func TestHookAutoAckStopsBeforeCutMessage(t *testing.T) {
 		}
 
 		// Turn 3: new short message e1.5 arrives while cut e1.3 is still unacked.
-		// e1.5 is shown, PollCursor advances, and e1.3 is NOT cumulatively acked.
+		// e1.5 is shown, PollCursor advances, e1.3 is NOT cumulatively acked,
+		// and stderr names dly_3 and the ack command in one line.
 		events = append(events, hookEvent(5, "later short"))
-		out, _ = runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		out, errs = runHook(t, env, "--event", "user-prompt", "--auto-ack")
 		if ctx := contextOf(t, out); !strings.Contains(ctx, "delivery=dly_5 ") || strings.Contains(ctx, "delivery=dly_3 ") {
 			t.Fatalf("turn 3 ctx=%q", ctx)
 		}
 		if !reflect.DeepEqual(acks, []string{"e1.2"}) {
 			t.Fatalf("turn 3 cumulatively acked past cut e1.3: %q", acks)
 		}
+		if strings.Count(errs, "\n") != 1 || !strings.Contains(errs, "dly_3") || !strings.Contains(errs, "vecnet --net p ack e1.3") {
+			t.Fatalf("turn 3 stderr=%q, want 1 line naming dly_3 and ack command", errs)
+		}
 		if s := readHookState(t, path); s.PollCursor != "e1.5" || s.BacklogClear {
 			t.Fatalf("turn 3 state=%+v", s)
 		}
 
-		// Turn 4: agent explicitly acks e1.3 on the hub; then e1.6 arrives and auto-ack resumes.
+		// Turn 4: agent explicitly acks e1.3 on the hub; then e1.6 arrives and auto-ack resumes with silent stderr.
 		ackedIdx = 3
 		events = append(events, hookEvent(6, "after manual ack"))
-		out, _ = runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		out, errs = runHook(t, env, "--event", "user-prompt", "--auto-ack")
 		if ctx := contextOf(t, out); !strings.Contains(ctx, "delivery=dly_6 ") {
 			t.Fatalf("turn 4 ctx=%q", ctx)
+		}
+		if errs != "" {
+			t.Fatalf("turn 4 stderr=%q, want empty", errs)
 		}
 		if !reflect.DeepEqual(acks, []string{"e1.2", "e1.6"}) {
 			t.Fatalf("turn 4 acks=%q, want [e1.2 e1.6]", acks)
@@ -2299,6 +2310,131 @@ func TestHookAutoAckStopsBeforeCutMessage(t *testing.T) {
 			if !allowed[k] {
 				t.Fatalf("unexpected new state key %q in %s", k, raw)
 			}
+		}
+	})
+
+	t.Run("long message displayed whole by inbox still needs explicit ack and reports on stderr", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			backlogClear bool
+		}{
+			{"first-run backlog printed whole by inbox", false},
+			{"active session with BacklogClear=true printed whole by inbox", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var acks []string
+				ackedIdx := 0
+				events := []envelope.Event{}
+				if !tc.backlogClear {
+					events = append(events, hookEvent(1, strings.Repeat("B", 350)))
+				}
+				env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/v1/ack" {
+						var b struct {
+							Cursor string `json:"cursor"`
+						}
+						_ = json.NewDecoder(r.Body).Decode(&b)
+						acks = append(acks, b.Cursor)
+						for i, ev := range events {
+							if ev.Cursor == b.Cursor && i+1 > ackedIdx {
+								ackedIdx = i + 1
+							}
+						}
+						fmt.Fprint(w, `{}`)
+						return
+					}
+					next := "e1.0"
+					if len(events) > 0 {
+						next = events[len(events)-1].Cursor
+					}
+					after := r.URL.Query().Get("after")
+					if after == "head" {
+						hookPage(w, nil, next)
+						return
+					}
+					start := ackedIdx
+					if after != "" {
+						start = 0
+						for i, ev := range events {
+							if ev.Cursor == after {
+								start = i + 1
+								break
+							}
+						}
+					}
+					hookPage(w, events[start:], next)
+				})
+				if tc.backlogClear {
+					// Seed active session via an empty first-run hook (binds identity and sets BacklogClear=true).
+					if out, errs := runHook(t, env, "--event", "user-prompt", "--auto-ack"); out != "" || errs != "" {
+						t.Fatalf("empty first run out=%q errs=%q", out, errs)
+					}
+					if s := readHookState(t, path); !s.BacklogClear || s.PollCursor != "e1.0" {
+						t.Fatalf("want BacklogClear=true PollCursor=e1.0, got %+v", s)
+					}
+					events = append(events, hookEvent(1, strings.Repeat("B", 350)))
+					var ib bytes.Buffer
+					if code, errs := runDisplayInbox(t, env, &ib, "inbox"); code != 0 || !strings.Contains(ib.String(), strings.Repeat("B", 350)) {
+						t.Fatalf("inbox exit=%d errs=%q out=%q", code, errs, ib.String())
+					}
+				} else {
+					// First-run hook summarizes e1.1, then vecnet inbox prints it whole.
+					out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+					if !strings.Contains(contextOf(t, out), "1 unacked deliveries waiting") {
+						t.Fatalf("first run=%q", out)
+					}
+					var ib bytes.Buffer
+					if code, errs := runDisplayInbox(t, env, &ib, "inbox"); code != 0 || !strings.Contains(ib.String(), strings.Repeat("B", 350)) {
+						t.Fatalf("inbox exit=%d errs=%q out=%q", code, errs, ib.String())
+					}
+				}
+				// Now a short whole message arrives; --auto-ack must NOT ack over dly_1
+				// and must emit one stderr line naming dly_1 and the ack command.
+				events = append(events, hookEvent(2, "short after inbox"))
+				out, errs := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+				if ctx := contextOf(t, out); !strings.Contains(ctx, "short after inbox") || strings.Contains(ctx, "delivery=dly_1 ") {
+					t.Fatalf("turn after inbox ctx=%q", ctx)
+				}
+				if len(acks) != 0 {
+					t.Fatalf("acked over >300-rune message printed by inbox: acks=%q", acks)
+				}
+				if strings.Count(errs, "\n") != 1 || !strings.Contains(errs, "dly_1") || !strings.Contains(errs, "vecnet --net p ack e1.1") {
+					t.Fatalf("stderr=%q, want 1 line naming dly_1 and `vecnet --net p ack e1.1`", errs)
+				}
+				if s := readHookState(t, path); s.BacklogClear {
+					t.Fatalf("BacklogClear should be false while e1.1 is unacked: %+v", s)
+				}
+				// Explicit ack of e1.1 unblocks --auto-ack on the next turn.
+				ackedIdx = 1
+				events = append(events, hookEvent(3, "short after explicit ack"))
+				out, errs = runHook(t, env, "--event", "user-prompt", "--auto-ack")
+				if ctx := contextOf(t, out); !strings.Contains(ctx, "short after explicit ack") {
+					t.Fatalf("after explicit ack ctx=%q", ctx)
+				}
+				if errs != "" {
+					t.Fatalf("after explicit ack stderr=%q, want empty", errs)
+				}
+				if !reflect.DeepEqual(acks, []string{"e1.3"}) {
+					t.Fatalf("acks=%q, want [e1.3]", acks)
+				}
+				if s := readHookState(t, path); !s.BacklogClear {
+					t.Fatalf("want BacklogClear=true after explicit ack: %+v", s)
+				}
+			})
+		}
+	})
+
+	t.Run("cut message without auto-ack emits no auto-ack stderr note", func(t *testing.T) {
+		env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			hookPage(w, []envelope.Event{hookEvent(1, strings.Repeat("Z", 350))}, "e1.1")
+		})
+		seedHook(t, path, "e1.0")
+		out, errs := runHook(t, env, "--event", "user-prompt")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, " cut=true ") {
+			t.Fatalf("ctx=%q", ctx)
+		}
+		if errs != "" {
+			t.Fatalf("non-auto-ack run emitted stderr=%q", errs)
 		}
 	})
 }

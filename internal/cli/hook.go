@@ -1200,6 +1200,20 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	// --auto-ack never acknowledges a cut or hub-spilled message unread.
 	var ackCursor string
 	ackStopped := false
+	var ackStopDelivery, ackStopCursor string
+	stopAutoAck := func(delivery, cursor string) {
+		if !ackStopped {
+			ackStopped = true
+			ackStopDelivery, ackStopCursor = delivery, cursor
+		}
+	}
+	noteAutoAckStop := func(delivery, cursor string) {
+		cur := "<cursor>"
+		if hookID.MatchString(cursor) {
+			cur = cursor
+		}
+		fmt.Fprintf(a.stderr, "vecnet: hook: --auto-ack stopped before delivery %s for profile %s (longer than the hook shows or hub-spilled); read the original and run `%s ack %s` to resume.%s\n", hookSafeID(delivery), hint.profile, hint.cmd, cur, hint.config)
+	}
 	ackSafe := false
 	displayVerified := false
 	// backlogClear says that an ack may cover the deliveries between the hub's
@@ -1394,7 +1408,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				if slices.Contains(shown, id) || slices.Contains(s.Displayed, id) {
 					processed = ev.Cursor
 					if hookEventCut(ev) {
-						ackStopped = true
+						stopAutoAck(id, ev.Cursor)
 					} else if !ackStopped {
 						ackCursor = ev.Cursor
 					}
@@ -1441,7 +1455,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				shown = append(shown, id)
 				processed = ev.Cursor
 				if hookItemCut(item, textRunes) {
-					ackStopped = true
+					stopAutoAck(id, ev.Cursor)
 				} else if !ackStopped {
 					ackCursor = ev.Cursor
 				}
@@ -1510,7 +1524,8 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	// The agy and pi hooks never acknowledge anything (docs/connectors/agy.md,
 	// docs/connectors/pi.md; the installer refuses --auto-ack for both). A
 	// hand-written integration passing the flag gets delivery without the ack.
-	acks := func() bool { return o.has("auto-ack") && !agy && !pi && ackSafe && ackCursor != "" }
+	autoAck := func() bool { return o.has("auto-ack") && !agy && !pi && ackSafe }
+	acks := func() bool { return autoAck() && ackCursor != "" }
 	e = f.update(ctx, func(s *hookState) error {
 		if err := claim(s); err != nil {
 			return err
@@ -1524,7 +1539,13 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		endInTime()
 		return hookResult{}
 	}
-	if !acks() || ctx.Err() != nil {
+	if !acks() {
+		if autoAck() && ackStopped && ctx.Err() == nil {
+			noteAutoAckStop(ackStopDelivery, ackStopCursor)
+		}
+		return hookResult{}
+	}
+	if ctx.Err() != nil {
 		return hookResult{}
 	}
 	defer endInTime()
@@ -1544,9 +1565,15 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			fmt.Fprintf(a.stderr, "vecnet: hook: --auto-ack acked nothing for profile %s: %d or more events follow the last ack, too many to check that every delivery was displayed; read them with `%s inbox`, then run `%s ack <the last cursor printed>`.%s\n", hint.profile, hookPageLimit, hint.cmd, hint.cmd, hint.config)
 			return hookResult{}
 		}
+		var backlogCutDelivery, backlogCutCursor string
 		e = f.update(ctx, func(s *hookState) error {
 			// A cursor moved since by another run is not the one checked here.
-			if s.PollCursor != processed || !backlogDisplayed(page, ackCursor, s.Displayed) {
+			if s.PollCursor != processed {
+				return errDisplayDeferred
+			}
+			ok, cutID, cutCur := backlogCheck(page, ackCursor, s.Displayed)
+			if !ok {
+				backlogCutDelivery, backlogCutCursor = cutID, cutCur
 				return errDisplayDeferred
 			}
 			if !ackStopped {
@@ -1555,10 +1582,16 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			return nil
 		})
 		if e != nil || ctx.Err() != nil {
+			if backlogCutDelivery != "" && ctx.Err() == nil {
+				noteAutoAckStop(backlogCutDelivery, backlogCutCursor)
+			}
 			return hookResult{}
 		}
 	}
 	_ = a.ack(c, ackCursor)
+	if ackStopped && ctx.Err() == nil {
+		noteAutoAckStop(ackStopDelivery, ackStopCursor)
+	}
 	return hookResult{}
 }
 
@@ -1566,18 +1599,30 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 // is complete and every delivery on it, up to the event at through, was
 // displayed whole. An ack of through says nothing about what follows it.
 func backlogDisplayed(page hookEvents, through string, displayed []string) bool {
+	ok, _, _ := backlogCheck(page, through, displayed)
+	return ok
+}
+
+// backlogCheck is backlogDisplayed, and when a displayed delivery is cut or
+// hub-spilled it also returns that delivery id and cursor for the stderr note.
+func backlogCheck(page hookEvents, through string, displayed []string) (ok bool, cutDelivery, cutCursor string) {
 	if page.more {
-		return false
+		return false, "", ""
 	}
 	for i, ev := range page.Events {
-		if ev.Type == "delivery" && (!slices.Contains(displayed, page.ids[i]) || hookEventCut(ev)) {
-			return false
+		if ev.Type == "delivery" {
+			if !slices.Contains(displayed, page.ids[i]) {
+				return false, "", ""
+			}
+			if hookEventCut(ev) {
+				return false, page.ids[i], ev.Cursor
+			}
 		}
 		if ev.Cursor == through {
 			break
 		}
 	}
-	return true
+	return true, "", ""
 }
 
 var errHookRateLimited = errors.New("hook poll rate limited")
