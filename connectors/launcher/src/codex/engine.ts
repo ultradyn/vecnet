@@ -528,7 +528,7 @@ export function createEngine(b: Binding, d: EngineDeps): Engine {
     if (!running && !cleanup) return Promise.reject(new Error('engine_stopped'));
     return new Promise((resolve, reject) => {
       const invocation = commandInvocation([d.vecnetBin, ...base, command, ...args], env);
-      const child = spawn(invocation.file, invocation.args, { ...invocation, windowsHide: true, env, stdio: ['ignore', 'pipe', 'ignore'] });
+      const child = spawn(invocation.file, invocation.args, { env, ...invocation, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
       children.add(child); let text = '', tooLarge = false;
       const timer = clock.timer(timeout, () => terminateProcess(child));
       child.once('error', () => { timer.cancel(); children.delete(child); reject(new Error('hook_failed')); });

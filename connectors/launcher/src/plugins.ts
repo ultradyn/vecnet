@@ -79,7 +79,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         if (opts.signal?.aborted) { reject(new Error('exec aborted')); return; }
         const env = scrubEnv({ ...process.env, ...opts.env }, []);
         const command = commandInvocation(argv, env, opts.cwd);
-        const child = spawn(command.file, command.args, { ...command, env, cwd: opts.cwd, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
+        const child = spawn(command.file, command.args, { env, ...command, cwd: opts.cwd, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
         const out: Buffer[] = [], err: Buffer[] = [];
         let size = 0, settled = false, cut = false, drained = false, groupGone = false;
         const kill = () => {

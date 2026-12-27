@@ -772,7 +772,7 @@ for (const kind of ['relative', 'PATH'] as const) test(`launch preserves real ${
       PATH:binDir+delimiter+(envValue(process.env,'PATH') ?? '')};
     const command=commandInvocation(argv,env,cwd);
     return new Promise((resolve,reject) => {
-      const child=spawn(command.file,command.args,{...command,env,cwd,signal:opts.signal,timeout:opts.timeoutMs,windowsHide:true});
+      const child=spawn(command.file,command.args,{env,...command,cwd,signal:opts.signal,timeout:opts.timeoutMs,windowsHide:true});
       let stdout='', stderr='';
       child.stdout.on('data',x=>stdout+=x); child.stderr.on('data',x=>stderr+=x);
       child.on('error',error=>{

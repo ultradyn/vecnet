@@ -22,7 +22,7 @@ for (const outcome of ['accepted', 'rejected', 'ambiguous', 'lost'] as const) {
     writeFileSync(claims, JSON.stringify({ [claim]: ['delivery'] }));
     const fixtureBin = nodeCommand(bin, `process.env.FAKE_VECNET_PLAN=process.env.VECNET_CONFIG; import(${JSON.stringify(new URL('./fake-vecnet.ts', import.meta.url).href)});`);
     const env = { ...cliEnvironment(process.env), HOME: dir, VECNET_CONFIG: config };
-    const exec = (args: string[]) => { const c = commandInvocation([fixtureBin, ...args], env); return execFileSync(c.file, c.args, { ...c, env, stdio: 'pipe', windowsHide: true }); };
+    const exec = (args: string[]) => { const c = commandInvocation([fixtureBin, ...args], env); return execFileSync(c.file, c.args, { env, ...c, stdio: 'pipe', windowsHide: true }); };
     const guard = await acquireGuard(fixtureBin, env, owner, claim, attempt);
     assert.equal(guard.valid(), true);
     assert.deepEqual(JSON.parse(readFileSync(trace + '.pending', 'utf8')), { owner, claim, attempt });

@@ -50,7 +50,7 @@ export class AcpRpc {
   constructor(argv: string[], cwd: string, env: Record<string, string>, ctx: PluginContext) {
     this.ctx = ctx;
     const command = commandInvocation(argv, env, cwd);
-    this.child = spawn(command.file, command.args, { ...command, windowsHide: true, cwd, env, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
+    this.child = spawn(command.file, command.args, { env, ...command, windowsHide: true, cwd, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
     this.started = typeof this.child.pid === 'number';
     this.closed = new Promise(resolve => {
       this.child.once('close', code => {

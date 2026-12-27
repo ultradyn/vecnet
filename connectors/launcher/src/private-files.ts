@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from '
 import { isAbsolute } from 'node:path';
 import { open } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
-import { cliEnvironment, commandInvocation, envValue } from '../../hub-client/src/platform.ts';
+import { cliEnvironment, commandInvocation } from '../../hub-client/src/platform.ts';
 import type { Environment } from '../../hub-client/src/platform.ts';
 
 export const MAX_PRIVATE_BYTES = 1_048_576;
@@ -17,9 +17,9 @@ export class PrivateFileError extends Error {
  * No helper output or error is ever included in a diagnostic. */
 export function localPlatform(command: string, path: string, options: { env?: Environment; input?: string; directory?: boolean } = {}): string {
   if (!isAbsolute(path) || path.includes('\0') || options.input !== undefined && Buffer.byteLength(options.input) > MAX_PRIVATE_BYTES) throw new PrivateFileError('size_or_path');
-  const env = options.env ?? process.env;
-  const invocation = commandInvocation([envValue(env, 'VECNET_BIN') || 'vecnet', 'local-platform', command, path, ...(options.directory ? ['--directory'] : [])], env);
-  const result = spawnSync(invocation.file, invocation.args, { ...invocation, env: cliEnvironment(env), input: options.input,
+  const childEnv = cliEnvironment(options.env ?? process.env);
+  const invocation = commandInvocation([childEnv.VECNET_BIN || 'vecnet', 'local-platform', command, path, ...(options.directory ? ['--directory'] : [])], childEnv);
+  const result = spawnSync(invocation.file, invocation.args, { env: childEnv, ...invocation, input: options.input,
     encoding: 'utf8', timeout: 5000, maxBuffer: MAX_PRIVATE_BYTES + 1, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
   if (result.error || result.status !== 0 || Buffer.byteLength(result.stdout ?? '') > MAX_PRIVATE_BYTES) throw new PrivateFileError('security');
   return result.stdout;

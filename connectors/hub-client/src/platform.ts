@@ -32,15 +32,32 @@ function isProgram(path: string): boolean {
     catch (error) { return (error as NodeJS.ErrnoException).code === 'EACCES' && lstatSync(path).isSymbolicLink(); }
   } catch { return false; }
 }
+const windowsPathToken = /(?:"[^"]*"|'[^']*')[^;]*|[^;]+/g;
 /** The directories in a Windows PATH, as Node and libuv find them: an entry that begins with a quote may hold a semicolon,
  * and one quote goes from each end. Unlike there, a quote that nothing closes ends with its entry, and the empty entries,
  * which would mean the working directory, are left out. */
 export function windowsPathEntries(path: string): string[] {
-  return (path.match(/(?:"[^"]*"|'[^']*')[^;]*|[^;]+/g) ?? []).map(entry => entry.replace(/^["']|["']$/g, '')).filter(Boolean);
+  return (path.match(windowsPathToken) ?? []).map(entry => entry.replace(/^["']|["']$/g, '')).filter(Boolean);
 }
 /** Whether a path names the same place from every working directory. On Windows "\tools" is absolute too, but takes its drive from there. */
 export function isFixedPath(path: string, platform = sep === '\\' ? 'win32' : 'posix'): boolean {
   return platform === 'win32' ? win32.isAbsolute(path) && win32.parse(path).root.length > 1 : posix.isAbsolute(path);
+}
+/** A copy of `env` with non-fixed PATH entries removed for a Windows batch shim child, leaving at most one PATH key.
+ * Returns undefined when the environment can pass through unchanged, byte for byte. */
+function shimEnvironment(env: Environment): Record<string, string | undefined> | undefined {
+  const pathKeys = Object.keys(env).filter(key => key.toUpperCase() === 'PATH' && env[key] !== undefined);
+  if (pathKeys.length === 0) return undefined;
+  const raw = envValue(env, 'PATH', 'win32') ?? '';
+  const rawTokens = raw.match(windowsPathToken) ?? [];
+  const fixed = windowsPathEntries(raw).filter(entry => isFixedPath(entry));
+  if (pathKeys.length === 1 && fixed.length === rawTokens.length) return undefined;
+  const cleaned: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() !== 'PATH') cleaned[key] = value;
+  }
+  cleaned.PATH = fixed.map(entry => entry.includes(';') ? `"${entry}"` : entry).join(';');
+  return cleaned;
 }
 function executable(command: string, env: Environment, cwd: string): string {
   const explicit = /[\\/]/.test(command) || win32.parse(command).root !== '';
@@ -82,7 +99,7 @@ function batchArgument(value: string): string {
   return quoted.replace(cmdMeta, '^$1').replace(cmdMeta, '^$1');
 }
 export function commandInvocation(argv: readonly string[], env: Environment = process.env, cwd = process.cwd()): {
-  file: string; args: string[]; windowsVerbatimArguments?: boolean;
+  file: string; args: string[]; windowsVerbatimArguments?: boolean; env?: Environment;
 } {
   if (!argv[0] || argv.some(a => a.includes('\0'))) throw new Error('invalid_command');
   if (process.platform !== 'win32') return { file: argv[0], args: argv.slice(1) };
@@ -98,8 +115,9 @@ export function commandInvocation(argv: readonly string[], env: Environment = pr
   // cmd's 8191-character limit includes its wrapper.
   if (line.length > 8000) throw new CommandRefusedError('too_long', `The command with its quoting is too long for the batch file ${name}. ${instead}`);
   // The shims of npm, pnpm and yarn start a bare "node", and cmd.exe would take one in the working directory before that of
-  // PATH. The variable must be there while the shim runs, so the program behind the shim inherits it.
-  return { file: shell, args: ['/d', '/s', '/v:off', '/c', `"set NoDefaultCurrentDirectoryInExePath=1&${line}"`], windowsVerbatimArguments: true };
+  // PATH, or in a relative entry of PATH. Both the variable and the cleaned PATH are inherited by the program behind the shim.
+  const shimEnv = shimEnvironment(env);
+  return { file: shell, args: ['/d', '/s', '/v:off', '/c', `"set NoDefaultCurrentDirectoryInExePath=1&${line}"`], windowsVerbatimArguments: true, ...(shimEnv ? { env: shimEnv } : {}) };
 }
 
 /** Let 'close' follow the end of the command itself. A process that it started, such as the

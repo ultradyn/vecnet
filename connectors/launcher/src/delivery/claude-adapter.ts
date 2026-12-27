@@ -271,7 +271,7 @@ export function spawnClaudeDeliver(env: NodeJS.ProcessEnv, clock: Clock, spawnCh
     try { command = commandInvocation([bin, ...claudeDeliverArgs(frame)], childEnv); }
     catch { resolve(5); return; }
     let child: ChildProcess;
-    try { child = spawnChild(command.file, command.args, { ...command, windowsHide: true, env: childEnv, stdio: ['ignore', 'ignore', 'pipe'] }); }
+    try { child = spawnChild(command.file, command.args, { env: childEnv, ...command, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }); }
     catch (error) { resolve({ notStarted: true, ...systemCode(error) }); return; }
     let err = '', settled = false;
     const settle = (result: DeliverResult) => {
@@ -306,7 +306,7 @@ export function spawnClaudeInbox(env: NodeJS.ProcessEnv, clock: Clock, spawnChil
     let command, child: ChildProcess;
     try {
       command = commandInvocation([bin, ...claudeInboxArgs(coordinates, cursor, limit)], childEnv);
-      child = spawnChild(command.file, command.args, { ...command, windowsHide: true, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawnChild(command.file, command.args, { env: childEnv, ...command, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch { resolve(undefined); return; }
     // stderr is read only to classify a cursor refusal; it is never logged.
     let out = '', err = '', settled = false;

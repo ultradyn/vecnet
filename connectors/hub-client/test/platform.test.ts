@@ -52,7 +52,7 @@ test('Windows PATH executable suffix and npm cmd shim preserve argv without shel
   assert.throws(() => commandInvocation(['fixture', 'text\r\nwhoami'], env), /line break/);
   assert.throws(() => commandInvocation(['fixture', 'x'.repeat(8192)], env), /too long/);
   const command = commandInvocation(['fixture', ...args], env);
-  const result = spawnSync(command.file, command.args, { ...command, env, encoding: 'utf8', windowsHide: true });
+  const result = spawnSync(command.file, command.args, { env, ...command, encoding: 'utf8', windowsHide: true });
   assert.equal(result.status, 0, result.stderr); assert.deepEqual(JSON.parse(result.stdout), args);
   assert.throws(() => readFileSync(marker), { code: 'ENOENT' });
 });
@@ -75,11 +75,35 @@ test('the shims of npm, pnpm and yarn on Windows run the node of PATH, never one
     else writeFileSync(path, `@echo planted ${planted}\r\n`);
     for (const name of Object.keys(shims)) {
       const command = commandInvocation([name, ...args], env, cwd);
-      const result = spawnSync(command.file, command.args, { ...command, cwd, env, encoding: 'utf8', windowsHide: true });
+      const result = spawnSync(command.file, command.args, { env, ...command, cwd, encoding: 'utf8', windowsHide: true });
       results[`${name}, planted ${planted}`] = `${result.status} ${result.stdout}${result.stderr}`; expected[`${name}, planted ${planted}`] = right;
     }
   }
   assert.deepEqual(results, expected);
+});
+test('on Windows a batch shim child inherits PATH without relative or drive-relative entries and keeps at most one PATH key', { skip: process.platform !== 'win32' }, t => {
+  const dir = directory(t), bin = join(dir, 'shimbin'), ws = join(dir, 'ws'), wsBin = join(ws, 'bin');
+  mkdirSync(bin); mkdirSync(wsBin, { recursive: true });
+  writeFileSync(join(bin, 'agent.mjs'), 'process.stdout.write(JSON.stringify({ exe: process.execPath.toLowerCase(), path: process.env.PATH, keys: Object.keys(process.env).filter(k => k.toUpperCase() === "PATH") }));');
+  writeFileSync(join(bin, 'tool.cmd'), shims.npm.join('\r\n'));
+  writeFileSync(join(wsBin, 'node.cmd'), '@echo planted bin\r\n');
+  const nodeDir = dirname(process.execPath), drive = dir.slice(0, 2);
+  for (const [label, extra] of [
+    ['relative bin', { PATH: `bin;${bin};${nodeDir}` }],
+    ['quoted bin', { PATH: `"bin";${bin};${nodeDir}` }],
+    ['dot and drive-rel', { PATH: `.;${drive}bin;\\tools;${bin};${nodeDir}` }],
+    ['mixed-case Path', { Path: `bin;${bin};${nodeDir}` }],
+    ['duplicate PATH and Path', { PATH: `${bin};${nodeDir}`, Path: `bin;${bin};${nodeDir}` }],
+  ] as const) {
+    const env = { SystemRoot: process.env.SystemRoot, PATHEXT: '.COM;.EXE;.BAT;.CMD', ...extra };
+    const command = commandInvocation(['tool'], env, ws);
+    const result = spawnSync(command.file, command.args, { env, ...command, cwd: ws, encoding: 'utf8', windowsHide: true });
+    assert.equal(result.status, 0, `${label}: ${result.stdout} ${result.stderr}`);
+    const out = JSON.parse(result.stdout) as { exe: string; path: string; keys: string[] };
+    assert.equal(out.exe, process.execPath.toLowerCase(), label);
+    assert.equal(out.path, `${bin};${nodeDir}`, label);
+    assert.equal(out.keys.length, 1, label);
+  }
 });
 /** Looks commands up as on Windows, among empty files with these names. */
 function windowsLookup(t: Parameters<typeof directory>[0], ...names: string[]) {
@@ -99,6 +123,36 @@ test('on Windows a bare name finds the npm shim, never the shell script beside i
 test('on Windows cmd.exe is told to skip the working directory before it reads the batch file', t => {
   const { run } = windowsLookup(t, 'first/tool.CMD');
   for (const command of ['tool', './first/tool', './first/tool.CMD']) assert.match(run(command, 'x').args.at(-1)!, /^"set NoDefaultCurrentDirectoryInExePath=1&[^&]*tool\.CMD /i, command);
+});
+test('on Windows commandInvocation strips non-fixed PATH entries only for batch shims and leaves at most one PATH key', t => {
+  const { dir, env } = windowsLookup(t, 'first/tool.CMD', 'first/native.EXE', 'semi;colon/keep');
+  const first = join(dir, 'first'), second = join(dir, 'second'), semi = join(dir, 'semi;colon');
+  // Fixed-only PATH, native .exe, and empty/absent PATH leave env untouched (omitted on the result).
+  assert.equal('env' in commandInvocation(['tool', 'x'], env, dir), false);
+  assert.equal('env' in commandInvocation(['native', 'x'], { ...env, PATH: `.;bin;${first}` }, dir), false);
+  assert.equal('env' in commandInvocation(['./first/tool.CMD', 'x'], { SystemRoot: dir }, dir), false);
+
+  // Relative, drive-relative, and empty-quoted entries are stripped from the shim child's PATH, preserving fixed entries (including semicolons).
+  for (const dirty of ['.', './', 'bin', '"bin"', '\\tools', 'C:tools', '""']) {
+    const rawEnv = { SystemRoot: dir, PATHEXT: env.PATHEXT, KEEP: 'yes', PATH: `${dirty};"${semi}";${first}` };
+    for (const cmd of [['tool', 'x'], ['./first/tool.CMD', 'x']]) {
+      const inv = commandInvocation(cmd, rawEnv, dir);
+      assert.ok(inv.env, `${dirty} (${cmd[0]}) must produce cleaned env`);
+      assert.equal(inv.env.PATH, `"${semi}";${first}`, dirty);
+      assert.equal(inv.env.KEEP, 'yes');
+      assert.deepEqual(Object.keys(inv.env).filter(k => k.toUpperCase() === 'PATH'), ['PATH']);
+    }
+  }
+  // Mixed-case Path and duplicate PATH/Path keys leave exactly one PATH key with only fixed entries.
+  const mixed = commandInvocation(['tool', 'x'], { SystemRoot: dir, PATHEXT: env.PATHEXT, Path: `.;${first};bin;${second}` }, dir);
+  assert.ok(mixed.env);
+  assert.equal(mixed.env.PATH, `${first};${second}`);
+  assert.deepEqual(Object.keys(mixed.env).filter(k => k.toUpperCase() === 'PATH'), ['PATH']);
+
+  const dup = commandInvocation(['tool', 'x'], { SystemRoot: dir, PATHEXT: env.PATHEXT, PATH: first, Path: `.;${second}` }, dir);
+  assert.ok(dup.env);
+  assert.equal(dup.env.PATH, first);
+  assert.deepEqual(Object.keys(dup.env).filter(k => k.toUpperCase() === 'PATH'), ['PATH']);
 });
 test('on Windows a bare name that PATH does not have starts nothing from the working directory, and fails like a missing program', t => {
   // Windows itself looks for a bare name in the working directory first, and so does cmd.exe.

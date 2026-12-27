@@ -147,3 +147,32 @@ test('hub-client never imports from launcher', () => {
   const hub=resolve(root,'../hub-client');
   for (const file of [...files(resolve(hub,'src')),...files(resolve(hub,'testing')),...files(resolve(hub,'test'))]) checkHubImports(file);
 });
+test('every commandInvocation caller preserves command.env for batch shims', () => {
+  const connectors=resolve(root,'..');
+  const roots=[resolve(connectors,'hub-client/src'),resolve(connectors,'hub-client/testing'),resolve(connectors,'launcher/src')];
+  const callers: string[]=[];
+  for (const dir of roots) for (const file of files(dir)) {
+    const rel=relative(connectors,file).replace(/\\/g,'/');
+    if (rel==='hub-client/src/platform.ts') continue;
+    const src=readFileSync(file,'utf8');
+    if (/\bcommandInvocation\s*\(/.test(src)) callers.push(rel);
+  }
+  assert.deepEqual(callers.sort(),[
+    'hub-client/testing/real-hub.ts',
+    'launcher/src/backends/acp/rpc.ts',
+    'launcher/src/backends/codex-app-server/control-proxy.ts',
+    'launcher/src/codex/connector-status.ts',
+    'launcher/src/codex/engine.ts',
+    'launcher/src/codex/ownership.ts',
+    'launcher/src/codex/runtime-status.ts',
+    'launcher/src/delivery/claude-adapter.ts',
+    'launcher/src/delivery/claude-status.ts',
+    'launcher/src/plugins.ts',
+    'launcher/src/private-files.ts',
+  ]);
+  // No caller (nor spawnWatchChild) may override command.env by placing an `env` property after `...command` / `...invocation`.
+  for (const rel of [...callers,'launcher/src/delivery/watch-pool.ts']) {
+    const src=readFileSync(resolve(connectors,rel),'utf8');
+    assert.doesNotMatch(src,/\{\s*\.\.\.(?:command|invocation|spec\.command)\b[^}]*\benv\s*[:,}]/,`${rel} overrides command.env after spread`);
+  }
+});
