@@ -246,20 +246,41 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   function waitedOut(key: string, error: unknown): boolean {
     const wait = unconfirmed.get(key) ?? { waited: 0 }, now = clock.now();
     if (!unresolved(error)) { wait.since = undefined; return false; }
-    if (wait.since !== undefined) wait.waited += Math.min(now - wait.since, UNCONFIRMED_STEP_MS);
+    if (wait.since !== undefined) wait.waited += Math.max(0, Math.min(now - wait.since, UNCONFIRMED_STEP_MS));
     wait.since = now; unconfirmed.set(key, wait);
     if (wait.waited < UNCONFIRMED_MS) return false;
     unconfirmed.delete(key); return true;
   }
   /** Inside a transaction: fails inputs that may not have arrived, with one note to the requester. */
-  function failUnconfirmed(key: string, rows: InputRow[], what: string) {
+  function failUnconfirmed(key: string, rows: InputRow[], what: string, refusedReason?: string) {
     const current = job(), id = `vl.nt.${jobId}.unconfirmed.${key}`;
+    const text = refusedReason !== undefined
+      ? `${what} may or may not have reached the agent: the send got no answer, and the session no longer has the permissions of its job (${refusedReason}), ` +
+        'so the launcher does not go on with it. Settle or cancel the job, and launch again if the work is still needed.'
+      : `${what} may not have reached the agent: the send got no answer, ` +
+        'and for 10 minutes the launcher could not find out what became of it. If it is still needed, send it again.';
     outbox.enqueue('send', id, { idempotency_key: id, kind: 'message', thread_id: current.threadId, in_reply_to: current.launchMessageId,
-      recipients: [current.requester], priority: 'wake_idle', content: { text: `${what} may not have reached the agent: the send got no answer, ` +
-        'and for 10 minutes the launcher could not find out what became of it. If it is still needed, send it again.' } }, jobId);
+      recipients: [current.requester], priority: 'wake_idle', content: { text } }, jobId);
     for (const row of rows) receipt(row.deliveryId, 'failed', 'unconfirmed');
     ledger.markInputs(rows.map(r => r.deliveryId), { state: 'failed' });
-    log.warn('session input stayed unconfirmed', { jobId, inputs: rows.length });
+    if (refusedReason !== undefined) log.warn('session input refused: the session has other permissions', { jobId, inputs: rows.length, unconfirmed: true });
+    else log.warn('session input stayed unconfirmed', { jobId, inputs: rows.length });
+  }
+  function sendingBatches(): Map<string, InputRow[]> {
+    const batches = new Map<string, InputRow[]>();
+    for (const row of ledger.inputs(jobId, ['sending'])) {
+      const key = row.batchId!;
+      batches.set(key, [...(batches.get(key) ?? []), row]);
+    }
+    return batches;
+  }
+  function failUnconfirmedBatch(batchId: string, rows: InputRow[], refusedReason?: string) {
+    ledger.tx(() => {
+      failUnconfirmed(batchId, rows, `Message ${rows.map(r => r.messageId).join(', ')}`, refusedReason);
+      store.set('awaitingTurn', awaitingNow());
+    });
+    // After a restart the lane may wait for the turn of this input. None comes.
+    if (!ledger.inputs(jobId, ['sent']).length) recovering = false;
   }
   /** Nothing goes to a session that has lost the permissions of its job. What waits for it would wait until the deadline. */
   function refuseInputs(reason: string, sending: InputRow[] = []) {
@@ -332,11 +353,12 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       // A deterministic pre-dispatch refusal is not uncertain backend I/O:
       // retrying the same batch would block the lane forever.
       if (tooLarge(error)) { await rejectTooLarge(rows, mode, replay); return; }
-      if (error instanceof SessionRefused) { refuseInputs(error.message, rows); return; }
+      if (error instanceof SessionRefused) {
+        if (error.unconfirmed) { failUnconfirmedBatch(batchId, rows, error.message); refuseInputs(error.message); return; }
+        refuseInputs(error.message, rows); return;
+      }
       if (waitedOut(batchId, error)) {
-        ledger.tx(() => { failUnconfirmed(batchId, rows, `Message ${rows.map(r => r.messageId).join(', ')}`); store.set('awaitingTurn', awaitingNow()); });
-        // After a restart the lane may wait for the turn of this input. None comes.
-        if (!ledger.inputs(jobId, ['sent']).length) recovering = false;
+        failUnconfirmedBatch(batchId, rows);
         return; // reconcile goes on with the next input.
       }
       scheduleRecovery(); throw error;
@@ -483,7 +505,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (!orderly || !handle.promptTaken || unreadUntil !== undefined && clock.now() >= unreadUntil) return false;
       let taken: boolean;
       try { taken = await handle.promptTaken(); }
-      catch (error) { if (!unresolved(error)) throw error; unreadUntil ??= clock.now() + UNREAD_MS; return true; }
+      catch (error) {
+        if (error instanceof SessionRefused || error instanceof SessionKept) return false;
+        if (!unresolved(error)) throw error;
+        unreadUntil ??= clock.now() + UNREAD_MS; return true;
+      }
       if (jobOver) return false;
       if (!taken) { ending!.neverRan = true; return false; }
       store.set('awaitingTurn', '1'); promptOpen = false;
@@ -940,11 +966,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (!handle || stopped || job().state === 'ended') return;
     adopt();
     if (promptHere) promptArrived();
-    const batches = new Map<string, InputRow[]>();
-    for (const row of ledger.inputs(jobId, ['sending'])) {
-      const key = row.batchId!;
-      batches.set(key, [...(batches.get(key) ?? []), row]);
-    }
+    const batches = sendingBatches();
     if (!closing() && !exited()) for (const rows of batches.values()) await sendBatch(rows, rows[0].mode!, true);
     const later = await wrapupAgain(handle);
     const waiting = fence; fence = undefined; waiting?.release();
@@ -1009,7 +1031,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     refuse: reason => serial(async () => {
       if (handle || stopped || job().state === 'ended') return;
       kept = true; refused = reason;
-      if (reason !== undefined) refuseInputs(reason);
+      if (reason !== undefined) {
+        for (const [batchId, rows] of sendingBatches()) failUnconfirmedBatch(batchId, rows, reason);
+        refuseInputs(reason);
+      }
       if (closing()) await endNow(); // An end that was stored has nothing to wait for.
     }),
     unanswered: () => serial(async () => { if (!handle && store.get('cancel')) await endNow(); }),
