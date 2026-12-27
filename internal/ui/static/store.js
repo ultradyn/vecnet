@@ -10,6 +10,9 @@ const HIDDEN_MS = 45000; // between the polls of a hidden tab
 const FULL = 500; // events in one answer at most (PROTOCOL §2.3): there may be more
 const BACKLOG_PAGES = 20; // read before what they touched is shown and acked
 const RECEIPT_GAP = 250; // receipts for one message come one by one
+// A wait poll that answers empty in under a second came from something that
+// ignored wait (e.g. a proxy): pause before polling again, growing to a few seconds.
+const FAST_EMPTY_MS = 1000, EMPTY_FIRST_MS = 500, EMPTY_MAX_MS = 4000;
 
 // The causes that change only delivery state, for a resource that shows none.
 export const DELIVERY_STATE = ['receipt', 'ack'];
@@ -247,7 +250,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
       });
     };
     const line = outage.stream(random);
-    let after, first = true, owed, gap = 0;
+    let after, first = true, owed, gap = 0, emptyGap = 0;
     let unshown; // { cursor, rs }: snapshots not all loaded, and the ack they hold, if any
     const accepting = new Set(); // thread tags of delivery events no paid ack covers yet
     const unpaid = () => [...live].filter(r => accepting.has(r.tag));
@@ -324,6 +327,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
           if (aborted()) break;
         }
         if (!first && !batch.size && tab.hidden()) {
+          emptyGap = 0;
           await sleep(HIDDEN_MS, signal, tab);
           if (aborted()) break;
         }
@@ -337,6 +341,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         const limit = deadline(LIMIT * 1000, signal);
         let page, hid = false;
         const off = tab.onChange(() => { if (query.wait && tab.hidden()) { hid = true; limit.stop(); } });
+        const started = now();
         try {
           page = await api.events({ ...query, signal: limit.signal });
         } catch (e) {
@@ -360,10 +365,25 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         const n = collect(page.events || []);
         page = null;
         if (!n && ms !== null) {
+          emptyGap = 0;
           await sleep(line.hint(ms), signal, outage.or());
           continue;
         }
-        if (!batch.size) { pages = 0; continue; }
+        if (!batch.size) {
+          pages = 0;
+          if (query.wait) {
+            const took = now() - started;
+            if (took >= 0 && took < FAST_EMPTY_MS) {
+              if (tab.hidden()) continue;
+              emptyGap = emptyGap ? Math.min(emptyGap * 2, EMPTY_MAX_MS) : EMPTY_FIRST_MS;
+              await sleep(emptyGap, signal, tab);
+              continue;
+            }
+            if (took >= FAST_EMPTY_MS) emptyGap = 0;
+          }
+          continue;
+        }
+        emptyGap = 0;
         // A backlog is read to its end first, so each view loads once for it.
         if (n >= FULL && pages < BACKLOG_PAGES) continue;
         unshown = await show(after);
@@ -372,6 +392,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
         owed = after;
       } catch (e) {
         if (aborted() || e.status === 401 || e.status === 403) break;
+        emptyGap = 0;
         if (skipped) loadSkipped();
         skipped = false;
         const oldest = e.status === 409 && e.details && e.details.oldest_cursor;

@@ -1847,8 +1847,8 @@ for (const by of ['idle clock', 'deadline'] as const) {
   });
 }
 
-for (const fault of ['once on cancel store', 'stays queued while retrying'] as const) {
-  test(`a cancel admitted to ingress decides how the job ends when the wrap-up turn finishes (${fault})`, async t => {
+for (const fault of ['its sender is told', 'it stays queued'] as const) {
+  test(`a cancel that could not be stored, and then the end of the wrap-up turn: ${fault}`, async t => {
     const root = mkdtempSync(join(tmpdir(), 'launcher-cancel-queued-'));
     t.after(() => removeTree(root));
     const repo = join(root, 'repo'), origin = join(root, 'origin.git');
@@ -1866,7 +1866,7 @@ for (const fault of ['once on cancel store', 'stays queued while retrying'] as c
     assert.equal(h.backend.sessions()[0].sent.length, 1, 'the wrap-up turn');
     const stop = control(thread, jobId, 'cancel');
     const heals = [failWrites(h, 'INSERT ON kv', "NEW.key = 'cancel'")];
-    if (fault === 'stays queued while retrying') heals.push(failWrites(h, 'UPDATE ON ingress'));
+    if (fault === 'it stays queued') heals.push(failWrites(h, 'UPDATE ON ingress')); // Not even the failure can be recorded.
     await h.push('delivery', stop);
     await until(() => h.log.entries.some(e => e.msg === 'ingress row failed'), 'the failed cancel write');
     await settle(20);
@@ -1875,9 +1875,39 @@ for (const fault of ['once on cancel store', 'stays queued while retrying'] as c
     const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
     for (let k = 0; k < 40 && !over().length; k++) { h.clock.advance(1000); await settle(5); }
     await until(() => over().length > 0 && finals(h, stop).length > 0, 'the end and cancel receipt');
-    assert.deepEqual(over().map(s => [s.state, (s.output as Record<string, unknown>).ended, (s.output as Record<string, unknown>).pushed]), [['cancelled', undefined, undefined]]);
-    assert.deepEqual(finals(h, stop), ['processed undefined']);
+    const told = fault === 'its sender is told';
+    assert.deepEqual(over().map(s => [s.state, (s.output as Record<string, unknown>).ended, (s.output as Record<string, unknown>).pushed]), [told ? ['succeeded', 'idle_wrapup', true] : ['cancelled', undefined, undefined]]);
+    assert.deepEqual(finals(h, stop), [told ? 'failed internal_error' : 'processed undefined']);
     assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the result', 'the summary']);
-    assert.equal(git('-C', origin, 'for-each-ref', '--format=%(refname:short)'), '');
+    assert.equal(git('-C', origin, 'for-each-ref', '--format=%(refname:short)'), told ? 'launch/' + jobId : '');
+  });
+}
+
+for (const by of ['a settle', 'a queued cancel'] as const) {
+  test(`an end that got no answer is not taken back when ${by} overtakes it and the backend then refuses`, async t => {
+    const backend = createFakeBackend({ clock: fakeClock(T0) }), launchIt = backend.launch.bind(backend); let answer: 'none' | 'refuses' | 'ends' = 'none', tries = 0;
+    backend.launch = async (...args) => {
+      const x = await launchIt(...args), end = x.settle;
+      x.settle = async mode => { tries++; if (answer === 'none') throw new SettleUnfinished('lost_answer'); if (answer === 'refuses') throw new Error('refused'); return end.call(x, mode); };
+      return x;
+    };
+    const h = await harness(t, { backend, cfg: { idle: { park_after_ms: '10h', settle_opaque_ms: '1h', settle_observable_ms: '1h', check_every_ms: '60s', deadline_margin_ms: '5m' } } });
+    const { jobId, thread } = await launched(h), stored = () => h.inspect(l => l.kv(`lane:${jobId}`).get('ending')), over = () => h.statuses(jobId).slice(2).map(x => x.state);
+    backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the result');
+    const settled = control(thread, jobId, 'settle'), stop = control(thread, jobId, 'cancel');
+    if (by === 'a settle') for (let n = 0; n < 80 && !stored(); n++) await tick(h, 60_000, 3);
+    else { for (let n = 0; n < 59; n++) await tick(h, 60_000, 2); await tick(h, 50_000, 5); await h.push('delivery', settled); await until(() => stored() !== undefined, 'the stored end'); }
+    assert.ok(stored(), 'the end without an answer');
+    const heals = by === 'a settle' ? [] : [failWrites(h, 'INSERT ON kv', "NEW.key = 'cancel'"), failWrites(h, 'UPDATE ON ingress')];
+    if (by === 'a queued cancel') { await h.push('delivery', stop); await until(() => h.log.entries.some(e => e.msg === 'ingress row failed'), 'the queued cancel'); await settle(); }
+    for (const heal of heals) heal();
+    answer = 'refuses'; const before = tries;
+    if (by === 'a settle') await h.push('delivery', settled); else await tick(h, 11_000, 20);
+    await until(() => tries > before, 'the refused end'); await settle(40);
+    assert.ok(stored(), 'the end stays stored');
+    const late = message(thread, REQUESTER, 'go on'); if (by === 'a settle') { await h.push('delivery', late); await until(() => finals(h, late).length > 0, 'the refused message'); assert.deepEqual(finals(h, late), ['failed session_ended']); }
+    answer = 'ends'; for (let n = 0; n < 40 && !over().length; n++) await tick(h, 5000, 10);
+    assert.deepEqual(over(), [by === 'a settle' ? 'succeeded' : 'cancelled']); assert.equal(backend.sessions()[0].sent.length, 0, 'nothing is sent to that session');
+    await until(() => finals(h, by === 'a settle' ? settled : stop).length > 0, 'the receipt'); assert.deepEqual(finals(h, by === 'a settle' ? settled : stop), ['processed undefined']);
   });
 }

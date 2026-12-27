@@ -266,24 +266,20 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       const code = err instanceof HubError ? err.code : 'internal_error';
       // Never log the error or the body: either can quote message text.
       log.warn('ingress row failed', { ...named(row), code });
-      let retry = false;
       try {
         ledger.tx(() => {
           if (laneHolds(row) || receipted(row)) { done(row); return; }
           const cancelled = cancels(row);
-          if (cancelled) {
-            if (cancelled.state === 'ended' || storedCancel(ledger, cancelled.jobId)) { finish(row, 'processed'); return; }
-            retry = true; return; // A cancel failed before it was stored: keep it queued and try again.
-          }
+          // A cancel that was not stored is not kept: its sender is told, and nothing acts on it later.
+          if (cancelled && (cancelled.state === 'ended' || storedCancel(ledger, cancelled.jobId))) { finish(row, 'processed'); return; }
           receipt(row.deliveryId, 'failed', code);
           ledger.finishIngress(row.deliveryId, 'failed', code);
         });
       } catch {
         // The row stays queued. Without a pause it would be tried again at once, for as long as the ledger fails.
         log.warn('ingress row failure not recorded', named(row));
-        retry = true;
+        await clock.sleep(LEDGER_RETRY_MS, signal).catch(() => {});
       }
-      if (retry) await clock.sleep(LEDGER_RETRY_MS, signal).catch(() => {});
     }
     try { deps.changed?.(); } catch { /* presence is best effort */ }
   }

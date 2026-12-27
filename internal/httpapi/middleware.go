@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -88,6 +89,51 @@ func isPublic(r *http.Request) bool {
 // isOperatorOnly reports the admin paths (PROTOCOL §2.12).
 func isOperatorOnly(p string) bool {
 	return p == "/v1/admin" || strings.HasPrefix(p, "/v1/admin/")
+}
+
+func isWriteMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	default:
+		return true
+	}
+}
+
+// adminRecheckError marks a failure from rechecking an admin write's
+// credential after its body arrives, so body-decoding wrappers surface it
+// directly instead of turning it into 400 invalid_body.
+type adminRecheckError struct{ err error }
+
+func (e adminRecheckError) Error() string { return e.err.Error() }
+func (e adminRecheckError) Unwrap() error { return e.err }
+
+// recheckBody wraps an admin write's request body and repeats the credential
+// check once the whole body has been read (at io.EOF), before the handler acts.
+type recheckBody struct {
+	io.ReadCloser
+	ctx     context.Context
+	recheck func(context.Context) error
+	checked bool
+	err     error
+}
+
+func (b *recheckBody) Read(p []byte) (int, error) {
+	if b.checked {
+		if b.err != nil {
+			return 0, b.err
+		}
+		return 0, io.EOF
+	}
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		b.checked = true
+		if rerr := b.recheck(b.ctx); rerr != nil {
+			b.err = adminRecheckError{err: rerr}
+			return n, b.err
+		}
+	}
+	return n, err
 }
 
 // redirectBrowserRoot sends a browser that opens the hub root to the
@@ -182,6 +228,18 @@ func authenticate(res *auth.Resolver, touch func(ctx context.Context, peerID, va
 		if touch != nil && c.PeerID != "" {
 			touch(context.WithoutCancel(r.Context()), c.PeerID, "reachable")
 		}
-		next.ServeHTTP(w, r.WithContext(withCaller(r.Context(), c)))
+		r = r.WithContext(withCaller(r.Context(), c))
+		if isOperatorOnly(r.URL.Path) && isWriteMethod(r.Method) {
+			body := r.Body
+			if body == nil {
+				body = http.NoBody
+			}
+			r.Body = &recheckBody{
+				ReadCloser: body,
+				ctx:        r.Context(),
+				recheck:    func(ctx context.Context) error { return res.Recheck(ctx, nil, c) },
+			}
+		}
+		next.ServeHTTP(w, r)
 	})
 }

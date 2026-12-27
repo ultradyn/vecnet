@@ -136,10 +136,15 @@ func (a *app) cmdNotice(args []string) error {
 		if err != nil {
 			return err
 		}
+		var writeErr error
 		if a.json {
-			return a.emitValue(notice)
+			writeErr = a.emitValue(notice)
+		} else {
+			writeErr = a.writeStdout([]byte(noticeLine(notice) + "\n"))
 		}
-		fmt.Fprintln(a.stdout, noticeLine(notice))
+		if writeErr != nil {
+			return fmt.Errorf("the notice was posted (%s), but the output could not be written: %w; do not post it again", notice.NoticeID, writeErr)
+		}
 		return nil
 	case "list":
 		notices, e := a.activeNotices(c)

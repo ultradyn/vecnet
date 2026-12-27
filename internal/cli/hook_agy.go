@@ -49,15 +49,22 @@ func hookAgyClient(args []string) bool {
 }
 
 // agyInput is the agy hook payload. SessionStart and Stop carry no
-// invocation fields; conversationId identifies the conversation.
+// invocation fields; conversationId identifies the conversation, and
+// rootConversationId (agy 1.5.22+) identifies the root conversation when a
+// subagent runs.
 type agyInput struct {
-	HookEventName   string `json:"hookEventName"`
-	ConversationID  string `json:"conversationId"`
-	InvocationNum   int    `json:"invocationNum"`
-	InitialNumSteps int    `json:"initialNumSteps"`
-	LastUserInput   string `json:"lastUserInput"`
-	Cwd             string `json:"cwd"`
+	HookEventName      string `json:"hookEventName"`
+	ConversationID     string `json:"conversationId"`
+	RootConversationID string `json:"rootConversationId"`
+	InvocationNum      int    `json:"invocationNum"`
+	InitialNumSteps    int    `json:"initialNumSteps"`
+	LastUserInput      string `json:"lastUserInput"`
+	Cwd                string `json:"cwd"`
 }
+
+// agyHiddenConversation is a seam for tests: reports whether conv is known not
+// to be an on-screen conversation of the agy process that ran this hook.
+var agyHiddenConversation = agyHidden
 
 // agyEvent maps one agy hook run onto the Claude Code event semantics the
 // delivery path already implements, and normalises its session identity.
@@ -106,8 +113,20 @@ func agyEvent(o opts, raw []byte, e error, getenv func(string) string) (event, s
 		// claim, so it is not admitted and touches nothing.
 		return "", "", false
 	}
+	// A subagent the user messages directly has a non-empty lastUserInput,
+	// so only rootConversationId (agy 1.5.22+) tells it from its root.
+	if in.RootConversationID != "" && in.RootConversationID != conv {
+		return "", "", false
+	}
 	if name == "SessionStart" {
 		return "session-start", hookSession(conv), true
+	}
+	// A background task (such as vecnet_wait) that ends after /clear or /fork
+	// wakes the old, off-screen conversation with a turn-start payload, and a
+	// /btw side question runs as a throwaway conversation: neither may bind or
+	// claim.
+	if agyHiddenConversation(conv) {
+		return "", "", false
 	}
 	if in.InvocationNum == 0 && strings.TrimSpace(in.LastUserInput) != "" {
 		return "user-prompt", hookSession(conv), true

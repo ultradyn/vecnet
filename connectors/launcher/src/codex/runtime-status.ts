@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import type { Clock, Log } from '../../../hub-client/src/ports.ts';
 import type { Binding } from './engine.ts';
 import { ownerArgs, ownerOf, validOwner } from './ownership.ts';
@@ -36,10 +37,13 @@ export function runtimeStatusPost(bin: string, sourceEnv: Record<string, string>
   return (binding, snapshot, signal) => new Promise(resolve => {
     if (signal.aborted || !validOwner(ownerOf(binding))) { resolve(false); return; }
     const body = JSON.stringify({ state: snapshot.state, delivery: snapshot.delivery, reason: snapshot.reason, version: snapshot.version });
-    const command = commandInvocation([bin, '--net', binding.profile, ...(binding.as ? ['--as', binding.as] : []),
-      'codex', 'report-status', ...ownerArgs(binding)], env);
-    const child = spawn(command.file, command.args,
-    { ...command, windowsHide: true, env: { ...env, VECNET_CONFIG: binding.configPath! }, stdio: ['pipe', 'pipe', 'ignore'] });
+    let command, child: ChildProcess;
+    try {
+      command = commandInvocation([bin, '--net', binding.profile, ...(binding.as ? ['--as', binding.as] : []),
+        'codex', 'report-status', ...ownerArgs(binding)], env);
+      child = spawn(command.file, command.args,
+        { ...command, windowsHide: true, env: { ...env, VECNET_CONFIG: binding.configPath! }, stdio: ['pipe', 'pipe', 'ignore'] });
+    } catch { resolve(false); return; }
     let settled = false, output = '';
     const kill = () => { terminateProcess(child); };
     const timeout = setTimeout(kill, 4000);
@@ -48,6 +52,7 @@ export function runtimeStatusPost(bin: string, sourceEnv: Record<string, string>
       settled = true; clearTimeout(timeout); signal.removeEventListener('abort', kill); resolve(!signal.aborted && result);
     };
     child.once('error', () => finish(false));
+    if (!child.stdin || !child.stdout) { kill(); finish(false); return; }
     child.stdout.setEncoding('utf8').on('data', (part: string) => { if (output.length < 1024) output += part; });
     closeAfterExit(child);
     child.once('close', code => finish(code === 0 || (refusedReason(output) && 'reason_refused')));

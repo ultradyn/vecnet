@@ -47,6 +47,12 @@ func agyStdin(event, conv string, inv int, input string) string {
 	return fmt.Sprintf(`{"hookEventName":%q,"conversationId":%q,"invocationNum":%d,"initialNumSteps":1,"lastUserInput":%q,"cwd":"/w/.agents","modelName":"gemini-4-neon","transcriptPath":"/w/t.jsonl","artifactDirectoryPath":"/w/a","workspacePaths":["/w"]}`, event, conv, inv, input)
 }
 
+// agyRootStdin is agyStdin with rootConversationId set (agy 1.5.22+), used to
+// distinguish a directly addressed subagent from its root conversation.
+func agyRootStdin(event, conv, root string, inv int, input string) string {
+	return fmt.Sprintf(`{"hookEventName":%q,"conversationId":%q,"rootConversationId":%q,"invocationNum":%d,"initialNumSteps":1,"lastUserInput":%q,"cwd":"/w/.agents","modelName":"gemini-4-neon","transcriptPath":"/w/t.jsonl","artifactDirectoryPath":"/w/a","workspacePaths":["/w"]}`, event, conv, root, inv, input)
+}
+
 // agyStartStdin is agy's SessionStart payload: no invocation fields.
 func agyStartStdin(conv string) string {
 	return fmt.Sprintf(`{"hookEventName":"SessionStart","conversationId":%q,"lastUserInput":"","cwd":"/w/.agents","modelName":"gemini-4-neon","transcriptPath":"/w/t.jsonl","artifactDirectoryPath":"/w/a","workspacePaths":["/w"]}`, conv)
@@ -740,5 +746,84 @@ func TestHookAgyNeverRegistersClaude(t *testing.T) {
 	}
 	if got := contextOf(t, out); !strings.Contains(got, "turn one") {
 		t.Fatalf("claude run output=%q", out)
+	}
+}
+
+// A subagent addressed directly by the user (@self:NAME text) fires
+// PreInvocation with invocationNum 0 and a non-empty lastUserInput, but its
+// rootConversationId names the parent conversation. It must neither bind nor
+// claim messages, whether the profile is already bound or unbound.
+func TestHookAgyDirectSubagentNeverBindsOrClaims(t *testing.T) {
+	t.Run("bound profile", func(t *testing.T) {
+		env, path, polls := agyHub(t)
+		seedSession(t, path, boundTo("c1-root"))
+		before, _ := os.ReadFile(path)
+		beforeBinding, _ := os.ReadFile(bindingPath(path))
+		out, errs := runAgyHook(t, env, strings.NewReader(agyRootStdin("PreInvocation", "c2-sub", "c1-root", 0, "direct prompt to subagent")), "--profile", "p", "--event", "pre-invocation")
+		if out != "{}\n" || errs != "" {
+			t.Fatalf("direct subagent out=%q errs=%q", out, errs)
+		}
+		if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
+			t.Fatal("direct subagent changed the state file")
+		}
+		if after, _ := os.ReadFile(bindingPath(path)); !bytes.Equal(beforeBinding, after) {
+			t.Fatal("direct subagent changed the binding")
+		}
+		if polls.Load() != 0 {
+			t.Fatalf("direct subagent polled %d times", polls.Load())
+		}
+	})
+	t.Run("unbound profile", func(t *testing.T) {
+		env, path, polls := agyHub(t)
+		seedSession(t, path, func(*hookState) {})
+		out, errs := runAgyHook(t, env, strings.NewReader(agyRootStdin("PreInvocation", "c2-sub", "c1-root", 0, "direct prompt to subagent")), "--profile", "p", "--event", "pre-invocation")
+		if out != "{}\n" || errs != "" {
+			t.Fatalf("unbound direct subagent out=%q errs=%q", out, errs)
+		}
+		if s := readHookState(t, path); s.Session != "" || len(s.Shown) != 0 {
+			t.Fatalf("unbound direct subagent bound or claimed: %+v", s)
+		}
+		if polls.Load() != 0 {
+			t.Fatalf("unbound direct subagent polled %d times", polls.Load())
+		}
+	})
+	t.Run("root matches conversation", func(t *testing.T) {
+		env, path, _ := agyHub(t)
+		seedSession(t, path, func(*hookState) {})
+		out, _ := runAgyHook(t, env, strings.NewReader(agyRootStdin("PreInvocation", "c1-root", "c1-root", 0, "root prompt")), "--profile", "p", "--event", "pre-invocation")
+		if ctx := agyContextOf(t, out); !strings.Contains(ctx, "turn one") {
+			t.Fatalf("root conversation missed delivery: %q", ctx)
+		}
+		if s := readHookState(t, path); s.Session != "c1-root" {
+			t.Fatalf("root conversation did not bind: %+v", s)
+		}
+	})
+}
+
+// A hidden conversation (reported by agyHiddenConversation) neither binds nor
+// claims on any PreInvocation, and leaves SessionStart silent as usual.
+func TestHookAgyHiddenConversationSeam(t *testing.T) {
+	old := agyHiddenConversation
+	agyHiddenConversation = func(conv string) bool { return conv == "c-hidden" }
+	t.Cleanup(func() { agyHiddenConversation = old })
+
+	env, path, polls := agyHub(t)
+	seedSession(t, path, boundTo("c-visible"))
+	before, _ := os.ReadFile(path)
+	beforeBinding, _ := os.ReadFile(bindingPath(path))
+	for _, inv := range []int{0, 1} {
+		out, errs := runAgyHook(t, env, strings.NewReader(agyRootStdin("PreInvocation", "c-hidden", "c-hidden", inv, "GO_WAIT")), "--profile", "p", "--event", "pre-invocation")
+		if out != "{}\n" || errs != "" {
+			t.Fatalf("hidden inv=%d out=%q errs=%q", inv, out, errs)
+		}
+	}
+	if polls.Load() != 0 {
+		t.Fatalf("hidden conversation polled %d times", polls.Load())
+	}
+	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
+		t.Fatal("hidden conversation changed state")
+	}
+	if after, _ := os.ReadFile(bindingPath(path)); !bytes.Equal(beforeBinding, after) {
+		t.Fatal("hidden conversation changed binding")
 	}
 }

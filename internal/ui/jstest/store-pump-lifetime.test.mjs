@@ -432,6 +432,39 @@ test('the poll of a hidden tab and one inside a backlog have the 75 s too', { ti
   }
 });
 
+test('an empty-poll pause releases its abort and tab listeners on completion and on abort', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const observed = observedController(), tab = fakeTab(false);
+  t.after(() => observed.controller.abort());
+  const polls = [];
+  const store = createStore({
+    tab, random: () => 0.5,
+    api: {
+      async events({ signal, ...query }) {
+        polls.push({ ...query, listeners: observed.listeners() });
+        if (polls.length > 20) { observed.controller.abort(); return null; }
+        return { events: [], next_cursor: 'e1.1' };
+      },
+    },
+  });
+  const pass = async ms => { t.mock.timers.tick(ms); for (let i = 0; i < 20; i++) await turn(); };
+  const running = store.pump(observed.signal);
+  await pass(0);
+  assert.equal(polls.length, 2);
+  assert.equal(observed.listeners(), 1);
+  assert.equal(tab.watchers(), 1);
+  await pass(500);
+  assert.equal(polls.length, 3);
+  assert.equal(polls[2].listeners, 1, 'poll sees only its own deadline listener');
+  assert.equal(observed.listeners(), 1, 'parked in the 1000 ms pause');
+  assert.equal(tab.watchers(), 1);
+  observed.controller.abort();
+  await running;
+  assert.equal(store.conn(), 'stopped');
+  assert.equal(observed.listeners(), 0);
+  assert.equal(tab.watchers(), 0);
+});
+
 // The parked pump must not keep what the last batch touched: a closed thread's
 // loader reaches every message element the thread had.
 v8.setFlagsFromString('--expose-gc');

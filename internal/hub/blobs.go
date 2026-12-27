@@ -32,12 +32,18 @@ func (h *Hub) PutBlob(ctx context.Context, c auth.Caller, r io.Reader, mediaType
 	if uploader == "" {
 		return blob.Meta{}, E(http.StatusForbidden, "forbidden", "no peer or principal to charge the upload to")
 	}
-	return h.putBlobAs(ctx, uploader, r, mediaType, ttl)
+	return h.putBlobChecked(ctx, uploader, r, mediaType, ttl, func(ctx context.Context, tx *sql.Tx) error {
+		return h.Auth.Recheck(ctx, tx, c)
+	})
 }
 
 // putBlobAs is PutBlob for an uploader the caller has already derived: a
 // peer, a principal, or a source (IngestSource).
 func (h *Hub) putBlobAs(ctx context.Context, uploader string, r io.Reader, mediaType string, ttl time.Duration) (blob.Meta, error) {
+	return h.putBlobChecked(ctx, uploader, r, mediaType, ttl, nil)
+}
+
+func (h *Hub) putBlobChecked(ctx context.Context, uploader string, r io.Reader, mediaType string, ttl time.Duration, check func(ctx context.Context, tx *sql.Tx) error) (blob.Meta, error) {
 	if mediaType != "" {
 		mt, params, err := mime.ParseMediaType(mediaType)
 		if err == nil {
@@ -49,7 +55,7 @@ func (h *Hub) putBlobAs(ctx context.Context, uploader string, r io.Reader, media
 			return blob.Meta{}, e
 		}
 	}
-	m, err := h.Blobs.Put(ctx, uploader, r, mediaType, ttl)
+	m, err := h.Blobs.PutChecked(ctx, uploader, r, mediaType, ttl, check)
 	switch {
 	case err == nil:
 		return m, nil

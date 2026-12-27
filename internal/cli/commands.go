@@ -559,6 +559,14 @@ func (a *app) warn(format string, args ...any) {
 	fmt.Fprintf(a.stderr, "vecnet: warning: "+format+"\n", args...)
 }
 
+// writeStdout writes b to stdout once with SIGPIPE guarded so a closed pipe
+// returns EPIPE and the caller can still report what already succeeded on stderr.
+func (a *app) writeStdout(b []byte) error {
+	var err error
+	hookGuardSIGPIPE(func() { _, err = a.stdout.Write(b) })
+	return err
+}
+
 // emitJSON prints raw compactly on one line.
 func (a *app) emitJSON(raw []byte) error {
 	var b bytes.Buffer
@@ -566,8 +574,7 @@ func (a *app) emitJSON(raw []byte) error {
 		return err
 	}
 	b.WriteByte('\n')
-	_, err := a.stdout.Write(b.Bytes())
-	return err
+	return a.writeStdout(b.Bytes())
 }
 
 // emitValue prints v as one line of JSON.
@@ -985,24 +992,30 @@ func (a *app) cmdEnrol(args []string) error {
 		setup = a.reconcileClaudeEnrollment(a.ctx, *claudeIntent)
 	}
 	if a.json {
-		return a.emitValue(map[string]any{"profile": name, "peer_id": out.PeerID, "name": out.Name, "config": path, "setup": setup})
+		err = a.emitValue(map[string]any{"profile": name, "peer_id": out.PeerID, "name": out.Name, "config": path, "setup": setup})
+	} else {
+		var b bytes.Buffer
+		fmt.Fprintf(&b, "enrolled %s as profile %s (%s)\n", out.PeerID, name, path)
+		if setup.State == "pending" {
+			fmt.Fprintf(&b, "credentials saved; session setup pending: %s (retry: vecnet repair)\n", setup.Reason)
+		} else if setup.State == "superseded" || setup.State == "canceled" || setup.State == claudeEnrollmentDisabled {
+			fmt.Fprintf(&b, "credentials saved; automatic setup %s: %s\n", setup.State, setup.Reason)
+		} else if setup.State == "unsupported" {
+			fmt.Fprintf(&b, "credentials saved; automatic setup unsupported: %s\n", setup.Reason)
+		} else if setup.State == claudeEnrollmentArmed || setup.State == claudeEnrollmentRegistered {
+			// The phase is the status: a saved credential never means native
+			// Claude delivery is ready; the legacy hook path is unchanged.
+			fmt.Fprintf(&b, "credentials saved; claude setup %s: %s\n", setup.State, setup.Reason)
+		} else if setup.State == "ready" {
+			fmt.Fprintln(&b, "session delivery ready")
+		}
+		if display != "" {
+			fmt.Fprintf(&b, "display name %s; use --net %s on every vecnet command\n", out.Name, name)
+		}
+		err = a.writeStdout(b.Bytes())
 	}
-	fmt.Fprintf(a.stdout, "enrolled %s as profile %s (%s)\n", out.PeerID, name, path)
-	if setup.State == "pending" {
-		fmt.Fprintf(a.stdout, "credentials saved; session setup pending: %s (retry: vecnet repair)\n", setup.Reason)
-	} else if setup.State == "superseded" || setup.State == "canceled" || setup.State == claudeEnrollmentDisabled {
-		fmt.Fprintf(a.stdout, "credentials saved; automatic setup %s: %s\n", setup.State, setup.Reason)
-	} else if setup.State == "unsupported" {
-		fmt.Fprintf(a.stdout, "credentials saved; automatic setup unsupported: %s\n", setup.Reason)
-	} else if setup.State == claudeEnrollmentArmed || setup.State == claudeEnrollmentRegistered {
-		// The phase is the status: a saved credential never means native
-		// Claude delivery is ready; the legacy hook path is unchanged.
-		fmt.Fprintf(a.stdout, "credentials saved; claude setup %s: %s\n", setup.State, setup.Reason)
-	} else if setup.State == "ready" {
-		fmt.Fprintln(a.stdout, "session delivery ready")
-	}
-	if display != "" {
-		fmt.Fprintf(a.stdout, "display name %s; use --net %s on every vecnet command\n", out.Name, name)
+	if err != nil {
+		return fmt.Errorf("enrolled %s and saved credentials to profile %s (%s), but the output could not be written: %w; do not enrol again", out.PeerID, name, path, err)
 	}
 	return nil
 }
@@ -1412,9 +1425,6 @@ func (a *app) cmdReact(args []string) error {
 	if err := a.call(http.MethodPost, "/v1/reactions", req, &raw); err != nil {
 		return err
 	}
-	if a.json {
-		return a.emitJSON(raw)
-	}
 	var out struct {
 		MessageID  string   `json:"message_id"`
 		Emoji      string   `json:"emoji"`
@@ -1425,6 +1435,26 @@ func (a *app) cmdReact(args []string) error {
 			DeliveryID string `json:"delivery_id"`
 		} `json:"wake"`
 	}
+	reactWriteErr := func(writeErr error) error {
+		id := out.MessageID
+		if id == "" {
+			id = o.pos[0]
+		}
+		if op == "remove" {
+			return fmt.Errorf("the reaction was removed (%s), but the output could not be written: %w", id, writeErr)
+		}
+		if out.Wake != nil && out.Wake.DeliveryID != "" {
+			return fmt.Errorf("the reaction was recorded (%s, delivery %s), but the output could not be written: %w; do not react again", id, out.Wake.DeliveryID, writeErr)
+		}
+		return fmt.Errorf("the reaction was recorded (%s), but the output could not be written: %w; do not react again", id, writeErr)
+	}
+	if a.json {
+		if err := a.emitJSON(raw); err != nil {
+			_ = json.Unmarshal(raw, &out)
+			return reactWriteErr(err)
+		}
+		return nil
+	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return &hubError{Code: "bad_response", Message: err.Error()}
 	}
@@ -1434,14 +1464,18 @@ func (a *app) cmdReact(args []string) error {
 	} else if op == "remove" {
 		verb = "removed"
 	}
-	fmt.Fprintf(a.stdout, "%s %s %s", verb, out.Emoji, out.MessageID)
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "%s %s %s", verb, out.Emoji, out.MessageID)
 	if out.Wake != nil {
-		fmt.Fprintf(a.stdout, " (wakes %s, %s)", out.Wake.Recipient, out.Wake.DeliveryID)
+		fmt.Fprintf(&b, " (wakes %s, %s)", out.Wake.Recipient, out.Wake.DeliveryID)
 	}
 	if len(out.Superseded) > 0 {
-		fmt.Fprintf(a.stdout, " superseded %s", strings.Join(out.Superseded, ","))
+		fmt.Fprintf(&b, " superseded %s", strings.Join(out.Superseded, ","))
 	}
-	fmt.Fprintln(a.stdout)
+	b.WriteByte('\n')
+	if err := a.writeStdout(b.Bytes()); err != nil {
+		return reactWriteErr(err)
+	}
 	return nil
 }
 
@@ -1491,25 +1525,42 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 		return err
 	}
 	a.rememberMessages(ch, map[string]string{resp.MessageID: resp.ThreadID})
-	if a.json {
-		return a.emitJSON(raw)
+	sendWriteErr := func(writeErr error) error {
+		detail := resp.MessageID
+		if resp.ThreadID != "" {
+			detail += ", thread " + resp.ThreadID
+		}
+		if resp.JobID != "" {
+			detail += ", job " + resp.JobID
+		}
+		return fmt.Errorf("the message was sent (%s), but the output could not be written: %w; do not send it again", detail, writeErr)
 	}
-	fmt.Fprintf(a.stdout, "sent %s thread %s deliveries %d", resp.MessageID, resp.ThreadID, len(resp.Deliveries))
+	if a.json {
+		if err := a.emitJSON(raw); err != nil {
+			return sendWriteErr(err)
+		}
+		return nil
+	}
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "sent %s thread %s deliveries %d", resp.MessageID, resp.ThreadID, len(resp.Deliveries))
 	for i, delivery := range resp.Deliveries {
 		if i == 0 {
-			fmt.Fprint(a.stdout, " to ")
+			b.WriteString(" to ")
 		} else {
-			fmt.Fprint(a.stdout, ", ")
+			b.WriteString(", ")
 		}
-		fmt.Fprint(a.stdout, sendDestination(delivery))
+		b.WriteString(sendDestination(delivery))
 	}
 	if resp.Spilled {
-		fmt.Fprint(a.stdout, " (spilled)")
+		b.WriteString(" (spilled)")
 	}
 	if resp.JobID != "" {
-		fmt.Fprint(a.stdout, " job "+resp.JobID)
+		b.WriteString(" job " + resp.JobID)
 	}
-	fmt.Fprintln(a.stdout)
+	b.WriteByte('\n')
+	if err := a.writeStdout(b.Bytes()); err != nil {
+		return sendWriteErr(err)
+	}
 	a.sendWarnings(raw)
 	return nil
 }
@@ -2225,10 +2276,18 @@ func (a *app) cmdGroups(args []string) error {
 		if err := a.callQuery(http.MethodPost, "/v1/groups", asQ, map[string][]string{"members": o.pos[1:]}, &out); err != nil {
 			return err
 		}
+		var writeErr error
 		if a.json {
-			return a.emitValue(out)
+			writeErr = a.emitValue(out)
+		} else {
+			writeErr = a.writeStdout([]byte(out["group_id"] + "\n"))
 		}
-		fmt.Fprintln(a.stdout, out["group_id"])
+		if writeErr != nil {
+			if id := out["group_id"]; id != "" {
+				return fmt.Errorf("the group was created (%s), but the output could not be written: %w; do not create it again", id, writeErr)
+			}
+			return fmt.Errorf("the group was created, but the output could not be written: %w; do not create it again", writeErr)
+		}
 		return nil
 	case sub == "add" && len(o.pos) >= 3:
 		if err := a.callQuery(http.MethodPost, "/v1/groups/"+pathEscape(o.pos[1])+"/members", asQ, map[string][]string{"members": o.pos[2:]}, nil); err != nil {
@@ -2348,8 +2407,7 @@ func (a *app) emitObject(out map[string]any, keys ...string) error {
 			fmt.Fprintf(&b, "%s %v\n", k, v)
 		}
 	}
-	_, err := a.stdout.Write(b.Bytes())
-	return err
+	return a.writeStdout(b.Bytes())
 }
 
 func (a *app) cmdPrincipal(args []string) error {
@@ -2632,13 +2690,17 @@ func (a *app) cmdPeer(args []string) error {
 		}
 		if out["enrol_token"] == "" { // a dot: it holds no vecnet secret
 			delete(out, "enrol_token")
-			if err := a.emitObject(out, "peer_id", "principal_id"); err != nil {
-				return err
+			if a.json {
+				return a.emitValue(out)
 			}
-			if !a.json {
-				fmt.Fprintf(a.stdout, "dots have no enrolment token; run `vecnet peer link %v` to connect it\n", out["peer_id"])
+			var b bytes.Buffer
+			for _, k := range []string{"peer_id", "principal_id"} {
+				if v, ok := out[k]; ok {
+					fmt.Fprintf(&b, "%s %v\n", k, v)
+				}
 			}
-			return nil
+			fmt.Fprintf(&b, "dots have no enrolment token; run `vecnet peer link %v` to connect it\n", out["peer_id"])
+			return a.writeStdout(b.Bytes())
 		}
 		return a.emitObject(out, "peer_id", "enrol_token", "principal_id")
 	case sub == "move" && len(o.pos) == 2 && o.str("principal") != "":
@@ -2938,13 +3000,41 @@ func (a *app) cmdNotify(args []string) error {
 	if err := a.call(http.MethodPut, "/v1/admin/notify", map[string]any{"routes": routes}, &raw); err != nil {
 		return err
 	}
+	notifyWriteErr := func(routeIDs []string, writeErr error) error {
+		if len(routeIDs) == 0 {
+			return fmt.Errorf("notification routes were cleared, but the output could not be written: %w", writeErr)
+		}
+		// PUT /v1/admin/notify keeps an unchanged URL's id and whsec_.
+		noun, pronoun := "signing secret was", "it"
+		if len(routeIDs) > 1 {
+			noun, pronoun = "signing secrets were", "them"
+		}
+		return fmt.Errorf("notification routes were set (%s), but the output could not be written: %w; the %s not written, run the same command again to print %s",
+			strings.Join(routeIDs, ", "), writeErr, noun, pronoun)
+	}
 	if a.json {
-		return a.emitJSON(raw)
+		if err := a.emitJSON(raw); err != nil {
+			var routeIDs []string
+			if items, lerr := listField(raw, "routes"); lerr == nil {
+				for _, it := range items {
+					var r struct {
+						ID string `json:"id"`
+					}
+					if json.Unmarshal(it, &r) == nil && r.ID != "" {
+						routeIDs = append(routeIDs, r.ID)
+					}
+				}
+			}
+			return notifyWriteErr(routeIDs, err)
+		}
+		return nil
 	}
 	items, err := listField(raw, "routes")
 	if err != nil {
 		return err
 	}
+	var b bytes.Buffer
+	var routeIDs []string
 	for _, it := range items {
 		var r struct {
 			ID     string `json:"id"`
@@ -2953,11 +3043,17 @@ func (a *app) cmdNotify(args []string) error {
 			Whsec  string `json:"whsec"`
 		}
 		if json.Unmarshal(it, &r) == nil {
-			fmt.Fprintf(a.stdout, "%s %s filter=%s whsec=%s\n", r.ID, r.URL, r.Filter, r.Whsec)
+			if r.ID != "" {
+				routeIDs = append(routeIDs, r.ID)
+			}
+			fmt.Fprintf(&b, "%s %s filter=%s whsec=%s\n", r.ID, r.URL, r.Filter, r.Whsec)
 		}
 	}
 	if len(items) == 0 {
-		fmt.Fprintln(a.stdout, "no notification routes")
+		fmt.Fprintln(&b, "no notification routes")
+	}
+	if err := a.writeStdout(b.Bytes()); err != nil {
+		return notifyWriteErr(routeIDs, err)
 	}
 	return nil
 }

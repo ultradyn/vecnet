@@ -539,13 +539,15 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       const checkUnread = ended !== 'session_exited' && ended !== 'cancel';
       if (cancelled) { mode = 'cancel'; ended = 'cancel'; extra = {}; }
       begun();
+      // The backend may have ended the session for a stored end: whatever overtakes that one, the session is not opened again.
+      const stored = store.get('ending') !== undefined;
       // The first end counts. Only one that would still ask for a wrap-up turn, or that a cancel overtakes, gives way.
       const again = ending !== undefined && (ending.result !== undefined || ended !== 'cancel' && (ending.ended !== 'idle_wrapup' || ended === 'idle_wrapup'));
       if (!again) ending = { mode, ended, extra };
       holdPrompt();
       if (job().state !== 'ended') adopt();
       if (checkUnread && !ending!.result && await unread(ended)) waitUnread();
-      else if (!jobOver) await finishEnd(again);
+      else if (!jobOver) await finishEnd(again || stored);
     } catch (error) {
       if (!ending && !cancelled) throw error;
       endLater();

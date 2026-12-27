@@ -152,9 +152,17 @@ func readWindowsExecutable(path string) ([]byte, error) {
 // be a link: nvm-windows puts one there. The checks refuse links, so they run on
 // what the link leads to, and that is what the task starts.
 func findWindowsExecutable(name, path string) (string, error) {
-	missing := fmt.Errorf("no %s on the PATH", platform.Exe(name))
+	var refused error
+	skippedRelative := false
 	for _, dir := range filepath.SplitList(path) {
-		if !filepath.IsAbs(dir) || unsafeWindowsPath(dir) {
+		if dir == "" {
+			continue
+		}
+		if !filepath.IsAbs(dir) {
+			skippedRelative = true
+			continue
+		}
+		if unsafeWindowsPath(dir) {
 			continue
 		}
 		p := filepath.Join(dir, platform.Exe(name))
@@ -171,9 +179,15 @@ func findWindowsExecutable(name, path string) (string, error) {
 		if e == nil {
 			return real, nil
 		}
-		missing = fmt.Errorf("%s was refused: %w", p, e)
+		refused = fmt.Errorf("%s was refused: %w", p, e)
 	}
-	return "", missing
+	if refused != nil {
+		return "", refused
+	}
+	if skippedRelative {
+		return "", fmt.Errorf("no %s on the PATH (relative entries of PATH are not searched)", platform.Exe(name))
+	}
+	return "", fmt.Errorf("no %s on the PATH", platform.Exe(name))
 }
 
 // Retain the actual native executable and every safe ancestor through its probes
