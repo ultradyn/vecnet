@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -468,14 +470,81 @@ func setCoarseHookReadClock(t *testing.T, step time.Duration) {
 	awaitHookWorkers(t)
 }
 
+type slowEventsDialKey struct{}
+
+type slowEventsTransport struct {
+	tr     *http.Transport
+	slowed atomic.Bool
+}
+
+func (s *slowEventsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Path == "/v1/events" && s.slowed.CompareAndSwap(false, true) {
+		if end, ok := req.Context().Deadline(); ok {
+			// Transport strips the request deadline from DialContext via
+			// context.WithoutCancel, so carry it in a value.
+			req = req.WithContext(context.WithValue(req.Context(), slowEventsDialKey{}, end))
+		}
+	}
+	return s.tr.RoundTrip(req)
+}
+
+// slowFirstEventsDial delays TCP connect of the first /v1/events request until
+// margin before the read's cut timer, so hookPoll's page.took (which excludes
+// dial time) stays well below the saving share, matching a slow TLS/TCP connect
+// on Windows even when setup is slow.
+func slowFirstEventsDial(t *testing.T, margin time.Duration) (restore func()) {
+	t.Helper()
+	dialer := &net.Dialer{}
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if end, ok := ctx.Value(slowEventsDialKey{}).(time.Time); ok {
+				if d := hookPollTime(time.Until(end)) - margin; d > 0 {
+					if !sleepCtx(ctx, d) {
+						return nil, ctx.Err()
+					}
+				}
+			}
+			return dialer.DialContext(ctx, network, addr)
+		},
+	}
+	previous := http.DefaultTransport
+	http.DefaultTransport = &slowEventsTransport{tr: tr}
+	var once sync.Once
+	restore = func() {
+		once.Do(func() {
+			tr.CloseIdleConnections()
+			http.DefaultTransport = previous
+		})
+	}
+	t.Cleanup(restore)
+	return restore
+}
+
+// runCoarseCut runs a Codex claim with production hookPollShare (2/3) under a
+// 15.625 ms coarse clock. A 2252 ms budget puts t.last at 1501.33 ms (1.33 ms
+// past tick 96 = 1500 ms), leaving ~14.3 ms before tick 97 and ~745 ms to save;
+// because setup shifts the cut timer by only (1 - hookPollShare) * setup =
+// 1/3 * setup, hookReadNow() stays below t.last even when setup takes 20 ms+.
+func runCoarseCut(t *testing.T, f *appHookFixture, nonce, priorities string) (appHookOutput, string) {
+	t.Helper()
+	const step = 15625 * time.Microsecond
+	const budget = 2252 * time.Millisecond
+	setHookBudget(t, budget)
+	setCoarseHookReadClock(t, step)
+	out, errs := runHook(t, f.env, f.claimArgs(nonce, priorities)...)
+	var got appHookOutput
+	if e := json.Unmarshal([]byte(out), &got); e != nil {
+		t.Fatalf("app-server JSON %q: %v; stderr=%q", out, e, errs)
+	}
+	return got, out
+}
+
 // With Windows's 15.625 ms clock, the cut timer can fire before hookReadNow
 // advances past t.last. A cut replay page with claimed deliveries or a purged
 // cursor must still end the claim's reading so newer messages never overtake
 // waiting replays.
 func TestHookAppServerCutReplayStopsUnderCoarseClock(t *testing.T) {
-	const step = 15625 * time.Microsecond
-	const cutAfter = 16*step + time.Millisecond // 251 ms: 1 ms past tick 16, 14.625 ms before tick 17
-
 	t.Run("claimed deliveries", func(t *testing.T) {
 		f := newAppHookFixture(t)
 		for range 4 {
@@ -489,8 +558,9 @@ func TestHookAppServerCutReplayStopsUnderCoarseClock(t *testing.T) {
 			}
 			return n == 1
 		})
-		setCoarseHookReadClock(t, step)
-		got, out := f.runCut(t, cutAfter, "c2", "wake,wake_idle")
+		restore := slowFirstEventsDial(t, 150*time.Millisecond)
+		got, out := runCoarseCut(t, f, "c2", "wake,wake_idle")
+		restore()
 		appHookIDs(t, got, "dly_1", "dly_2")
 		if s := f.state(t); !got.Again || got.More != 2 || len(f.asked) != 1 || s.AppCursor != "e1.4" || len(s.Replay) != 2 {
 			t.Fatalf("output=%q state=%+v polls=%q", out, s, f.asked)
@@ -513,8 +583,7 @@ func TestHookAppServerCutReplayStopsUnderCoarseClock(t *testing.T) {
 			}
 			return n == 2
 		})
-		setCoarseHookReadClock(t, step)
-		got, out := f.runCut(t, cutAfter, "c1", "wake,wake_idle")
+		got, out := runCoarseCut(t, f, "c1", "wake,wake_idle")
 		if s := f.state(t); !got.Again || got.Retry || len(got.Deliveries) != 0 || len(f.asked) != 2 || s.AppCursor != "e1.2" || len(s.Replay) != 1 || s.Replay[0].ID != "dly_2" {
 			t.Fatalf("output=%q state=%+v polls=%q", out, s, f.asked)
 		}
@@ -528,24 +597,6 @@ func TestHookAppServerCutReplayStopsUnderCoarseClock(t *testing.T) {
 // same 15.625 ms Windows clock tick must not clear that lateness and launch
 // another read after the claim has deliveries or a purged replay to save.
 func TestHookAppServerStickyLateStopsUnderCoarseClock(t *testing.T) {
-	const step = 15625 * time.Microsecond
-	// 1502 ms with hookPollShare=2/3 puts t.last at 1001.33 ms (1.33 ms past
-	// tick 64 = 1000 ms), leaving ~14.3 ms before tick 65 so even a 20 ms setup
-	// keeps hookReadNow() below t.last when Poll 1 cuts and Poll 2 finishes.
-	const budget = 1502 * time.Millisecond
-
-	runWithBudget := func(t *testing.T, f *appHookFixture, nonce, priorities string) (appHookOutput, string) {
-		t.Helper()
-		setHookBudget(t, budget)
-		setCoarseHookReadClock(t, step)
-		out, errs := runHook(t, f.env, f.claimArgs(nonce, priorities)...)
-		var got appHookOutput
-		if e := json.Unmarshal([]byte(out), &got); e != nil {
-			t.Fatalf("app-server JSON %q: %v; stderr=%q", out, e, errs)
-		}
-		return got, out
-	}
-
 	t.Run("missing replay then fast second replay then newer wake", func(t *testing.T) {
 		f := newAppHookFixture(t)
 		for range 40 {
@@ -559,7 +610,7 @@ func TestHookAppServerStickyLateStopsUnderCoarseClock(t *testing.T) {
 			}
 			return n == 1
 		})
-		got, out := runWithBudget(t, f, "c1", "wake,wake_idle")
+		got, out := runCoarseCut(t, f, "c1", "wake,wake_idle")
 		appHookIDs(t, got, "dly_30")
 		if s := f.state(t); !got.Again || len(f.asked) != 2 || s.AppCursor != "e1.40" {
 			t.Fatalf("started poll %d (%q) after poll 1 already hit cut timer; output=%q state=%+v", len(f.asked), f.asked, out, s)
@@ -583,7 +634,7 @@ func TestHookAppServerStickyLateStopsUnderCoarseClock(t *testing.T) {
 			}
 			return n == 1
 		})
-		got, out := runWithBudget(t, f, "c1", "wake,wake_idle")
+		got, out := runCoarseCut(t, f, "c1", "wake,wake_idle")
 		if slices.Contains(got.Deliveries, "dly_31") {
 			t.Fatalf("newer dly_31 overtook waiting dly_3; deliveries=%v polls=%q", got.Deliveries, f.asked)
 		}
@@ -606,7 +657,7 @@ func TestHookAppServerStickyLateStopsUnderCoarseClock(t *testing.T) {
 			}
 			return n == 1
 		})
-		got, out := runWithBudget(t, f, "c1", "wake,wake_idle")
+		got, out := runCoarseCut(t, f, "c1", "wake,wake_idle")
 		if s := f.state(t); !got.Again || got.Retry || len(got.Deliveries) != 0 || len(f.asked) != 2 || s.AppCursor != "e1.2" || len(s.Replay) != 1 || s.Replay[0].ID != "dly_lost" {
 			t.Fatalf("output=%q state=%+v polls=%q", out, s, f.asked)
 		}
