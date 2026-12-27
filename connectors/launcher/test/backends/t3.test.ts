@@ -521,6 +521,39 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   await lane.handleMessage(threadDelivery('thr_1','req','short ok','wake'));
   assert.ok(spawned > sendsBeforeLane);
 
+  // Two smaller messages (< 5,000 bytes together, so flushed as one batch) that exceed 8,000 quoted chars together are split and sent individually.
+  const half='a "b" '.repeat(220); // 1,320 bytes (~4,400 quoted chars each; ~8,800 together > 8,000)
+  assert.ok(Buffer.byteLength(half,'utf8') * 2 < 5_000);
+  await f.update(s => { s.threads[0].thread.status='running'; s.threads[0].thread.activeRunId='run-2'; });
+  await h.activity(); // updates handle state to turn_running
+  ledger.updateJob('job_t3win',{sessionKind:'turn_running'});
+  const b1=threadDelivery('thr_1','req',half,'wake_idle'), b2=threadDelivery('thr_1','req',half,'wake_idle');
+  await lane.handleMessage(b1);
+  await lane.handleMessage(b2);
+  const sendsBeforeSplit=(await f.calls()).filter(x => x[3]==='t3_thread_send').length;
+  // Transition idle to flush both as one batch, which exceeds 8,000 quoted chars and splits so b1 sends alone while b2 stays buffered.
+  await f.update(s => { s.threads[0].thread.status='idle'; s.threads[0].thread.activeRunId=null; });
+  await h.activity();
+  ledger.updateJob('job_t3win',{sessionKind:'idle'});
+  ledger.kv('lane:job_t3win').set('awaitingTurn','0');
+  await lane.stop();
+  const lane2=createLane(ledger.job('job_t3win')!,{
+    ledger, outbox, jobs, clock:f.clock, log, self:'launcher',
+    caps:{...(await b.capabilities()), maxInputBytes:5_000},
+    dir:{name:id => id, isOperator:() => false, operatorPeerId:() => undefined},
+    hub:{fetchBlob:async () => new Uint8Array(), putBlob:async () => { throw new Error('no blob'); }},
+    uploads:createUploadGate(),
+    deliver:async () => ({pushed:false}), onActivity() {}, onEnded() {},
+  });
+  t.after(() => lane2.stop());
+  lane2.attach(h);
+  for (let i=0;i<100 && !ledger.inputs('job_t3win',['sent']).some(r => r.deliveryId===b1.delivery_id);i++) await new Promise(r => setTimeout(r,10));
+  const sendsAfterSplit=(await f.calls()).filter(x => x[3]==='t3_thread_send').length;
+  assert.equal(sendsAfterSplit,sendsBeforeSplit+1,'first item of split batch must dispatch alone');
+  assert.equal(ledger.inputs('job_t3win',['sent']).some(r => r.deliveryId===b1.delivery_id),true);
+  assert.equal(ledger.inputs('job_t3win',['buffered']).some(r => r.deliveryId===b2.delivery_id),true);
+  assert.equal(receipts().some(r => r.delivery_id===b1.delivery_id || r.delivery_id===b2.delivery_id),false,'split batch items must not be failed');
+
   // Launch, interrupt and settle pass CommandRefusedError directly (settle does not wrap it in SettleUnfinished).
   await assert.rejects(b.launch(spec({prompt:prose}),f.hooks),
     (err: unknown) => err instanceof CommandRefusedError && err.reason==='too_long' && /t3-bridge\.cmd/.test(err.message) && !err.message.includes('secret'));
