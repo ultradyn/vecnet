@@ -159,33 +159,35 @@ func (a *app) agentAdd(o opts) error {
 	}
 	mode := credentialModeLine(spec.SubmitAction, inputs["skip_mcp"] == true)
 	keepHuman := res.HumanOutput != ""
+	lostInvite := keepHuman && spec.SubmitAction == onboarding.ActionInvite
+	lostLink := keepHuman && spec.SubmitAction == onboarding.ActionOAuthLink
 	if !wantsGuidedLink(spec, inputs, res.Status) {
 		if err := a.showAgent(res, mode, keepHuman); err != nil {
-			return agentAddWriteErr(res, keepHuman, false, err)
+			return agentAddWriteErr(res, lostInvite, lostLink, err)
 		}
 		return nil
 	}
 	if err := a.confirmBearerRevoke(res.PeerID, o.has("confirm-revoke")); err != nil {
 		if showErr := a.showAgent(res, mode, keepHuman); showErr != nil {
-			return agentAddWriteErr(res, keepHuman, false, showErr)
+			return agentAddWriteErr(res, lostInvite, lostLink, showErr)
 		}
 		return err
 	}
 	var link map[string]any
 	if err := a.call(http.MethodPost, "/v1/admin/dot-links", map[string]string{"peer_id": res.PeerID}, &link); err != nil {
 		if showErr := a.showAgent(res, mode, keepHuman); showErr != nil {
-			return agentAddWriteErr(res, keepHuman, false, showErr)
+			return agentAddWriteErr(res, lostInvite, lostLink, showErr)
 		}
 		return err
 	}
 	if a.json {
 		if err := a.emitValue(agentView(res, mode, keepHuman, link)); err != nil {
-			return agentAddWriteErr(res, keepHuman, true, err)
+			return agentAddWriteErr(res, lostInvite, true, err)
 		}
 		return nil
 	}
 	if err := a.showAgent(res, mode, keepHuman); err != nil {
-		return agentAddWriteErr(res, keepHuman, true, err)
+		return agentAddWriteErr(res, lostInvite, true, err)
 	}
 	if err := a.emitObject(link, "code", "expires_at"); err != nil {
 		return agentAddWriteErr(res, false, true, err)

@@ -285,7 +285,109 @@ func TestUnwrittenOutputExitsOneAndExplainsWorkDone(t *testing.T) {
 				if strings.Contains(errs, "crsr_secretkey") {
 					t.Errorf("stderr leaked webhook key: %q", errs)
 				}
+
+				// 5. agent add dot (HumanOutput holds a one-time OAuth link code, not an invite).
+				reqDot := "req-unwritten-dot-" + f.name
+				code, refused, errs = runFull(op, f.flag, "agent", "add", "--kind", "dot", "--name", "Dot-"+f.name, "--request-id", reqDot)
+				if code != 1 {
+					t.Fatalf("agent add (dot) exit = %d, want 1 (refused=%q stderr=%q)", code, refused, errs)
+				}
+				dotID := peerIDRE.FindString(errs)
+				if dotID == "" {
+					t.Fatalf("agent add (dot) stderr missing peer_id: %q", errs)
+				}
+				wantAll(t, "stderr", errs, dotID, reqDot, "no space left on device", "do not add it again", "link code was not written")
+				if strings.Contains(errs, "invitation") || strings.Contains(errs, "peer invite") {
+					t.Errorf("agent add (dot) stderr wrongly mentions invitation/peer invite: %q", errs)
+				}
+				if link := linkCodeRE.FindString(refused); link == "" {
+					t.Fatalf("agent add (dot) refused stdout missing link code: %q", refused)
+				} else if strings.Contains(errs, link) || linkCodeRE.MatchString(errs) {
+					t.Errorf("agent add (dot) stderr leaked link code: %q", errs)
+				}
+				cmds := backtickVecnetCommands(errs)
+				var linkCmd []string
+				for _, cmd := range cmds {
+					args := parseShellWords(t, cmd)
+					if len(args) >= 3 && (args[len(args)-3] == "peer" || args[len(args)-3] == "agent") && args[len(args)-2] == "link" {
+						linkCmd = args[1:]
+					}
+				}
+				if len(linkCmd) == 0 {
+					t.Fatalf("agent add (dot) stderr missing link command: %q", errs)
+				}
+				lcode, lout, lerr := op.run(linkCmd...)
+				if lcode != 0 || !linkCodeRE.MatchString(lout) {
+					t.Fatalf("running printed link command %q: exit=%d out=%q err=%q", linkCmd, lcode, lout, lerr)
+				}
 			})
 		}
 	})
+}
+
+func backtickVecnetCommands(s string) []string {
+	var out []string
+	for {
+		i := strings.IndexByte(s, '`')
+		if i < 0 {
+			break
+		}
+		s = s[i+1:]
+		j := strings.IndexByte(s, '`')
+		if j < 0 {
+			break
+		}
+		cmd := s[:j]
+		s = s[j+1:]
+		if strings.HasPrefix(cmd, "vecnet ") || cmd == "vecnet" {
+			out = append(out, cmd)
+		}
+	}
+	return out
+}
+
+// parseShellWords splits a single-quoted/double-quoted POSIX command line into argv.
+func parseShellWords(t *testing.T, cmd string) []string {
+	t.Helper()
+	var words []string
+	var cur strings.Builder
+	inWord := false
+	for i := 0; i < len(cmd); {
+		c := cmd[i]
+		switch {
+		case c == ' ' || c == '\t':
+			if inWord {
+				words = append(words, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+			i++
+		case c == '\'':
+			inWord = true
+			i++
+			end := strings.IndexByte(cmd[i:], '\'')
+			if end < 0 {
+				t.Fatalf("unterminated single quote in %q", cmd)
+			}
+			cur.WriteString(cmd[i : i+end])
+			i += end + 1
+		case c == '"':
+			inWord = true
+			i++
+			end := strings.IndexByte(cmd[i:], '"')
+			if end < 0 {
+				t.Fatalf("unterminated double quote in %q", cmd)
+			}
+			cur.WriteString(cmd[i : i+end])
+			i += end + 1
+		default:
+			inWord = true
+			cur.WriteByte(c)
+			i++
+		}
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	return words
 }
