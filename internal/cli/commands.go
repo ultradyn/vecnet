@@ -2596,6 +2596,14 @@ func rejectForeignFlags(cmd string, o opts, allowed map[string]flagKind) error {
 	return usageErr(fmt.Sprintf("%s: unknown flag --%s", cmd, extra[0]))
 }
 
+func addUnknownKindHint(err error, hint string) error {
+	var he *hubError
+	if errors.As(err, &he) && he.Code == "invalid_value" && he.Details["field"] == "kind" && he.Hint == "" {
+		he.Hint = hint
+	}
+	return err
+}
+
 func (a *app) cmdPeer(args []string) error {
 	specs := map[string]map[string]flagKind{
 		"add":       {"kind": strFlag, "name": strFlag, "principal": strFlag},
@@ -2653,7 +2661,7 @@ func (a *app) cmdPeer(args []string) error {
 		}
 		var out map[string]any
 		if err := a.call(http.MethodPost, "/v1/admin/peers", body, &out); err != nil {
-			return err
+			return addUnknownKindHint(err, "allowed peer kinds: dot, grokbot, launcher, openclaw, operator, pagchat-bot, session, source")
 		}
 		if out["enrol_token"] == "" { // a dot: it holds no vecnet secret
 			delete(out, "enrol_token")

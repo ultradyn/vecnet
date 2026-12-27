@@ -65,6 +65,8 @@ func (a *app) activeNotices(c *client) ([]envelope.HubNotice, error) {
 	return notices, nil
 }
 
+const allowedNoticeKinds = "moving, restart, maintenance"
+
 func (a *app) cmdNotice(args []string) error {
 	if len(args) == 0 {
 		return usageErr("usage: vecnet notice post|list|clear")
@@ -130,7 +132,7 @@ func (a *app) cmdNotice(args []string) error {
 			Notice json.RawMessage `json:"notice"`
 		}
 		if err = c.do(a.ctx, http.MethodPost, "/v1/admin/notices", nil, body, &result); err != nil {
-			return err
+			return addUnknownKindHint(err, "allowed notice kinds: "+allowedNoticeKinds)
 		}
 		notice, err := hubnotice.DecodeNotice(result.Notice, a.receivedHTTP(c))
 		if err != nil {
@@ -160,7 +162,7 @@ func (a *app) cmdNotice(args []string) error {
 		ids := o.pos
 		if o.has("kind") {
 			if k := o.str("kind"); k != "moving" && k != "restart" && k != "maintenance" {
-				return usageErr("unknown notice kind")
+				return usageErr("notice clear: unknown notice kind " + displayText(k) + "; allowed: " + allowedNoticeKinds)
 			}
 			notices, e := a.activeNotices(c)
 			if e != nil {

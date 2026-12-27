@@ -1,0 +1,184 @@
+package cli_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/XertroV/vecnet/internal/onboarding"
+	"github.com/XertroV/vecnet/internal/testhub"
+)
+
+func TestUnknownKindErrorsNameAllowedValues(t *testing.T) {
+	t.Run("agent kinds and agent add list allowed kinds on one line", func(t *testing.T) {
+		h := newAgentHub(t, func() []onboarding.KindSpec { return onboarding.Specs() })
+		u := agentOperator(t, h.srv.URL)
+
+		for _, args := range [][]string{
+			{"agent", "kinds", "--kind", "bogus"},
+			{"agent", "add", "--kind", "bogus", "--name", "n"},
+		} {
+			code, out, errs := u.run(args...)
+			if code != 1 || out != "" {
+				t.Fatalf("%v = exit %d stdout %q stderr %q, want exit 1", args, code, out, errs)
+			}
+			line := strings.TrimSuffix(errs, "\n")
+			if strings.Contains(line, "\n") {
+				t.Errorf("%v stderr is not one line: %q", args, errs)
+			}
+			for _, want := range []string{"unknown kind", "bogus", "session", "launcher", "openclaw", "pagchat-bot", "grokbot", "dot"} {
+				if !strings.Contains(line, want) {
+					t.Errorf("%v stderr = %q, missing %q", args, errs, want)
+				}
+			}
+		}
+		if len(h.posts()) != 0 {
+			t.Fatalf("unknown kind sent %d POSTs, want 0", len(h.posts()))
+		}
+	})
+
+	t.Run("agent kinds sanitizes hostile hub kind names", func(t *testing.T) {
+		hostile := []onboarding.KindSpec{
+			{Kind: "good"},
+			{Kind: "bad\x1b[31m\r\nline2\u202e\u0085\u2028\u2029tail"},
+			{Kind: "   "},
+		}
+		h := newAgentHub(t, func() []onboarding.KindSpec { return hostile })
+		u := agentOperator(t, h.srv.URL)
+
+		for _, args := range [][]string{
+			{"agent", "kinds", "--kind", "x\x1b[2J\ny"},
+			{"agent", "add", "--kind", "x\x1b[2J\ny", "--name", "n"},
+		} {
+			code, _, errs := u.run(args...)
+			if code != 1 {
+				t.Fatalf("%v = exit %d %q, want 1", args, code, errs)
+			}
+			line := strings.TrimSuffix(errs, "\n")
+			if strings.ContainsAny(line, "\r\n\x1b\u202e\u0085\u2028\u2029") {
+				t.Errorf("%v stderr carries unsafe terminal characters: %q", args, errs)
+			}
+			if !strings.Contains(line, "good") || !strings.Contains(line, "bad") {
+				t.Errorf("%v stderr = %q, want sanitized kinds", args, errs)
+			}
+		}
+	})
+
+	t.Run("agent kinds empty list omits empty allowed suffix", func(t *testing.T) {
+		h := newAgentHub(t, func() []onboarding.KindSpec { return nil })
+		u := agentOperator(t, h.srv.URL)
+		code, _, errs := u.run("agent", "kinds", "--kind", "bogus")
+		if code != 1 || !strings.Contains(errs, "unknown kind") || strings.Contains(errs, "allowed:") {
+			t.Fatalf("empty kinds = exit %d %q", code, errs)
+		}
+	})
+
+	t.Run("notice clear and notice post name allowed notice kinds", func(t *testing.T) {
+		env := testhub.Start(t)
+		op := profileUser(t, env.URL, env.OperatorSecret)
+
+		code, out, errs := op.run("notice", "clear", "--kind", "bogus")
+		if code != 1 || out != "" {
+			t.Fatalf("notice clear = exit %d stdout %q stderr %q, want 1", code, out, errs)
+		}
+		line := strings.TrimSuffix(errs, "\n")
+		if strings.Contains(line, "\n") {
+			t.Errorf("notice clear stderr is not one line: %q", errs)
+		}
+		for _, want := range []string{"unknown notice kind", "moving", "restart", "maintenance"} {
+			if !strings.Contains(line, want) {
+				t.Errorf("notice clear stderr = %q, missing %q", errs, want)
+			}
+		}
+
+		code, _, errs = op.run("notice", "clear", "--kind", "bad\x1b[31m\nkind")
+		if code != 1 || strings.ContainsAny(strings.TrimSuffix(errs, "\n"), "\r\n\x1b") {
+			t.Errorf("notice clear hostile kind = exit %d %q", code, errs)
+		}
+
+		code, _, errs = op.run("notice", "post", "--kind", "bogus", "--message", "hi")
+		if code != 2 {
+			t.Fatalf("notice post unknown kind = exit %d %q, want 2", code, errs)
+		}
+		for _, want := range []string{"moving", "restart", "maintenance"} {
+			if !strings.Contains(errs, want) {
+				t.Errorf("notice post stderr = %q, missing %q", errs, want)
+			}
+		}
+	})
+
+	t.Run("peer add and peer invite name allowed peer kinds on hub rejection", func(t *testing.T) {
+		env := testhub.Start(t)
+		op := profileUser(t, env.URL, env.OperatorSecret)
+
+		code, _, errs := op.run("peer", "add", "--kind", "bogus", "--name", "n")
+		if code != 2 {
+			t.Fatalf("peer add unknown kind = exit %d %q, want 2", code, errs)
+		}
+		for _, want := range []string{"session", "launcher", "dot", "grokbot", "openclaw", "pagchat-bot", "operator", "source"} {
+			if !strings.Contains(errs, want) {
+				t.Errorf("peer add stderr = %q, missing %q", errs, want)
+			}
+		}
+
+		code, _, errs = op.run("peer", "invite", "--kind", "bogus", "--name", "n")
+		if code != 2 {
+			t.Fatalf("peer invite unknown kind = exit %d %q, want 2", code, errs)
+		}
+		for _, want := range []string{"session", "launcher", "grokbot", "openclaw", "pagchat-bot"} {
+			if !strings.Contains(errs, want) {
+				t.Errorf("peer invite stderr = %q, missing %q", errs, want)
+			}
+		}
+	})
+}
+
+func TestAgentAddDotEndsWithNewlineAndKeepsJSONClean(t *testing.T) {
+	env := testhub.Start(t)
+	op := profileUser(t, env.URL, env.OperatorSecret)
+
+	code, out, errs := op.run("agent", "add", "--kind", "dot", "--name", "Dot One")
+	if code != 0 {
+		t.Fatalf("agent add dot = exit %d stdout %q stderr %q", code, out, errs)
+	}
+	if !strings.HasSuffix(out, "\n") {
+		t.Fatalf("agent add dot stdout %q has no trailing newline", out)
+	}
+	if strings.Count(out, "\n") != 1 {
+		t.Fatalf("agent add dot stdout %q should be one bare code line", out)
+	}
+	trimmed := strings.TrimSuffix(out, "\n")
+	if !linkCodeRe.MatchString(trimmed) {
+		t.Fatalf("agent add dot stdout line %q is not a bare link code", trimmed)
+	}
+	if !strings.Contains(errs, "peer_id ") {
+		t.Fatalf("agent add dot stderr %q missing metadata", errs)
+	}
+
+	// --json keeps human_output as the bare code without a newline.
+	code, jout, jerrs := op.run("--json", "agent", "add", "--kind", "dot", "--name", "Dot Two")
+	if code != 0 {
+		t.Fatalf("agent add dot --json = exit %d stdout %q stderr %q", code, jout, jerrs)
+	}
+	var parsed struct {
+		HumanOutput string `json:"human_output"`
+	}
+	if err := json.Unmarshal([]byte(jout), &parsed); err != nil {
+		t.Fatalf("unmarshal %q: %v", jout, err)
+	}
+	if !linkCodeRe.MatchString(parsed.HumanOutput) {
+		t.Fatalf("json human_output = %q, want bare link code without newline", parsed.HumanOutput)
+	}
+
+	// Kinds whose human_output already ends with a newline do not get a second one.
+	h := newAgentHub(t, func() []onboarding.KindSpec { return onboarding.Specs() })
+	h.onPost = func(n int, body map[string]any, w http.ResponseWriter) {
+		writeAgentResult(w, http.StatusCreated, createdResult(body, "peer_s", "invite line\n"))
+	}
+	u := agentOperator(t, h.srv.URL)
+	code, sout, serrs := u.run("agent", "add", "--kind", "session", "--name", "Sess")
+	if code != 0 || sout != "invite line\n" {
+		t.Fatalf("agent add session = exit %d stdout %q stderr %q, want single trailing newline", code, sout, serrs)
+	}
+}

@@ -202,7 +202,7 @@ func (a *app) peerInvite(o opts) error {
 			body["enrol_ttl_seconds"] = ttl
 		}
 		if err := a.call(http.MethodPost, "/v1/admin/peers", body, &out); err != nil {
-			return err
+			return addUnknownKindHint(err, "allowed invite kinds: grokbot, launcher, openclaw, pagchat-bot, session")
 		}
 	case len(o.pos) == 2:
 		var body any
