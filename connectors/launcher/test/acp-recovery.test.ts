@@ -274,7 +274,16 @@ test('ACP launch ends a child that has a pid but lacks a pipe and never marks no
       }
       return origKill(pid, sig);
     });
-    const mockSpawn = t.mock.method(childProcess, 'spawn', () => child);
+    const mockSpawn = t.mock.method(childProcess, 'spawn', (_file: string, args?: readonly string[]) => {
+      if (args?.[0] === '/pid') {
+        kills.push([...args]);
+        if (closes && child.exitCode === null) { child.exitCode = 0; queueMicrotask(() => child.emit('close', 0, null)); }
+        const killer = new EventEmitter();
+        queueMicrotask(() => killer.emit('close', 0, null));
+        return killer;
+      }
+      return child;
+    });
     syncBuiltinESMExports();
     const restore = () => { mockSpawn.mock.restore(); mockKill.mock.restore(); syncBuiltinESMExports(); };
     t.after(restore);
@@ -295,7 +304,12 @@ test('ACP launch ends a child that has a pid but lacks a pipe and never marks no
     let open = true;
     const pending = backend.launch(spec, hooks).finally(() => { open = false; });
     const check = assert.rejects(pending, closes ? /acp_launch_failed/ : /acp_process_exit_unconfirmed/);
-    for (let i = 0; open && i < 100; i++) { clock.advance(100); await new Promise(r => setImmediate(r)); }
+    const deadline = Date.now() + 10_000;
+    while (open) {
+      if (Date.now() > deadline) assert.fail('timed out waiting for ACP launch with missing pipe to settle');
+      clock.advance(100);
+      await new Promise(r => setTimeout(r, 5));
+    }
     await check;
     restore();
     assert.ok(kills.length > 0, 'child with pid was terminated');
