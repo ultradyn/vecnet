@@ -338,20 +338,32 @@ export function startCodexConnector(o: {
       try { recovery = openRecovery(codexRecoveryPath(recoveryEnv, o.authority), clock, o.kv); }
       catch { log.warn('codex_recovery_refused'); publisher.publish(clock.now(), []); return; }
     }
+    const now = clock.now();
     const listed = s.state === 'ok' ? s.bindings : [];
     const sorted = [...listed].sort((a, b) => a.createdAt - b.createdAt || threadKey(a).localeCompare(threadKey(b)));
     const wanted = new Map<string, Binding>();
     for (const b of sorted) {
       const key = threadKey(b), registered = registrations.get(key);
-      if (registered && bindingFingerprint(registered) === bindingFingerprint(b) && clock.now() < registered.expiresAt) {
+      if (registered && bindingFingerprint(registered) === bindingFingerprint(b) && now < registered.expiresAt) {
         wanted.set(key, { ...b, origin: 'launcher', ensureLoaded: registered.ensureLoaded });
       } else {
         registrations.delete(key);
         wanted.set(key, b);
       }
     }
-    for (const key of registrations.keys()) if (!wanted.has(key)) registrations.delete(key);
-    const now = clock.now(), counts = new Map<string, number>(), over = new Map<string, boolean>();
+    // Only a read file (ok or absent) can revoke a registration; outages retire
+    // engines without discarding launcher callbacks, except those that expired.
+    if (s.state === 'ok' || s.state === 'absent') {
+      for (const [key, reg] of registrations) {
+        if (wanted.has(key)) continue;
+        const stillStored = s.state === 'ok' && now < reg.expiresAt
+          && s.stored.some(b => threadKey(b) === key && bindingFingerprint(b) === bindingFingerprint(reg));
+        if (!stillStored) registrations.delete(key);
+      }
+    } else {
+      for (const [key, reg] of registrations) if (now >= reg.expiresAt) registrations.delete(key);
+    }
+    const counts = new Map<string, number>(), over = new Map<string, boolean>();
     for (const [key, b] of wanted) {
       if (now >= b.expiresAt) { over.set(key, false); continue; }
       const n = (counts.get(b.codexHome) ?? 0) + 1;

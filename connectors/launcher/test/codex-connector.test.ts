@@ -759,6 +759,108 @@ test('launcher callbacks require exact current authority and disappear on revoca
   assert.deepEqual(JSON.parse(readFileSync(s.bindingsPath + '.status.json', 'utf8')).bindings, []);
 });
 
+test('launcher registration survives momentary unreadable, refused, or invalid bindings files', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const id = uuid(151), s = await setup(t, { threads: [{ id, status: { type: 'notLoaded' } }] });
+  const row = s.binding(id, 1, { attended: true });
+  s.writeBindings([row]);
+  const c = s.start(); await s.ready();
+  let ensured = 0;
+  c.addLauncherBinding({ configPath: s.env.VECNET_CONFIG, generation: '0'.repeat(31) + '1', profile: 'p1',
+    hub: 'https://hub.invalid', caller: 'peer_1', codexHome: s.home, threadId: id,
+    createdAt: T + 1000, expiresAt: T + 24 * hour, attended: true, ensureLoaded: async () => { ensured++; return false; } });
+  await eventually(() => ensured > 0, 'initial launcher ensureLoaded');
+  const status = () => JSON.parse(readFileSync(s.bindingsPath + '.status.json', 'utf8')).bindings;
+
+  // Each outage retires engines and delivers nothing, then recovery restores ensureLoaded.
+  const outages: [string, () => void, () => void][] = [
+    ['unreadable', () => chmodSync(s.bindingsPath, 0o000), () => chmodSync(s.bindingsPath, 0o600)],
+    ['refused', () => chmodSync(s.bindingsPath, 0o644), () => chmodSync(s.bindingsPath, 0o600)],
+    ['invalid size', () => writeFileSync(s.bindingsPath, ' '.repeat(1_048_577)), () => s.writeBindings([row])],
+    ['invalid json', () => writeFileSync(s.bindingsPath, '{broken'), () => s.writeBindings([row])],
+    ['invalid shape', () => writeFileSync(s.bindingsPath, JSON.stringify({ version: 2, bindings: [] })), () => s.writeBindings([row])],
+    ['invalid binding', () => s.writeBindings([row, s.binding(uuid(152), 2, { generation: 'bad' })]), () => s.writeBindings([row])],
+    ['invalid conflict', () => s.writeBindings([row, s.binding(uuid(152), 2, { caller: 'peer_1' })]), () => s.writeBindings([row])],
+  ];
+  for (const [label, breakFile, restoreFile] of outages) {
+    breakFile();
+    await s.reload();
+    assert.deepEqual(status(), [], `${label}: engines retired during outage`);
+    const before = ensured;
+    await s.reload();
+    assert.equal(ensured, before, `${label}: nothing delivered during outage`);
+    restoreFile();
+    await s.reload();
+    await eventually(() => ensured > before, `${label}: launcher ensureLoaded restored after recovery`);
+  }
+});
+
+test('launcher registration drops when absent, removed or changed after outage, or expired during outage', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const register = async (id: string, expiresAt = T + 24 * hour) => {
+    const s = await setup(t, { threads: [{ id, status: { type: 'notLoaded' } }] });
+    const row = s.binding(id, 1, { attended: true, expires_at: new Date(expiresAt).toISOString() });
+    s.writeBindings([row]);
+    const c = s.start(); await s.ready();
+    let ensured = 0;
+    c.addLauncherBinding({ configPath: s.env.VECNET_CONFIG, generation: '0'.repeat(31) + '1', profile: 'p1',
+      hub: 'https://hub.invalid', caller: 'peer_1', codexHome: s.home, threadId: id,
+      createdAt: T + 1000, expiresAt, attended: true, ensureLoaded: async () => { ensured++; return false; } });
+    await eventually(() => ensured > 0, 'initial ensureLoaded');
+    return { s, row, ensured: () => ensured };
+  };
+
+  // Absent bindings file drops registration even if the same binding is later written back.
+  {
+    const { s, row, ensured } = await register(uuid(153));
+    rmSync(s.bindingsPath);
+    await s.reload();
+    const before = ensured();
+    s.writeBindings([row]);
+    await s.reload(); await s.reload();
+    assert.equal(ensured(), before, 'absent file cleared launcher registration');
+  }
+
+  // Binding removed while unreadable is dropped on the next good read.
+  {
+    const { s, row, ensured } = await register(uuid(154));
+    chmodSync(s.bindingsPath, 0o000);
+    await s.reload();
+    chmodSync(s.bindingsPath, 0o600);
+    s.writeBindings([]);
+    await s.reload();
+    const before = ensured();
+    s.writeBindings([row]);
+    await s.reload(); await s.reload();
+    assert.equal(ensured(), before, 'removal discovered on next good read');
+  }
+
+  // Binding changed while unreadable is dropped on the next good read.
+  {
+    const { s, row, ensured } = await register(uuid(155));
+    chmodSync(s.bindingsPath, 0o000);
+    await s.reload();
+    chmodSync(s.bindingsPath, 0o600);
+    s.writeBindings([s.binding(uuid(155), 1, { attended: true, generation: 'b'.repeat(32) })]);
+    await s.reload();
+    const before = ensured();
+    s.writeBindings([row]);
+    await s.reload(); await s.reload();
+    assert.equal(ensured(), before, 'change discovered on next good read');
+  }
+
+  // Registration expired during an unreadable outage is dropped even if the file returns renewed.
+  {
+    const { s, ensured } = await register(uuid(156), T + CODEX_RELOAD_MS * 2);
+    chmodSync(s.bindingsPath, 0o000);
+    await s.reload(); // T + 10s
+    await s.reload(); // T + 20s >= expiresAt
+    const before = ensured();
+    chmodSync(s.bindingsPath, 0o600);
+    s.writeBindings([s.binding(uuid(156), 1, { attended: true, expires_at: new Date(T + 24 * hour).toISOString() })]);
+    await s.reload(); await s.reload();
+    assert.equal(ensured(), before, 'expired registration did not survive outage');
+  }
+});
+
 
 test('readiness exposes approval refusal and corruption removes ready owners', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const id = uuid(160), s = await setup(t, { threads: [{ id, approvalPolicy: 'on-request' }] });
