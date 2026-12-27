@@ -272,18 +272,29 @@ func (a *app) launcherWindowsPrepareInstall(p launcherPaths, raw []byte, enable,
 	if before.Exists && !launcherTaskIsOurs(root, p, before.Definition) {
 		return nil, errors.New("launcher task differs from installed definition; preserve custom task")
 	}
-	var known []launcherTaskDefinition
-	if rawPrev, e := launcherManagedRead(root, launcherInstallPendingFile); e == nil {
-		var prev launcherInstallPending
-		if launcherDecode(rawPrev, &prev) == nil && prev.Schema == 1 {
-			known = prev.definitions(def.Name)
-		}
-	}
-	pending := launcherInstallPending{Schema: 1, New: def, Known: known}
+	pending := launcherInstallPending{Schema: 1, New: def}
 	if before.Exists {
 		pending.Live = before.Definition
 	}
-	pending.Known = pending.definitions(def.Name)
+	if rawPrev, e := launcherManagedRead(root, launcherInstallPendingFile); e == nil {
+		var prev launcherInstallPending
+		if launcherDecode(rawPrev, &prev) == nil && prev.Schema == 1 {
+			carried := slices.DeleteFunc(prev.definitions(def.Name), func(d launcherTaskDefinition) bool {
+				return reflect.DeepEqual(d, pending.New) || (before.Exists && reflect.DeepEqual(d, pending.Live))
+			})
+			current := 1
+			if before.Exists && !reflect.DeepEqual(pending.Live, pending.New) {
+				current = 2
+			}
+			limit := max(0, launcherInstallPendingMax-current)
+			if len(carried) > limit {
+				carried = carried[len(carried)-limit:]
+			}
+			if len(carried) > 0 {
+				pending.Known = carried
+			}
+		}
+	}
 	if err = launcherDurableWrite(root, launcherInstallPendingFile, launcherManagedJSON(pending), 0o600); err != nil {
 		return nil, err
 	}

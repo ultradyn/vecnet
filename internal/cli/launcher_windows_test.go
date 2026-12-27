@@ -2546,6 +2546,61 @@ func TestLauncherWindowsInstallSurvivesLateRegistration(t *testing.T) {
 		}
 	})
 
+	t.Run("known holds only carried-over definitions, never live or new", func(t *testing.T) {
+		for _, exists := range []bool{false, true} {
+			t.Run(fmt.Sprintf("exists=%t", exists), func(t *testing.T) {
+				p, a, home := makePaths(t)
+				mgr := launcherUseFakeTasks(t)
+				var def0 launcherTaskDefinition
+				if exists {
+					var raw0 []byte
+					raw0, def0 = unitFor(t, p, home, "zero")
+					if err := installStep(t, a, p, raw0); err != nil {
+						t.Fatalf("initial install: %v", err)
+					}
+				}
+				mgr.failRegister = true
+				raw1, def1 := unitFor(t, p, home, "one")
+				if err := installStep(t, a, p, raw1); err == nil {
+					t.Fatal("first failed install unexpectedly succeeded")
+				}
+				pendingPath := filepath.Join(filepath.Dir(p.Unit), launcherInstallPendingFile)
+				rawPending1 := launcherTestRead(t, pendingPath)
+				if strings.Contains(string(rawPending1), `"known"`) {
+					t.Fatalf("single failed install wrote \"known\":\n%s", rawPending1)
+				}
+				var p1 launcherInstallPending
+				if err := json.Unmarshal(rawPending1, &p1); err != nil {
+					t.Fatal(err)
+				}
+				if len(p1.Known) != 0 || !reflect.DeepEqual(p1.New, def1) || (exists && !reflect.DeepEqual(p1.Live, def0)) {
+					t.Fatalf("unexpected first pending note: known=%d", len(p1.Known))
+				}
+
+				// Second failed install carries over def1 in Known without duplicating Live or New.
+				raw2, def2 := unitFor(t, p, home, "two")
+				if err := installStep(t, a, p, raw2); err == nil {
+					t.Fatal("second failed install unexpectedly succeeded")
+				}
+				var p2 launcherInstallPending
+				if err := json.Unmarshal(launcherTestRead(t, pendingPath), &p2); err != nil {
+					t.Fatal(err)
+				}
+				if len(p2.Known) != 1 || !reflect.DeepEqual(p2.Known[0], def1) {
+					t.Fatalf("expected only def1 carried over in Known, got %d entries", len(p2.Known))
+				}
+				if slices.ContainsFunc(p2.Known, func(d launcherTaskDefinition) bool {
+					return reflect.DeepEqual(d, p2.New) || (exists && reflect.DeepEqual(d, p2.Live))
+				}) {
+					t.Fatal("pending.Known duplicated Live or New")
+				}
+				if !reflect.DeepEqual(p2.New, def2) {
+					t.Fatal("pending.New was not updated to def2")
+				}
+			})
+		}
+	})
+
 	t.Run("bounds carried-over definitions", func(t *testing.T) {
 		p, a, home := makePaths(t)
 		mgr := launcherUseFakeTasks(t)
@@ -2563,14 +2618,21 @@ func TestLauncherWindowsInstallSurvivesLateRegistration(t *testing.T) {
 		if err := json.Unmarshal(launcherTestRead(t, pendingPath), &pending); err != nil {
 			t.Fatal(err)
 		}
-		if len(pending.Known) != launcherInstallPendingMax {
-			t.Fatalf("pending.Known has %d entries, want bound %d", len(pending.Known), launcherInstallPendingMax)
+		all := pending.definitions(defs[0].Name)
+		if len(all) != launcherInstallPendingMax {
+			t.Fatalf("total definitions=%d, want bound %d", len(all), launcherInstallPendingMax)
 		}
-		// Newest definitions remain recognized; the oldest evicted one is no longer carried.
-		if !slices.ContainsFunc(pending.Known, func(d launcherTaskDefinition) bool { return reflect.DeepEqual(d, defs[len(defs)-1]) }) {
-			t.Fatal("newest definition missing from pending.Known")
+		if len(pending.Known) != launcherInstallPendingMax-1 {
+			t.Fatalf("pending.Known has %d entries, want %d (carried-over only)", len(pending.Known), launcherInstallPendingMax-1)
 		}
-		if slices.ContainsFunc(pending.Known, func(d launcherTaskDefinition) bool { return reflect.DeepEqual(d, defs[0]) }) {
+		if slices.ContainsFunc(pending.Known, func(d launcherTaskDefinition) bool { return reflect.DeepEqual(d, pending.New) }) {
+			t.Fatal("pending.Known duplicated pending.New")
+		}
+		// Newest definition is pending.New and recognized; the oldest evicted one is no longer carried.
+		if !reflect.DeepEqual(pending.New, defs[len(defs)-1]) || !slices.ContainsFunc(all, func(d launcherTaskDefinition) bool { return reflect.DeepEqual(d, defs[len(defs)-1]) }) {
+			t.Fatal("newest definition missing from pending note")
+		}
+		if slices.ContainsFunc(all, func(d launcherTaskDefinition) bool { return reflect.DeepEqual(d, defs[0]) }) {
 			t.Fatal("oldest definition was not evicted past bound")
 		}
 	})
