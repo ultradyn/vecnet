@@ -2783,3 +2783,110 @@ func TestLauncherWindowsSchedulerComparesXMLNotState(t *testing.T) {
 		})
 	}
 }
+
+// Inspect must report Waiting when the scheduled task is running its host script
+// while the last acknowledged launcher child has ended, and not otherwise.
+func TestLauncherWindowsSchedulerInspectReportsWaiting(t *testing.T) {
+	ctx := context.Background()
+	scheduler, def, dir := launcherTestStandInScheduler(t)
+	hostPID := uint32(os.Getpid())
+	hostCreated := procStart(int(hostPID))
+	if hostCreated == "" {
+		t.Fatal("could not read current process start time")
+	}
+
+	// Start and reap a short-lived child so we have a real exited PID.
+	child := exec.Command("cmd.exe", "/c", "exit", "0")
+	platform.Background(child)
+	if err := child.Run(); err != nil {
+		t.Fatalf("spawn exited child: %v", err)
+	}
+	deadPID := uint32(child.Process.Pid)
+
+	writeAck := func(ack launcherStartAck) {
+		t.Helper()
+		root, err := launcherOpenDir(dir, dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = launcherDurableWrite(root, "launcher-active.json", launcherManagedJSON(ack), 0o600)
+		root.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	task := scheduler.definition(def)
+	var reply launcherSchedulerReply
+	scheduler.run = func(_ context.Context, op string, _ launcherSchedulerTask, _ string, _ bool) (launcherSchedulerReply, error) {
+		if op != "inspect" {
+			return launcherSchedulerReply{}, fmt.Errorf("unexpected op %s", op)
+		}
+		return reply, nil
+	}
+
+	baseAck := launcherStartAck{
+		launcherStartRequest: launcherTaskStartRequest(def),
+		HostPID:              hostPID,
+		HostCreated:          hostCreated,
+		Node:                 def.Executable,
+		Entry:                def.Args[1],
+		Config:               def.Args[4],
+	}
+
+	t.Run("waiting after acknowledged child ended", func(t *testing.T) {
+		ack := baseAck
+		ack.PID = deadPID
+		writeAck(ack)
+		reply = launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: 4, XML: "<task/>", Task: task, EnginePID: hostPID, Instance: "{1}"}
+		state, err := scheduler.Inspect(ctx, def.Name)
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if !state.Exists || !state.Active || !state.Waiting {
+			t.Fatalf("expected Exists=true Active=true Waiting=true, got %+v", state)
+		}
+	})
+
+	t.Run("not waiting while acknowledged child runs", func(t *testing.T) {
+		ack := baseAck
+		ack.PID = hostPID
+		writeAck(ack)
+		reply = launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: 4, XML: "<task/>", Task: task, EnginePID: hostPID, Instance: "{1}"}
+		state, err := scheduler.Inspect(ctx, def.Name)
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if !state.Exists || !state.Active || state.Waiting {
+			t.Fatalf("expected Exists=true Active=true Waiting=false, got %+v", state)
+		}
+	})
+
+	t.Run("not waiting when task is not running", func(t *testing.T) {
+		ack := baseAck
+		ack.PID = deadPID
+		writeAck(ack)
+		reply = launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: 3, XML: "<task/>", Task: task, EnginePID: 0}
+		state, err := scheduler.Inspect(ctx, def.Name)
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if !state.Exists || state.Active || state.Waiting {
+			t.Fatalf("expected Exists=true Active=false Waiting=false, got %+v", state)
+		}
+	})
+
+	t.Run("not waiting when engine PID differs from ack host", func(t *testing.T) {
+		ack := baseAck
+		ack.PID = deadPID
+		writeAck(ack)
+		reply = launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: 4, XML: "<task/>", Task: task, EnginePID: deadPID, Instance: "{1}"}
+		state, err := scheduler.Inspect(ctx, def.Name)
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if !state.Exists || !state.Active || state.Waiting {
+			t.Fatalf("expected Exists=true Active=true Waiting=false, got %+v", state)
+		}
+	})
+}
