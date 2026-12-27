@@ -6,7 +6,9 @@ import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import type { SendRequest, Delivery } from '../../hub-client/src/wire.ts';
 import { newUlid } from '../../hub-client/src/ids.ts';
 import type { AgentQuestion, LaunchPermission, PermissionRequest } from '../src/backend.ts';
+import { HubError } from '../../hub-client/src/errors.ts';
 import { openLedger } from '../src/ledger.ts';
+import type { OutboxRow } from '../src/ledger.ts';
 import type { Directory } from '../src/directory.ts';
 import type { Outbox } from '../src/outbox.ts';
 import { parseConfig } from '../src/config.ts';
@@ -53,6 +55,7 @@ function setup(t: TestContext, config: Record<string, unknown> = {}) {
     for (const fn of sent) fn(row,result);
     return result;
   }
+  function sentAs(row: OutboxRow, message_id: string) { const result = {message_id,thread_id:'thr_job',deliveries:[],spilled:false}; ledger.markOutbox(row.id,'sent',result); for (const fn of sent) fn(row,result); }
   function reply(req: SendRequest, text: string, sender = 'peer_parent', meta: Record<string,unknown> = {}) {
     const result = deliverSend(req);
     const d = threadDelivery(result.thread_id,sender,text,'wake');
@@ -65,7 +68,7 @@ function setup(t: TestContext, config: Record<string, unknown> = {}) {
     return d;
   }
   const receipt = (d:Delivery) => rows().find(r=>r.key===`vl.rc.${d.delivery_id}.processed`)?.payload;
-  return {dir,clock,ledger,cfg,bridge,hooks,job,rows,sends,prompts,deliverSend,reply,response,receipt,events,log,rejected};
+  return {sentAs,dir,clock,ledger,cfg,bridge,hooks,job,rows,sends,prompts,deliverSend,reply,response,receipt,events,log,rejected};
 }
 
 test('structured question → launch.question to requester in_reply_to the launch message; text reply matching an option label resolves; reply consumed, not relayed',async t=>{
@@ -783,12 +786,322 @@ test('a question asked again and again within a minute wakes its reader only for
   }
   assert.deepEqual(got,['wake','wake','wake_idle','wake_idle','wake','wake_idle']);
 });
-test('an escalated approval is replayed from the start, and both old cards say so',async t=>{
-  const s=setup(t),controller=new AbortController(),first=s.hooks.onPermissionRequest(permission(),controller.signal),parent=s.prompts()[0];s.deliverSend(parent);
-  await s.bridge.handleApprovalResponse(s.response(parent,'escalate'));const operator=s.prompts()[0];s.deliverSend(operator);controller.abort();await first;
-  const again=s.hooks.onPermissionRequest(permission(),signal());assert.deepEqual(s.prompts().map(r=>r.recipients),[['peer_parent']]);
-  assert.deepEqual(replacedNotes(s).map(r=>[r.recipients,r.thread_id]),[[['peer_parent'],'thr_job'],[['peer_operator'],'thr_operator']]);
-  s.bridge.abandonAll(s.job.jobId,'session_ended');await again;
+for (const how of ['escalate button', 'parent expiry'] as const) for (const drop of ['dropped connection', 'restart'] as const) {
+  test(`an escalated approval abandoned by ${drop} (${how}) stays with the operator with a full new time limit and a truthful note`, async t => {
+    const s = setup(t, how === 'parent expiry' ? { approvals: { on_parent_expiry: 'escalate' } } : {});
+    const controller = new AbortController();
+    const first = s.hooks.onPermissionRequest(permission(), controller.signal), parent = s.prompts()[0];
+    const parentSent = s.deliverSend(parent);
+    if (how === 'escalate button') await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+    else s.clock.advance(s.cfg.approvals.parent_expires_ms);
+    const operator = s.prompts()[0], opSent = s.deliverSend(operator);
+    // Spend almost the whole operator time limit before abandoning.
+    s.clock.advance(s.cfg.approvals.operator_expires_ms - 10_000);
+    if (drop === 'restart') s.bridge.abandonAll(s.job.jobId, 'restart');
+    else controller.abort();
+    assert.equal((await first).optionId, 'deny');
+
+    const replayAt = s.clock.now();
+    const again = s.hooks.onPermissionRequest(permission(), signal());
+    const nextPrompts = s.prompts();
+    assert.equal(nextPrompts.length, 1);
+    const [next] = nextPrompts;
+    assert.deepEqual(next.recipients, ['peer_operator']);
+    assert.equal(next.thread_id, opSent.thread_id);
+    assert.deepEqual(next.approval_request!.options, ['Allow once', 'Deny']);
+    assert.equal(next.approval_request!.escalate_to_operator, false);
+    assert.equal(next.metadata!['launch.escalated_from'], parent.approval_request!.approval_id);
+    assert.equal(Date.parse(next.approval_request!.expires_at), replayAt + s.cfg.approvals.operator_expires_ms);
+    // Only the abandoned operator card gets the replaced note, in the operator thread.
+    assert.deepEqual(replacedNotes(s).map(r => [r.recipients, r.thread_id, r.in_reply_to]), [[['peer_operator'], opSent.thread_id, opSent.message_id]]);
+
+    // Full new time limit: still open just before the new expiry.
+    s.clock.advance(s.cfg.approvals.operator_expires_ms - 1);
+    assert.equal(s.bridge.open(s.job.jobId).approvals, 1);
+
+    // A reply to the original parent card in the job thread says the operator has been asked (not "asked again in a newer message").
+    const parentReply = threadDelivery(parentSent.thread_id, 'peer_parent', 'please check', 'wake');
+    parentReply.message.in_reply_to = parentSent.message_id;
+    const beforeReply = s.sends().length;
+    await s.bridge.handleThreadReply(parentReply);
+    assert.equal(s.sends()[beforeReply].content.text, 'The operator has been asked to answer this request. Your reply was not passed on.');
+
+    // A late answer to the abandoned operator card points to the newer message in the operator thread.
+    await s.bridge.handleApprovalResponse(s.response(operator, 'Allow once', 'peer_operator'));
+    assert.match(lateNotes(s)[0].content.text, /^Your answer was not applied\. .*asked again in a newer message/);
+    assert.equal(lateNotes(s)[0].thread_id, opSent.thread_id);
+
+    // Operator decides the new card.
+    s.deliverSend(next);
+    await s.bridge.handleApprovalResponse(s.response(next, 'Allow once', 'peer_operator'));
+    assert.deepEqual(await again, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+  });
+}
+
+test('a reply to the original parent card after the replayed operator card is decided says it was already answered', async t => {
+  const s = setup(t), c = new AbortController(), first = s.hooks.onPermissionRequest(permission(), c.signal);
+  const parent = s.prompts()[0], parentSent = s.deliverSend(parent);
+  await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+  s.deliverSend(s.prompts()[0]);
+  c.abort(); await first;
+  const again = s.hooks.onPermissionRequest(permission(), signal()), next = s.prompts()[0];
+  s.deliverSend(next);
+  await s.bridge.handleApprovalResponse(s.response(next, 'Allow once', 'peer_operator'));
+  assert.deepEqual(await again, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+  const parentReply = threadDelivery(parentSent.thread_id, 'peer_parent', 'still waiting?', 'wake');
+  parentReply.message.in_reply_to = parentSent.message_id;
+  const before = s.sends().length;
+  await s.bridge.handleThreadReply(parentReply);
+  assert.equal(s.sends()[before].content.text, 'This request was already answered. Your reply was not passed on.');
+});
+
+test('an escalated approval stays with the operator across repeated replays, expires as deny, and supports operator override on either card', async t => {
+  // 1. Repeated abandon/replay + expiry.
+  const s = setup(t, { approvals: { on_parent_expiry: 'escalate' } });
+  const c1 = new AbortController(), p1 = s.hooks.onPermissionRequest(permission(), c1.signal), parent = s.prompts()[0];
+  s.deliverSend(parent);
+  s.clock.advance(s.cfg.approvals.parent_expires_ms);
+  const op1 = s.prompts()[0], op1Sent = s.deliverSend(op1);
+  c1.abort(); await p1;
+
+  const c2 = new AbortController(), p2 = s.hooks.onPermissionRequest(permission(), c2.signal);
+  const op2 = s.prompts()[0], op2Sent = s.deliverSend(op2);
+  c2.abort(); await p2;
+
+  const p3 = s.hooks.onPermissionRequest(permission(), signal()), op3 = s.prompts()[0];
+  assert.deepEqual(op3.recipients, ['peer_operator']);
+  assert.equal(op3.thread_id, op1Sent.thread_id);
+  assert.equal(op3.metadata!['launch.escalated_from'], parent.approval_request!.approval_id);
+  assert.deepEqual(replacedNotes(s).map(r => r.in_reply_to), [op1Sent.message_id, op2Sent.message_id]);
+  s.clock.advance(s.cfg.approvals.operator_expires_ms);
+  assert.deepEqual(await p3, { optionId: 'deny', decidedBy: 'expired' });
+  assert.equal(s.prompts().length, 1); // only op3 was still pending in outbox, no re-escalation
+
+  // 2. Operator override via launch.decision works on both the replayed operator card and the original parent card.
+  for (const target of ['operator', 'parent'] as const) {
+    const o = setup(t), c = new AbortController(), first = o.hooks.onPermissionRequest(permission(), c.signal);
+    const par = o.prompts()[0], parSent = o.deliverSend(par);
+    await o.bridge.handleApprovalResponse(o.response(par, 'escalate'));
+    const esc = o.prompts()[0]; o.deliverSend(esc);
+    c.abort(); await first;
+    const replayed = o.hooks.onPermissionRequest(permission(), signal()), opCard = o.prompts()[0], opCardSent = o.deliverSend(opCard);
+    const msg = target === 'operator' ? opCardSent : parSent;
+    const d = threadDelivery(msg.thread_id, 'peer_operator', '', 'wake');
+    d.message.in_reply_to = msg.message_id; d.message.metadata = { 'launch.decision': 'Allow once' };
+    assert.equal(await o.bridge.handleThreadReply(d), 'consumed');
+    assert.deepEqual(await replayed, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+    const closed = o.sends().find(r => r.metadata?.['launch.approval_closed']);
+    assert.equal(parseApprovalClosed(closed?.metadata)?.approval_id, par.approval_request!.approval_id);
+  }
+});
+
+test('an escalated approval abandoned before its operator opener is sent queues the replay in the same escalation thread', async t => {
+  const s = setup(t), c = new AbortController(), first = s.hooks.onPermissionRequest(permission(), c.signal);
+  const parent = s.prompts()[0]; s.deliverSend(parent);
+  await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+  const op1 = s.prompts()[0];
+  c.abort(); await first;
+  const again = s.hooks.onPermissionRequest(permission(), signal());
+  assert.equal(s.prompts().length, 1); // op2 waits for op1 to establish the escalation thread
+  assert.equal(replacedNotes(s).length, 0);
+  const op1Sent = s.deliverSend(op1, 'thr_esc_new');
+  const [op2] = s.prompts();
+  assert.deepEqual(op2.recipients, ['peer_operator']);
+  assert.equal(op2.thread_id, 'thr_esc_new');
+  assert.equal(op2.in_reply_to, op1Sent.message_id);
+  assert.deepEqual(replacedNotes(s).map(r => [r.recipients, r.thread_id, r.in_reply_to]), [[['peer_operator'], 'thr_esc_new', op1Sent.message_id]]);
+  s.bridge.abandonAll(s.job.jobId, 'session_ended'); await again;
+});
+
+for (const mode of ['persisted key', 'legacy outbox scan', 'opener rejected'] as const) {
+  test(`an escalated approval whose opener waits across a restart keeps one escalation thread (${mode})`, async t => {
+    const s = setup(t), c = new AbortController(), first = s.hooks.onPermissionRequest(permission(), c.signal);
+    const parent = s.prompts()[0]; s.deliverSend(parent);
+    await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+    const op1 = s.prompts()[0];
+    const op1Row = s.rows().find(r => r.key === op1.idempotency_key)!;
+    if (mode === 'legacy outbox scan') {
+      // Simulate a ledger written before the opener key existed, with a deferred opener.
+      s.ledger.kv('parent-bridge').delete(`opening.${s.job.jobId}`);
+      s.ledger.deferOutbox(op1Row.id, s.clock.now() + 60_000);
+    }
+    // Restart: Process 1 is gone; a fresh ParentBridge takes over the same ledger before the outbox sends op1.
+    void first;
+    const sent2: Parameters<Outbox['onSent']>[0][] = [];
+    const rejected2: Parameters<Outbox['onRejected']>[0][] = [];
+    const outbox2: Outbox = { enqueue: (...args) => { s.ledger.enqueue(...args); }, kick() {}, async run() {}, onSent(fn) { sent2.push(fn); }, onRejected(fn) { rejected2.push(fn); } };
+    const bridge2 = createParentBridge({ ledger: s.ledger, outbox: outbox2, clock: s.clock, log: s.log, cfg: s.cfg, self: 'peer_launcher', home: '/home/test', dir: s.dir, route: (p, j) => routeApproval(p, j, s.dir, s.cfg, '/home/test') });
+    const hooks2 = bridge2.hooksFor(s.ledger.job(s.job.jobId)!, '/workspace', () => {});
+    bridge2.abandonAll(s.job.jobId, 'restart');
+
+    const again = hooks2.onPermissionRequest(permission(), signal());
+    const pendingAll = () => s.ledger.pendingOutbox(1000, Number.MAX_SAFE_INTEGER).filter(r => r.kind === 'send').map(r => r.payload as SendRequest);
+    const promptsAll = () => pendingAll().filter(r => r.kind === 'approval_request');
+    assert.deepEqual(promptsAll().map(r => r.idempotency_key), [op1.idempotency_key], 'replay must wait behind pending opener, not open a second thread');
+
+    if (mode === 'opener rejected') {
+      s.ledger.markOutbox(op1Row.id, 'failed');
+      for (const fn of rejected2) fn(op1Row, new HubError(422, 'rejected'));
+      const [op2] = promptsAll();
+      assert.ok(op2 && op2.idempotency_key !== op1.idempotency_key, 'waiting replay becomes the new opener');
+      assert.equal(op2.thread_id, undefined);
+      assert.equal(s.ledger.kv('parent-bridge').get(`opening.${s.job.jobId}`), op2.approval_request!.approval_id);
+      const op2Row = s.ledger.pendingOutbox(1000, Number.MAX_SAFE_INTEGER).find(r => r.key === op2.idempotency_key)!;
+      const op2Res = { message_id: `msg_${newUlid(s.clock.now())}`, thread_id: 'thr_esc_after_reject', deliveries: [], spilled: false };
+      s.ledger.markOutbox(op2Row.id, 'sent', op2Res);
+      for (const fn of sent2) fn(op2Row, op2Res);
+      assert.equal(s.ledger.escalationThread(s.job.jobId), 'thr_esc_after_reject');
+      assert.equal(s.ledger.kv('parent-bridge').get(`opening.${s.job.jobId}`), undefined);
+    } else {
+      const op1Res = { message_id: `msg_${newUlid(s.clock.now())}`, thread_id: 'thr_esc_restart', deliveries: [], spilled: false };
+      s.ledger.markOutbox(op1Row.id, 'sent', op1Res);
+      for (const fn of sent2) fn(op1Row, op1Res);
+      assert.equal(s.ledger.escalationThread(s.job.jobId), 'thr_esc_restart');
+      assert.equal(s.ledger.kv('parent-bridge').get(`opening.${s.job.jobId}`), undefined);
+      const [op2] = promptsAll();
+      assert.ok(op2, 'waiting replay is dispatched once opener establishes thread');
+      assert.equal(op2.thread_id, 'thr_esc_restart');
+      assert.equal(op2.in_reply_to, op1Res.message_id);
+      assert.deepEqual(pendingAll().filter(r => r.idempotency_key.startsWith('vl.nt.replaced.')).map(r => [r.thread_id, r.in_reply_to]), [['thr_esc_restart', op1Res.message_id]]);
+    }
+    bridge2.abandonAll(s.job.jobId, 'session_ended'); await again;
+  });
+}
+
+for (const endHow of ['expiry', 'override', 'abandon'] as const) {
+  test(`an unqueued waiting replacement that ends by ${endHow} before the opener sends causes no replacement note or reply`, async t => {
+    const s = setup(t), c1 = new AbortController(), p1 = s.hooks.onPermissionRequest(permission(), c1.signal);
+    const parent = s.prompts()[0], parentSent = s.deliverSend(parent);
+    await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+    const op1 = s.prompts()[0];
+    c1.abort(); await p1;
+
+    const c2 = new AbortController(), p2 = s.hooks.onPermissionRequest(permission(), c2.signal);
+    assert.deepEqual(s.prompts().map(r => r.idempotency_key), [op1.idempotency_key], 'op2 waits behind op1');
+    if (endHow === 'expiry') {
+      s.clock.advance(s.cfg.approvals.operator_expires_ms);
+      assert.deepEqual(await p2, { optionId: 'deny', decidedBy: 'expired' });
+    } else if (endHow === 'override') {
+      const d = threadDelivery(parentSent.thread_id, 'peer_operator', '', 'wake');
+      d.message.in_reply_to = parentSent.message_id; d.message.metadata = { 'launch.decision': 'Allow once' };
+      assert.equal(await s.bridge.handleThreadReply(d), 'consumed');
+      assert.deepEqual(await p2, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+    } else {
+      c2.abort(); await p2;
+    }
+
+    const op1Sent = s.deliverSend(op1, 'thr_esc_single');
+    assert.equal(s.prompts().length, 0, 'ended waiting card is never queued');
+    assert.equal(replacedNotes(s).length, 0, 'no false asked-again note when no newer card was queued');
+
+    await s.bridge.handleApprovalResponse(s.response({ ...op1, thread_id: op1Sent.thread_id }, 'Allow once', 'peer_operator'));
+    assert.equal(lateNotes(s).length, 1);
+    assert.match(lateNotes(s)[0].content.text, /The turn that asked had ended/);
+    assert.doesNotMatch(lateNotes(s)[0].content.text, /asked again in a newer message/);
+
+    const reply = threadDelivery(op1Sent.thread_id, 'peer_operator', 'still needed?', 'wake');
+    reply.message.in_reply_to = op1Sent.message_id;
+    const before = s.sends().length;
+    await s.bridge.handleThreadReply(reply);
+    assert.equal(s.sends().length, before, 'late note already posted once for op1 and peer_operator');
+  });
+}
+
+for (const order of ['op3 after op1 sent', 'op3 while op1 pending', 'op3 also ends before op1 sent'] as const) {
+  test(`replacement chain past an unqueued waiting op2 (${order})`, async t => {
+    const s = setup(t), c1 = new AbortController(), p1 = s.hooks.onPermissionRequest(permission(), c1.signal);
+    const parent = s.prompts()[0]; s.deliverSend(parent);
+    await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+    const op1 = s.prompts()[0];
+    c1.abort(); await p1;
+
+    const c2 = new AbortController(), p2 = s.hooks.onPermissionRequest(permission(), c2.signal);
+    c2.abort(); await p2; // op2 waited behind op1 and was never queued.
+
+    if (order === 'op3 after op1 sent') {
+      const op1Sent = s.deliverSend(op1, 'thr_esc_chain');
+      assert.equal(s.prompts().length, 0);
+      assert.equal(replacedNotes(s).length, 0);
+
+      const p3 = s.hooks.onPermissionRequest(permission(), signal());
+      const [op3] = s.prompts();
+      assert.ok(op3);
+      assert.equal(op3.thread_id, 'thr_esc_chain');
+      assert.deepEqual(replacedNotes(s).map(r => [r.thread_id, r.in_reply_to]), [['thr_esc_chain', op1Sent.message_id]]);
+      const op3Row = s.rows().find(r => r.key === op3.idempotency_key)!;
+      const noteRow = s.rows().find(r => r.key === `vl.nt.replaced.${op1.approval_request!.approval_id}`)!;
+      assert.ok(op3Row.id < noteRow.id, 'newer card must be queued before the replacement note');
+
+      await s.bridge.handleApprovalResponse(s.response({ ...op1, thread_id: op1Sent.thread_id }, 'Allow once', 'peer_operator'));
+      assert.match(lateNotes(s)[0].content.text, /^Your answer was not applied\. .*asked again in a newer message/);
+
+      s.deliverSend(op3);
+      await s.bridge.handleApprovalResponse(s.response(op3, 'Allow once', 'peer_operator'));
+      assert.deepEqual(await p3, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+    } else if (order === 'op3 while op1 pending') {
+      const p3 = s.hooks.onPermissionRequest(permission(), signal());
+      assert.deepEqual(s.prompts().map(r => r.idempotency_key), [op1.idempotency_key]);
+      assert.equal(replacedNotes(s).length, 0);
+
+      const op1Sent = s.deliverSend(op1, 'thr_esc_chain');
+      const [op3] = s.prompts();
+      assert.ok(op3);
+      assert.equal(op3.thread_id, 'thr_esc_chain');
+      assert.deepEqual(replacedNotes(s).map(r => [r.thread_id, r.in_reply_to]), [['thr_esc_chain', op1Sent.message_id]]);
+      const op3Row = s.rows().find(r => r.key === op3.idempotency_key)!;
+      const noteRow = s.rows().find(r => r.key === `vl.nt.replaced.${op1.approval_request!.approval_id}`)!;
+      assert.ok(op3Row.id < noteRow.id, 'newer card must be queued before the replacement note');
+
+      s.deliverSend(op3);
+      await s.bridge.handleApprovalResponse(s.response(op3, 'Allow once', 'peer_operator'));
+      assert.deepEqual(await p3, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+    } else {
+      const c3 = new AbortController(), p3 = s.hooks.onPermissionRequest(permission(), c3.signal);
+      s.clock.advance(s.cfg.approvals.operator_expires_ms);
+      assert.deepEqual(await p3, { optionId: 'deny', decidedBy: 'expired' });
+      const op1Sent = s.deliverSend(op1, 'thr_esc_chain');
+      assert.equal(s.prompts().length, 0);
+      assert.equal(replacedNotes(s).length, 0);
+      await s.bridge.handleApprovalResponse(s.response({ ...op1, thread_id: op1Sent.thread_id }, 'Allow once', 'peer_operator'));
+      assert.match(lateNotes(s)[0].content.text, /The turn that asked had ended/);
+      assert.doesNotMatch(lateNotes(s)[0].content.text, /asked again in a newer message/);
+    }
+  });
+}
+
+test('replacement notes are queued after the newer card for requester approvals and questions', async t => {
+  const s = setup(t), c1 = new AbortController(), a1 = s.hooks.onPermissionRequest(permission(), c1.signal);
+  const oldA = s.prompts()[0]; s.deliverSend(oldA); c1.abort(); await a1;
+  const a2 = s.hooks.onPermissionRequest(permission(), signal()), newA = s.prompts()[0];
+  const newARow = s.rows().find(r => r.key === newA.idempotency_key)!;
+  const noteARow = s.rows().find(r => r.key === `vl.nt.replaced.${oldA.approval_request!.approval_id}`)!;
+  assert.ok(newARow.id < noteARow.id);
+
+  const c2 = new AbortController(), q1 = s.hooks.onQuestion(question(), c2.signal);
+  const oldQ = cards(s)[0], oldQId = parseQuestion(oldQ.metadata)!.question_id; s.deliverSend(oldQ); c2.abort(); await q1;
+  const q2 = s.hooks.onQuestion(question(), signal()), newQ = cards(s)[0];
+  const newQRow = s.rows().find(r => r.key === newQ.idempotency_key)!;
+  const noteQRow = s.rows().find(r => r.key === `vl.nt.replaced.${oldQId}`)!;
+  assert.ok(newQRow.id < noteQRow.id);
+
+  s.bridge.abandonAll(s.job.jobId, 'session_ended'); await Promise.all([a2, q2]);
+});
+
+test('a replayed escalated approval still checks request identity strictly on options and authority', async t => {
+  for (const change of ['options', 'operator'] as const) {
+    const s = setup(t), c = new AbortController(), first = s.hooks.onPermissionRequest(permission(), c.signal);
+    const parent = s.prompts()[0]; s.deliverSend(parent);
+    await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+    s.deliverSend(s.prompts()[0]);
+    c.abort(); await first;
+    const nextReq = permission();
+    if (change === 'options') nextReq.options = [{ id: 'allow-always', label: 'Allow always', grants: 'always' }, { id: 'deny', label: 'Deny', grants: 'deny' }];
+    else s.dir.operatorPeerId = () => 'peer_operator_2';
+    const again = s.hooks.onPermissionRequest(nextReq, signal());
+    assert.deepEqual(s.prompts().map(r => r.recipients), [['peer_parent']], `changed ${change} must not inherit prior escalation`);
+    assert.equal(replacedNotes(s).length, 0);
+    s.bridge.abandonAll(s.job.jobId, 'session_ended'); await again;
+  }
 });
 test('a question left open by a dropped connection is asked again with a fresh id, without a timeout note',async t=>{
   const s=setup(t),controller=new AbortController(),first=s.hooks.onQuestion(question(),controller.signal),old=cards(s)[0],reply=s.reply(old,'Green');
@@ -883,4 +1196,43 @@ test('a request nested too deeply is refused with a logged code, and the next on
   }
   assert.deepEqual(s.log.entries.map(e=>e.meta?.code),['backend permission nested too deeply','backend permission nested too deeply']);assert.equal(s.prompts().length,0);
   const pending=s.hooks.onPermissionRequest(permission(),signal());assert.equal(s.prompts().length,1);s.bridge.abandonAll(s.job.jobId,'restart');await pending;
+});
+
+/** The requester answers a question whose send has no answer from the hub yet. */
+function earlyAnswer(t: TestContext) {
+  const s = setup(t), pending = s.hooks.onQuestion(question(), signal()), req = s.sends()[0], d = threadDelivery('thr_job', 'peer_parent', 'Blue', 'wake');
+  d.message.in_reply_to = 'msg_unknown'; let result: string | undefined;
+  return { ...s, pending, req, d, tick: () => new Promise<void>(resolve => setImmediate(resolve)), result: () => result,
+    go(stopping?: AbortSignal) { void s.bridge.handleThreadReply(d, stopping).then(r => { result = r; }); } };
+}
+test('an answer that comes before the hub has named the question waits for that, and then answers it', async t => {
+  const s = setup(t), pending = s.hooks.onQuestion(question(), signal()), req = s.sends()[0], row = s.rows().find(r => r.key === req.idempotency_key)!, d = threadDelivery('thr_job', 'peer_parent', 'Blue', 'wake');
+  d.message.in_reply_to = 'msg_question'; const answered = s.bridge.handleThreadReply(d); await new Promise(resolve => setImmediate(resolve)); assert.equal(s.receipt(d), undefined);
+  s.sentAs(row, 'msg_question'); assert.equal(await answered, 'consumed'); assert.deepEqual(await pending, { answers: { color: 'Blue' }, answeredBy: 'peer_parent' });
+  assert.deepEqual(s.receipt(d), { delivery_id: d.delivery_id, state: 'processed' });
+});
+test('a reply that may answer a question waits 30 s at most, and not once the hub refused the question', async t => {
+  const s = earlyAnswer(t); s.go(); await s.tick(); s.clock.advance(29_999); await s.tick(); assert.equal(s.result(), undefined); s.clock.advance(1); await s.tick(); assert.equal(s.result(), 'unrelated');
+  const r = earlyAnswer(t); r.go(); await r.tick(); const row = r.rows().find(x => x.key === r.req.idempotency_key)!; r.ledger.markOutbox(row.id, 'failed'); for (const fn of r.rejected) fn(row, new HubError(422, 'expired')); await r.tick(); assert.equal(r.result(), 'unrelated');
+});
+test('the wait of a reply counts from the post of the question, also when that is posted again later', async t => {
+  const s = earlyAnswer(t); s.clock.advance(20_000); s.go(); await s.tick(); s.clock.advance(9999); await s.tick(); assert.equal(s.result(), undefined); s.clock.advance(1); await s.tick(); assert.equal(s.result(), 'unrelated');
+  s.go(); await s.tick(); assert.equal(s.result(), 'unrelated');
+  const late = earlyAnswer(t); late.clock.advance(60_000); late.go(); await late.tick(); assert.equal(late.result(), 'unrelated');
+  const again = earlyAnswer(t), row = again.rows().find(x => x.key === again.req.idempotency_key)!; again.clock.advance(60_000); again.ledger.deferOutbox(row.id, again.clock.now() + 1000);
+  again.clock.advance(5000); again.go(); await again.tick(); assert.equal(again.result(), undefined); again.clock.advance(26_000); await again.tick(); assert.equal(again.result(), 'unrelated');
+});
+test('a reply that belongs to no unsent question goes its way at once', async t => {
+  const s = earlyAnswer(t), note = { idempotency_key: 'vl.nt.x', kind: 'message' as const, priority: 'wake' as const, thread_id: 'thr_job', content: { text: 'x' } }; s.ledger.enqueue('send', note.idempotency_key, note, 'x');
+  for (const parent of [s.deliverSend(note).message_id, null]) { s.d.message.in_reply_to = parent; assert.equal(await s.bridge.handleThreadReply(s.d), 'unrelated'); }
+  s.d.message.in_reply_to = 'msg_unknown'; s.deliverSend(s.req); assert.equal(await s.bridge.handleThreadReply(s.d), 'unrelated');
+});
+test('the posts of the outbox are looked through only while a question waits for its name', async t => {
+  const s = earlyAnswer(t), posted = s.ledger.posted; let looks = 0; s.ledger.posted = id => { looks++; return posted(id); };
+  s.go(); await s.tick(); assert.equal(s.result(), undefined); assert.equal(looks, 1); s.deliverSend(s.req); await s.tick(); assert.equal(s.result(), 'unrelated'); looks = 0;
+  for (const parent of ['msg_unknown', 'msg_other']) { s.d.message.in_reply_to = parent; assert.equal(await s.bridge.handleThreadReply(s.d), 'unrelated'); }
+  assert.equal(looks, 0);
+});
+test('a stop ends the wait of an answer without a decision', async t => {
+  const s = earlyAnswer(t), stop = new AbortController(); s.go(stop.signal); await s.tick(); stop.abort(); await s.tick(); assert.equal(s.result(), 'stopped'); assert.equal(s.receipt(s.d), undefined);
 });

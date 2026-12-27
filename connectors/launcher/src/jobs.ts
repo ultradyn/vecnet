@@ -2,6 +2,7 @@ import type { JobStatusBody } from '../../hub-client/src/wire.ts';
 import type { Ledger, Terminal } from './ledger.ts';
 import type { Outbox } from './outbox.ts';
 import { redactSecrets, redactSecretsIn } from './redact.ts';
+import { answeredByEnd } from './session.ts';
 
 export interface JobReporter {
   report(jobId: string, state: JobStatusBody['state'], output?: Record<string, unknown>, text?: string): void;
@@ -37,7 +38,9 @@ export function createJobReporter(deps: { ledger: Ledger; outbox: Outbox }): Job
         if (terminal) {
           // One terminal finalization for every path that ends a job (lane
           // settle, restart loss, failed launch): inputs still buffered or in
-          // flight are failed with session_ended in the same commit.
+          // flight are failed with session_ended in the same commit, and what
+          // asked for the end is answered. A refused launch was never open.
+          if (job.state !== 'ended') for (const id of answeredByEnd(ledger, job)) outbox.enqueue('receipt', `vl.rc.${id}.processed`, { delivery_id: id, state: 'processed' }, jobId);
           const pending = ledger.inputs(jobId, ['buffered', 'sending', 'sent']);
           for (const row of pending) {
             outbox.enqueue('receipt', `vl.rc.${row.deliveryId}.failed`, { delivery_id: row.deliveryId, state: 'failed', note: 'session_ended' }, jobId);

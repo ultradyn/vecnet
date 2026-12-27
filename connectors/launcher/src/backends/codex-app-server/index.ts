@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, realpath, rm, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve, isAbsolute, relative } from 'node:path';
-import { cleanupGit, definePlugin, hasMount, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, removeWorktree, unsavedInTemporary, unsavedWork, userHome } from '../../backend.ts';
+import { cleanupGit, definePlugin, hasMount, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, removeWorktree, SessionKept, SessionRefused, SettleUnfinished, unsavedInTemporary, unsavedWork, userHome } from '../../backend.ts';
 import type { Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks, SessionRef, SessionState, TurnInput, SendMode, TurnCursor, TurnEvent, PermissionMode, PermissionDraft, WorkspaceMode } from '../../backend.ts';
 import { openCodexRpc, readInTurn, CodexRpcError } from './rpc.ts';
 import type { CodexRpc } from './rpc.ts';
@@ -16,7 +16,22 @@ export interface CodexConfig {
 type Obj = Record<string, any>;
 const obj = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray(v) ? v as Obj : {};
 const modes: PermissionMode[] = ['read-only', 'ask', 'auto', 'full-access'];
-class EffectivePolicyRefusal extends Error {}
+class EffectivePolicyRefusal extends SessionRefused {}
+/** Codex never took a launch prompt that got no answer: it has no record of the thread, or no turn in it. The message is for the requester. */
+class PromptNeverTaken extends Error {}
+const noRollout = (e: unknown, id: string) => e instanceof CodexRpcError && !e.ambiguous && e.code === -32600 && e.message === `no rollout found for thread id ${id}`;
+/** The two refusals that Codex has for an archived thread, one for each request. It gives the first also for a thread that it does not
+ * have, and somebody else can archive one. So they say that a settle has succeeded only when thread/archive was sent before. */
+export function archivedRefusal(e: unknown, id: string, to: 'thread/archive' | 'thread/resume'): boolean {
+  return to === 'thread/archive' ? noRollout(e, id) : e instanceof CodexRpcError && !e.ambiguous && e.code === -32600 && e.message.startsWith(`session ${id} is archived.`);
+}
+/** Whether this answer to thread/resume is final. Without its prompt a thread has no record either, and that launch has a way of its own. */
+const keeps = (e: unknown, o: Owned) => archivedRefusal(e, o.id!, 'thread/resume') || o.initialSent === true && noRollout(e, o.id!);
+/** After this time, and with its connection gone, a thread/start that Codex does not list has left no thread with the
+ * instructions. An empty thread can remain: Codex lists none without a turn. */
+const START_LOST_MS = 60_000;
+/** So long the history can show a turn as interrupted that has only begun, or whose failure is not stored yet. */
+const UNSURE_MS = 5000;
 // The hub takes attachments up to 25 MiB, and redaction can add to a text.
 const textLimit = 24 * 1024 * 1024, keptText = 8 * 1024 * 1024;
 /** A result as it waits to be handed on: in UTF-8, because one character outside
@@ -33,11 +48,16 @@ function attachable(text: string): Buffer {
 interface Owned {
   tag: string; workspace: string; repo: string; branch: string; preset: string; mode: PermissionMode;
   phase?: 'allocated' | 'start-dispatched' | 'identified' | 'settled';
+  startAt?: number;
+  /** thread/archive may have been sent, and Codex did not clearly refuse it. */
+  archiving?: boolean;
   threadSource?: string;
   id?: string; settled?: boolean; initialSent?: boolean; initialSending?: boolean; prompt?: string;
   model?: string; provider?: string; effort?: string;
   title?: string;
   parked?: boolean;
+  /** Codex last answered that it does not give the thread back. The sweep says so. */
+  kept?: boolean;
   workspaceMode?: WorkspaceMode;
 }
 const schema = {
@@ -59,6 +79,8 @@ export function spawnPolicy(mode: PermissionMode): Obj {
     approvalPolicy: mode === 'ask' || mode === 'auto' ? 'on-request' : 'never',
     approvalsReviewer: mode === 'auto' ? 'auto_review' : 'user' };
 }
+/** What a workspace-write sandbox leaves out. Codex keeps the mode of a sandbox with the thread, but not this, so each resume sends it again. */
+const workspaceWrite = { sandbox_workspace_write: { writable_roots: [], network_access: false, exclude_slash_tmp: true, exclude_tmpdir_env_var: true } };
 
 export default definePlugin<CodexConfig>({
   id: 'codex-app-server', configSchema: schema,
@@ -67,7 +89,7 @@ export default definePlugin<CodexConfig>({
     const home = await realpath(config.codex_home);
     let connection: CodexRpc | undefined, connecting: Promise<CodexRpc> | undefined;
     const handles = new Map<string, NativeSession>();
-    /** Inputs that the current connection carried and that got no usable answer. */
+    /** Inputs, and the tags of launches, that the current connection carried and that got no usable answer. */
     const unanswered = new Set<string>();
     /** Threads that a settle is ending. A launch prompt waits for the outcome:
      * it must not go out behind thread/archive. */
@@ -101,6 +123,29 @@ export default definePlugin<CodexConfig>({
       if (r.code !== 0) throw new Error('Codex workspace git operation failed');
       return r.stdout.replace(/\r?\n$/, ''); // A name can end with a space.
     }
+    /** Notes first that the request is on its way, so that a later try, also after a restart, knows what its refusal means. */
+    async function archive(o: Owned): Promise<void> {
+      const id = o.id!, again = o.archiving === true;
+      const noted = (archiving: boolean) => { for (const x of [o, handles.get(id)?.o]) if (x) x.archiving = archiving; };
+      if (!again) {
+        try { save({ ...o, archiving: true }); } catch { throw new SettleUnfinished('ledger_failed'); } // Without its note the request is not sent.
+        noted(true);
+      }
+      try { await call('thread/archive', { threadId: id }); }
+      catch (e) {
+        if (again && archivedRefusal(e, id, 'thread/archive')) return;
+        if (!again && e instanceof CodexRpcError && e.code !== -1) { noted(false); save(o); }
+        throw e;
+      }
+    }
+    /** Changes only that field: `o` can be older than the stored record. */
+    function noteKept(o: Owned, kept: boolean) {
+      if (!!o.kept === kept) return;
+      const key = 'session:' + o.tag;
+      try { ctx.store.set(key, JSON.stringify({ ...JSON.parse(ctx.store.get(key)!), kept })); } catch { return; } // Only a line in the log depends on it.
+      for (const x of [o, handles.get(o.id!)?.o]) if (x) x.kept = kept;
+    }
+    function sessionKept(e: unknown, o: Owned): SessionKept { noteKept(o, true); return new SessionKept((e as Error).message); }
     function ref(o: Owned): SessionRef {
       if (!o.id) throw new Error('Codex launch outcome unknown');
       return { backend: 'codex-app-server', host: ctx.host, id: o.id,
@@ -128,7 +173,20 @@ export default definePlugin<CodexConfig>({
       const page = await turnPage(id, { limit: 5, itemsView: 'notLoaded' });
       return { turns: page.turns.map(t => ({ id: t.id as string, status: t.status })), next: page.next };
     }
-    const activeTurn = async (id: string) => (await recentTurns(id)).turns.find(t => t.status === 'inProgress');
+    /** Whether Codex has the thread, no turn in it, and nothing under way. */
+    async function untouched(id: string): Promise<boolean> {
+      const { status } = obj((await call('thread/read', { threadId: id, includeTurns: false })).thread), recent = await recentTurns(id);
+      return ['idle', 'notLoaded'].includes(obj(status).type) && !recent.turns.length && !recent.next;
+    }
+    const activeTurn = async (id: string) => {
+      try { return (await recentTurns(id)).turns.find(t => t.status === 'inProgress'); }
+      catch (e) { if (!(e instanceof CodexRpcError) || !e.message.startsWith(`thread ${id} is not materialized yet`)) throw e; } // No turn yet.
+    };
+    /** False: the turn had ended by itself before Codex got the request. */
+    async function stopTurn(threadId: string, turnId: string): Promise<boolean> {
+      try { await call('turn/interrupt', { threadId, turnId }); return true; }
+      catch (e) { if (e instanceof CodexRpcError && !e.ambiguous && e.code === -32600 && e.message === 'no active turn to interrupt') return false; throw e; }
+    }
     /** What pick keeps of every whole turn, newest first. A turn that cannot be
      * read whole comes as unread: one over the limit, and with slowTries one that
      * ran into the time limit that often. It comes in the summary view, or
@@ -174,11 +232,12 @@ export default definePlugin<CodexConfig>({
     }
     /** The finished turns after the cursor, oldest first. Whole turns are read
      * only when there is one, and no further back than needed. With long texts
-     * it returns only the oldest, and more: ask again from the last of them. */
-    async function finishedTurns(id: string, stop: AbortSignal, last?: string) {
+     * it returns only the oldest, and more: ask again from the last of them.
+     * unsure: the newest turn is left out, because it may not be over. */
+    async function finishedTurns(id: string, stop: AbortSignal, holds: (turn: ReturnType<typeof finishedTurn>) => boolean, last?: string) {
       const recent = await readInTurn(() => recentTurns(id), stop);
       const at = last ? recent.turns.findIndex(t => t.id === last) : recent.next ? -1 : recent.turns.length;
-      if (at === 0 || recent.turns[at - 1]?.status === 'inProgress') return { turns: [], more: false };
+      if (at === 0 || recent.turns[at - 1]?.status === 'inProgress') return { turns: [], more: false, unsure: false };
       const oldest = recent.turns[at - 1]?.id, turns: ReturnType<typeof finishedTurn>[] = [];
       let reached = !last, more = false, kept = 0;
       for await (const turn of wholeTurns(id, finishedTurn, stop, { slowTries: 3, ...(at > 0 ? { limit: at } : {}) })) {
@@ -189,20 +248,28 @@ export default definePlugin<CodexConfig>({
       }
       if (!reached) throw new Error('Codex turn history gap');
       turns.reverse();
-      const running = turns.findIndex(t => t.status === 'inProgress');
-      return { turns: running < 0 ? turns : turns.slice(0, running), more: more && running !== 0 };
+      const running = turns.findIndex(t => t.status === 'inProgress'), newest = more || running >= 0 ? undefined : turns.at(-1);
+      const unsure = newest?.status === 'interrupted' && typeof newest.completedAt !== 'number' && !newest.text.length && holds(newest);
+      return { turns: running < 0 ? unsure ? turns.slice(0, -1) : turns : turns.slice(0, running), more: more && running !== 0, unsure };
     }
     async function recover(o: Owned): Promise<Owned | undefined> {
       if (o.id) return o;
-      if (o.phase === 'allocated') return undefined; // No thread/start was dispatched.
+      const own = [...handles.values()].find(h => h.o.tag === o.tag)?.o;
+      if (own) { save(own); return own; } // The ledger did not take its id.
+      if (o.phase === 'allocated') return undefined; // No thread/start was dispatched, or it left no thread with the instructions.
       if (!o.threadSource) throw new Error('Codex launch ownership unresolved');
-      let cursor: string | undefined, count = 0;
+      const now = ctx.now().getTime();
+      if (o.startAt === undefined) { o.startAt = now; save(o); } // From an older launcher.
+      // Both hold before the first page is read. On the connection that carried the request, Codex may still get to it.
+      const over = now - o.startAt >= START_LOST_MS && !unanswered.has(o.tag);
+      let cursor: string | undefined, count = 0, listed = false;
       const seen = new Set<string>(), matches: Obj[] = [];
       do {
         const r = await call('thread/list', { cwd: o.workspace, sourceKinds: ['appServer'], limit: 100, ...(cursor ? { cursor } : {}) });
         if (!Array.isArray(r.data) || r.data.some((t: unknown) => !t || typeof t !== 'object' || typeof obj(t).id !== 'string' || typeof obj(t).cwd !== 'string') ||
             (r.nextCursor !== undefined && r.nextCursor !== null && (typeof r.nextCursor !== 'string' || !r.nextCursor))) throw new Error('Codex returned invalid thread listing');
         matches.push(...r.data.filter((t: Obj) => t.cwd === o.workspace));
+        listed ||= r.data.some((t: Obj) => t.threadSource === o.threadSource);
         count += r.data.length;
         if (count > 100000 || seen.size > 1000) throw new Error('Codex thread listing exceeds launcher limit');
         cursor = r.nextCursor ?? undefined;
@@ -211,6 +278,7 @@ export default definePlugin<CodexConfig>({
       } while (cursor);
       // Scan every page before mutating any candidate. Cwd alone is not proof,
       // even for a launcher-created worktree; the persisted nonce is required.
+      if (over && !listed) { o.phase = 'allocated'; save(o); return undefined; }
       if (matches.length !== 1 || matches[0].threadSource !== o.threadSource) throw new Error('Codex launch identity unresolved or ambiguous');
       o.id = matches[0].id; o.phase = 'identified'; save(o);
       await call('thread/name/set', { threadId: o.id, name: o.title ?? o.tag });
@@ -254,9 +322,15 @@ export default definePlugin<CodexConfig>({
     class NativeSession implements SessionHandle {
       readonly ref: SessionRef;
       hooks: SessionHooks;
-      private o: Owned;
+      o: Owned;
       private current: SessionState = { kind: 'starting' };
       private activeTurn?: string;
+      /** The last turn that this session interrupted, or that Codex announced as interrupted. */
+      private interrupted?: string;
+      /** The turn that ran at the last look, until its result is handed on or it is interrupted. */
+      private looked?: string;
+      /** The turn that may not be over, and when that was first seen. */
+      private doubt?: { id: string; since: number };
       private lastActivity = ctx.now().toISOString();
       private pending = new Map<number | string, AbortController>();
       private subscribedTo?: CodexRpc;
@@ -278,7 +352,9 @@ export default definePlugin<CodexConfig>({
         if (this.check?.on === r && !this.check.ended) return this.check.done;
         const run = async () => {
           this.verified = false;
-          const result = started ?? await r.call<Obj>('thread/resume', { threadId: this.ref.id, excludeTurns: true }, 15000);
+          const result = started ?? await r.call<Obj>('thread/resume', { threadId: this.ref.id, excludeTurns: true,
+            ...(spawnPolicy(this.o.mode).sandbox === 'workspace-write' ? { config: workspaceWrite } : {}) }, 15000);
+          noteKept(this.o, false);
           await validateEffective(this.o, result);
           if (connection === r) { this.verified = true; this.subscribedTo = r; }
           // A new thread has not been asked anything yet: ensure() subscribes again.
@@ -313,40 +389,88 @@ export default definePlugin<CodexConfig>({
         if (method === 'item/started' && item.type === 'fileChange' && typeof item.id === 'string' && Array.isArray(item.changes)) this.changes.set(String(p.turnId) + ':' + item.id, item.changes);
         if (method === 'thread/status/changed') this.update({ status: p.status });
         if (method === 'turn/started') { this.activeTurn = obj(p.turn).id; this.forgetChanges(id => id !== this.activeTurn); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'turn_running', turnId: this.activeTurn ?? '', since: this.lastActivity }; }
-        if (method === 'turn/completed') { this.activeTurn = undefined; this.forgetChanges(id => id === obj(p.turn).id); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'idle', since: this.lastActivity }; this.wake('news'); }
+        if (method === 'turn/completed') { this.activeTurn = undefined; if (obj(p.turn).status === 'interrupted') this.interrupted = obj(p.turn).id; this.forgetChanges(id => id === obj(p.turn).id); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'idle', since: this.lastActivity }; this.wake('news'); }
       }
-      private async ensure(unpark = true) {
+      private async ensure(): Promise<CodexRpc>;
+      private async ensure(unpark: boolean): Promise<CodexRpc | undefined>;
+      private async ensure(unpark = true): Promise<CodexRpc | undefined> {
         if (this.o.parked && !unpark) return;
         const r = await rpc(), thread = r === this.subscribedTo ? undefined : await this.subscribe(r);
         if (this.o.parked) { this.o.parked = false; save(this.o); }
         if (thread) this.update(thread);
+        return r;
       }
       private async refresh() {
         await this.ensure(false);
         const thread = obj((await call('thread/read', { threadId: this.ref.id, includeTurns: false })).thread);
         this.update(thread); return thread;
       }
+      /** Resumes and verifies the thread for a lookup, applying the same terminal refusal rules as elsewhere. */
+      private async ensureForLookup(clientId: string): Promise<CodexRpc> {
+        try { return await this.ensure(); }
+        catch (e) {
+          if (clientId === this.o.tag + '-initial' && !this.o.initialSent && !unanswered.has(clientId)) {
+            if (noRollout(e, this.ref.id)) throw new PromptNeverTaken('the launch instructions never reached Codex; launch again if the work is still needed');
+            // A Codex that starts again forgets the policy of a thread without a turn.
+            if (e instanceof EffectivePolicyRefusal && await untouched(this.ref.id).catch(() => false)) throw new PromptNeverTaken(
+              `the launch instructions never reached Codex, which no longer has the permissions of this launch (${e.message}); launch again if the work is still needed`);
+          }
+          if (keeps(e, this.o)) throw sessionKept(e, this.o);
+          throw e;
+        }
+      }
       /** The turn that took an input whose send got no usable answer. Undefined
        * proves that Codex did not take it and will not take it later, so it can
        * be sent again. Throws input_unresolved when Codex answers without proof. */
       private async takenBy(clientId: string): Promise<{ id: string } | undefined> {
+        await this.ensureForLookup(clientId);
+        // On the connection that carried it, Codex may still get to it.
+        let absent = !unanswered.has(clientId), newest: string | undefined;
+        const look = (turn: Obj, unread: boolean) => ({ id: turn.id as string, held: holds(turn, clientId), doubt: unread || turn.status === 'inProgress' });
+        const terminal = (e: unknown) => {
+          if (clientId === this.o.tag + '-initial' && !this.o.initialSent && !unanswered.has(clientId) && noRollout(e, this.ref.id)) throw new PromptNeverTaken('the launch instructions never reached Codex; launch again if the work is still needed');
+          if (keeps(e, this.o)) throw sessionKept(e, this.o);
+        };
+        const probe = async () => {
+          const r = await this.ensureForLookup(clientId);
+          try {
+            const thread = obj((await r.call<Obj>('thread/read', { threadId: this.ref.id, includeTurns: false }, 15000)).thread);
+            this.update(thread); return thread;
+          } catch (e) { terminal(e); throw e; }
+        };
+        const listError = async (e: unknown): Promise<never> => {
+          if (this.closed.signal.aborted) throw e;
+          terminal(e);
+          if (e instanceof CodexRpcError) {
+            if (e.code !== -1) {
+              if (!connection) throw e;
+              if (!this.verified || this.subscribedTo !== connection) { await this.ensureForLookup(clientId); throw e; }
+              throw new Error('input_unresolved');
+            }
+            if (e.message === 'response_too_large' || e.message === 'response_timeout') {
+              await probe(); // Throws when Codex cannot be reached or refuses the session.
+              throw new Error('input_unresolved');
+            }
+          }
+          throw e;
+        };
         try {
-          await this.ensure();
-          // On the connection that carried it, Codex may still get to it.
-          let absent = !unanswered.has(clientId), newest: string | undefined;
-          const look = (turn: Obj, unread: boolean) => ({ id: turn.id as string, held: holds(turn, clientId), doubt: unread || turn.status === 'inProgress' });
           for await (const turn of wholeTurns(this.ref.id, look, this.closed.signal)) {
             if (turn.held) return turn;
             newest ??= turn.id;
             if (turn.doubt) absent = false;
           }
-          if (absent && obj((await this.refresh()).status).type === 'idle' && (await recentTurns(this.ref.id)).turns[0]?.id === newest) return;
-        } catch (e) { if (e instanceof CodexRpcError && e.code === -1) await this.refresh(); /* Throws when Codex cannot be reached. */ }
+        } catch (e) { await listError(e); }
+        if (absent && obj((await probe()).status).type === 'idle') {
+          let head: string | undefined;
+          try { head = (await recentTurns(this.ref.id)).turns[0]?.id; } catch (e) { await listError(e); }
+          if (head === newest) return;
+        }
         throw new Error('input_unresolved');
       }
       /** One turn/start or turn/steer. Only a clear refusal allows another. */
-      private async sendInput(method: string, clientId: string, params: Obj, refused: () => void): Promise<Obj> {
-        const r = await rpc(); unanswered.add(clientId);
+      private async sendInput(r: CodexRpc, method: string, clientId: string, params: Obj, refused: () => void): Promise<Obj> {
+        unanswered.add(clientId);
         try { return await r.call<Obj>(method, { threadId: this.ref.id, clientUserMessageId: clientId, ...params }, 15000); }
         catch (e) { if (e instanceof CodexRpcError && !e.ambiguous) { unanswered.delete(clientId); refused(); } throw e; }
       }
@@ -421,34 +545,52 @@ export default definePlugin<CodexConfig>({
         } catch { try { r.respond(id, method === 'item/tool/requestUserInput' ? { answers: {} } : { decision: 'decline' }); } catch { /* connection closed */ } }
         finally { if (this.pending.get(id) === controller) this.pending.delete(id); }
       }
-      async startInitial() {
+      /** Sends nothing once `stop` has ended: the job is to end. */
+      async startInitial(stop?: AbortSignal) {
         if (this.o.initialSent) return;
         if (!this.o.prompt) throw new Error('Codex initial instructions unavailable');
         const clientId = this.o.tag + '-initial';
-        if (!this.o.initialSending) await this.ensure();
-        else if (await this.takenBy(clientId)) { this.initialDone(); return; }
+        if (this.o.initialSending && await this.takenBy(clientId)) { this.initialDone(); return; }
         // A settle or cancel does not wait for this lookup, and nothing may run after it.
-        while (ending.has(this.ref.id)) await ending.get(this.ref.id);
-        if (this.o.settled || this.closed.signal.aborted) return;
-        this.o.initialSending = true; save(this.o);
-        const result = await this.sendInput('turn/start', clientId, { input: [{ type: 'text', text: this.o.prompt }] },
+        let r: CodexRpc;
+        for (;;) {
+          while (ending.has(this.ref.id)) await ending.get(this.ref.id);
+          if (this.o.settled || this.o.archiving || this.closed.signal.aborted || stop?.aborted) return;
+          r = await this.ensure();
+          if (!ending.has(this.ref.id)) break;
+        }
+        // Nothing waits between this look and the request.
+        if (this.o.settled || this.o.archiving || this.closed.signal.aborted || stop?.aborted) return;
+        const again = this.o.initialSending;
+        this.o.initialSending = true;
+        try { save(this.o); } catch (e) { this.o.initialSending = again; throw e; } // Nothing was sent.
+        const result = await this.sendInput(r, 'turn/start', clientId, { input: [{ type: 'text', text: this.o.prompt }] },
           () => { this.o.initialSending = false; save(this.o); });
-        unanswered.delete(clientId); this.notice('turn/started', { turn: result.turn }); this.initialDone();
+        unanswered.delete(clientId); this.notice('turn/started', { turn: result.turn });
+        try { this.initialDone(); } catch { /* The ledger has the prompt as on its way, so a restart looks for its turn. */ }
       }
-      private initialDone() { this.o.initialSent = true; this.o.initialSending = false; save(this.o); this.prompted(); }
+      private initialDone() { this.o.initialSent = true; this.o.initialSending = false; this.prompted(); save(this.o); }
       promptArrival() { return this.o.initialSent ? undefined : this.prompt; }
+      async promptTaken() {
+        if (this.o.initialSent || !this.o.initialSending) return !!this.o.initialSent;
+        try { if (!await this.takenBy(this.o.tag + '-initial')) return false; }
+        catch (e) { if (e instanceof PromptNeverTaken) return false; throw e; }
+        this.initialDone(); return true;
+      }
       async send(input: TurnInput, mode: SendMode) {
         if (this.o.settled) throw new Error('Codex session settled');
         if (mode === 'queue') throw new Error('Codex queue belongs to launcher');
         const deliveries = input.items.map(i => i.deliveryId), clientId = 'vl-' + createHash('sha256').update(JSON.stringify(deliveries)).digest('hex').slice(0, 24);
         const old = ctx.store.get('sent:' + clientId), unsure = !old && ctx.store.get('sending:' + clientId);
-        if (!unsure) await this.ensure();
         if (old) return { mode, backendInputId: clientId, turnId: old };
+        if (!unsure) await this.ensure();
         const text = input.items.map(i => ({ delivery: i.deliveryId, message: i.messageId, from: i.from, text: i.text }));
         const value = JSON.stringify(text);
         if (Buffer.byteLength(value) > MAX_TURN_INPUT_BYTES) throw new Error('input_too_large');
         if (unsure) {
-          const match = await this.takenBy(clientId);
+          let match: { id: string } | undefined;
+          try { match = await this.takenBy(clientId); }
+          catch (e) { if (e instanceof SessionRefused) throw new EffectivePolicyRefusal(e.message, { unconfirmed: true }); throw e; }
           if (match) {
             ctx.store.set('sent:' + clientId, match.id); ctx.store.delete('sending:' + clientId);
             return { mode, backendInputId: clientId, turnId: match.id };
@@ -462,11 +604,19 @@ export default definePlugin<CodexConfig>({
           if (active) params.expectedTurnId = active.id;
           else mode = 'start';
         }
+        let r: CodexRpc;
+        for (;;) {
+          while (ending.has(this.ref.id)) await ending.get(this.ref.id);
+          if (this.o.settled || this.o.archiving || this.closed.signal.aborted) throw new Error('Codex session settled');
+          r = await this.ensure();
+          if (!ending.has(this.ref.id)) break;
+        }
+        if (this.o.settled || this.o.archiving || this.closed.signal.aborted) throw new Error('Codex session settled');
         ctx.store.set('consumed:' + clientId, JSON.stringify(deliveries));
         ctx.store.set('sending:' + clientId, this.ref.id);
         // A server rejection confirms no input was accepted. Transport failures
         // retain the marker until history proves receipt or absence.
-        const result = await this.sendInput(mode === 'steer' ? 'turn/steer' : 'turn/start', clientId, params,
+        const result = await this.sendInput(r, mode === 'steer' ? 'turn/steer' : 'turn/start', clientId, params,
           () => { ctx.store.delete('sending:' + clientId); ctx.store.delete('consumed:' + clientId); });
         const turnId = obj(result.turn).id ?? result.turnId;
         if (typeof turnId !== 'string') throw new Error('Codex returned no turn id');
@@ -478,8 +628,12 @@ export default definePlugin<CodexConfig>({
         let last = from.last;
         // The launcher gave up on the prompt, so it must never be sent later.
         if (from.withoutPrompt) this.initialDone();
-        try { if (!this.o.settled) await this.startInitial(); }
+        try { if (!this.o.settled) await this.startInitial(signal); }
         catch (e) {
+          if (e instanceof PromptNeverTaken) {
+            yield { cursor: after ?? { value: '{}' }, event: { type: 'process_exited', at: ctx.now().toISOString(), code: null, resumable: false, reason: e.message } };
+            return;
+          }
           if (!(e instanceof Error) || e.message !== 'input_unresolved') throw e;
           throw Object.assign(e, { cursor: JSON.stringify({ withoutPrompt: true }) });
         }
@@ -498,6 +652,12 @@ export default definePlugin<CodexConfig>({
         };
         const wake = (why: 'news' | 'lost') => { if (why === 'news') news = true; else if (lost) return; else lost = true; wait.abort(); };
         const end = () => wait.abort();
+        const doubtLeft = () => { const age = ctx.now().getTime() - this.doubt!.since; return age < 0 ? 0 : UNSURE_MS - age; };
+        const holds = ({ id }: { id: string }) => {
+          if (id === this.interrupted || this.o.parked) return false; // A parked session hears no announcements, and has started nothing.
+          if (this.doubt?.id !== id) this.doubt = { id, since: ctx.now().getTime() };
+          return doubtLeft() > 0;
+        };
         const sleep = async (ms: number) => {
           try { await ctx.sleep(ms, wait.signal); }
           catch { if (!wait.signal.aborted) throw new Error('Codex polling interrupted'); }
@@ -507,14 +667,17 @@ export default definePlugin<CodexConfig>({
           for (let woken = false, retry = soon; !stop.aborted && !this.o.settled;) {
             wait = new AbortController(); news = lost = false; // Before the read: a notice during it counts.
             await this.ensure(false);
-            const finished = await finishedTurns(this.ref.id, stop, last).catch(e => { if (stop.aborted) return; throw e; });
+            const finished = await finishedTurns(this.ref.id, stop, holds, last).catch(e => { if (stop.aborted) return; throw e; });
             if (!finished) return;
             // Not a for loop: its variable would keep the last text in memory until the next result.
-            while (finished.turns.length) yield row(finished.turns.shift()!);
+            while (finished.turns.length) {
+              yield row(finished.turns.shift()!);
+              if (this.looked === last) this.looked = undefined; // The launcher has recorded it.
+            }
             if (finished.more) continue;
             const looked = ctx.now().getTime();
             // The notice can come before the history shows its turn: look again soon.
-            await sleep(woken ? soon : interval);
+            await sleep(finished.unsure ? Math.max(1, Math.min(soon, doubtLeft())) : woken ? soon : interval);
             woken = news || lost;
             if (!lost || news) { retry = soon; continue; }
             // A connection that is lost behind each read must not make this loop spin.
@@ -525,25 +688,37 @@ export default definePlugin<CodexConfig>({
           }
         } finally { this.wakes.delete(wake); stop.removeEventListener('abort', end); }
       }
-      async interrupt(_reason: string) {
+      async interrupt(reason: string) {
         const active = await activeTurn(this.ref.id);
-        if (active) await call('turn/interrupt', { threadId: this.ref.id, turnId: active.id });
+        if (!active) { if (reason !== 'settle') this.looked = undefined; return; } // A cancel does not wait for a result.
+        this.interrupted = active.id;
+        this.looked = await stopTurn(this.ref.id, active.id) ? undefined : active.id;
       }
       async activity() {
-        await this.refresh(); const active = await activeTurn(this.ref.id);
-        this.activeTurn = active?.id;
+        await this.refresh().catch(e => { throw keeps(e, this.o) ? sessionKept(e, this.o) : e; }); const active = await activeTurn(this.ref.id);
+        this.activeTurn = this.looked = active?.id;
         return { turnRunning: !!active, openApprovals: this.pending.size || (this.current.kind === 'waiting_approval' ? 1 : 0), queuedInputs: 0,
           backgroundTasks: { known: 0, observable: false }, lastActivityAt: this.lastActivity };
       }
       async park() { await this.ensure(); await call('thread/unsubscribe', { threadId: this.ref.id }); this.subscribedTo = undefined; this.o.parked = true; save(this.o); this.current = { kind: 'parked', since: ctx.now().toISOString() }; }
-      async settle(_mode: string) {
+      async settle(mode: string) {
         if (!this.o.settled) await whileEnding(this.ref.id, async () => {
-          await this.interrupt('settle');
-          await call('thread/archive', { threadId: this.ref.id });
-          this.o.settled = true; this.o.phase = 'settled'; save(this.o);
+          try {
+            await this.interrupt('settle');
+            // A turn that ended by itself meanwhile has a result. The launcher reads it and tries again.
+            if (this.looked && mode !== 'lost') { this.looked = undefined; throw new SettleUnfinished('turn_ended'); }
+            await archive(this.o);
+          }
+          catch (e) {
+            // Codex says the same of a thread that somebody else archived and of one that it lost. The answer to a resume tells.
+            if (noRollout(e, this.ref.id)) await rpc().then(r => this.subscribe(r)).catch(why => { if (keeps(why, this.o)) throw sessionKept(e, this.o); });
+            throw e instanceof CodexRpcError && e.code === -1 ? new SettleUnfinished(e.message) : e;
+          }
+          this.o.settled = true; this.o.phase = 'settled';
           for (const c of this.pending.values()) c.abort();
           this.close(); this.current = { kind: 'ended', reason: 'settled', resumable: false };
         });
+        save(this.o); // Last, and again at the next try: the thread is archived, also when the ledger fails here.
         let headSha: string | undefined;
         try { headSha = await git(['-C', this.o.workspace, 'rev-parse', 'HEAD']); } catch { /* workspace retained */ }
         return { branch: this.o.branch, headSha, workspaceKept: true, transcriptRef: `codex:${this.ref.id}` };
@@ -592,21 +767,26 @@ export default definePlugin<CodexConfig>({
           await git(['init', '-b', spec.branch, workspace], signal);
           await git(['-C', workspace, '-c', 'user.name=vecnet launcher', '-c', 'user.email=launcher@localhost', 'commit', '--allow-empty', '-m', 'Initialize temporary launcher workspace'], signal);
         } else { o.branch = await git(['-C', repo, 'branch', '--show-current']); save(o); }
-        o.phase = 'start-dispatched'; save(o);
+        o.phase = 'start-dispatched'; o.startAt = ctx.now().getTime(); save(o);
         let result: Obj, r: CodexRpc;
-        try { r = await rpc(); result = await r.call<Obj>('thread/start', { cwd: workspace, threadSource: o.threadSource, ...policy, ...(preset.model ? { model: preset.model } : {}),
-          config: { ...(preset.effort ? { model_reasoning_effort: preset.effort } : {}), sandbox_workspace_write: { writable_roots: [], network_access: false, exclude_slash_tmp: true, exclude_tmpdir_env_var: true } },
+        try { r = await rpc(); unanswered.add(o.tag); result = await r.call<Obj>('thread/start', { cwd: workspace, threadSource: o.threadSource, ...policy, ...(preset.model ? { model: preset.model } : {}),
+          config: { ...(preset.effort ? { model_reasoning_effort: preset.effort } : {}), ...workspaceWrite },
           ephemeral: false, runtimeWorkspaceRoots: [workspace] }, 15000); }
-        catch (e) { if (e instanceof CodexRpcError && !e.ambiguous) { o.phase = 'allocated'; save(o); } throw e; }
+        catch (e) { if (e instanceof CodexRpcError && !e.ambiguous) { unanswered.delete(o.tag); o.phase = 'allocated'; save(o); } throw e; }
+        unanswered.delete(o.tag);
         if (typeof obj(result.thread).id !== 'string') throw new Error('Codex returned no thread id');
         o.id = result.thread.id; o.phase = 'identified';
         o.model = typeof result.model === 'string' ? result.model : typeof result.thread.model === 'string' ? result.thread.model : preset.model;
         o.provider = typeof result.modelProvider === 'string' ? result.modelProvider : result.thread.modelProvider;
         o.effort = typeof result.reasoningEffort === 'string' ? result.reasoningEffort : preset.effort;
-        save(o);
-        const h = new NativeSession(o, hooks); handles.set(o.id!, h); h.update(await h.subscribe(r, result));
+        const h = new NativeSession(o, hooks); handles.set(o.id!, h);
+        try { save(o); } catch { /* The next note has the id too, and without that note no prompt goes out. */ }
+        h.update(await h.subscribe(r, result));
         await call('thread/name/set', { threadId: o.id, name: spec.title });
-        await h.startInitial(); return h;
+        try { await h.startInitial(); }
+        // Codex may have the prompt: turns() finds out, as after a restart.
+        catch (e) { if (!(e instanceof CodexRpcError && e.ambiguous && o.initialSending)) throw e; }
+        return h;
       },
       async reattach(r, hooks) {
         if (r.backend !== 'codex-app-server' || r.host !== ctx.host) return { found: 'none' };
@@ -615,16 +795,18 @@ export default definePlugin<CodexConfig>({
         try {
           const h = await attach(o, hooks); return { found: h.state().kind === 'parked' ? 'parked' : 'live', handle: h };
         } catch (error) {
+          if (o.archiving && archivedRefusal(error, o.id!, 'thread/resume')) { save({ ...o, settled: true, phase: 'settled' }); return { found: 'none' }; }
+          if (keeps(error, o)) throw sessionKept(error, o);
           // Only a definitive refusal of a proven, still-zero-input launch can
           // authorize failed-launch recovery. Re-read durable flags after RPC.
           const reason = error instanceof EffectivePolicyRefusal ? 'effective_policy' :
-            error instanceof CodexRpcError && !error.ambiguous && error.code === -32600 &&
-            error.message === `no rollout found for thread id ${o.id}` ? 'no_rollout' : undefined;
+            noRollout(error, o.id!) ? 'no_rollout' : undefined;
           if (reason) {
             let proof: Owned | undefined;
             try { proof = cleanupOwner(r); } catch { /* No cleanup authority. */ }
-            // Without a rollout Codex holds no turn, so a lost send did not arrive.
-            const unsent = proof && !proof.initialSent && (!proof.initialSending || reason === 'no_rollout' && !unanswered.has(proof.tag + '-initial'));
+            // Codex has no rollout of the thread, or no turn in it: a lost send did not arrive.
+            const unsent = proof && !proof.initialSent && (!proof.initialSending || !unanswered.has(proof.tag + '-initial') &&
+              (reason === 'no_rollout' || await untouched(o.id!).catch(() => false)));
             if (proof && !proof.settled && unsent && error instanceof Error) {
               Object.defineProperty(error, OWNED_LAUNCH_REFUSAL, { value: { ref: ref(proof), reason } });
             }
@@ -640,13 +822,12 @@ export default definePlugin<CodexConfig>({
           // to read). Archive that exact recorded id directly. An uncertain input
           // dispatch instead requires history and interruption before archiving.
           if (o.initialSent || o.initialSending) {
-            const active = await activeTurn(o.id).catch(e => {
-              if (e instanceof CodexRpcError && e.message.startsWith(`thread ${o.id} is not materialized yet`)) return; // No turn yet.
-              throw e;
-            });
-            if (active) await call('turn/interrupt', { threadId: o.id, turnId: active.id });
+            const active = await activeTurn(o.id);
+            if (active) await stopTurn(o.id, active.id);
           }
-          await call('thread/archive', { threadId: o.id });
+          try { await archive(o); }
+          // A Codex that starts again forgets a thread that never got an input: nothing is left to archive.
+          catch (e) { if (o.initialSent || o.initialSending || !noRollout(e, o.id)) throw e; }
           save({ ...o, settled: true, phase: 'settled' });
           const h = handles.get(o.id); h?.disconnected(); h?.close();
         });
@@ -662,7 +843,7 @@ export default definePlugin<CodexConfig>({
         const o = owned().find(x => x.tag === r.extra?.tag && (!r.id || x.id === r.id));
         if (!o) return { removed: false, reason: 'missing_workspace_metadata' };
         if (o.workspaceMode === 'project-root') return { removed: false, reason: 'project_root_retained' };
-        if (!o.settled && (o.id || o.phase !== 'allocated')) return { removed: false, reason: 'session_not_settled' };
+        if (!o.settled && !o.kept && (o.id || o.phase !== 'allocated')) return { removed: false, reason: 'session_not_settled' };
         let workspace: string;
         try {
           if (await hasMount(o.workspace)) return { removed: false, reason: 'mounted_directory' };
@@ -670,6 +851,7 @@ export default definePlugin<CodexConfig>({
         }
         catch (error) { return { removed: false, reason: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing_workspace_metadata' : 'workspace_unverifiable' }; }
         if (workspace !== o.workspace) return { removed: false, reason: 'workspace_mismatch' };
+        if (!o.settled && o.kept) return { removed: false, reason: 'session_kept' }; // Somebody may open the thread again.
         try {
           if (o.workspaceMode === 'temp') {
             // An empty one is what a failed launch left. Not recursive: something can be written to it meanwhile.

@@ -19,7 +19,7 @@ import { createIdleClock } from './idle.ts';
 import type { IdleInput } from './idle.ts';
 import { createIngress } from './ingress.ts';
 import { createJobReporter } from './jobs.ts';
-import { clearPending, markPending, RETRY_EVERY_MS, settleUnattached, startLaunch, unattachedOver } from './launch.ts';
+import { clearPending, markPending, RETRY_EVERY_MS, settleUnattached, startLaunch, unattachedOver, unknownEnd } from './launch.ts';
 import type { LaunchDeps, ReattachPass } from './launch.ts';
 import { openLedger } from './ledger.ts';
 import type { JobRow } from './ledger.ts';
@@ -35,7 +35,7 @@ import { redactingLog } from './redact.ts';
 import { createRestartFiles, STATUS_EVERY_MS } from './restart-files.ts';
 import { userHome } from '../../hub-client/src/platform.ts';
 import { localPlatform, readPrivateFile } from './private-files.ts';
-import { createLane } from './session.ts';
+import { createLane, storedCancel } from './session.ts';
 import type { SessionLane } from './session.ts';
 import { sweep } from './sweep.ts';
 import { createUploadGate } from './uploads.ts';
@@ -75,6 +75,12 @@ const RETIRE_GRACE_MS = 600_000;
 const SWEEP_GRACE_MS = 86_400_000;
 const PUSH_TIMEOUT_MS = 300_000;
 const READY_MS = 10_000;
+/** A job whose backend has not let it end is given up so long before its deadline: the hub takes no post into its thread after that. */
+const LAST_CALL_MS = 15_000;
+/** What a launcher that comes too late for that has to end the session: more than the 10 s for which a settle waits for a turn. */
+const LATE_CALL_MS = 20_000;
+/** The wait for a ledger that has failed so often. */
+const ledgerWait = (failures: number) => Math.min(30_000, 1000 * 2 ** failures);
 // Longer than the time limits of all the commands in one check of a backend together.
 const CHECK_LIMIT_MS = 600_000;
 
@@ -356,7 +362,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         const current = ledger.job(jobId)!;
         const wrapup = current.input.idle?.wrapup_after;
         return {
-          sessionKind: current.sessionKind ?? 'starting', activity, launcherBuffered: activity.launcherBuffered,
+          sessionKind: activity.kept ? 'parked' : current.sessionKind ?? 'starting', activity, launcherBuffered: activity.launcherBuffered,
           openParent: open.approvals + open.questions, lastActivityAt: current.lastActivityAt, lastRelayAt: activity.lastRelayAt,
           parkedAt: current.parkedAt, deadlineAt: current.deadlineAt, caps: info.get(current.backend)?.caps ?? noCaps,
           canPark: parkable.get(jobId) ?? false,
@@ -366,13 +372,36 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       async park(jobId) { await lanes.get(jobId)?.park(); changed(); },
       async settle(jobId, why) {
         const lane = lanes.get(jobId);
-        if (!lane) return;
+        if (!lane) return false;
         await lane.settle('wrapup', why.reason === 'deadline' ? 'deadline' : 'idle_wrapup', why.reason === 'idle' ? { quiescence: why.quiescence } : {});
+        return ledger.job(jobId)?.state !== 'ended';
       },
     });
 
     // 6. Lanes.
+    const lastCalls = new Map<string, { cancel(): void }>();
+    /** The deadline of a job holds whatever its backend does, also when it takes a call and never answers. */
+    function armLastCall(jobId: string): void {
+      const job = ledger.job(jobId);
+      if (!job || job.state === 'ended' || lastCalls.has(jobId)) return;
+      // A launcher that starts later than that, or slept until then, first has a moment to end the session.
+      const soon = () => { const left = job.deadlineAt - clock.now(); return clock.now() + (left > 0 ? Math.min(LATE_CALL_MS, left / 2) : LATE_CALL_MS); };
+      let at = Math.max(job.deadlineAt - Math.min(LAST_CALL_MS, cfg.idle.deadline_margin_ms / 2), soon()), slept = false, failures = 0;
+      // In steps: a timer does not count the time in which the machine slept.
+      const wait = () => { lastCalls.set(jobId, clock.timer(Math.min(at - clock.now(), 60_000), look)); };
+      const look = () => {
+        if (!slept && clock.now() > at + 1000) { slept = true; at = soon(); idle.touch(jobId); } // The idle clock could look a minute later.
+        if (clock.now() < at) { wait(); return; }
+        // The settle for the deadline can have become due in the same turn of the event loop.
+        setImmediate(() => void (async () => { if (!dead) await laneFor(jobId)?.expire(); })().catch(() => {
+          if (!failures) log.warn('job not ended at its deadline; trying again', { jobId });
+          at = clock.now() + ledgerWait(failures++); if (lastCalls.has(jobId)) wait();
+        }));
+      };
+      wait();
+    }
     function ended(jobId: string) {
+      lastCalls.get(jobId)?.cancel(); lastCalls.delete(jobId);
       const lane = lanes.get(jobId);
       lanes.delete(jobId); attached.delete(jobId); parkable.delete(jobId); started.delete(jobId);
       idle.untrack(jobId);
@@ -387,33 +416,50 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
         ledger, outbox, jobs, dir, hub, uploads, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms, stopping: signal,
-        onActivity: id => idle.touch(id), onEnded: ended,
+        onActivity: id => idle.touch(id),
+        onEnded(id) {
+          ended(id);
+          // Its agent may still run, and the next look can be ten minutes away.
+          try { if (ledger.job(id)?.reattachPending) { due.add(job.backend); look(); } } catch { /* That look finds it too. */ }
+        },
       });
       lanes.set(jobId, lane);
       return lane;
     }
-    function attach(jobId: string, handle: SessionHandle, resumed = false) {
-      const lane = laneFor(jobId);
-      if (!lane && !dead && ledger.job(jobId)?.state === 'ended') detach(settleUnattached(jobId, handle, launchDeps), 'late session settle', jobId);
-      if (!lane || attached.has(jobId)) return;
+    /** A ledger that fails is asked again: nobody else has the handle, and without the idle clock an idle session would never end. */
+    function attach(jobId: string, handle: SessionHandle, resumed = false, failures = 0) {
+      if (dead || attached.has(jobId)) return;
+      const later = () => { clock.timer(ledgerWait(failures), () => attach(jobId, handle, resumed, failures + 1)); };
+      let lane: SessionLane | undefined, job: JobRow | undefined;
+      try { lane = laneFor(jobId); job = ledger.job(jobId); } catch { later(); return; }
+      if (!lane) {
+        if (job?.state === 'ended') detach(settleUnattached(jobId, handle, launchDeps).catch(error => { later(); throw error; }), 'late session settle', jobId);
+        return;
+      }
       try { lane.attach(handle); } catch { log.warn('session lane attach failed', { jobId }); return; }
       attached.add(jobId); parkable.set(jobId, typeof handle.park === 'function');
       // A turn that ended while nobody listened is read first. The idle clock
       // could settle the session at once, and its reply would be lost.
-      const left = ledger.job(jobId)!.deadlineAt - clock.now();
-      if (resumed && left > RETRY_EVERY_MS) clock.timer(Math.min(RETRY_EVERY_MS, left - RETRY_EVERY_MS), () => idle.track(jobId));
-      else idle.track(jobId);
+      const { deadlineAt } = job!, left = deadlineAt - clock.now();
+      const track = () => idle.track(jobId, deadlineAt);
+      if (resumed && left > RETRY_EVERY_MS) clock.timer(Math.min(RETRY_EVERY_MS, left - RETRY_EVERY_MS), track);
+      else track();
       changed();
     }
+    /** Only for a job that is marked as pending: its session is asked for also when a stored cancel ends the job here. */
+    const noAnswer = (jobId: string) => detach(laneFor(jobId)?.unanswered() ?? Promise.resolve(), 'stored cancel', jobId);
     function outcome(r: ReattachOutcome) {
       if (r.outcome === 'live' || r.outcome === 'parked' || r.outcome === 'adopted') attach(r.job.jobId, r.handle, true);
       else if (r.outcome === 'launch_started' && r.result.ok) attach(r.job.jobId, r.result.handle);
+      else if (r.outcome === 'unreachable' && (r.refused || r.kept)) detach(laneFor(r.job.jobId)?.refuse(r.refused) ?? Promise.resolve(), 'session refusal', r.job.jobId);
+      else if (r.outcome === 'unreachable') noAnswer(r.job.jobId);
       const job = ledger.job(r.job.jobId);
       if (job?.state === 'ended' && lanes.has(job.jobId)) ended(job.jobId);
     }
     async function startJob(jobId: string): Promise<void> {
       const job = ledger.job(jobId);
       if (!job) return;
+      armLastCall(jobId);
       changed();
       const backend = backends.get(job.backend);
       if (backend) {
@@ -431,6 +477,18 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       else if (ledger.job(jobId)?.state === 'ended') ended(jobId);
     }
 
+    /** The ledger failed at the start of a job, and the backend may have its session. So the job waits for it as after a
+     * restart, from the moment the ledger works again, also when it has ended meanwhile: its agent must stop. */
+    function startAgain(jobId: string, failures = 0): void {
+      if (dead) return;
+      try {
+        armLastCall(jobId);
+        if (attached.has(jobId)) return;
+        markPending(jobId, launchDeps);
+        due.add(ledger.job(jobId)!.backend); look();
+      } catch { clock.timer(ledgerWait(failures), () => startAgain(jobId, failures + 1)); }
+    }
+
     // The idle clock enforces the deadline of attached sessions only. A job that
     // is still waiting for its reattach ends here, while the hub still takes a
     // post into its thread. It stays marked, so that retryPending settles the
@@ -440,8 +498,12 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       for (const job of ledger.openJobs()) {
         if (!unattachedOver(job, launchDeps, pass)) continue;
         log.warn('unattached job ended at its deadline', { jobId: job.jobId, backend: job.backend });
-        // A job that is still 'accepted' was never started, so its outcome is known.
-        jobs.report(job.jobId, 'failed', { error: job.state === 'accepted' ? 'backend_unhealthy' : 'outcome_unknown', reason: 'deadline' });
+        if (storedCancel(ledger, job.jobId)) ledger.tx(() => {
+          jobs.report(job.jobId, 'cancelled', { branch: job.branch, workspace_kept: true });
+          const store = ledger.kv(`lane:${job.jobId}`);
+          store.delete('ending'); store.delete('cancel');
+        });
+        else jobs.report(job.jobId, 'failed', unknownEnd(job));
         outbox.kick();
         ended(job.jobId);
       }
@@ -506,9 +568,9 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       // slot for good. Its session may still run: retryPending settles it.
       if (job.terminal !== null) ledger.tx(() => { markPending(job.jobId, launchDeps); ledger.updateJob(job.jobId, { state: 'ended' }); });
       else {
-        laneFor(job.jobId);
+        laneFor(job.jobId); armLastCall(job.jobId);
         // Left to retryPending, unless the backend is ready before its turn below.
-        if (checks.has(job.backend)) markPending(job.jobId, launchDeps);
+        if (checks.has(job.backend)) { markPending(job.jobId, launchDeps); noAnswer(job.jobId); }
       }
     }
     pass.began = clock.now();
@@ -574,9 +636,9 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const dispatcher = createDispatcher({
       ledger, outbox, jobs, dir, cfg, clock, log, host: cfg.host, self, bridge,
       backends: () => info, lane: laneFor, changed, accept: restartFiles.accept,
-      accepted: jobId => detach(startJob(jobId), 'launch', jobId),
+      accepted: jobId => detach(startJob(jobId).catch(error => { startAgain(jobId); throw error; }), 'launch', jobId),
     });
-    const ingress = createIngress({ ledger, hub, log, self, clock, onDirectory: data => { detach(dir.onDirectoryUpdated(data), 'directory refresh'); } });
+    const ingress = createIngress({ ledger, hub, log, self, clock, kick: () => outbox.kick(), onDirectory: data => { detach(dir.onDirectoryUpdated(data), 'directory refresh'); } });
     const stream = o.stream ?? createEventStream({
       baseUrl: cfg.hub.url, credential: credential!, cursors: ingress.cursors, clock, log,
       onCursorPurged: cursorPurgedHook(daemonKv, log, clock),

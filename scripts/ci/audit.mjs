@@ -4,7 +4,8 @@ import { execFileSync } from 'node:child_process';
 import { appendFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { releaseJobCount } from './schedule.mjs';
+import { nodeGroups, nodeJobGroups } from './node-schedule.mjs';
+import { nativeGoGroups, nativeGoLanes, releaseJobCount } from './schedule.mjs';
 // R5 acceptance audit took4s and post checkout rounded to0s; artifact
 // verification was skipped (failed preflight), so8s is headroom, not a
 // measured completion guarantee. Tags retain40s npm +14s GitHub caps plus7s
@@ -16,7 +17,7 @@ export const acceptanceReserve = (event, ref) => event === 'push' && ref?.starts
 // the run's creation time, so single-attempt semantics are unchanged.
 export const attemptStart = run => Date.parse(run?.run_started_at);
 export const runDeadline = run => attemptStart(run) + 299000;
-export function audit(run,jobs,{sha,now=new Date().toISOString(),preflight=false,reserve=0,currentJob,expectedJobs,attempt}={}) {
+export function audit(run,jobs,{sha,now=new Date().toISOString(),preflight=false,reserve=0,currentJob,expectedJobs,attempt,requireGoLanes=expectedJobs>=releaseJobCount()-(preflight?1:0)}={}) {
  const violations=[];const instant=value=>Date.parse(value);
  if(!sha||run.head_sha!==sha)violations.push('source SHA mismatch');
  if(!preflight&&(run.status!=='completed'||run.conclusion!=='success'))violations.push('run not completed successfully');
@@ -54,6 +55,48 @@ export function audit(run,jobs,{sha,now=new Date().toISOString(),preflight=false
    if(!Number.isFinite(seconds)||seconds<0||seconds>=60)violations.push(`${job.name}/${s.name}: ${seconds}s must be <60s`);
    if(s.conclusion!=='success')violations.push(`${job.name}/${s.name}: ${s.conclusion}`);
   }
+  const goMatch=job.name?.match(/^test-go-(linux|windows-x64|windows-arm) \(\d+\)$/);
+  if(goMatch){
+   const required=nativeGoGroups(goMatch[1]==='linux'?'linux':'win32');
+   for(let g=1;g<=required;g++){
+    const stepName=`Complete Go roots group ${g}`;
+    if(!job.steps?.some(s=>s.conclusion==='success'&&s.name===stepName))violations.push(`${job.name}: missing completed Go group ${g}`);
+   }
+  }
+  const requiredNode=Object.hasOwn(nodeJobGroups,job.name??'')?nodeJobGroups[job.name]:undefined;
+  if(requiredNode){
+   for(const g of requiredNode){
+    const stepName=`node complete group ${g+1} of ${nodeGroups}`;
+    if(!job.steps?.some(s=>s.conclusion==='success'&&s.name===stepName))violations.push(`${job.name}: missing completed Node group ${g+1} of ${nodeGroups}`);
+   }
+  }
+ }
+ // A whole Release audit requires the exact Go lane and Node/E2E job sets.
+ if(requireGoLanes){
+  const expectedGo=new Set();
+  for(const [name,platform] of [['linux','linux'],['windows-x64','win32'],['windows-arm','win32']]){
+   for(let lane=0;lane<nativeGoLanes(platform);lane++)expectedGo.add(`test-go-${name} (${lane})`);
+  }
+  const seenGo=new Set();
+  for(const job of included){
+   if(!/^test-go-/.test(job.name??''))continue;
+   if(!expectedGo.has(job.name))violations.push(`unexpected Go lane ${job.name}`);
+   else if(seenGo.has(job.name))violations.push(`duplicate Go lane ${job.name}`);
+   else seenGo.add(job.name);
+  }
+  for(const expected of expectedGo){
+   if(!seenGo.has(expected))violations.push(`missing Go lane ${expected}`);
+  }
+  const seenNode=new Set();
+  for(const job of included){
+   if(!/^test-(?:node|e2e)/.test(job.name??''))continue;
+   if(!Object.hasOwn(nodeJobGroups,job.name))violations.push(`unexpected Node job ${job.name}`);
+   else if(seenNode.has(job.name))violations.push(`duplicate Node job ${job.name}`);
+   else seenNode.add(job.name);
+  }
+  for(const expected of Object.keys(nodeJobGroups)){
+   if(!seenNode.has(expected))violations.push(`missing Node job ${expected}`);
+  }
  }
  return {pass:!violations.length,elapsed,violations};
 }
@@ -86,7 +129,7 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
  // Preflight excludes only its own live job, located by its exact Actions name.
  const current=mode==='preflight'?jobs.find(j=>j.name==='accept'&&j.status==='in_progress'):undefined;
  if(mode==='preflight'&&!current)throw new Error('missing current acceptance job');
- const result=audit(run,jobs,{sha,attempt,preflight:mode==='preflight',reserve:acceptanceReserve(process.env.GITHUB_EVENT_NAME,process.env.GITHUB_REF),currentJob:current?.id,expectedJobs:releaseJobCount()-(mode==='preflight'?1:0)});
+ const result=audit(run,jobs,{sha,attempt,preflight:mode==='preflight',reserve:acceptanceReserve(process.env.GITHUB_EVENT_NAME,process.env.GITHUB_REF),currentJob:current?.id,expectedJobs:releaseJobCount()-(mode==='preflight'?1:0),requireGoLanes:true});
  console.log(JSON.stringify({attempt,...result},null,2));await writeFile('budget-audit.json',JSON.stringify({attempt,...result},null,2));
  if(!result.pass)process.exitCode=1;
  else if(mode==='preflight'&&process.env.GITHUB_ENV)await appendFile(process.env.GITHUB_ENV,`CI_RUN_DEADLINE=${runDeadline(run)}\n`);
