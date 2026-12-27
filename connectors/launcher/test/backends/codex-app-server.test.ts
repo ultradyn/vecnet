@@ -3020,3 +3020,138 @@ test('an interrupted turn of a parked session, which hears no announcements, is 
   const s = await sleepingStream(t); s.f.daemon.complete(s.turn.id, [final('one')]); await s.turns.next(); await s.handle.park!();
   s.f.daemon.threads.get(s.handle.ref.id)!.turns.push({ id: 'by-hand', status: 'interrupted', items: [] }); assert.deepEqual(ended(await s.turns.next()), ['by-hand', 'interrupted', '']); assert.deepEqual(s.sleeps, [10_000]); // Ended by the first turn's announcement.
 });
+
+for (const restart of [false, true]) {
+  test(`an unsure follow-up behind a policy change fails at once by its name as unconfirmed, and nothing goes to the session${restart ? ' (after launcher restart)' : ''}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input);
+    f.daemon.complete(s.thread().turns[0].id, [final('initial')]);
+    await until(() => h.replies(job.thread).length === 1, 'initial reply');
+    await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'outbox drained');
+
+    f.daemon.failNext('turn/start', 'drop');
+    const unsure = message(job.thread, REQUESTER, 'unsure follow-up');
+    await h.push('delivery', unsure);
+    await until(() => h.inspect(l => l.inputs(job.jobId, ['sending']).length === 1), 'unsure input persisted');
+    const buffered = message(job.thread, REQUESTER, 'waiting behind it'); buffered.message.priority = 'wake_idle';
+    await h.push('delivery', buffered);
+    await until(() => h.inspect(l => l.inputs(job.jobId, ['buffered']).length === 1), 'buffered input persisted');
+
+    s.thread().effective!.sandbox = { type: 'readOnly', networkAccess: false };
+    if (restart) await s.restart();
+    const startsBefore = f.methods('turn/start').length;
+    for (let n = 0; n < 30 && !s.receipts(unsure.delivery_id).length; n++) { h.clock.advance(1000); await settle(10); }
+    assert.ok(h.clock.now() < T0 + 60_000, 'reported at once, not after 10 minutes');
+    assert.deepEqual(s.receipts(unsure.delivery_id), [{ delivery_id: unsure.delivery_id, state: 'failed', note: 'unconfirmed' }]);
+    const notes = h.replies(job.thread).filter(r => r.idempotency_key.includes('.unconfirmed.'));
+    assert.equal(notes.length, 1);
+    assert.match(notes[0].content.text, new RegExp(unsure.message.message_id));
+    assert.match(notes[0].content.text, /may or may not have reached the agent/);
+    assert.match(notes[0].content.text, /Codex effective sandbox mismatch/);
+    assert.match(notes[0].content.text, /no longer has the permissions of its job/);
+    assert.doesNotMatch(notes[0].content.text, /10 minutes/);
+
+    const sandboxRefused = 'the session no longer has the permissions of its job (Codex effective sandbox mismatch), so nothing is sent to it; settle or cancel the job, and launch again if the work is still needed';
+    await until(() => s.receipts(buffered.delivery_id).length > 0, 'buffered refusal');
+    assert.deepEqual(s.receipts(buffered.delivery_id), [{ delivery_id: buffered.delivery_id, state: 'failed', note: sandboxRefused }]);
+
+    const later = message(job.thread, REQUESTER, 'sent later');
+    await h.push('delivery', later);
+    for (let n = 0; n < 30 && !s.receipts(later.delivery_id).length; n++) { h.clock.advance(1000); await settle(10); }
+    assert.deepEqual(s.receipts(later.delivery_id), [{ delivery_id: later.delivery_id, state: 'failed', note: sandboxRefused }]);
+    assert.equal(f.methods('turn/start').length, startsBefore, 'nothing sent to a session with another policy');
+    assert.equal(h.statuses(job.jobId).length, 2, 'job stays open until settled or cancelled');
+
+    const end = await askEnd(s, 'settle', job);
+    for (let n = 0; n < 40 && h.statuses(job.jobId).length < 3; n++) { h.clock.advance(1000); await settle(10); }
+    assert.deepEqual(h.statuses(job.jobId).slice(2).map(x => x.state), [end.state]);
+    for (let n = 0; n < 12 && !s.thread().archived; n++) { h.clock.advance(10_000); await settle(10); }
+    assert.equal(s.thread().archived, true);
+  });
+}
+
+test('takenBy propagates policy refusal, kept session, resume RPC errors, missing workspace, lost connection and close instead of input_unresolved', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), thread = f.daemon.threads.get(handle.ref.id)!;
+  f.daemon.complete(thread.turns[0].id, [final('initial')]);
+  f.daemon.failNext('turn/start', 'drop');
+  await assert.rejects(handle.send(input(['lost']), 'start'));
+
+  // 1. Policy refusal on thread/resume -> SessionRefused with unconfirmed=true.
+  const origEffective = { ...thread.effective! };
+  thread.effective!.sandbox = { type: 'readOnly', networkAccess: false };
+  await assert.rejects(handle.send(input(['lost']), 'start'), (e: unknown) => e instanceof SessionRefused && e.unconfirmed === true && /Codex effective sandbox mismatch/.test(e.message));
+  thread.effective = { ...origEffective };
+
+  // 2. JSON-RPC server error on thread/resume -> CodexRpcError, not input_unresolved.
+  f.daemon.failNext('thread/resume', { code: -32600, message: 'thread is locked' });
+  await assert.rejects(handle.send(input(['lost']), 'start'), (e: unknown) => e instanceof CodexRpcError && e.code === -32600 && e.message === 'thread is locked');
+
+  // 3. Thread archived / noRollout on thread/resume -> SessionKept, not input_unresolved.
+  thread.archived = true;
+  await assert.rejects(handle.send(input(['lost']), 'start'), SessionKept);
+  thread.archived = false;
+  f.daemon.failNext('thread/resume', { code: -32600, message: `no rollout found for thread id ${handle.ref.id}` });
+  await assert.rejects(handle.send(input(['lost']), 'start'), SessionKept);
+
+  // 4. Workspace removed (realpath ENOENT inside validateEffective) -> ENOENT, not input_unresolved.
+  const ws = handle.ref.extra!.workspace as string;
+  await rm(ws, { recursive: true, force: true });
+  await assert.rejects(handle.send(input(['lost']), 'start'), (e: unknown) => (e as NodeJS.ErrnoException).code === 'ENOENT');
+  await mkdir(ws, { recursive: true });
+
+  // 5. Connection drop during thread/turns/list -> CodexRpcError connection_closed, not input_unresolved.
+  f.daemon.failNext('thread/turns/list', 'drop');
+  await assert.rejects(handle.send(input(['lost']), 'start'), (e: unknown) => e instanceof CodexRpcError && e.code === -1 && e.message === 'connection_closed');
+  assert.equal(f.methods('turn/start').length, 2, 'still never resent');
+
+  // 6. Session closed while takenBy waits on history read -> AbortError, not input_unresolved.
+  const hold = f.daemon.holdNextResponse('thread/turns/list');
+  const blocked = assert.rejects(handle.send(input(['lost']), 'start'), (e: unknown) => e instanceof Error && e.name === 'AbortError');
+  await hold.received;
+  try {
+    await handle.settle('cancel');
+    await blocked;
+  } finally { hold.release(); }
+});
+
+for (const fault of ['resume RPC error', 'missing workspace'] as const) {
+  test(`an unsure follow-up behind a ${fault} does not fail as unconfirmed after 10 minutes, and delivers once recovered`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input);
+    f.daemon.complete(s.thread().turns[0].id, [final('initial')]);
+    await until(() => h.replies(job.thread).length === 1, 'initial reply');
+    f.daemon.failNext('turn/start', 'drop');
+    const d = message(job.thread, REQUESTER, 'wait for recovery');
+    await h.push('delivery', d);
+    await until(() => h.inspect(l => l.inputs(job.jobId, ['sending']).length === 1), 'sending input');
+
+    const ws = h.inspect(l => l.job(job.jobId)!.workspace)!;
+    if (fault === 'resume RPC error') f.daemon.setMethodUnavailable('thread/resume', { code: -32600, message: 'thread is locked' });
+    else await rm(ws, { recursive: true, force: true });
+
+    for (let n = 0; n < 30; n++) { h.clock.advance(30_000); await settle(5); }
+    assert.deepEqual(s.receipts(d.delivery_id), []);
+    assert.equal(h.replies(job.thread).filter(r => r.idempotency_key.includes('.unconfirmed.')).length, 0);
+
+    if (fault === 'resume RPC error') f.daemon.setMethodUnavailable('thread/resume');
+    else await mkdir(ws, { recursive: true });
+    await s.pass(() => s.thread().turns.length === 2, 'delivered after recovery');
+    f.daemon.complete(s.thread().turns[1].id, [final('recovered')]);
+    await s.pass(() => s.receipts(d.delivery_id).length > 0, 'receipt');
+    assert.deepEqual(s.receipts(d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed' }]);
+  });
+}
+
+test('an unsure launch prompt that holds a turn behind a policy change is not skipped after 10 minutes, and settle still ends the job', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s;
+  f.daemon.failNext('turn/start', 'accept-drop');
+  f.daemon.retainStartPolicy(policy => { setImmediate(() => { policy.sandbox = { type: 'readOnly', networkAccess: false }; }); });
+  const d = launch(h.clock.now(), s.input), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+  await h.push('delivery', d);
+  await until(() => h.statuses(jobId).length === 2, 'running job');
+  for (let n = 0; n < 30; n++) { h.clock.advance(30_000); await settle(5); }
+  assert.equal(h.inspect(l => l.job(jobId)!.turnCursor), null, 'launch prompt not skipped as withoutPrompt');
+  assert.equal(h.replies(thread).filter(r => r.idempotency_key.includes('.unconfirmed.')).length, 0);
+  const end = await askEnd(s, 'settle', { jobId, thread });
+  for (let n = 0; n < 40 && h.statuses(jobId).length < 3; n++) { h.clock.advance(1000); await settle(10); }
+  assert.deepEqual(h.statuses(jobId).slice(2).map(x => x.state), [end.state]);
+  assert.equal(s.thread().archived, true);
+});

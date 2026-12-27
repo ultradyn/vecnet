@@ -1909,3 +1909,57 @@ test('a stored cancel decides how the job ends on process exit, at expire, and b
   assert.deepEqual(over.statuses().map(x => x.state), ['cancelled']);
   assert.equal(pushes, 0); assert.deepEqual(over.calls, ['settle:requested']);
 });
+
+test('a policy refusal on an unconfirmed follow-up fails at once with failed/unconfirmed and a note naming the refusal, and refuses buffered input', async t => {
+  const s = await setup(t);
+  let calls = 0;
+  s.handle.send = async () => {
+    if (calls++ === 0) throw new Error('connection_closed');
+    throw new SessionRefused('Codex effective sandbox mismatch', { unconfirmed: true });
+  };
+  const first = s.message('unsure'), second = s.message('buffered', 'wake_idle');
+  await assert.rejects(s.lane.handleMessage(first));
+  assert.equal(await s.lane.handleMessage(second), 'buffered');
+  s.clock.advance(1000); await tick();
+  assert.deepEqual(s.receipts(), [
+    { delivery_id: first.delivery_id, state: 'failed', note: 'unconfirmed' },
+    { delivery_id: second.delivery_id, state: 'failed', note: 'the session no longer has the permissions of its job (Codex effective sandbox mismatch), so nothing is sent to it; settle or cancel the job, and launch again if the work is still needed' },
+  ]);
+  const notes = s.replies().filter(r => r.idempotency_key.includes('.unconfirmed.'));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].content.text, /may or may not have reached the agent/);
+  assert.match(notes[0].content.text, /Codex effective sandbox mismatch/);
+  assert.doesNotMatch(notes[0].content.text, /10 minutes/);
+  assert.equal(s.sends.length, 0);
+});
+
+test('refuse(reason) behind a restart fails sending batches as unconfirmed with a policy note and refuses buffered inputs', async t => {
+  const s = await setup(t);
+  s.handle.send = async () => { throw new Error('connection_closed'); };
+  const first = s.message('unsure'), second = s.message('buffered', 'wake_idle');
+  await assert.rejects(s.lane.handleMessage(first));
+  assert.equal(await s.lane.handleMessage(second), 'buffered');
+  await s.lane.stop();
+  const next = createLane(s.ledger.job('job_one')!, s.deps);
+  t.after(() => next.stop());
+  await next.refuse('Codex effective sandbox mismatch');
+  assert.deepEqual(s.receipts(), [
+    { delivery_id: first.delivery_id, state: 'failed', note: 'unconfirmed' },
+    { delivery_id: second.delivery_id, state: 'failed', note: 'the session no longer has the permissions of its job (Codex effective sandbox mismatch), so nothing is sent to it; settle or cancel the job, and launch again if the work is still needed' },
+  ]);
+  const notes = s.replies().filter(r => r.idempotency_key.includes('.unconfirmed.'));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].content.text, /may or may not have reached the agent/);
+  assert.match(notes[0].content.text, /Codex effective sandbox mismatch/);
+});
+
+test('settle does not stall when promptTaken throws SessionRefused or SessionKept', async t => {
+  for (const err of [new SessionRefused('Codex effective sandbox mismatch'), new SessionKept('archived')]) {
+    const s = await setup(t, { attach: false });
+    s.handle.promptArrival = () => new Promise<void>(() => {});
+    s.handle.promptTaken = async () => { throw err; };
+    s.lane.attach(s.handle); await tick();
+    await s.lane.settle('requested', 'settled');
+    assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
+  }
+});
