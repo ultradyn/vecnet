@@ -1805,8 +1805,13 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 			// met a busy cache.
 			w.a.rememberEvents(w.ch, []envelope.Event{ev})
 		}
-		if w.pacing() && paceJoined && !w.canPaceJoin(w.clock(), monUnits) {
-			return errPaceRetry
+		if w.pacing() {
+			if err := w.a.ctx.Err(); err != nil {
+				return err
+			}
+			if paceJoined && !w.canPaceJoin(w.clock(), monUnits) {
+				return errPaceRetry
+			}
 		}
 		var line []byte
 		switch {
@@ -1960,12 +1965,33 @@ func (w *watcher) paceWaitDuration(now time.Time) time.Duration {
 	return wait
 }
 
+// paceAborted reports whether context cancellation or a due hub move stops a
+// paced line from going out. Context cancellation takes precedence so a due
+// move is not consumed after Ctrl-C.
+func (w *watcher) paceAborted() error {
+	if err := w.a.ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-w.moveC:
+		return errMoveDue
+	default:
+	}
+	return nil
+}
+
 // paceWait waits outside any state lock until printing a line of units UTF-16
 // code units fits within Claude Code's Monitor batching and rate limits. It
 // reports whether the line is joining the open batch (true) or beginning a
 // new batch (false).
 func (w *watcher) paceWait(units int) (bool, error) {
-	if !w.pacing() || w.paceNextAt.IsZero() {
+	if !w.pacing() {
+		return false, nil
+	}
+	if err := w.paceAborted(); err != nil {
+		return false, err
+	}
+	if w.paceNextAt.IsZero() {
 		return false, nil
 	}
 	now := w.clock()
@@ -1980,6 +2006,9 @@ func (w *watcher) paceWait(units int) (bool, error) {
 	// queued yet, so nothing is acknowledged before it is printed.
 	if w.pendingAck != "" && w.c != nil {
 		w.flushAck()
+		if err := w.paceAborted(); err != nil {
+			return false, err
+		}
 		now = w.clock()
 		wait = w.paceWaitDuration(now)
 		if wait <= 0 {
@@ -1993,6 +2022,9 @@ func (w *watcher) paceWait(units int) (bool, error) {
 			}
 			return false, context.Canceled
 		}
+		if err := w.paceAborted(); err != nil {
+			return false, err
+		}
 		return false, nil
 	}
 	timer := time.NewTimer(wait)
@@ -2003,8 +2035,11 @@ func (w *watcher) paceWait(units int) (bool, error) {
 	case <-w.moveC:
 		return false, errMoveDue
 	case <-timer.C:
-		return false, nil
 	}
+	if err := w.paceAborted(); err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 // paceNote records a Monitor line that was actually written to stdout.

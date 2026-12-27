@@ -1224,3 +1224,156 @@ func TestWatchMonitorPaceRandomDelaysBothSimModes(t *testing.T) {
 		})
 	}
 }
+
+// Ctrl-C or a scheduled hub move firing during a slow flushAck() — or already
+// pending on an immediate-return path of paceWait — must abort before printing
+// or queueing an ack.
+func TestWatchMonitorPaceWaitAbortsOnCancelOrMoveBeforeOutput(t *testing.T) {
+	t.Run("cancel-during-slow-flushAck", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		clk := newPaceClock(time.Unix(1000, 0), 0)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			clk.advance(2100 * time.Millisecond)
+			cancel()
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		out := new(hookWatchOutput)
+		w := &watcher{
+			identityOff: true,
+			a:           &app{ctx: ctx, stdout: out, stderr: io.Discard},
+			c:           newClient(srv.URL, "test"),
+			forMonitor:  true,
+			autoAck:     true,
+			seen:        newDedupe(dedupeWindow),
+			names:       map[string]string{},
+			now:         clk.now,
+			sleep:       clk.sleep,
+		}
+		ev1 := hookEvent(1, "printed-one")
+		if err := w.handle(ev1.Type, mustMarshalEvent(t, ev1), false); err != nil {
+			t.Fatal(err)
+		}
+		clk.advance(500 * time.Millisecond)
+		ev2 := presenceEvent(2, "peer_a")
+		err := w.handle(ev2.Type, mustMarshalEvent(t, ev2), false)
+		if !errors.Is(err, context.Canceled) || strings.Contains(out.String(), "peer_a") || w.pendingAck == ev2.Cursor {
+			t.Fatalf("cancelled event printed or queued after Ctrl-C during flushAck: err=%v pendingAck=%q stdout=%q",
+				err, w.pendingAck, out.String())
+		}
+	})
+
+	t.Run("move-due-during-slow-flushAck", func(t *testing.T) {
+		clk := newPaceClock(time.Unix(1000, 0), 0)
+		moveC := make(chan time.Time, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			clk.advance(2100 * time.Millisecond)
+			moveC <- clk.nowReal()
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer srv.Close()
+
+		out := new(hookWatchOutput)
+		w := &watcher{
+			identityOff: true,
+			a:           &app{ctx: context.Background(), stdout: out, stderr: io.Discard},
+			c:           newClient(srv.URL, "test"),
+			forMonitor:  true,
+			autoAck:     true,
+			seen:        newDedupe(dedupeWindow),
+			names:       map[string]string{},
+			moveC:       moveC,
+			now:         clk.now,
+			sleep:       clk.sleep,
+		}
+		ev1 := hookEvent(1, "printed-one")
+		if err := w.handle(ev1.Type, mustMarshalEvent(t, ev1), false); err != nil {
+			t.Fatal(err)
+		}
+		clk.advance(500 * time.Millisecond)
+		ev2 := presenceEvent(2, "peer_b")
+		err := w.handle(ev2.Type, mustMarshalEvent(t, ev2), false)
+		if !errors.Is(err, errMoveDue) || strings.Contains(out.String(), "peer_b") || w.pendingAck == ev2.Cursor {
+			t.Fatalf("event printed or queued after move due during flushAck: err=%v pendingAck=%q stdout=%q",
+				err, w.pendingAck, out.String())
+		}
+	})
+
+	t.Run("immediate-return-paths-cancelled", func(t *testing.T) {
+		for _, path := range []string{"first-line", "join-batch", "after-quiet"} {
+			t.Run(path, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				clk := newPaceClock(time.Unix(1000, 0), 0)
+				out := new(hookWatchOutput)
+				w := &watcher{
+					identityOff: true,
+					a:           &app{ctx: ctx, stdout: out, stderr: io.Discard},
+					forMonitor:  true,
+					autoAck:     true,
+					seen:        newDedupe(dedupeWindow),
+					names:       map[string]string{},
+					now:         clk.now,
+					sleep:       clk.sleep,
+				}
+				if path != "first-line" {
+					ev1 := hookEvent(1, "seed")
+					if err := w.handle(ev1.Type, mustMarshalEvent(t, ev1), false); err != nil {
+						t.Fatal(err)
+					}
+					if path == "join-batch" {
+						clk.advance(50 * time.Millisecond)
+					} else {
+						clk.advance(5 * time.Second)
+					}
+				}
+				cancel()
+				ev2 := hookEvent(2, "must-not-print")
+				err := w.handle(ev2.Type, mustMarshalEvent(t, ev2), false)
+				if !errors.Is(err, context.Canceled) || strings.Contains(out.String(), "must-not-print") || w.pendingAck == ev2.Cursor {
+					t.Fatalf("%s: err=%v pendingAck=%q stdout=%q", path, err, w.pendingAck, out.String())
+				}
+			})
+		}
+	})
+
+	t.Run("immediate-return-paths-move-due", func(t *testing.T) {
+		for _, path := range []string{"first-line", "join-batch", "after-quiet"} {
+			t.Run(path, func(t *testing.T) {
+				clk := newPaceClock(time.Unix(1000, 0), 0)
+				moveC := make(chan time.Time, 1)
+				out := new(hookWatchOutput)
+				w := &watcher{
+					identityOff: true,
+					a:           &app{ctx: context.Background(), stdout: out, stderr: io.Discard},
+					forMonitor:  true,
+					autoAck:     true,
+					seen:        newDedupe(dedupeWindow),
+					names:       map[string]string{},
+					moveC:       moveC,
+					now:         clk.now,
+					sleep:       clk.sleep,
+				}
+				if path != "first-line" {
+					ev1 := hookEvent(1, "seed")
+					if err := w.handle(ev1.Type, mustMarshalEvent(t, ev1), false); err != nil {
+						t.Fatal(err)
+					}
+					if path == "join-batch" {
+						clk.advance(50 * time.Millisecond)
+					} else {
+						clk.advance(5 * time.Second)
+					}
+				}
+				moveC <- clk.nowReal()
+				ev2 := hookEvent(2, "must-not-print")
+				err := w.handle(ev2.Type, mustMarshalEvent(t, ev2), false)
+				if !errors.Is(err, errMoveDue) || strings.Contains(out.String(), "must-not-print") || w.pendingAck == ev2.Cursor {
+					t.Fatalf("%s: err=%v pendingAck=%q stdout=%q", path, err, w.pendingAck, out.String())
+				}
+			})
+		}
+	})
+}
