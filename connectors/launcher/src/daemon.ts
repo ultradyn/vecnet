@@ -546,11 +546,15 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         if (!unattachedOver(job, launchDeps, pass)) continue;
         log.warn('unattached job ended at its deadline', { jobId: job.jobId, backend: job.backend });
         if (hasCancelFor(ledger, job)) ledger.tx(() => {
+          if (job.state === 'accepted' && job.sessionRef === null) clearPending(job.jobId, launchDeps);
           jobs.report(job.jobId, 'cancelled', { branch: job.branch, workspace_kept: true });
           const store = ledger.kv(`lane:${job.jobId}`);
           store.delete('ending'); store.delete('cancel');
         });
-        else jobs.report(job.jobId, 'failed', unknownEnd(job));
+        else ledger.tx(() => {
+          if (job.state === 'accepted' && job.sessionRef === null) clearPending(job.jobId, launchDeps);
+          jobs.report(job.jobId, 'failed', unknownEnd(job));
+        });
         outbox.kick();
         ended(job.jobId);
       }

@@ -2506,3 +2506,24 @@ process.exit(r.status ?? 1);
     } finally { process.env.PATH = origPath; }
   }
 });
+
+test('expire at deadline on an accepted never-started job sets no pending mark', async t => {
+  const backend = createFakeBackend({ clock: fakeClock(T0) });
+  let releaseCaps!: () => void, capsHeld!: () => void, calls = 0;
+  const inCaps = new Promise<void>(r => { capsHeld = r; }), capsWait = new Promise<void>(r => { releaseCaps = r; });
+  t.after(() => releaseCaps());
+  const origCaps = backend.capabilities.bind(backend);
+  backend.capabilities = async () => { if (++calls === 2) { capsHeld(); await capsWait; } return origCaps(); };
+  const h = await harness(t, { backend });
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string;
+  await h.push('delivery', d); await inCaps;
+  assert.equal(h.inspect(l => l.job(jobId)!.state), 'accepted');
+  const deadline = h.inspect(l => l.job(jobId)!.deadlineAt);
+  h.clock.advance(deadline - h.clock.now() - 10_000); await settle(30);
+  h.clock.advance(25_000);
+  await until(() => h.statuses(jobId).some(s => s.state === 'failed'), 'deadline failed');
+  const jobAfter = h.inspect(l => l.job(jobId)!);
+  assert.equal(jobAfter.terminal, 'failed');
+  assert.equal(jobAfter.reattachPending, false, 'never-started accepted job must not set reattachPending at deadline');
+  assert.equal(h.inspect(l => l.kv('reattach').get(jobId)), undefined);
+});

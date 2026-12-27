@@ -698,7 +698,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     else {
       ledger.tx(() => {
         // The agent may still run: retryPending settles the session when its backend answers again.
-        markPending(jobId, deps);
+        // A job still 'accepted' was never started, so it gets no pending mark.
+        if (job().state === 'accepted' && job().sessionRef === null) clearPending(jobId, deps);
+        else markPending(jobId, deps);
         if (hasCancel()) deps.jobs.report(jobId, 'cancelled', { branch: job().branch, workspace_kept: true });
         else deps.jobs.report(jobId, 'failed', unknownEnd(job()));
         store.delete('ending'); store.delete('cancel');
