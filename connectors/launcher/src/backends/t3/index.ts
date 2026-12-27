@@ -237,11 +237,17 @@ class T3Backend implements Backend {
     if (!projectId) throw new Error('project_not_found');
     this.ctx.store.set(`resolved-project:${spec.project.alias}`,projectId);
     this.resolvedProjects.add(projectId);
-    const launched=await this.bridge.call<{threadId: string}>('t3_thread_launch',{
-      projectId,title:spec.title,message:spec.prompt,runtimeMode:runtimeMode(spec.permissionMode),
-      modelSelection:{instanceId:preset.instance,model:preset.model,options:preset.options},
-      workspaceStrategy:{type:'worktree',baseRef:spec.project.baseRef,branch:spec.branch,startFromOrigin:false},
-    },signal);
+    let launched: {threadId: string};
+    try {
+      launched=await this.bridge.call<{threadId: string}>('t3_thread_launch',{
+        projectId,title:spec.title,message:spec.prompt,runtimeMode:runtimeMode(spec.permissionMode),
+        modelSelection:{instanceId:preset.instance,model:preset.model,options:preset.options},
+        workspaceStrategy:{type:'worktree',baseRef:spec.project.baseRef,branch:spec.branch,startFromOrigin:false},
+      },signal);
+    } catch (error) {
+      if (error instanceof CommandRefusedError) this.ctx.log.warn('launch refused by batch command limit', { jobId: spec.jobId, detail: error.message });
+      throw error;
+    }
     const snapshot=await this.read(launched.threadId,signal);
     return new T3Session(refOf(snapshot.thread,this.ctx.host,spec.tag),snapshot,this.bridge,this.ctx,this.config,hooks);
   }
