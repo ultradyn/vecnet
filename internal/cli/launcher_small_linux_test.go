@@ -492,8 +492,10 @@ esac
 	})
 
 	mutations := map[string]func(string) string{
-		"extra directive":       func(u string) string { return u + "Nice=5\n" },
-		"extra node option":     func(u string) string { return strings.Replace(u, " --disable-warning=", " --inspect --disable-warning=", 1) },
+		"extra directive": func(u string) string { return u + "Nice=5\n" },
+		"extra node option": func(u string) string {
+			return strings.Replace(u, " --disable-warning=", " --inspect --disable-warning=", 1)
+		},
 		"dollar doubled in env": func(u string) string { return strings.Replace(u, `n$1`, `n$$1`, 2) }, // also hits ENV_PATH
 		"triple dollar in node": func(u string) string { return strings.Replace(u, `n$$1/node`, `n$$$1/node`, 1) },
 	}
