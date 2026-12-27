@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -1433,6 +1434,76 @@ func launcherWindowsTestStatus(t *testing.T, f launcherFixture) (active, note st
 		t.Fatalf("exit %d: %v %s", code, err, errs)
 	}
 	return status.Active, status.Note
+}
+
+// Windows starts no program with more than 32,767 characters, and the task has the PATH
+// in its arguments. That has to be said before the files of a launcher are replaced.
+func TestLauncherWindowsPathThatIsTooLongForTheTask(t *testing.T) {
+	f, _, manager, args := launcherWindowsFixture(t, preparedLauncherNode)
+	managed := filepath.Join(filepath.Dir(f.paths.Manifest), "managed.json")
+	files := []string{f.paths.Unit, f.paths.Manifest, managed}
+	before := map[string][]byte{}
+	for _, path := range files {
+		before[path] = launcherTestRead(t, path)
+	}
+	short := f.env["PATH"]
+	f.env["PATH"] = strings.Repeat(`C:\Users\someone\AppData\Local\Programs\Tool\bin;`, 200)
+	manager.calls = nil
+	for _, more := range [][]string{nil, {"--write", "--start"}} {
+		code, _, errs := f.run(t, append(slices.Clone(args), more...)...)
+		if code == 0 || !strings.Contains(errs, fmt.Sprintf("the PATH, which has %d characters", len(f.env["PATH"]))) || !strings.Contains(errs, "launcher install --write from a shell with a shorter PATH") {
+			t.Errorf("installation with %q: exit %d: %s", more, code, errs)
+		}
+	}
+	for _, path := range files {
+		if !bytes.Equal(before[path], launcherTestRead(t, path)) {
+			t.Errorf("%s was replaced", filepath.Base(path))
+		}
+	}
+	if len(manager.calls) != 0 {
+		t.Errorf("task calls: %v", manager.calls)
+	}
+
+	// The script of a later version can be longer than the one that is installed.
+	var meta launcherManaged
+	if err := json.Unmarshal(before[managed], &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Path != short {
+		t.Fatal("not the PATH of the installation")
+	}
+	if _, err := launcherDesired(meta); err != nil {
+		t.Fatal(err)
+	}
+	meta.Path = f.env["PATH"]
+	if _, err := launcherDesired(meta); err == nil || !strings.Contains(err.Error(), "shorter PATH") {
+		t.Errorf("a repair would register the task: %v", err)
+	}
+
+	// The last PATH that fits, and one character more.
+	controller, err := launcherNativeTaskController(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	length := func(n int) (int, error) {
+		unit, err := launcherWindowsUnit(meta.Runtime, meta.ConfigPath, meta.VecnetConfig, meta.Home, strings.Repeat("p", n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		def, err := launcherDecodeTask([]byte(unit))
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := controller.(*launcherScheduler).definition(def)
+		return len(`"` + task.Command + `" ` + task.Arguments + "\x00"), launcherTaskFits(unit)
+	}
+	n := sort.Search(1<<15, func(n int) bool { _, err := length(n + 1); return err != nil }) // the first refused is n+1
+	if fits, err := length(n); err != nil || fits > 32767 {
+		t.Errorf("a PATH of %d characters makes %d: %v", n, fits, err)
+	}
+	if over, err := length(n + 1); err == nil || over <= 32767 {
+		t.Errorf("a PATH of %d characters makes %d: %v", n+1, over, err)
+	}
 }
 
 // Each drift case is an independent root so native whole-root scheduling can

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/XertroV/vecnet/internal/platform"
 	"golang.org/x/sys/windows"
@@ -97,6 +98,25 @@ func launcherTaskScript() string {
 }
 func (c *launcherScheduler) definition(def launcherTaskDefinition) launcherSchedulerTask {
 	return launcherSchedulerTask{Name: def.Name, SID: c.sid, Description: "vecnet managed profile launcher v1", Command: c.powershell, Arguments: launcherHostArguments + launcherEncodePowerShell(launcherTaskHost(def)), Directory: def.Directory}
+}
+
+// launcherTaskFits refuses a task that Windows could not start: CreateProcess takes
+// 32,767 characters with the terminating NUL, and a character of the PATH makes up to
+// four. It is not for tasks that are already registered.
+func launcherTaskFits(unit string) error {
+	def, err := launcherDecodeTask([]byte(unit))
+	if err != nil {
+		return err
+	}
+	controller, err := launcherNativeTaskController(nil)
+	if err != nil {
+		return err
+	}
+	task := controller.(*launcherScheduler).definition(def)
+	if n := len(`"`+task.Command+`" `) + len(task.Arguments) + 1; n > 32767 {
+		return usageErr(fmt.Sprintf("the launcher task would need a command line of %d characters, and Windows allows 32767. Most of it is the PATH, which has %d characters. Run launcher install --write from a shell with a shorter PATH; the launcher needs only the directories of the programs that its jobs use", n, utf8.RuneCountInString(def.Environment["PATH"])))
+	}
+	return nil
 }
 
 // project returns the definition in a task that this or an earlier release has

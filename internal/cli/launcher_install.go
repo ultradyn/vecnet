@@ -655,6 +655,9 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	snapshot := filepath.Join(p.Data, "snapshots", hash)
 	m := launcherInstall{node, filepath.Join(snapshot, "connectors", "launcher", "src", "main.ts"), bin, source, snapshot}
 	unit, err := launcherUnit(files["connectors/launcher/systemd/vecnet-launcher-profile.service.in"], m, p.Config, vecnetConfig, platform.Home(a.getenv), searchPath)
+	if err == nil {
+		err = launcherTaskFits(unit)
+	}
 	if err != nil {
 		return err
 	}

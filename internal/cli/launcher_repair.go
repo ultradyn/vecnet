@@ -382,6 +382,10 @@ func launcherDesired(old launcherManaged) (launcherRepairTarget, error) {
 	target.Manifest = launcherManagedJSON(target.Meta.Runtime)
 	target.Meta.ManifestSHA256 = launcherHash(target.Manifest)
 	unit, err := launcherUnit(files["connectors/launcher/systemd/vecnet-launcher-profile.service.in"], target.Meta.Runtime, old.ConfigPath, old.VecnetConfig, old.Home, old.Path)
+	if err == nil {
+		// A later version can need more for the same PATH.
+		err = launcherTaskFits(unit)
+	}
 	if err != nil {
 		return target, err
 	}

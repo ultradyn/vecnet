@@ -214,6 +214,10 @@ starts the launcher depends on the task:
 To start one that stayed stopped, run `launcher install --write --start`. If an
 installation fails while it registers the task, run the same command again.
 
+The task contains the `PATH` of the shell that installed the launcher, and Windows limits
+its length. With a `PATH` of more than about 4,000 characters the installation is refused:
+run it from a shell with a shorter one.
+
 Native Codex still requires the existing daemon; ACP requires its provider's
 Windows-capable executable. T3 and Paseo require their corresponding host bridges;
 Windows support does not install or replace those external products or convert Linux
