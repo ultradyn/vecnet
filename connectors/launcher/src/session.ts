@@ -136,6 +136,9 @@ export function turnReply(job: JobRow, n: number, ev: Finished, consumed: string
 // which the backend answered. A longer gap than the step was sleep, not waiting.
 const UNCONFIRMED_MS = 600_000, UNCONFIRMED_STEP_MS = 60_000;
 const unresolved = (error: unknown): error is Error & { cursor?: string } => error instanceof Error && error.message === 'input_unresolved';
+/** The backend refused an input before it went out. After any other error the agent may have it. */
+const tooLarge = (error: unknown) => error instanceof Error && error.message === 'input_too_large';
+const neverSent = (error: unknown) => tooLarge(error) || error instanceof SessionRefused;
 
 export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   const { ledger, outbox, clock, log } = deps;
@@ -206,7 +209,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   /** Whether the turn that runs behind a waiting text can be steered: only when the backend
    * names it, because its input must not be credited to the turn of the text. */
   const steersBehind = () => { const s = handle?.state(); return s?.kind === 'turn_running' && !!s.turnId && s.turnId !== upload?.ev.turnId; };
-  const blocked = (mode?: SendMode) => !adopted || held || promptOpen || uncertain() || upload !== undefined && !(mode === 'steer' && steersBehind());
+  const blocked = (mode?: SendMode) => !adopted || held || promptOpen || uncertain() || wrapupUnsure() || upload !== undefined && !(mode === 'steer' && steersBehind());
   /** The end that has begun and is not recorded, also from before a restart. One whose session is over goes first. */
   function begun(): Ending | undefined {
     const saved = ending?.result ? undefined : store.get('ending');
@@ -322,7 +325,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (jobOver) return;
       // A deterministic pre-dispatch refusal is not uncertain backend I/O:
       // retrying the same batch would block the lane forever.
-      if (error instanceof Error && error.message === 'input_too_large') { await rejectTooLarge(rows, mode, replay); return; }
+      if (tooLarge(error)) { await rejectTooLarge(rows, mode, replay); return; }
       if (error instanceof SessionRefused) { refuseInputs(error.message, rows); return; }
       if (waitedOut(batchId, error)) {
         ledger.tx(() => { failUnconfirmed(batchId, rows, `Message ${rows.map(r => r.messageId).join(', ')}`); store.set('awaitingTurn', awaitingNow()); });
@@ -407,22 +410,59 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   // its completion. The deadline settle never waits for it.
   type Wrapup = { state: 'sent' | 'done'; extra: Record<string, unknown>; summary?: string };
   const wrapup = (): Wrapup | undefined => { const w = store.get('wrapup'); return w ? JSON.parse(w) as Wrapup : undefined; };
+  let wrapupSure = false; // This process has the backend's answer to the prompt.
+  const wrapupUnsure = () => !wrapupSure && wrapup()?.state === 'sent';
+  let wrapupUntil: number | undefined, wrapupFailures = 0; // Until when its turn can still come, and how often a backend that answers did not take it.
+  const sendWrapup = (to: SessionHandle) => to.send({ items: [{ deliveryId: `vl-wrapup-${jobId}`, messageId: '', from: deps.self, text: WRAPUP_PROMPT, attachments: [] }],
+    batchId: hash(`wrapup\n${jobId}`) } as TurnInput, 'start');
+  function wrapupRuns() {
+    ledger.updateJob(jobId, { sessionKind: 'turn_running', parkedAt: null });
+    wrapupSure = true; // Behind that write: when it fails, the prompt goes out again and finds its turn.
+    sendGeneration++; startPump();
+  }
+  function noWrapup(extra: Record<string, unknown>) {
+    log.warn('wrap-up turn not sent; settling without it', { jobId });
+    ledger.tx(() => { store.set('wrapup', JSON.stringify({ state: 'done', extra } satisfies Wrapup)); store.set('awaitingTurn', awaitingNow()); });
+  }
   async function startWrapup(extra: Record<string, unknown>): Promise<boolean> {
     if (!handle) return false;
-    ledger.tx(() => { store.set('wrapup', JSON.stringify({ state: 'sent', extra } satisfies Wrapup)); store.set('awaitingTurn', '1'); });
-    try {
-      await handle.send({ items: [{ deliveryId: `vl-wrapup-${jobId}`, messageId: '', from: deps.self, text: WRAPUP_PROMPT, attachments: [] }],
-        batchId: hash(`wrapup\n${jobId}`) } as TurnInput, 'start');
-    } catch {
-      if (jobOver) return false;
-      log.warn('wrap-up turn not sent; settling without it', { jobId });
-      ledger.tx(() => { store.set('wrapup', JSON.stringify({ state: 'done', extra } satisfies Wrapup)); store.set('awaitingTurn', '0'); });
-      return false;
+    // The end gives way to that turn: a message that comes behind a restart must not be refused for it.
+    ledger.tx(() => { store.set('wrapup', JSON.stringify({ state: 'sent', extra } satisfies Wrapup)); store.set('awaitingTurn', '1'); store.delete('ending'); });
+    try { await sendWrapup(handle); }
+    catch (error) {
+      if (jobOver || !neverSent(error)) return true; // The agent may have it: wrapupAgain finds out.
+      noWrapup(extra); return false;
     }
-    if (jobOver) return true;
-    ledger.updateJob(jobId, { sessionKind: 'turn_running', parkedAt: null });
-    sendGeneration++; startPump();
+    if (!jobOver) wrapupRuns();
     return true;
+  }
+  /** The backend may not have the prompt: its answer was lost, or the launcher died. It goes out once more under its id, and the
+   * backend finds out whether it had it, as for any other input. Never throws for the backend, so that the lane goes on. True: ask again later. */
+  async function wrapupAgain(to: SessionHandle): Promise<boolean> {
+    const w = wrapup();
+    if (!w || !wrapupUnsure() || exited()) return false;
+    if (closing()) return true; // The backend can still refuse that end.
+    let result: SendResult | undefined, failure: unknown;
+    try { result = await sendWrapup(to); } catch (error) { failure = error; }
+    if (jobOver) return false;
+    const recorded = !!result?.turnId && store.get(`turn:${hash(result.turnId)}`) !== undefined; // An older launcher noted the end of that turn apart.
+    // ACP, which has no session after a restart, notes an input before it starts the turn: a write that fails between leaves an id without a turn.
+    if (result?.turnId && !recorded && deps.caps.resume !== 'none') { wrapupRuns(); return false; }
+    const tooLong = failure !== undefined && waitedOut('wrapup', failure);
+    if (unresolved(failure)) { if (!tooLong) return true; }
+    else if (!recorded && !neverSent(failure)) {
+      const now = await to.activity().catch(error => error instanceof SessionKept ? 'kept' as const : undefined);
+      if (jobOver) return false;
+      if (!now) return true; // The backend is away.
+      if (result && now !== 'kept' && now.turnRunning) { wrapupRuns(); return false; }
+      // Paseo sends an input at most once and cannot tell whether that arrived. If it did, the stream gives its turn soon.
+      wrapupUntil ??= clock.now() + UNREAD_MS;
+      // After an error the prompt can have arrived all the same, and only the next try finds out.
+      if (now !== 'kept' && (result ? clock.now() < wrapupUntil : ++wrapupFailures < 3)) return true;
+    }
+    noWrapup(w.extra);
+    if (!ledger.inputs(jobId, ['sent']).length) recovering = false; // No turn comes, so what waits is sent.
+    return false;
   }
   /** Whether the end waits for a turn that has ended and that the stream has yet to give. The first answer of the backend starts
    * the 10 s: throws while there is none, as the session cannot be ended then either. */
@@ -431,6 +471,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     const orderly = ended === 'settled' || ended === 'deadline' || ended === 'idle_wrapup';
     // Until its session is back nobody can say whether the last turn has ended. A cancel does not wait for that.
     if (!handle) return orderly && !kept && deps.caps.resume !== 'none' && job().sessionRef !== null && store.get('awaitingTurn') === '1';
+    if (ended === 'idle_wrapup' && wrapup()?.state === 'sent') return false; // That end gives way to the wrap-up turn.
     if (promptOpen) {
       // The turn of a launch prompt whose answer was lost. The stream would send the prompt again, so it stays off until this is known.
       if (!orderly || !handle.promptTaken || unreadUntil !== undefined && clock.now() >= unreadUntil) return false;
@@ -478,8 +519,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (!e) return;
     const { mode, ended, extra } = e;
     const asks = !e.result && mode === 'wrapup' && ended === 'idle_wrapup' && job().input.idle?.wrapup_turn === true, w = asks ? wrapup() : undefined;
-    const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); };
-    if (w?.state === 'sent') { running(); return; }          // the wrap-up turn is still running
+    const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); if (!wrapupSure) scheduleRecovery(); };
+    if (w?.state === 'sent' && handle) { running(); return; } // the wrap-up turn is still running
     const cut = await endWait(again);
     const asked = !jobOver && asks && !w && !store.get('cancel') && await startWrapup(extra);
     if (jobOver) return; // Its deadline came meanwhile, and nothing opens it again.
@@ -636,6 +677,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         const outstandingTurn = ledger.inputs(jobId, ['sending', 'sent']).some(r => r.mode === 'queue' || !!storedBatch(r)?.targetTurnId);
         ledger.updateJob(jobId, { turns: n, lastActivityAt: clock.now(), sessionKind: outstandingTurn ? 'turn_running' : 'idle' });
         store.set('awaitingTurn', outstandingTurn ? '1' : '0');
+        // With the turn, which the stream does not give again. The text is no summary of what comes behind it.
+        const w = wrapup();
+        if (w) store.set('wrapup', JSON.stringify({ ...w, state: 'done', summary: w.state === 'sent' && !pending().length ? prefix(reply.req.content.text, 4096) : undefined }));
       }
       ledger.updateJob(jobId, { turnCursor: cursor });
     });
@@ -643,8 +687,6 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (unattached) log.warn('turn text attachment upload failed', { jobId });
     held = false;
     if (fresh && job().sessionKind === 'idle') recovering = false;
-    const w = wrapup();
-    if (fresh && w?.state === 'sent') store.set('wrapup', JSON.stringify({ ...w, state: 'done', summary: prefix(reply.req.content.text, 4096) } satisfies Wrapup));
     if (fresh && JSON.stringify([...ev.consumed].sort()) !== JSON.stringify([...ids].sort())) log.warn('turn consumed mismatch', { jobId, turn: n });
     return fresh;
   }
@@ -692,12 +734,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (upload?.place && !upload.place.open && !upload.signal.aborted) return { released: untilReleased(upload.place.ready, upload.signal) };
       let fresh: boolean;
       try { fresh = await finish(ev, cursor); } finally { upload?.close(); }
-      if (fresh && wrapping) {
-        // The wrap-up turn finished: settle now, unless new input arrived meanwhile.
-        if (pending().length === 0) { await end('wrapup', 'idle_wrapup', wrapup()!.extra); return; }
-        // Asked for once: a backend takes its input id only once. Its text is no summary of what comes now.
-        store.set('wrapup', JSON.stringify({ state: 'done', extra: {} } satisfies Wrapup));
-      }
+      // The wrap-up turn finished: settle now, unless new input arrived meanwhile. It is not asked for again: a backend takes its input id only once.
+      if (fresh && wrapping && pending().length === 0) { await end('wrapup', 'idle_wrapup', wrapup()!.extra); return; }
       if (fresh) {
         deps.onActivity(jobId);
         await drive(job().sessionKind === 'idle' ? 'start' : 'steer');
@@ -893,13 +931,14 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       batches.set(key, [...(batches.get(key) ?? []), row]);
     }
     if (!closing() && !exited()) for (const rows of batches.values()) await sendBatch(rows, rows[0].mode!, true);
+    const later = await wrapupAgain(handle);
     const waiting = fence; fence = undefined; waiting?.release();
     // At attach the pump starts only once every uncertain send is restored;
     // the recovery fence then reconciles unread turns before new dispatch.
     startPump();
     const kind = job().sessionKind!;
     if (!held && kind !== 'ended') await flush(['idle', 'parked'].includes(kind) ? 'start' : 'steer');
-    recoveryAttempts = 0;
+    if (later) scheduleRecovery(); else recoveryAttempts = 0;
   }
   /** Reads what the job was doing when its session came, until the ledger has answered once. */
   function adopt() {
@@ -1013,7 +1052,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           remaining = `> ${remaining.slice(chunk.length)}`;
         }
         if (chunks.length) chunks.push(remaining);
-        const ready = handle && adopted && !recovering && !held && !promptOpen && !uncertain();
+        const ready = handle && adopted && !recovering && !held && !promptOpen && !uncertain() && !wrapupUnsure();
         // While a long text waits, the stored kind is still that of its turn.
         const planned = planInput(m.priority, ready ? (upload ? handle!.state().kind : job().sessionKind) ?? 'starting' : 'launching', deps.caps);
         // No backend seam can amend an already queued batch. Keep next-turn

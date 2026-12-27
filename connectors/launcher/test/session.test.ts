@@ -23,7 +23,7 @@ import type { LaneDeps, SessionLane } from '../src/session.ts';
 import { redactText } from '../src/redact.ts';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import { SessionKept, SettleUnfinished } from '../src/backend.ts';
+import { SessionKept, SessionRefused, SettleUnfinished } from '../src/backend.ts';
 import type { BackendCapabilities, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, SettleMode } from '../src/backend.ts';
 import { threadDelivery } from './fixtures.ts';
 import { createFakeBackend } from './fake-backend.ts';
@@ -1404,10 +1404,102 @@ test('a wrap-up turn that new input overtakes is not asked for again, and its te
   await s.emit(finished('more','more done'));await s.lane.settle('wrapup','idle_wrapup');assert.equal(s.sends.length,2);
   assert.deepEqual(s.statuses().map(x=>x.state),['succeeded']);assert.equal((s.statuses()[0].output as Record<string,unknown>).summary,'Bearer [redacted]');
 });
-for (const fails of [true, false]) test(`a job that ends at its deadline while its wrap-up prompt goes out stays ended when that ${fails ? 'fails' : 'works'}`, async t => {
-  let answer!: () => void; const s = await setup(t, { input: { idle: { wrapup_turn: true } } });
-  s.handle.send = async () => { await new Promise<void>(resolve => { answer = resolve; }); if (fails) throw new Error('no answer'); return { mode: 'start', turnId: 'wrap' }; };
-  void s.lane.settle('wrapup', 'idle_wrapup').catch(() => {}); await tick(); await s.lane.expire(); answer(); await tick(); for (let n = 0; n < 5; n++) { s.clock.advance(60_000); await tick(); }
+/** A lane that takes its session back while the wrap-up prompt has no answer. `again` stands for the backend when the prompt goes out once more. */
+async function wrapupLost(t: TestContext, again: (own: () => ReturnType<SessionHandle['send']>) => ReturnType<SessionHandle['send']>) {
+  let letGo = () => {}; t.after(() => letGo()); // Before the first lane stops, which waits for its send.
+  const s = await setup(t, { input: { idle: { wrapup_turn: true } } }), own = s.handle.send, asked: TurnInput[] = [];
+  s.handle.send = () => new Promise(resolve => { letGo = () => resolve({ mode: 'start' }); }); void s.lane.settle('wrapup', 'idle_wrapup').catch(() => {}); await tick();
+  s.handle.send = async (input, mode) => { if (!input.items[0].deliveryId.startsWith('vl-wrapup-')) return own(input, mode); asked.push(input); return again(() => own(input, mode)); };
+  const next = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick();
+  return { ...s, next, asked, idle: () => next.settle('wrapup', 'idle_wrapup'), async pass(seconds: number) { for (let n = 0; n < seconds; n++) { s.clock.advance(1000); await tick(); } },
+    summary: () => s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).summary]) };
+}
+test('a wrap-up prompt whose answer was lost goes out once more under the same id, and the lane waits for its turn',async t=>{
+  const s=await wrapupLost(t,own=>own());
+  await s.pass(60);await s.idle();assert.deepEqual([s.asked.map(i=>i.items[0].deliveryId),s.statuses()],[['vl-wrapup-job_one'],[]]);assert.equal(s.ledger.job('job_one')!.sessionKind,'turn_running');
+  await s.emit(finished('wrap','Committed abc.'));assert.deepEqual(s.summary(),[['succeeded','Committed abc.']]);
+});
+test('while the backend is away the wrap-up prompt is tried again with a backoff, and the lane reads its stream meanwhile',async t=>{
+  let away=true;const s=await wrapupLost(t,async()=>{if(away)throw new Error('unreachable');return {mode:'start',turnId:'wrap'};}),activity=s.handle.activity;
+  s.handle.activity=async()=>{if(away)throw new Error('unreachable');return activity();};await s.pass(300);assert.ok(s.asked.length>5&&s.asked.length<20,`${s.asked.length} tries`);
+  assert.equal(await s.next.handleMessage(s.message('go on','wake_idle')),'buffered');away=false;await s.pass(31);const tries=s.asked.length;await s.pass(60);assert.equal(s.asked.length,tries);
+  await s.emit(finished('wrap','Committed abc.'));assert.equal(s.sends.length,1,'the message has its turn');await s.emit(finished('more','more done'));assert.deepEqual(s.replies().map(r=>r.content.text),['Committed abc.','more done']);
+});
+for (const [name, seconds, error] of [['refuses it', 2, new SessionRefused('other permissions')], ['cannot tell for 10 minutes whether it had it', 660, new Error('input_unresolved')], ['answers and does not take it', 10, new Error('not now')], ['takes an id once and does not say when', 20, undefined], ['no longer gives it back', 2, new SessionKept('archived')]] as const) {
+  test(`a session whose backend ${name} goes on without the wrap-up turn: what waits is sent, and the idle end needs no summary`, async t => {
+    const waits = await wrapupLost(t, async () => { if (error) throw error; return { mode: 'start' }; }), d = waits.message('go on', 'wake_idle');
+    waits.handle.activity = async () => { if (error instanceof SessionKept) throw error; return { turnRunning: false, openApprovals: 0, queuedInputs: 0, backgroundTasks: { known: 0, observable: true }, lastActivityAt: '' }; };
+    await waits.next.handleMessage(d); await waits.pass(seconds); assert.deepEqual(waits.sends.map(x => x.input.items[0].deliveryId), [d.delivery_id]); const tries = waits.asked.length;
+    await waits.emit(finished('more', 'more done')); assert.deepEqual(waits.receipts().map(r => r.state), ['processed']); assert.deepEqual(waits.statuses(), []);
+    await waits.idle(); assert.deepEqual([waits.summary(), waits.asked.length], [[['succeeded', 'Bearer [redacted]']], tries]);
+  });
+}
+/** A lane whose wrap-up prompt fails with `error` in the running process, and what the next tries get. */
+async function wrapupFails(t: TestContext, error: Error, again: (own: () => ReturnType<SessionHandle['send']>) => ReturnType<SessionHandle['send']>, caps: Partial<BackendCapabilities> = {}) {
+  const s = await setup(t, { input: { idle: { wrapup_turn: true } }, caps }), own = s.handle.send; let asked = 0;
+  s.handle.send = async (input, mode) => { if (!input.items[0].deliveryId.startsWith('vl-wrapup-')) return own(input, mode); if (asked++) return again(() => own(input, mode)); throw error; };
+  await s.lane.settle('wrapup', 'idle_wrapup');
+  return { ...s, asked: () => asked, async pass(seconds: number) { for (let n = 0; n < seconds; n++) { s.clock.advance(1000); await tick(); } }, ends: () => s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).summary]) };
+}
+test('a wrap-up prompt whose answer is lost in the running process is asked for again under its id, and a message waits for its turn meanwhile', async t => {
+  const s = await wrapupFails(t, new Error('connection_closed'), own => own()), d = s.message('go on'); assert.deepEqual([s.calls, s.statuses(), s.asked()], [[], [], 1]);
+  assert.equal(await s.lane.handleMessage(d), 'buffered'); assert.equal(s.sends.length, 0, 'nothing overtakes it'); await s.pass(2); assert.equal(s.asked(), 2); assert.equal(s.sends.length, 1);
+  await s.emit(finished('wrap', 'Committed abc.')); assert.deepEqual(s.sends.map(x => x.input.items[0].deliveryId), ['vl-wrapup-job_one', d.delivery_id]); await s.emit(finished('more', 'more done')); assert.deepEqual([s.receipts().map(r => r.state), s.statuses()], [['processed'], []]);
+});
+test('a wrap-up prompt that the backend refuses before it goes out settles the job at once without a summary', async t => {
+  for (const error of [new SessionRefused('other permissions'), new Error('input_too_large')]) { const s = await wrapupFails(t, error, own => own()); assert.deepEqual([s.ends(), s.asked(), s.calls], [[['succeeded', 'Bearer [redacted]']], 1, ['settle:wrapup']]); }
+});
+for (const how of ['settle', 'cancel'] as const) test(`a ${how} does not wait for a wrap-up prompt that nobody can tell the fate of, beyond the 10 s for any other turn`, async t => {
+  const s = await wrapupFails(t, new Error('response_timeout'), async () => { throw new Error('input_unresolved'); }); await s.pass(5); void (how === 'settle' ? s.lane.settle('requested', 'settled') : s.lane.cancel('req')).catch(() => {});
+  await tick(); await s.pass(how === 'settle' ? 12 : 1); assert.deepEqual(s.statuses().map(x => x.state), [how === 'settle' ? 'succeeded' : 'cancelled']);
+});
+test('a wrap-up prompt that its backend noted without starting its turn does not keep the job open', async t => {
+  const s = await wrapupFails(t, new Error('disk full'), async () => ({ mode: 'start', turnId: 'never' }), { resume: 'none' }); await s.pass(20); await s.lane.settle('wrapup', 'idle_wrapup');
+  assert.deepEqual(s.ends(), [['succeeded', 'Bearer [redacted]']]);
+});
+test('an idle end that comes while the wrap-up prompt is unsure refuses no message and leaves the prompt to the next try',async t=>{
+  let away=true;const s=await wrapupLost(t,async()=>{if(away)throw new Error('unreachable');return {mode:'start',turnId:'wrap'};}),activity=s.handle.activity;
+  s.handle.activity=async()=>{if(away)throw new Error('unreachable');return activity();};await s.pass(100);s.handle.activity=activity;await s.idle();
+  assert.equal(await s.next.handleMessage(s.message('go on','wake_idle')),'buffered');assert.deepEqual([s.receipts(),s.statuses()],[[],[]]);away=false;await s.pass(31);
+  await s.emit(finished('wrap','Committed abc.'));assert.equal(s.sends.length,1);
+});
+test('an idle end from before a restart gives way to the wrap-up turn, whose prompt then goes out again',async t=>{
+  const s=await setup(t,{input:{idle:{wrapup_turn:true}}}),kv=s.ledger.kv('lane:job_one');await s.lane.stop();
+  kv.set('ending',JSON.stringify({mode:'wrapup',ended:'idle_wrapup',extra:{}}));kv.set('wrapup',JSON.stringify({state:'sent',extra:{}}));kv.set('awaitingTurn','1');
+  const next=createLane(s.ledger.job('job_one')!,s.deps);t.after(()=>next.stop());next.attach(s.handle);await tick();s.clock.advance(2000);await tick();
+  assert.deepEqual([s.sends.length,kv.get('ending')],[1,undefined]);await s.emit(finished('wrap','Committed abc.'));assert.deepEqual(s.statuses().map(x=>[x.state,(x.output as Record<string,unknown>).summary]),[['succeeded','Committed abc.']]);
+});
+test('an idle end that the ledger did not take at first leaves nothing behind that refuses a message once the wrap-up prompt is on its way',async t=>{
+  let answer=()=>{};t.after(()=>answer());const s=await setup(t,{input:{idle:{wrapup_turn:true}}}),tx=s.ledger.tx;s.handle.send=()=>new Promise(resolve=>{answer=()=>resolve({mode:'start',turnId:'wrap'});});
+  s.ledger.tx=()=>{throw new Error('disk full');};await s.lane.settle('wrapup','idle_wrapup');s.ledger.tx=tx;const kv=s.ledger.kv('lane:job_one');assert.notEqual(kv.get('ending'),undefined);
+  s.clock.advance(2000);await tick();assert.deepEqual([kv.get('ending'),JSON.parse(kv.get('wrapup')!).state],[undefined,'sent']);
+});
+test('an idle end that waits for its session ends the job without a summary when the backend does not give that back',async t=>{
+  const s=await setup(t,{attach:false,input:{idle:{wrapup_turn:true}}}),kv=s.ledger.kv('lane:job_one');await s.lane.stop();
+  kv.set('ending',JSON.stringify({mode:'wrapup',ended:'idle_wrapup',extra:{}}));kv.set('wrapup',JSON.stringify({state:'sent',extra:{}}));kv.set('awaitingTurn','1');
+  const next=createLane(s.ledger.job('job_one')!,s.deps);t.after(()=>next.stop());await next.refuse();assert.deepEqual(s.statuses().map(x=>[x.state,(x.output as Record<string,unknown>).ended]),[['succeeded','idle_wrapup']]);
+});
+test('an answer to the wrap-up prompt that the ledger does not take is asked for again, and its turn still ends the job',async t=>{
+  const s=await setup(t,{input:{idle:{wrapup_turn:true}}}),update=s.ledger.updateJob;s.ledger.updateJob=(id,change)=>{if(change.sessionKind==='turn_running')throw new Error('disk full');return update(id,change);};
+  await s.lane.settle('wrapup','idle_wrapup');s.clock.advance(1000);await tick();s.ledger.updateJob=update;for(let n=0;n<30;n++){s.clock.advance(1000);await tick();}
+  assert.equal(s.ledger.job('job_one')!.sessionKind,'turn_running');assert.equal(new Set(s.sends.map(x=>x.input.items[0].deliveryId)).size,1);await s.emit(finished('wrap','Committed abc.'));assert.deepEqual(s.statuses().map(x=>x.state),['succeeded']);
+});
+test('a wrap-up turn that an older launcher recorded without its note is not asked for again',async t=>{
+  const s=await setup(t,{input:{idle:{wrapup_turn:true}}}),kv=s.ledger.kv('lane:job_one'),own=s.handle.send;await s.emit(finished('wrap','Committed abc.'));await s.lane.stop();kv.set('wrapup',JSON.stringify({state:'sent',extra:{}}));
+  s.handle.send=async(input,mode)=>input.items[0].deliveryId.startsWith('vl-wrapup-')?{mode,turnId:'wrap'}:own(input,mode); // The backend knows the id and names its turn.
+  const next=createLane(s.ledger.job('job_one')!,s.deps);t.after(()=>next.stop());next.attach(s.handle);await tick();await next.handleMessage(s.message('go on'));assert.equal(s.sends.length,1);
+  await s.emit(finished('more','more done'));assert.deepEqual(s.statuses(),[]);await next.settle('wrapup','idle_wrapup');assert.deepEqual(s.statuses().map(x=>x.state),['succeeded']);
+});
+test('the text of a wrap-up turn is no summary any more once a later turn is recorded, also when the launcher died between them',async t=>{
+  const s=await setup(t,{input:{idle:{wrapup_turn:true}}}),kv=s.ledger.kv('lane:job_one');await s.lane.stop();kv.set('wrapup',JSON.stringify({state:'done',extra:{},summary:'Committed abc.'}));
+  const next=createLane(s.ledger.job('job_one')!,s.deps);t.after(()=>next.stop());next.attach(s.handle);await tick();await next.handleMessage(s.message('go on'));await s.emit(finished('more','more done'));
+  await next.settle('wrapup','idle_wrapup');assert.deepEqual(s.statuses().map(x=>[x.state,(x.output as Record<string,unknown>).summary]),[['succeeded','Bearer [redacted]']]);
+});
+for (const send of ['first', 'second'] as const) for (const fails of [true, false]) test(`a job that ends at its deadline while its wrap-up prompt goes out for the ${send} time stays ended when that ${fails ? 'fails' : 'works'}`, async t => {
+  let answer!: () => void; const held = async () => { await new Promise<void>(resolve => { answer = resolve; }); if (fails) throw new Error('no answer'); return { mode: 'start' as const, turnId: 'wrap' }; };
+  const again = send === 'second' ? await wrapupLost(t, held) : undefined, s = again ?? await setup(t, { input: { idle: { wrapup_turn: true } } }), lane = again?.next ?? s.lane;
+  if (!again) { s.handle.send = held; void lane.settle('wrapup', 'idle_wrapup').catch(() => {}); await tick(); }
+  await lane.expire(); answer(); await tick(); for (let n = 0; n < 5; n++) { s.clock.advance(60_000); await tick(); }
   assert.deepEqual([s.ledger.job('job_one')!.state, s.ledger.counts().open, s.statuses().map(x => [x.state, x.output]), s.calls], ['ended', 0, [['failed', { error: 'outcome_unknown', reason: 'deadline' }]], []]);
 });
 test('without idle.wrapup_turn an idle settle settles at once; the deadline never waits for a wrap-up turn',async t=>{

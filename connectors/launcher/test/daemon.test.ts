@@ -1506,6 +1506,48 @@ for (const then of ['ends', 'runs on'] as const) {
     assert.ok(h.inspect(l => l.job(jobId)!.endedAt!) < deadline); assert.equal(sent(), 2); await until(() => finals(h, more).length === 1, 'the receipt');
   });
 }
+/** An idle job whose wrap-up prompt is on its way when the launcher dies. `had`: the backend took the prompt before that. */
+async function diesWrappingUp(t: TestContext, had: boolean, parked = false) {
+  const backend = createFakeBackend({ clock: fakeClock(T0) }), launchIt = backend.launch.bind(backend); let asked = false;
+  backend.launch = async (...args) => { const x = await launchIt(...args), send = x.send.bind(x); x.send = async (...input) => { asked = true; if (had) await send(...input); return new Promise(() => {}); }; return x; };
+  const h = await harness(t, { backend, ...(parked ? {} : { cfg: { idle: { park_after_ms: '10h', settle_opaque_ms: '1h', settle_observable_ms: '1h', check_every_ms: '60s', deadline_margin_ms: '5m' } } }) });
+  const job = await launched(h, { idle: { wrapup_turn: true } }), { jobId, thread } = job, session = () => h.backend.sessions()[0]; h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply');
+  for (let n = 0; n < 180 && !asked; n++) await tick(h, 60_000, 3); assert.ok(asked, 'the wrap-up prompt'); assert.deepEqual([session().parks, session().sent.length], [parked ? 1 : 0, had ? 1 : 0]);
+  return { h, ...job, session, end: () => h.statuses(jobId).slice(2).map(x => [x.state, (x.output as Record<string, unknown>).ended, (x.output as Record<string, unknown>).summary]),
+    /** The next 90 s, in which the lane takes its session back and the idle clock looks again. */
+    async soon(done: () => boolean) { for (let n = 0; n < 90 && !done(); n++) await tick(h, 1000, 3); assert.ok(done()); } };
+}
+for (const [name, had, parked] of [['before the backend has the wrap-up prompt', false, false], ['before it, and the session was parked', false, true], ['behind it', true, false], ['behind it, and the session was parked', true, true]] as const) {
+  test(`a launcher that dies ${name} asks for the summary once and ends the job with it`, async t => {
+    const s = await diesWrappingUp(t, had, parked), { h, jobId, thread } = s; await h.restart(); await s.soon(() => s.session().sent.length === 1 && s.session().state.kind === 'turn_running');
+    await tick(h, 90_000); assert.deepEqual([s.end(), s.session().sent.length], [[], 1], 'the job waits for that turn'); h.backend.finishTurn(jobId, 'the summary');
+    await s.soon(() => s.end().length > 0); assert.deepEqual(s.end(), [['succeeded', 'idle_wrapup', 'the summary']]); await settle();
+    assert.deepEqual([h.replies(thread).map(r => r.content.text), s.session().sent.length], [['the result', 'the summary'], 1]);
+  });
+}
+test('a wrap-up turn that ended while the launcher was down is read, and not asked for again', async t => {
+  const s = await diesWrappingUp(t, true), { h, jobId, thread } = s; h.daemon.crash(); h.backend.finishTurn(jobId, 'the summary'); await h.restart(); await s.soon(() => s.end().length > 0);
+  assert.deepEqual([s.end(), h.replies(thread).map(r => r.content.text), s.session().sent.length], [[['succeeded', 'idle_wrapup', 'the summary']], ['the result', 'the summary'], 1]);
+});
+for (const then of ['a message', 'a settle'] as const) for (const when of ['while the launcher is down', '3 s after its start'] as const) {
+  test(`${then} that comes ${when} is answered soon when the launcher died before the backend had the wrap-up prompt`, async t => {
+    const s = await diesWrappingUp(t, false), { h, jobId, thread } = s, d = then === 'a settle' ? control(thread, jobId, 'settle') : message(thread, REQUESTER, 'one more thing');
+    if (when === 'while the launcher is down') { h.daemon.crash(); await h.restart(); await h.push('delivery', d); } else { await h.restart(); for (let n = 0; n < 3; n++) await tick(h, 1000, 3); await h.push('delivery', d); }
+    if (then === 'a message') {
+      await s.soon(() => s.session().state.kind === 'turn_running'); h.backend.finishTurn(jobId, 'the summary'); await s.soon(() => s.session().sent.length === 2 || s.session().state.kind === 'turn_running' || finals(h, d).length > 0);
+      if (!finals(h, d).length) h.backend.finishTurn(jobId, 'the answer'); await s.soon(() => finals(h, d).length > 0); assert.deepEqual(finals(h, d), ['processed undefined']);
+      assert.equal(s.session().sent.flatMap(x => x.items).filter(i => i.text.includes('one more thing')).length, 1);
+    } else { if (s.session().state.kind === 'turn_running') h.backend.finishTurn(jobId, 'the summary'); await s.soon(() => finals(h, d).length > 0); assert.deepEqual([finals(h, d), s.end().map(x => x[1])], [['processed undefined'], ['settled']]); }
+    for (let n = 0; n < 180 && !s.end().length; n++) await tick(h, 60_000, 3); assert.equal(s.end().length, 1); assert.equal(s.end()[0][0], 'succeeded');
+  });
+}
+test('a wrap-up turn is noted as done together with its result, so no failed write behind it keeps the job open', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h, { idle: { wrapup_turn: true } }); h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply');
+  const sent = () => h.backend.sessions()[0].sent.length; for (let n = 0; n < 180 && !sent(); n++) await tick(h, 60_000, 3);
+  const heal = failWrites(h, 'INSERT ON kv', `NEW.key = 'wrapup' AND NEW.value LIKE '%"done"%'`); h.backend.finishTurn(jobId, 'the summary'); await settle(40); heal();
+  for (let n = 0; n < 60 && h.statuses(jobId).length < 3; n++) await tick(h, 1000, 3);
+  assert.deepEqual(h.statuses(jobId).slice(2).map(x => [(x.output as Record<string, unknown>).ended, (x.output as Record<string, unknown>).summary]), [['idle_wrapup', 'the summary']]); assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the result', 'the summary']);
+});
 test('a cancel does not wait behind replies that may answer a question whose post the hub has not answered', async t => {
   let hold = false; const posts: Array<() => void> = []; t.after(() => { hold = false; for (const answer of posts) answer(); }); // Before the launcher stops.
   const h = await harness(t, { answered: async (req, res) => { if (hold && req.metadata?.['launch.question']) await new Promise<void>(resolve => posts.push(resolve)); return res; } });
