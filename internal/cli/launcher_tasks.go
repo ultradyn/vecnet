@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -164,12 +165,41 @@ func (a *app) launcherWindowsManagerInspect(meta launcherManaged, recovering boo
 	return launcherManagerState{Active: active, Enabled: enabled, Fragment: meta.UnitPath, Exec: string(launcherManagedJSON(state.Definition))}, nil
 }
 
-// launcherInstallPending names the two tasks that an unfinished installation can
-// leave: the one that it found and the one that it was about to register.
+// launcherInstallPendingMax bounds the carried-over definitions in
+// install-pending.json. Each unfinished installation adds at most two
+// definitions (the observed live task and the desired new one), and the first
+// successful installation deletes the file. Keeping the newest 8 covers
+// repeated interrupted or late registrations while bounding the file to a few
+// tens of kilobytes even with 4 KiB PATH values.
+const launcherInstallPendingMax = 8
+
+// launcherInstallPending names the tasks that unfinished installations can
+// leave behind: what each found and what it tried to register.
 type launcherInstallPending struct {
-	Schema int                    `json:"schema"`
-	Live   launcherTaskDefinition `json:"live"`
-	New    launcherTaskDefinition `json:"new"`
+	Schema int                      `json:"schema"`
+	Live   launcherTaskDefinition   `json:"live,omitzero"`
+	New    launcherTaskDefinition   `json:"new"`
+	Known  []launcherTaskDefinition `json:"known,omitempty"`
+}
+
+func (p launcherInstallPending) definitions(taskName string) []launcherTaskDefinition {
+	var out []launcherTaskDefinition
+	add := func(d launcherTaskDefinition) {
+		if launcherValidateTask(d) != nil || (taskName != "" && d.Name != taskName) {
+			return
+		}
+		out = slices.DeleteFunc(out, func(x launcherTaskDefinition) bool { return reflect.DeepEqual(x, d) })
+		out = append(out, d)
+	}
+	for _, d := range p.Known {
+		add(d)
+	}
+	add(p.Live)
+	add(p.New)
+	if len(out) > launcherInstallPendingMax {
+		out = out[len(out)-launcherInstallPendingMax:]
+	}
+	return out
 }
 
 const launcherInstallPendingFile = "install-pending.json"
@@ -211,7 +241,12 @@ func launcherTaskIsOurs(root *launcherRoot, p launcherPaths, live launcherTaskDe
 	}
 	raw, err := launcherManagedRead(root, launcherInstallPendingFile)
 	var pending launcherInstallPending
-	return err == nil && launcherDecode(raw, &pending) == nil && pending.Schema == 1 && (reflect.DeepEqual(pending.Live, live) || reflect.DeepEqual(pending.New, live))
+	if err != nil || launcherDecode(raw, &pending) != nil || pending.Schema != 1 {
+		return false
+	}
+	return slices.ContainsFunc(pending.definitions(live.Name), func(d launcherTaskDefinition) bool {
+		return reflect.DeepEqual(d, live)
+	})
 }
 
 // launcherWindowsPrepareInstall runs under the install lock, before the first file
@@ -229,18 +264,28 @@ func (a *app) launcherWindowsPrepareInstall(p launcherPaths, raw []byte, enable,
 	if err != nil {
 		return nil, err
 	}
+	root, err := launcherOpenDir(filepath.Dir(p.Unit), filepath.Dir(p.Unit), false)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if before.Exists && !launcherTaskIsOurs(root, p, before.Definition) {
+		return nil, errors.New("launcher task differs from installed definition; preserve custom task")
+	}
+	var known []launcherTaskDefinition
+	if rawPrev, e := launcherManagedRead(root, launcherInstallPendingFile); e == nil {
+		var prev launcherInstallPending
+		if launcherDecode(rawPrev, &prev) == nil && prev.Schema == 1 {
+			known = prev.definitions(def.Name)
+		}
+	}
+	pending := launcherInstallPending{Schema: 1, New: def, Known: known}
 	if before.Exists {
-		root, err := launcherOpenDir(filepath.Dir(p.Unit), filepath.Dir(p.Unit), false)
-		if err != nil {
-			return nil, err
-		}
-		defer root.Close()
-		if !launcherTaskIsOurs(root, p, before.Definition) {
-			return nil, errors.New("launcher task differs from installed definition; preserve custom task")
-		}
-		if err = launcherDurableWrite(root, launcherInstallPendingFile, launcherManagedJSON(launcherInstallPending{1, before.Definition, def}), 0o600); err != nil {
-			return nil, err
-		}
+		pending.Live = before.Definition
+	}
+	pending.Known = pending.definitions(def.Name)
+	if err = launcherDurableWrite(root, launcherInstallPendingFile, launcherManagedJSON(pending), 0o600); err != nil {
+		return nil, err
 	}
 	apply := func() error {
 		now, e := ctl.Inspect(a.localRegistryContext(), def.Name)

@@ -2382,3 +2382,231 @@ func TestLauncherWindowsLiveStartupAcknowledgementFailures(t *testing.T) {
 		})
 	}
 }
+
+// launcherLateTasks applies a lost registration right before the Nth Inspect call.
+type launcherLateTasks struct {
+	*launcherFakeTasks
+	lose        bool
+	late        *launcherTaskDefinition
+	lateEnabled bool
+	at          int
+}
+
+func (l *launcherLateTasks) Inspect(ctx context.Context, name string) (launcherTaskState, error) {
+	if l.late != nil {
+		if l.at--; l.at == 0 {
+			l.state.Exists, l.state.Definition, l.state.Enabled, l.late = true, *l.late, l.lateEnabled, nil
+		}
+	}
+	return l.launcherFakeTasks.Inspect(ctx, name)
+}
+
+func (l *launcherLateTasks) Register(ctx context.Context, def launcherTaskDefinition, enabled bool) error {
+	if l.lose {
+		d := def
+		l.late, l.lateEnabled = &d, enabled
+		return errors.New("injected: no answer after 20 s")
+	}
+	return l.launcherFakeTasks.Register(ctx, def, enabled)
+}
+
+// A lost registration applied late during the next installation must not lock out
+// later installations, whether or not a task existed before, while foreign tasks
+// remain refused.
+func TestLauncherWindowsInstallSurvivesLateRegistration(t *testing.T) {
+	const id = "p-0123456789abcdef"
+	makePaths := func(t *testing.T) (launcherPaths, *app, string) {
+		t.Helper()
+		home := filepath.Join(t.TempDir(), "home")
+		dir := filepath.Join(home, ".config", "vecnet", "launcher", id)
+		if err := platform.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := launcherPaths{
+			Name:     "launch",
+			Config:   filepath.Join(dir, "config.json"),
+			Manifest: filepath.Join(dir, "install.json"),
+			Unit:     filepath.Join(dir, "vecnet-launcher-"+id+".task.json"),
+			Data:     filepath.Join(home, ".local", "share", "vecnet-launcher"),
+		}
+		a := &app{ctx: context.Background(), getenv: func(string) string { return "" }, stdout: io.Discard, stderr: io.Discard}
+		return p, a, home
+	}
+	unitFor := func(t *testing.T, p launcherPaths, home, tag string) ([]byte, launcherTaskDefinition) {
+		t.Helper()
+		m := launcherInstall{
+			Node:      filepath.Join(home, "node.exe"),
+			Entry:     filepath.Join(p.Data, "snapshots", strings.Repeat("a", 64), "connectors", "launcher", "src", "main.ts"),
+			VecnetBin: filepath.Join(home, "vecnet.exe"),
+			Source:    "embedded",
+			Snapshot:  filepath.Join(p.Data, "snapshots", strings.Repeat("a", 64)),
+		}
+		raw, err := launcherWindowsUnit(m, p.Config, filepath.Join(home, ".config", "vecnet", "config.toml"), home, `C:\tools;C:\`+tag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		def, err := launcherDecodeTask([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []byte(raw), def
+	}
+	installStep := func(t *testing.T, a *app, p launcherPaths, raw []byte) error {
+		t.Helper()
+		apply, err := a.launcherWindowsPrepareInstall(p, raw, true, false)
+		if err != nil {
+			return err
+		}
+		root, err := launcherOpenDir(filepath.Dir(p.Unit), filepath.Dir(p.Unit), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = launcherAtomicWrite(root, filepath.Base(p.Unit), raw)
+		root.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return apply()
+	}
+
+	for _, exists := range []bool{false, true} {
+		for _, at := range []int{1, 2, 3} {
+			for _, nextSame := range []bool{true, false} {
+				name := fmt.Sprintf("exists=%t/at=%d/same=%t", exists, at, nextSame)
+				t.Run(name, func(t *testing.T) {
+					p, a, home := makePaths(t)
+					mgr := &launcherFakeTasks{}
+					late := &launcherLateTasks{launcherFakeTasks: mgr}
+					orig := newLauncherTaskController
+					newLauncherTaskController = func(*app) (launcherTaskController, error) { return late, nil }
+					t.Cleanup(func() { newLauncherTaskController = orig })
+
+					if exists {
+						raw0, _ := unitFor(t, p, home, "zero")
+						if err := installStep(t, a, p, raw0); err != nil {
+							t.Fatalf("initial install: %v", err)
+						}
+					}
+
+					raw1, _ := unitFor(t, p, home, "one")
+					raw2, def2 := unitFor(t, p, home, "two")
+					raw3, def3 := unitFor(t, p, home, "three")
+
+					late.lose, late.at = true, at
+					if err := installStep(t, a, p, raw1); err == nil {
+						t.Fatal("lost registration reported success")
+					}
+					late.lose = false
+					err2 := installStep(t, a, p, raw2)
+					if at == 1 && err2 != nil {
+						t.Fatalf("at=1 install two failed: %v", err2)
+					}
+					if at > 1 && err2 == nil {
+						t.Fatalf("at=%d install two did not notice late registration", at)
+					}
+
+					followRaw, followDef := raw2, def2
+					if !nextSame {
+						followRaw, followDef = raw3, def3
+					}
+					if err := installStep(t, a, p, followRaw); err != nil {
+						t.Fatalf("follow-up install refused: %v", err)
+					}
+					if !mgr.state.Exists || !reflect.DeepEqual(mgr.state.Definition, followDef) {
+						t.Fatalf("task not updated to follow-up: %+v", mgr.state.Definition)
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("refuses custom task never written by vecnet", func(t *testing.T) {
+		p, a, home := makePaths(t)
+		mgr := launcherUseFakeTasks(t)
+		raw1, _ := unitFor(t, p, home, "one")
+		if err := installStep(t, a, p, raw1); err != nil {
+			t.Fatal(err)
+		}
+		raw2, _ := unitFor(t, p, home, "two")
+		mgr.failRegister = true
+		if err := installStep(t, a, p, raw2); err == nil {
+			t.Fatal("expected failure")
+		}
+		// Replace the live task with a definition vecnet never wrote.
+		_, foreign := unitFor(t, p, home, "custom-never-written")
+		mgr.state.Definition = foreign
+		mgr.failRegister = false
+		mgr.calls = nil
+		raw3, _ := unitFor(t, p, home, "three")
+		if err := installStep(t, a, p, raw3); err == nil || !strings.Contains(err.Error(), "preserve custom task") {
+			t.Fatalf("foreign task not refused: %v", err)
+		}
+		if strings.Contains(strings.Join(mgr.calls, "\n"), "register ") {
+			t.Fatalf("foreign task overwritten: %v", mgr.calls)
+		}
+	})
+
+	t.Run("bounds carried-over definitions", func(t *testing.T) {
+		p, a, home := makePaths(t)
+		mgr := launcherUseFakeTasks(t)
+		mgr.failRegister = true
+		var defs []launcherTaskDefinition
+		for i := range launcherInstallPendingMax + 4 {
+			raw, def := unitFor(t, p, home, fmt.Sprintf("try-%d", i))
+			defs = append(defs, def)
+			if err := installStep(t, a, p, raw); err == nil {
+				t.Fatalf("try %d unexpectedly succeeded", i)
+			}
+		}
+		pendingPath := filepath.Join(filepath.Dir(p.Unit), launcherInstallPendingFile)
+		var pending launcherInstallPending
+		if err := json.Unmarshal(launcherTestRead(t, pendingPath), &pending); err != nil {
+			t.Fatal(err)
+		}
+		if len(pending.Known) != launcherInstallPendingMax {
+			t.Fatalf("pending.Known has %d entries, want bound %d", len(pending.Known), launcherInstallPendingMax)
+		}
+		// Newest definitions remain recognized; the oldest evicted one is no longer carried.
+		if !slices.ContainsFunc(pending.Known, func(d launcherTaskDefinition) bool { return reflect.DeepEqual(d, defs[len(defs)-1]) }) {
+			t.Fatal("newest definition missing from pending.Known")
+		}
+		if slices.ContainsFunc(pending.Known, func(d launcherTaskDefinition) bool { return reflect.DeepEqual(d, defs[0]) }) {
+			t.Fatal("oldest definition was not evicted past bound")
+		}
+	})
+
+	t.Run("reads legacy install-pending.json without known", func(t *testing.T) {
+		for _, pickNew := range []bool{false, true} {
+			p, a, home := makePaths(t)
+			mgr := launcherUseFakeTasks(t)
+			_, defLive := unitFor(t, p, home, "legacy-live")
+			_, defNew := unitFor(t, p, home, "legacy-new")
+			legacy := struct {
+				Schema int                    `json:"schema"`
+				Live   launcherTaskDefinition `json:"live"`
+				New    launcherTaskDefinition `json:"new"`
+			}{1, defLive, defNew}
+			root, err := launcherOpenDir(filepath.Dir(p.Unit), filepath.Dir(p.Unit), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = launcherDurableWrite(root, launcherInstallPendingFile, launcherManagedJSON(legacy), 0o600)
+			root.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			live := defLive
+			if pickNew {
+				live = defNew
+			}
+			mgr.state = launcherTaskState{Exists: true, Enabled: true, Definition: live}
+			rawNext, defNext := unitFor(t, p, home, "after-legacy")
+			if err := installStep(t, a, p, rawNext); err != nil {
+				t.Fatalf("pickNew=%t: install after legacy pending note failed: %v", pickNew, err)
+			}
+			if !reflect.DeepEqual(mgr.state.Definition, defNext) {
+				t.Fatalf("pickNew=%t: task not updated: %+v", pickNew, mgr.state.Definition)
+			}
+		}
+	})
+}
