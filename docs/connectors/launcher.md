@@ -205,6 +205,7 @@ ACP, native Codex and Paseo jobs work in a directory of their own, named after t
 - A workspace stays while another file system or directory is mounted at it, below it or in the Git directory of the worktree (`.git/worktrees/<job id>` in the project's repository), because a removal would delete the files there too. On Linux the launcher finds a mount without touching it, elsewhere by its device number.
 - An existing project root is never touched.
 - A workspace stays while its session may still run: an ACP session that was open when the launcher stopped, a Codex thread that is not settled, and a Paseo agent that the bridge lists as live or cannot be asked about.
+- The workspace of a Codex thread that another client archived, or that Codex has no record of any more, stays for good, because somebody may open the thread again. The log says so once; when nobody needs the thread any more, remove the workspace by hand as described below.
 
 These limits are accepted:
 

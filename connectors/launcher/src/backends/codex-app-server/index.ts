@@ -56,6 +56,8 @@ interface Owned {
   model?: string; provider?: string; effort?: string;
   title?: string;
   parked?: boolean;
+  /** Codex last answered that it does not give the thread back. The sweep says so. */
+  kept?: boolean;
   workspaceMode?: WorkspaceMode;
 }
 const schema = {
@@ -136,6 +138,14 @@ export default definePlugin<CodexConfig>({
         throw e;
       }
     }
+    /** Changes only that field: `o` can be older than the stored record. */
+    function noteKept(o: Owned, kept: boolean) {
+      if (!!o.kept === kept) return;
+      const key = 'session:' + o.tag;
+      try { ctx.store.set(key, JSON.stringify({ ...JSON.parse(ctx.store.get(key)!), kept })); } catch { return; } // Only a line in the log depends on it.
+      for (const x of [o, handles.get(o.id!)?.o]) if (x) x.kept = kept;
+    }
+    function sessionKept(e: unknown, o: Owned): SessionKept { noteKept(o, true); return new SessionKept((e as Error).message); }
     function ref(o: Owned): SessionRef {
       if (!o.id) throw new Error('Codex launch outcome unknown');
       return { backend: 'codex-app-server', host: ctx.host, id: o.id,
@@ -344,6 +354,7 @@ export default definePlugin<CodexConfig>({
           this.verified = false;
           const result = started ?? await r.call<Obj>('thread/resume', { threadId: this.ref.id, excludeTurns: true,
             ...(spawnPolicy(this.o.mode).sandbox === 'workspace-write' ? { config: workspaceWrite } : {}) }, 15000);
+          noteKept(this.o, false);
           await validateEffective(this.o, result);
           if (connection === r) { this.verified = true; this.subscribedTo = r; }
           // A new thread has not been asked anything yet: ensure() subscribes again.
@@ -630,7 +641,7 @@ export default definePlugin<CodexConfig>({
         this.looked = await stopTurn(this.ref.id, active.id) ? undefined : active.id;
       }
       async activity() {
-        await this.refresh().catch(e => { throw keeps(e, this.o) ? new SessionKept((e as Error).message) : e; }); const active = await activeTurn(this.ref.id);
+        await this.refresh().catch(e => { throw keeps(e, this.o) ? sessionKept(e, this.o) : e; }); const active = await activeTurn(this.ref.id);
         this.activeTurn = this.looked = active?.id;
         return { turnRunning: !!active, openApprovals: this.pending.size || (this.current.kind === 'waiting_approval' ? 1 : 0), queuedInputs: 0,
           backgroundTasks: { known: 0, observable: false }, lastActivityAt: this.lastActivity };
@@ -646,7 +657,7 @@ export default definePlugin<CodexConfig>({
           }
           catch (e) {
             // Codex says the same of a thread that somebody else archived and of one that it lost. The answer to a resume tells.
-            if (noRollout(e, this.ref.id)) await rpc().then(r => this.subscribe(r)).catch(why => { if (keeps(why, this.o)) throw new SessionKept((e as Error).message); });
+            if (noRollout(e, this.ref.id)) await rpc().then(r => this.subscribe(r)).catch(why => { if (keeps(why, this.o)) throw sessionKept(e, this.o); });
             throw e instanceof CodexRpcError && e.code === -1 ? new SettleUnfinished(e.message) : e;
           }
           this.o.settled = true; this.o.phase = 'settled';
@@ -731,7 +742,7 @@ export default definePlugin<CodexConfig>({
           const h = await attach(o, hooks); return { found: h.state().kind === 'parked' ? 'parked' : 'live', handle: h };
         } catch (error) {
           if (o.archiving && archivedRefusal(error, o.id!, 'thread/resume')) { save({ ...o, settled: true, phase: 'settled' }); return { found: 'none' }; }
-          if (keeps(error, o)) throw new SessionKept((error as Error).message);
+          if (keeps(error, o)) throw sessionKept(error, o);
           // Only a definitive refusal of a proven, still-zero-input launch can
           // authorize failed-launch recovery. Re-read durable flags after RPC.
           const reason = error instanceof EffectivePolicyRefusal ? 'effective_policy' :
@@ -778,7 +789,7 @@ export default definePlugin<CodexConfig>({
         const o = owned().find(x => x.tag === r.extra?.tag && (!r.id || x.id === r.id));
         if (!o) return { removed: false, reason: 'missing_workspace_metadata' };
         if (o.workspaceMode === 'project-root') return { removed: false, reason: 'project_root_retained' };
-        if (!o.settled && (o.id || o.phase !== 'allocated')) return { removed: false, reason: 'session_not_settled' };
+        if (!o.settled && !o.kept && (o.id || o.phase !== 'allocated')) return { removed: false, reason: 'session_not_settled' };
         let workspace: string;
         try {
           if (await hasMount(o.workspace)) return { removed: false, reason: 'mounted_directory' };
@@ -786,6 +797,7 @@ export default definePlugin<CodexConfig>({
         }
         catch (error) { return { removed: false, reason: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing_workspace_metadata' : 'workspace_unverifiable' }; }
         if (workspace !== o.workspace) return { removed: false, reason: 'workspace_mismatch' };
+        if (!o.settled && o.kept) return { removed: false, reason: 'session_kept' }; // Somebody may open the thread again.
         try {
           if (o.workspaceMode === 'temp') {
             // An empty one is what a failed launch left. Not recursive: something can be written to it meanwhile.
