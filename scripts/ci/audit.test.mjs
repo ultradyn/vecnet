@@ -185,19 +185,30 @@ test('the web UI tests run in the Linux Node job and nowhere else',()=>{
 });
 
 test('every system runs each Node group exactly once',()=>{
- const jobs=jobsOf(workflowText('release.yml')),shared=stepsOf(jobs.get('test-node-linux')),e2e=stepsOf(jobs.get('test-e2e'));
+ const jobs=jobsOf(workflowText('release.yml')),shared=stepsOf(jobs.get('test-node-linux')),extra=stepsOf(jobs.get('test-node-linux-extra')),e2e=stepsOf(jobs.get('test-e2e'));
  // The loop below reads the steps once for all three systems: these jobs must run them, each on its own system, and nothing may switch one off.
  for(const [job,runner,steps] of [['test-node-linux','ubuntu-24.04','&node-steps'],['test-node-windows-x64','windows-2025','*node-steps'],['test-node-windows-arm','windows-11-arm','*node-steps']]){
   const text=jobs.get(job),head=text.slice(0,text.indexOf('\n    steps:'));
   assert.equal(field(head,'runs-on'),runner,job);assert.equal(field(text,'steps'),steps,job);assert.equal(field(head,'if'),undefined,job);
  }
+ {
+  const text=jobs.get('test-node-linux-extra'),head=text.slice(0,text.indexOf('\n    steps:'));
+  assert.equal(field(head,'name'),'test-node-extra (ubuntu-24.04)');
+  assert.equal(field(head,'runs-on'),'ubuntu-24.04');
+  assert.equal(field(head,'if'),undefined);
+  assert.deepEqual(field(head,'needs').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).sort(),['build','target']);
+ }
  assert.equal(field(jobs.get('test-e2e'),'runner'),'[ubuntu-24.04, windows-2025, windows-11-arm]');
  assert.deepEqual(e2e.map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs e2e 0 (\d+)$/)?.[1],field(step,'if')]).filter(([,group])=>group!==undefined),[0,1,2,3].map(g=>[`e2e complete group ${g+1} of 4`,String(g),undefined]));
- for(const step of [...shared,...e2e])assert.equal(field(step,'continue-on-error'),undefined);
+ for(const step of [...shared,...extra,...e2e])assert.equal(field(step,'continue-on-error'),undefined);
  for(const [os,arch,runner] of [['Linux','X64','ubuntu-24.04'],['Windows','X64','windows-2025'],['Windows','ARM64','windows-11-arm']]){
   const extract=list=>list.filter(step=>condition(field(step,'if')??'true',{runner:{os,arch}}))
    .map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs node 0 (\d+)$/)?.[1]]).filter(([,group])=>group!==undefined);
-  const byJob=[[`test-node (${runner})`,extract(shared)],[`test-e2e (${runner})`,extract(e2e)]];
+  const byJob=[
+   [`test-node (${runner})`,extract(shared)],
+   ...(os==='Linux'?[[`test-node-extra (${runner})`,extract(extra)]]:[]),
+   [`test-e2e (${runner})`,extract(e2e)],
+  ];
   for(const [jobName,ran] of byJob){
    assert.deepEqual(ran.map(([,group])=>Number(group)).sort((a,b)=>a-b),nodeJobGroups[jobName],jobName);
    for(const [name,group] of ran)assert.equal(name,`node complete group ${Number(group)+1} of ${nodeGroups}`);
@@ -400,6 +411,8 @@ test('package tests do not delay the Go test wave',()=>{
   const text=jobs.get(name),head=text.slice(0,text.indexOf('\n    steps:'));
   assert.equal(field(head,'if'),undefined,name);
  }
+ // Extra Linux connector job waits for build so it queues behind the Go test wave.
+ assert.deepEqual(needs('test-node-linux-extra'),['build','target']);
  // Linux package tests run right after build while runners are idle before Go compiles finish.
  assert.deepEqual(needs('test-artifact-linux'),['build']);
  // Windows package tests wait until every Go producer and the x64 Node milestone have finished.
@@ -539,7 +552,7 @@ test('a stalled Go cache download is given up in time to compile without it',()=
 
 test('every artifact download retries a silent transfer and refuses a wrong digest',()=>{
  const steps=[...jobsOf(workflowText('release.yml')).values()].flatMap(stepsOf).filter(step=>step.includes('actions/download-artifact@'));
- assert.equal(steps.length,7);
+ assert.equal(steps.length,8);
  for(const step of steps){
   // v5 reported a transfer that fell silent as a success, with part of the files, and only warned about a wrong digest.
   assert.match(step,/uses: actions\/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8\.0\.2$/m);

@@ -25,10 +25,11 @@ test('weighted dynamic files and case shards conserve new files without duplicat
 });
 
 test('shards with costs of their own are placed by them, not by their mean',()=>{
- const profile={a:{seconds:[10,10,10,40]},b:{seconds:[10,10,10,40]},c:{seconds:20}};
- const plan=planNode(['a','b','c'],profile);
- assert.deepEqual(plan.flat().filter(t=>t.file==='a').map(t=>[t.shard,t.shards,t.seconds]).sort(),[[0,4,10],[1,4,10],[2,4,10],[3,4,40]]);
- assert.deepEqual(plan.map(tasks=>tasks.reduce((n,t)=>n+t.seconds,0)).sort(),[20,20,20,20,40,40],'the two long shards are in two groups');
+ const fillers=Array.from({length:nodeGroups-4},(_,i)=>`c${i}`);
+ const profile={a:{seconds:[10,10,10,40]},b:{seconds:[10,10,10,40]},...Object.fromEntries(fillers.map(f=>[f,{seconds:20}]))};
+ const plan=planNode(['a','b',...fillers],profile);
+ assert.deepEqual(plan.flat().filter(t=>t.file==='a').map(t=>[t.shard,t.shards,t.seconds]).sort((x,y)=>x[0]-y[0]),[[0,4,10],[1,4,10],[2,4,10],[3,4,40]]);
+ assert.deepEqual(plan.map(tasks=>tasks.reduce((n,t)=>n+t.seconds,0)).sort((x,y)=>x-y),[...Array(nodeGroups-4).fill(20),30,30,40,40],'the two long shards are in two groups');
  for(const seconds of [[],[1,0],[1,Number.NaN],[1,'2'],Array(nodeGroups+1).fill(1)])assert.throws(()=>planNode(['a'],{a:{seconds}}),/invalid/,JSON.stringify(seconds));
  assert.throws(()=>planNode(['a'],{a:{seconds:[1,1],shards:4}}),/invalid/,'a list says the number of shards itself');
 });
@@ -39,6 +40,8 @@ test('a hosted Linux or Windows group runs three files at once, every other plac
 });
 
 test('nodeJobGroups partitions every connector group exactly once on every platform',()=>{
+ assert.equal(nodeGroups,12);
+ assert.ok(Object.hasOwn(nodeJobGroups,'test-node-extra (ubuntu-24.04)'));
  for(const runner of ['ubuntu-24.04','windows-2025','windows-11-arm']){
   const entries=Object.entries(nodeJobGroups).filter(([name])=>name.endsWith(`(${runner})`));
   assert.ok(entries.length>=2,runner);
@@ -56,11 +59,11 @@ test('discovered inventory splits only the measured large files, each shard in i
  const paseo='connectors/launcher/test/backends/paseo.test.ts';
  const daemon='connectors/launcher/test/daemon.test.ts';
  const split={
-  windows:{[paseo]:4,[windowsFile]:4,[daemon]:6,'connectors/launcher/test/deadline.test.ts':4,'connectors/launcher/test/dispatch.test.ts':2,
-   'connectors/launcher/test/acp-workspace.test.ts':4,'connectors/launcher/test/worktrees.test.ts':4},
+  windows:{[paseo]:9,[windowsFile]:4,[daemon]:12,'connectors/launcher/test/deadline.test.ts':6,'connectors/launcher/test/dispatch.test.ts':2,
+   'connectors/launcher/test/acp-workspace.test.ts':4,'connectors/launcher/test/worktrees.test.ts':6},
   // Windows skips the tests of the Codex engine files.
-   linux:{[paseo]:4,[daemon]:4,'connectors/launcher/test/backends/codex-app-server.test.ts':4,'connectors/launcher/test/codex-engine-3.test.ts':2,'connectors/launcher/test/codex-engine-4.test.ts':6,
-    'connectors/launcher/test/codex-engine-system-error.test.ts':4},
+  linux:{[paseo]:4,[daemon]:6,'connectors/launcher/test/backends/codex-app-server.test.ts':8,'connectors/launcher/test/codex-engine-3.test.ts':2,'connectors/launcher/test/codex-engine-4.test.ts':12,
+   'connectors/launcher/test/codex-engine-system-error.test.ts':8},
  };
  const added='connectors/launcher/test/new-unprofiled-file.test.ts';
  const discovered=new Set(files.map(normalize));
@@ -212,5 +215,5 @@ test('suite dynamically discovers every file and executes all shard roots exactl
  const all=outputs.join('\n');
  assert.deepEqual([...all.matchAll(/# CONSERVE (\d+)/g)].map(m=>Number(m[1])).sort((a,b)=>a-b),Array.from({length:17},(_,i)=>i));
  assert.equal([...all.matchAll(/# NEW_FILE/g)].length,1);
- assert.equal([...all.matchAll(/ci-node-shard registered=17 selected=/g)].length,4);
+ assert.equal([...all.matchAll(/ci-node-shard registered=17 selected=/g)].length,process.platform==='win32'?9:4);
 });
