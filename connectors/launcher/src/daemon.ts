@@ -343,23 +343,54 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     };
     const exec = pluginContext({ host: cfg.host, log, ledger, id: 'daemon', clock }).exec;
     // The launcher, never the agent, pushes the launch branch, and only that branch.
-    async function deliver(job: JobRow, r: SettleResult): Promise<{ pushed: boolean }> {
+    async function deliver(job: JobRow, r: SettleResult, opts?: { signal?: AbortSignal; checkRemote?: boolean; checkOnly?: boolean }): Promise<{ pushed: boolean; started?: boolean }> {
       const branch = r.branch ?? job.branch;
       if (branch !== `launch/${job.jobId}` || !job.workspace || !isAbsolute(job.workspace)) return { pushed: false };
+      const deliverSignal = opts?.signal;
+      if (!opts?.checkRemote && deliverSignal?.aborted) return { pushed: false };
       try {
         // The agent can edit the workspace's hooks and config: run none of them,
         // and push to the remote configured in the operator's own checkout.
         const project = Object.hasOwn(cfg.projects, job.project) ? cfg.projects[job.project] : undefined;
         if (!project) return { pushed: false };
-        const remote = await exec(['git', '-C', project.repo_root, 'remote', 'get-url', '--push', 'origin'], { timeoutMs: 30_000 });
+        const remote = await exec(['git', '-C', project.repo_root, 'remote', 'get-url', '--push', 'origin'],
+          { timeoutMs: 30_000, ...(opts?.checkRemote ? {} : { signal: deliverSignal }) });
+        if (!opts?.checkRemote && deliverSignal?.aborted) return { pushed: false };
         const url = remote.stdout.trim();
         if (remote.code !== 0 || !url || /\s/.test(url) || url.startsWith('-') || /^ext::/i.test(url)) { log.warn('launch branch push skipped: no usable origin', { jobId: job.jobId }); return { pushed: false }; }
+        if (opts?.checkRemote) {
+          // After a crash inside deliver(), one git ls-remote look tells whether the job's head already landed at origin.
+          let head = r.headSha;
+          if (!head) {
+            const rev = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', job.workspace,
+              'rev-parse', '--verify', `refs/heads/${branch}^{commit}`], { timeoutMs: 30_000, env: { GIT_CONFIG_NOSYSTEM: '1' } });
+            if (rev.code === 0) head = rev.stdout.trim();
+          }
+          if (head && /^[0-9a-f]{40,64}$/i.test(head)) {
+            const listed = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.sshCommand=ssh', '-c', 'core.fsmonitor=false',
+              '-c', 'protocol.ext.allow=never', '-C', project.repo_root, 'ls-remote', '--heads', url, `refs/heads/${branch}`],
+              { timeoutMs: PUSH_TIMEOUT_MS, env: { GIT_CONFIG_NOSYSTEM: '1' } });
+            if (listed.code === 0) {
+              const found = listed.stdout.split(/\r?\n/).some(line => {
+                const [sha, ref] = line.trim().split(/\s+/);
+                return sha?.toLowerCase() === head!.toLowerCase() && ref === `refs/heads/${branch}`;
+              });
+              if (found) return { pushed: true, started: true };
+            }
+          }
+          if (opts.checkOnly) return { pushed: false };
+        }
+        // Nothing awaits between this check and starting git push. Once push has started, it is not interrupted so the result stays truthful.
+        if (deliverSignal?.aborted || hasCancelFor(ledger, job)) return { pushed: false };
         const res = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.sshCommand=ssh', '-c', 'core.fsmonitor=false',
           '-c', 'protocol.ext.allow=never', '-C', job.workspace,
           'push', '--no-verify', url, `refs/heads/${branch}:refs/heads/${branch}`], { timeoutMs: PUSH_TIMEOUT_MS, env: { GIT_CONFIG_NOSYSTEM: '1' } });
         if (res.code !== 0) log.warn('launch branch push failed', { jobId: job.jobId, code: res.code });
-        return { pushed: res.code === 0 };
-      } catch { log.warn('launch branch push failed', { jobId: job.jobId }); return { pushed: false }; }
+        return { pushed: res.code === 0, started: true };
+      } catch {
+        if (!deliverSignal?.aborted) log.warn('launch branch push failed', { jobId: job.jobId });
+        return { pushed: false };
+      }
     }
 
     // 5. The idle clock.

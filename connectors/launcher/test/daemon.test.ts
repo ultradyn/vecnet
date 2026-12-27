@@ -2342,3 +2342,167 @@ test('reattachAll re-reads each job before reattach so a job ended during an ear
     assert.equal(h.inspect(l => l.job(j2)!.reattachPending), false);
   }
 });
+
+test('deliver cancel handling: aborts before git push, lets an already-running git push finish truthfully, and detects an already-landed branch after a crash', { skip: process.platform === 'win32' && 'POSIX PATH wrapper fixture' }, async t => {
+  const realGit = execFileSync(process.platform === 'win32' ? 'where' : 'which', ['git'], { encoding: 'utf8' }).trim().split(/\r?\n/)[0];
+  const makeGitFixture = (name: string, wrapperBody: string) => {
+    const dir = mkdtempSync(join(tmpdir(), `launcher-p4-${name}-`));
+    t.after(() => removeTree(dir));
+    const repo = join(dir, 'repo'), origin = join(dir, 'origin.git'), binDir = join(dir, 'bin'), hooks = join(dir, 'hooks');
+    mkdirSync(repo); mkdirSync(binDir); mkdirSync(hooks);
+    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
+    const git = (...a: string[]) => execFileSync(realGit, ['-c', 'commit.gpgsign=false', ...a], { encoding: 'utf8', env }).trim();
+    git('init', '-q', '--bare', origin);
+    git('init', '-q', '-b', 'master', repo);
+    writeFileSync(join(repo, 'base.txt'), 'base\n');
+    git('-C', repo, 'add', 'base.txt');
+    git('-C', repo, 'commit', '-q', '-m', 'base');
+    git('-C', repo, 'remote', 'add', 'origin', origin);
+    writeFileSync(join(binDir, 'git'), wrapperBody.replaceAll('__HOOKS__', JSON.stringify(hooks)).replaceAll('__REAL_GIT__', JSON.stringify(realGit)), { mode: 0o755 });
+    return { dir, repo, origin, binDir, hooks, git };
+  };
+  const makeBackend = (repo: string) => {
+    const backend = createFakeBackend({ clock: fakeClock(T0), caps: { backgroundTasks: 'opaque' } });
+    const origLaunch = backend.launch.bind(backend);
+    backend.launch = async (spec, hks, sig) => {
+      const handle = await origLaunch(spec, hks, sig);
+      handle.ref.extra = { ...(handle.ref.extra ?? {}), workspace: repo, branch: spec.branch };
+      const origSettle = handle.settle.bind(handle);
+      handle.settle = async m => ({ ...(await origSettle(m)), branch: spec.branch });
+      return handle;
+    };
+    return backend;
+  };
+  const commitBranch = (git: (...a: string[]) => string, repo: string, jobId: string) => {
+    git('-C', repo, 'checkout', '-q', '-b', `launch/${jobId}`);
+    writeFileSync(join(repo, 'work.txt'), `work-${jobId}\n`);
+    git('-C', repo, 'add', 'work.txt');
+    git('-C', repo, 'commit', '-q', '-m', 'work');
+    const sha = git('-C', repo, 'rev-parse', 'HEAD');
+    git('-C', repo, 'checkout', '-q', 'master');
+    return sha;
+  };
+
+  // 1. Cancel admitted during deliver() git remote get-url aborts before git push and ends as cancelled.
+  {
+    const fx = makeGitFixture('remote', `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2), hooks = __HOOKS__;
+if (args.includes('remote') && args.includes('get-url')) {
+  writeFileSync(join(hooks, 'entered-remote'), '1');
+  const end = Date.now() + 8000;
+  while (!existsSync(join(hooks, 'release-remote')) && Date.now() < end) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+  }
+}
+const r = spawnSync(__REAL_GIT__, args, { stdio: 'inherit' });
+process.exit(r.status ?? 1);
+`);
+    const origPath = process.env.PATH;
+    process.env.PATH = `${fx.binDir}:${origPath}`;
+    try {
+      const backend = makeBackend(fx.repo);
+      const h = await harness(t, { backend, cfg: { projects: { repo: { repo_root: fx.repo, base_ref: 'master' } } } });
+      const { jobId, thread } = await launched(h, { deliver: { push_branch: true } });
+      commitBranch(fx.git, fx.repo, jobId);
+      h.inspect(l => l.updateJob(jobId, { workspace: fx.repo, branch: `launch/${jobId}` }));
+      backend.finishTurn(jobId, 'done');
+      await until(() => h.replies(thread).length === 1, 'turn 1');
+      void h.push('delivery', control(thread, jobId, 'settle'));
+      await until(() => existsSync(join(fx.hooks, 'entered-remote')), 'deliver inside git remote get-url');
+      await h.push('delivery', control(thread, jobId, 'cancel'));
+      await until(() => h.inspect(l => l.job(jobId)?.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'ended');
+      const pushedRefs = fx.git('-C', fx.origin, 'for-each-ref', '--format=%(refname:short)').split('\n').filter(Boolean);
+      const terminal = h.statuses(jobId).find(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+      assert.deepEqual(pushedRefs, [], 'git push must not run behind admitted cancel');
+      assert.equal(terminal?.state, 'cancelled');
+    } finally { process.env.PATH = origPath; }
+  }
+
+  // 2. Cancel arriving AFTER git push has already started does not interrupt git push and reports succeeded with pushed: true.
+  {
+    const fx = makeGitFixture('push', `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2), hooks = __HOOKS__;
+if (args.includes('push')) {
+  writeFileSync(join(hooks, 'entered-push'), '1');
+  const end = Date.now() + 8000;
+  while (!existsSync(join(hooks, 'release-push')) && Date.now() < end) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+  }
+}
+const r = spawnSync(__REAL_GIT__, args, { stdio: 'inherit' });
+process.exit(r.status ?? 1);
+`);
+    const origPath = process.env.PATH;
+    process.env.PATH = `${fx.binDir}:${origPath}`;
+    try {
+      const backend = makeBackend(fx.repo);
+      const h = await harness(t, { backend, cfg: { projects: { repo: { repo_root: fx.repo, base_ref: 'master' } } } });
+      const { jobId, thread } = await launched(h, { deliver: { push_branch: true } });
+      commitBranch(fx.git, fx.repo, jobId);
+      h.inspect(l => l.updateJob(jobId, { workspace: fx.repo, branch: `launch/${jobId}` }));
+      backend.finishTurn(jobId, 'done');
+      await until(() => h.replies(thread).length === 1, 'turn 1');
+      void h.push('delivery', control(thread, jobId, 'settle'));
+      await until(() => existsSync(join(fx.hooks, 'entered-push')), 'deliver inside git push');
+      await h.push('delivery', control(thread, jobId, 'cancel'));
+      await settle(40);
+      writeFileSync(join(fx.hooks, 'release-push'), '1');
+      await until(() => h.inspect(l => l.job(jobId)?.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'ended');
+      const pushedRefs = fx.git('-C', fx.origin, 'for-each-ref', '--format=%(refname:short)').split('\n').filter(Boolean);
+      const terminal = h.statuses(jobId).find(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+      assert.deepEqual(pushedRefs, [`launch/${jobId}`], 'already-running git push completes');
+      assert.equal(terminal?.state, 'succeeded');
+      assert.equal((terminal?.output as Record<string, unknown>)?.pushed, true);
+    } finally { process.env.PATH = origPath; }
+  }
+
+  // 3. Crash inside deliver() after branch landed at origin with the job's head: restarted launcher reports pushed: true even with a queued cancel.
+  {
+    const fx = makeGitFixture('crash', `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2), hooks = __HOOKS__;
+const r = spawnSync(__REAL_GIT__, args, { stdio: 'inherit' });
+if (args.includes('push') && r.status === 0) {
+  writeFileSync(join(hooks, 'pushed-ok'), '1');
+  const end = Date.now() + 8000;
+  while (!existsSync(join(hooks, 'release-after-push')) && Date.now() < end) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+  }
+}
+process.exit(r.status ?? 1);
+`);
+    const origPath = process.env.PATH;
+    process.env.PATH = `${fx.binDir}:${origPath}`;
+    try {
+      const backend = makeBackend(fx.repo);
+      const h = await harness(t, { backend, cfg: { projects: { repo: { repo_root: fx.repo, base_ref: 'master' } } } });
+      const { jobId, thread } = await launched(h, { deliver: { push_branch: true } });
+      const headSha = commitBranch(fx.git, fx.repo, jobId);
+      h.inspect(l => l.updateJob(jobId, { workspace: fx.repo, branch: `launch/${jobId}` }));
+      backend.finishTurn(jobId, 'done');
+      await until(() => h.replies(thread).length === 1, 'turn 1');
+      void h.push('delivery', control(thread, jobId, 'settle'));
+      await until(() => existsSync(join(fx.hooks, 'pushed-ok')), 'git push landed on origin before crash');
+      const c = control(thread, jobId, 'cancel');
+      h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p4-crash', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+      h.daemon.crash();
+      writeFileSync(join(fx.hooks, 'release-after-push'), '1');
+      await settle(40);
+      await h.restart({ backends: new Map([['fake', backend]]) });
+      await until(() => h.inspect(l => l.job(jobId)?.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'ended after restart');
+      const terminal = h.statuses(jobId).find(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+      assert.equal(fx.git('-C', fx.origin, 'rev-parse', `refs/heads/launch/${jobId}`), headSha);
+      assert.equal(terminal?.state, 'succeeded', 'must not falsely cancel or say pushed:false when branch is at remote with job head');
+      assert.equal((terminal?.output as Record<string, unknown>)?.pushed, true);
+    } finally { process.env.PATH = origPath; }
+  }
+});

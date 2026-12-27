@@ -26,7 +26,7 @@ export interface LaneDeps {
   stopping?: AbortSignal;
   /** Whether the launch prompt has already gone out to the backend for this job. */
   launchPrompted?: () => boolean;
-  deliver(job: JobRow, r: SettleResult): Promise<{ pushed: boolean }>;
+  deliver(job: JobRow, r: SettleResult, opts?: { signal?: AbortSignal; checkRemote?: boolean; checkOnly?: boolean }): Promise<{ pushed: boolean; started?: boolean }>;
   onActivity(jobId: string): void; onEnded(jobId: string): void;
 }
 export interface SessionLane {
@@ -181,7 +181,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   // the chain sees only a text that waits. No input starts a turn meanwhile: it
   // would be credited to this one.
   type Upload = { ev: Finished; cursor: string; place?: UploadPlace; signal: AbortSignal; end(): void; endsIn(ms: number): void; close(): void };
-  let upload: Upload | undefined, cancelling = 0; // And the cancels in the chain.
+  let upload: Upload | undefined, deliverStop: AbortController | undefined, cancelling = 0; // And the cancels in the chain.
+  let recoveredDeliver = false;
   let fence: { promise: Promise<void>; release(): void } | undefined;
   // The finished turn that the stream gave last, until it is recorded. A backend does not give it again once its session is over.
   let unrecorded: { ev: Finished; cursor: string } | undefined, missed = false; // Missed: the stream has to give it again.
@@ -223,7 +224,14 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   /** The end that has begun and is not recorded, also from before a restart. One whose session is over goes first. */
   function begun(): Ending | undefined {
     const saved = ending?.result ? undefined : store.get('ending');
-    if (saved) { const before = JSON.parse(saved) as Ending; if (!ending || before.result) ending = before; }
+    if (saved) {
+      const before = JSON.parse(saved) as Ending;
+      if (!ending || before.result) {
+        // An ended session reloaded from disk without a recorded push may have crashed inside deliver().
+        if (!ending && before.result && before.pushed === undefined && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(before.ended)) recoveredDeliver = true;
+        ending = before;
+      }
+    }
     return ending;
   }
   /** A cancel can also wait in the ingress queue (e.g. behind a message or a crash before dispatch). */
@@ -577,7 +585,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (job().state === 'ended') { ending = undefined; return; }
     let e = begun();
     if (!e) return;
-    if (hasCancel() && e.ended !== 'cancel') e = ending = { ...e, mode: 'cancel', ended: 'cancel', extra: {} };
+    if (hasCancel() && e.ended !== 'cancel' && !(recoveredDeliver && e.result && e.pushed === undefined && job().input.deliver?.push_branch)) {
+      e = ending = { ...e, mode: 'cancel', ended: 'cancel', extra: {} };
+    }
     const { mode, ended, extra } = e;
     const asks = !e.result && mode === 'wrapup' && ended === 'idle_wrapup' && job().input.idle?.wrapup_turn === true, w = asks ? wrapup() : undefined;
     const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); if (!wrapupSure) scheduleRecovery(); };
@@ -623,8 +633,30 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     }
     const result = e.result ?? { workspaceKept: true };
     // Look again directly before deliver() so a cancel that arrived during settle() stops the push and ends as cancelled.
-    const final = hasCancel() && e.ended !== 'cancel' ? { ...e, mode: 'cancel' as const, ended: 'cancel' as const, extra: {} } : e;
-    final.pushed ??= !!job().input.deliver?.push_branch && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(final.ended) && (await deps.deliver(job(), result)).pushed;
+    const checkRemote = recoveredDeliver && e.pushed === undefined;
+    let final = hasCancel() && e.ended !== 'cancel' && !checkRemote ? { ...e, mode: 'cancel' as const, ended: 'cancel' as const, extra: {} } : e;
+    if (final.pushed === undefined) {
+      if (job().input.deliver?.push_branch && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(final.ended)) {
+        const ac = deliverStop = new AbortController();
+        if (hasCancel()) ac.abort();
+        let res: { pushed: boolean; started?: boolean };
+        try {
+          res = await deps.deliver(job(), result, { signal: ac.signal, ...(checkRemote ? { checkRemote: true, checkOnly: hasCancel() } : {}) });
+        } finally {
+          if (deliverStop === ac) deliverStop = undefined;
+        }
+        if (jobOver) return;
+        recoveredDeliver = false;
+        final.pushed = res.pushed;
+        if (res.pushed) {
+          e.pushed = true;
+          try { store.set('ending', JSON.stringify(e)); } catch { /* It is in memory, and the next try stores it. */ }
+        }
+        if (!res.pushed && !res.started && hasCancel()) final = { ...final, mode: 'cancel', ended: 'cancel', extra: {} };
+      } else {
+        final.pushed = false;
+      }
+    }
     if (!jobOver) recordEnd(final, result);
   }
   /** The end of the job, its result and its receipts, in one commit. */
@@ -662,7 +694,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     try { await endWait(true); } catch (error) { if (expiries++ < 3) throw error; }
     if (jobOver) return;
     const e = begun();
-    if (e?.result) recordEnd(hasCancel() ? { ...e, mode: 'cancel', ended: 'cancel', extra: {} } : e, e.result); // The session is over, so its end is known.
+    if (e?.result) recordEnd(hasCancel() && !e.pushed ? { ...e, mode: 'cancel', ended: 'cancel', extra: {} } : e, e.result); // The session is over, so its end is known.
     else {
       ledger.tx(() => {
         // The agent may still run: retryPending settles the session when its backend answers again.
@@ -1173,7 +1205,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     // lane resumes it at attach, until the job reaches a terminal state.
     async cancel(by) {
       if (!authorized(by)) return;
-      cancelling++; upload?.end();
+      cancelling++; upload?.end(); deliverStop?.abort();
       try {
         await serial(async () => {
           if (stopped || job().state === 'ended') return;
@@ -1182,7 +1214,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         });
       } finally { cancelling--; }
     },
-    endUpload() { upload?.end(); },
+    endUpload() { upload?.end(); deliverStop?.abort(); },
     park: () => serial(async () => { if (!stopped && job().state !== 'ended' && !closing() && !queuedCancel() && handle?.park) { await handle.park(); if (!jobOver) ledger.updateJob(jobId, { sessionKind: 'parked', parkedAt: clock.now() }); } }),
     settle: (mode, ended, extra) => serial(() => end(mode, ended, extra)),
     expire,
