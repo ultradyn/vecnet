@@ -404,24 +404,33 @@ func hookDeadBinaryProblems(state hookInstallState, profile, file, repair string
 	return problems
 }
 
+// cutWindowsSep splits s around its first Windows path separator (\ or /).
+func cutWindowsSep(s string) (before, after string, ok bool) {
+	i := strings.IndexAny(s, `\/`)
+	if i < 0 {
+		return s, "", false
+	}
+	return s[:i], s[i+1:], true
+}
+
 // hookWindowsAbs reports whether bin is an absolute executable path on Windows.
-// Among paths beginning with a backslash, only UNC paths (\\server\share\...)
-// count: a single leading backslash depends on the current drive. A leading "/"
-// stays absolute because Bash reads /c/dir/vecnet.exe as an absolute path.
+// Among paths beginning with a backslash, only UNC paths (\\server\share\...
+// with either separator) count: a single leading backslash depends on the
+// current drive. A leading "/" stays absolute because Bash reads
+// /c/dir/vecnet.exe as an absolute path.
 func hookWindowsAbs(bin string) bool {
 	if strings.HasPrefix(bin, "/") {
 		return true
 	}
 	if strings.HasPrefix(bin, `\`) {
-		rest, ok := strings.CutPrefix(bin, `\\`)
-		if !ok {
+		if len(bin) < 2 || (bin[1] != '\\' && bin[1] != '/') {
 			return false
 		}
-		server, afterServer, ok := strings.Cut(rest, `\`)
+		server, afterServer, ok := cutWindowsSep(bin[2:])
 		if !ok || server == "" || server == "." || server == ".." {
 			return false
 		}
-		share, tail, ok := strings.Cut(afterServer, `\`)
+		share, tail, ok := cutWindowsSep(afterServer)
 		return ok && share != "" && share != "." && share != ".." && tail != ""
 	}
 	return len(bin) >= 3 && (bin[0] >= 'A' && bin[0] <= 'Z' || bin[0] >= 'a' && bin[0] <= 'z') && bin[1] == ':' && (bin[2] == '\\' || bin[2] == '/')
