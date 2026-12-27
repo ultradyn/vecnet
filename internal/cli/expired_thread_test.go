@@ -259,3 +259,239 @@ func TestCLIAndMCPRelayAddExpiredThreadAdviceForOlderHub(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPExpiredCallerExpiresAt(t *testing.T) {
+	type mcpResult struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		StructuredContent struct {
+			Error struct {
+				Code    string         `json:"code"`
+				Message string         `json:"message"`
+				Details map[string]any `json:"details"`
+			} `json:"error"`
+		} `json:"structuredContent"`
+	}
+	parseResult := func(t *testing.T, label string, raw json.RawMessage) mcpResult {
+		t.Helper()
+		var res mcpResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatalf("%s unmarshal: %v", label, err)
+		}
+		if !res.IsError || res.StructuredContent.Error.Code != "expired" {
+			t.Fatalf("%s = %+v, want isError + expired", label, res)
+		}
+		if len(res.Content) == 0 {
+			t.Fatalf("%s empty content", label)
+		}
+		return res
+	}
+
+	t.Run("real hub: open thread with past expires_at, closed thread, and both past", func(t *testing.T) {
+		env := testhub.Start(t)
+		a, aSec := env.NewPeer("session", "Alice")
+		b, bSec := env.NewPeer("session", "Bob")
+		alice := profileUser(t, env.URL, aSec)
+		bob := profileUser(t, env.URL, bSec)
+
+		sent := alice.send(b, "open thread", "--wake")
+		parentExp := envelope.FormatTime(env.Now.Now().Add(24 * time.Hour))
+		openPastExp := envelope.FormatTime(env.Now.Now().Add(-1 * time.Hour))
+
+		// Open thread + caller past expires_at: hub answer must stay unmodified.
+		openReplies := relayOK(t, bob, []string{
+			relayInit("2025-11-25"),
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+			relayCall(2, "vecnet_reply", map[string]any{
+				"message_id": sent.MessageID, "text": "stale reply", "priority": "wake",
+				"expires_at": openPastExp, "idempotency_key": "s1-open-reply",
+			}),
+			relayCall(3, "vecnet_send", map[string]any{
+				"thread_id": sent.ThreadID, "content": map[string]any{"text": "stale thread send"}, "priority": "wake",
+				"expires_at": openPastExp, "idempotency_key": "s1-open-send-thr",
+			}),
+			relayCall(4, "vecnet_send", map[string]any{
+				"recipients": []string{a}, "in_reply_to": sent.MessageID, "content": map[string]any{"text": "stale ref send"}, "priority": "wake",
+				"expires_at": openPastExp, "idempotency_key": "s1-open-send-ref",
+			}),
+		})
+		relayIDs(t, openReplies, 1, 2, 3, 4)
+		for i, name := range []string{"open vecnet_reply", "open vecnet_send(thread_id)", "open vecnet_send(in_reply_to)"} {
+			res := parseResult(t, name, openReplies[i+1].Result)
+			if res.StructuredContent.Error.Message != "expires_at has passed" {
+				t.Errorf("%s message = %q, want %q", name, res.StructuredContent.Error.Message, "expires_at has passed")
+			}
+			if res.Content[0].Text != "expired: expires_at has passed" {
+				t.Errorf("%s content = %q, want %q", name, res.Content[0].Text, "expired: expires_at has passed")
+			}
+			if strings.Contains(string(openReplies[i+1].Result), "closed") || strings.Contains(string(openReplies[i+1].Result), "new thread") {
+				t.Errorf("%s falsely claimed open thread closed: %s", name, openReplies[i+1].Result)
+			}
+		}
+
+		// Advance past 24h so the thread is closed.
+		env.Now.Advance(24*time.Hour + time.Minute)
+		closedFutureExp := envelope.FormatTime(env.Now.Now().Add(1 * time.Hour))
+		closedPastExp := envelope.FormatTime(env.Now.Now().Add(-1 * time.Hour))
+
+		closedReplies := relayOK(t, bob, []string{
+			relayInit("2025-11-25"),
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+			relayCall(2, "vecnet_reply", map[string]any{
+				"message_id": sent.MessageID, "text": "closed future", "priority": "wake",
+				"expires_at": closedFutureExp, "idempotency_key": "s1-closed-future-reply",
+			}),
+			relayCall(3, "vecnet_send", map[string]any{
+				"thread_id": sent.ThreadID, "content": map[string]any{"text": "closed future"}, "priority": "wake",
+				"expires_at": closedFutureExp, "idempotency_key": "s1-closed-future-send",
+			}),
+			relayCall(4, "vecnet_reply", map[string]any{
+				"message_id": sent.MessageID, "text": "both past", "priority": "wake",
+				"expires_at": closedPastExp, "idempotency_key": "s1-both-past-reply",
+			}),
+			relayCall(5, "vecnet_send", map[string]any{
+				"thread_id": sent.ThreadID, "content": map[string]any{"text": "both past"}, "priority": "wake",
+				"expires_at": closedPastExp, "idempotency_key": "s1-both-past-send",
+			}),
+			relayCall(6, "vecnet_send", map[string]any{
+				"recipients": []string{a}, "in_reply_to": sent.MessageID, "content": map[string]any{"text": "both past ref"}, "priority": "wake",
+				"expires_at": closedPastExp, "idempotency_key": "s1-both-past-send-ref",
+			}),
+		})
+		relayIDs(t, closedReplies, 1, 2, 3, 4, 5, 6)
+		for i, name := range []string{"closed+future reply", "closed+future send", "both-past reply", "both-past send", "both-past send(in_reply_to)"} {
+			res := parseResult(t, name, closedReplies[i+1].Result)
+			if res.StructuredContent.Error.Details["in_reply_to"] != sent.MessageID {
+				t.Errorf("%s details.in_reply_to = %v, want %s", name, res.StructuredContent.Error.Details["in_reply_to"], sent.MessageID)
+			}
+			for _, want := range []string{"closed", parentExp, "new thread"} {
+				if !strings.Contains(res.StructuredContent.Error.Message, want) {
+					t.Errorf("%s message = %q, missing %q", name, res.StructuredContent.Error.Message, want)
+				}
+				if !strings.Contains(res.Content[0].Text, want) {
+					t.Errorf("%s content = %q, missing %q", name, res.Content[0].Text, want)
+				}
+			}
+			if strings.Count(res.StructuredContent.Error.Message, "new thread") != 1 {
+				t.Errorf("%s repeated advice: %q", name, res.StructuredContent.Error.Message)
+			}
+			if strings.Contains(res.StructuredContent.Error.Message, closedPastExp) {
+				t.Errorf("%s interpolated caller past expiry instead of parent expiry: %q", name, res.StructuredContent.Error.Message)
+			}
+		}
+	})
+
+	t.Run("older hub: open thread with past expires_at stays unmodified, closed and both-past get advice", func(t *testing.T) {
+		const (
+			thrID     = "thr_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+			msgID     = "msg_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+			parentExp = "2026-11-05T09:30:00.000Z"
+			pastExp   = "2026-11-04T08:00:00.000Z"
+			futureExp = "2026-11-06T09:30:00.000Z"
+		)
+		threadClosed := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/hub/identity" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if r.Method != http.MethodPost || r.URL.Path != "/mcp" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch req.Method {
+			case "initialize":
+				w.Header().Set("Mcp-Session-Id", "sess-old-exp")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2025-11-25"},
+				})
+			case "notifications/initialized":
+				w.WriteHeader(http.StatusAccepted)
+			case "tools/call":
+				msg := "expires_at has passed"
+				details := map[string]any{"expires_at": pastExp}
+				if threadClosed {
+					msg = "the parent message's expires_at has passed"
+					details = map[string]any{"expires_at": parentExp, "in_reply_to": msgID}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"result": map[string]any{
+						"isError": true,
+						"content": []map[string]string{{"type": "text", "text": "expired: " + msg}},
+						"structuredContent": map[string]any{
+							"error": map[string]any{"code": "expired", "message": msg, "details": details},
+						},
+					},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		u := profileUser(t, srv.URL, "vn_peer_testsecret")
+
+		// Open thread + caller past expires_at (no in_reply_to in details): unmodified.
+		openReplies := relayOK(t, u, []string{
+			relayInit("2025-11-25"),
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+			relayCall(2, "vecnet_reply", map[string]any{
+				"message_id": msgID, "text": "hi", "priority": "wake", "expires_at": pastExp, "idempotency_key": "k1",
+			}),
+			relayCall(3, "vecnet_send", map[string]any{
+				"thread_id": thrID, "content": map[string]any{"text": "hi"}, "priority": "wake", "expires_at": pastExp, "idempotency_key": "k2",
+			}),
+		})
+		relayIDs(t, openReplies, 1, 2, 3)
+		for i, name := range []string{"older open reply", "older open send"} {
+			res := parseResult(t, name, openReplies[i+1].Result)
+			if res.StructuredContent.Error.Message != "expires_at has passed" || res.Content[0].Text != "expired: expires_at has passed" {
+				t.Errorf("%s was altered on open thread: %+v", name, res)
+			}
+		}
+
+		// Closed thread (in_reply_to present in details): both future expires_at and past expires_at (both past) get annotated.
+		threadClosed = true
+		closedReplies := relayOK(t, u, []string{
+			relayInit("2025-11-25"),
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+			relayCall(2, "vecnet_reply", map[string]any{
+				"message_id": msgID, "text": "hi", "priority": "wake", "expires_at": futureExp, "idempotency_key": "k3",
+			}),
+			relayCall(3, "vecnet_send", map[string]any{
+				"thread_id": thrID, "content": map[string]any{"text": "hi"}, "priority": "wake", "expires_at": futureExp, "idempotency_key": "k4",
+			}),
+			relayCall(4, "vecnet_reply", map[string]any{
+				"message_id": msgID, "text": "hi", "priority": "wake", "expires_at": pastExp, "idempotency_key": "k5",
+			}),
+			relayCall(5, "vecnet_send", map[string]any{
+				"thread_id": thrID, "content": map[string]any{"text": "hi"}, "priority": "wake", "expires_at": pastExp, "idempotency_key": "k6",
+			}),
+		})
+		relayIDs(t, closedReplies, 1, 2, 3, 4, 5)
+		for i, name := range []string{"older closed+future reply", "older closed+future send", "older both-past reply", "older both-past send"} {
+			res := parseResult(t, name, closedReplies[i+1].Result)
+			for _, want := range []string{"closed", parentExp, "new thread"} {
+				if !strings.Contains(res.StructuredContent.Error.Message, want) {
+					t.Errorf("%s message = %q, missing %q", name, res.StructuredContent.Error.Message, want)
+				}
+				if !strings.Contains(res.Content[0].Text, want) {
+					t.Errorf("%s content = %q, missing %q", name, res.Content[0].Text, want)
+				}
+			}
+		}
+	})
+}

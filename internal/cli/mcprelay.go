@@ -1104,6 +1104,7 @@ func (r *mcpRelay) mcpAnnotateExpired(raw, payload, result json.RawMessage) []by
 			Arguments struct {
 				ThreadID  string `json:"thread_id"`
 				InReplyTo string `json:"in_reply_to"`
+				ExpiresAt string `json:"expires_at"`
 			} `json:"arguments"`
 		} `json:"params"`
 	}
@@ -1133,6 +1134,9 @@ func (r *mcpRelay) mcpAnnotateExpired(raw, payload, result json.RawMessage) []by
 		return payload
 	}
 	details := res.StructuredContent.Error.Details
+	if !expiredThreadClosed(call.Params.Arguments.ExpiresAt, details) {
+		return payload
+	}
 	if r.c.secret != "" {
 		if exp, ok := details["expires_at"].(string); ok && strings.Contains(exp, r.c.secret) {
 			details = nil

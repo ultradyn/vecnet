@@ -1536,6 +1536,18 @@ func expiredThreadAlreadyExplained(msg, when string) bool {
 		(when == "" || strings.Contains(msg, when))
 }
 
+// expiredThreadClosed reports whether an "expired" hub error indicates a closed
+// parent thread rather than the caller's own past expires_at. The hub sets
+// details["in_reply_to"] on parent-expiry rejections and omits it when the
+// caller's expires_at has passed.
+func expiredThreadClosed(reqExpiresAt string, details map[string]any) bool {
+	if reqExpiresAt == "" {
+		return true
+	}
+	id, ok := details["in_reply_to"].(string)
+	return ok && strings.TrimSpace(id) != ""
+}
+
 // expiredThreadError adds closed-thread advice on reply and threaded send by
 // the hub's "expired" code so older hubs give the same next step.
 func expiredThreadError(req envelope.SendRequest, err error) error {
@@ -1544,6 +1556,9 @@ func expiredThreadError(req envelope.SendRequest, err error) error {
 	}
 	var he *hubError
 	if errors.As(err, &he) && he.Code == "expired" && he.Hint == "" {
+		if !expiredThreadClosed(req.ExpiresAt, he.Details) {
+			return err
+		}
 		hint, when := expiredThreadHint(he.Details, "start a new thread with `vecnet send <recipient> ...` (without --thread)")
 		if !expiredThreadAlreadyExplained(he.Message, when) {
 			he.Hint = hint
