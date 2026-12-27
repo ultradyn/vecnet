@@ -55,11 +55,12 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
+            .github/workflows
             cmd
             internal
             connectors
-            scripts/ci
-            scripts/npm
+            docs/protocol
+            scripts
             npm
       - uses: actions/setup-node@v6
         timeout-minutes: 1
@@ -113,11 +114,15 @@ jobs:
       - name: Build one source-bound native target
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/npm/target.mjs ${{ matrix.platform }}
+      - name: Stage committed source for Windows Node and E2E tests
+        if: matrix.goos == 'windows'
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/source-archive.mjs stage dist/node-source/${{ matrix.platform }} node
       - uses: actions/upload-artifact@v4
         timeout-minutes: 1
         with:
           name: native-${{ matrix.platform }}
-          path: dist/targets
+          path: dist
           if-no-files-found: error
           retention-days: 7
 
@@ -160,7 +165,7 @@ jobs:
         timeout-minutes: 1
         with:
           pattern: native-*
-          path: dist/targets
+          path: dist
           merge-multiple: true
       - name: Resolve package version
         timeout-minutes: 1
@@ -558,17 +563,6 @@ jobs:
       - name: Preserve LF bytes on Windows
         timeout-minutes: 1
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v5
-        timeout-minutes: 1
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            .github/workflows
-            connectors
-            docs/protocol
-            internal/envelope
-            npm
-            scripts
       - uses: actions/setup-node@v6
         timeout-minutes: 1
         with:
@@ -577,7 +571,10 @@ jobs:
         timeout-minutes: 1
         with:
           name: native-win32-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
-          path: dist/targets
+          path: dist
+      - name: Restore producer source for Windows Node tests
+        timeout-minutes: 1
+        run: node dist/node-source/win32-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}/restore-source.mjs restore dist/node-source/win32-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }} "${{ github.sha }}"
       - name: Put Windows test files on the work disk
         timeout-minutes: 1
         run: node scripts/ci/windows-temp.mjs
@@ -643,21 +640,14 @@ jobs:
       - name: Preserve LF bytes on Windows
         timeout-minutes: 1
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v5
-        timeout-minutes: 1
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            connectors
-            docs/protocol
-            internal/envelope
-            npm
-            scripts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 1
         with:
           name: native-win32-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
-          path: dist/targets
+          path: dist
+      - name: Restore producer source for Windows connector tests
+        timeout-minutes: 1
+        run: node dist/node-source/win32-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}/restore-source.mjs restore dist/node-source/win32-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }} "${{ github.sha }}"
       - name: Put Windows test files on the work disk
         timeout-minutes: 1
         run: node scripts/ci/windows-temp.mjs
@@ -711,6 +701,7 @@ jobs:
         timeout-minutes: 1
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
+        if: runner.os != 'Windows'
         timeout-minutes: 1
         with:
           persist-credentials: false
@@ -724,8 +715,12 @@ jobs:
         timeout-minutes: 1
         with:
           pattern: native-${{ runner.os == 'Windows' && 'win32' || 'linux' }}-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
-          path: dist/targets
+          path: dist
           merge-multiple: true
+      - name: Restore producer source for Windows E2E tests
+        if: runner.os == 'Windows'
+        timeout-minutes: 1
+        run: node dist/node-source/win32-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}/restore-source.mjs restore dist/node-source/win32-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }} "${{ github.sha }}"
       - name: Put Windows test files on the work disk
         if: runner.os == 'Windows'
         timeout-minutes: 1
@@ -801,7 +796,7 @@ jobs:
         timeout-minutes: 1
         with:
           name: native-win32-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
-          path: dist/targets
+          path: dist
       - name: Verify and stage native Windows command owner
         if: runner.os == 'Windows'
         timeout-minutes: 1

@@ -7,6 +7,7 @@ import test from 'node:test';
 import { audit, acceptanceReserve, attemptStart, completeJobs, parseAttempt, runDeadline } from './audit.mjs';
 import { nodeGroups, nodeJobGroups } from './node-schedule.mjs';
 import { nativeGoGroups, nativeGoLanes, releaseJobCount } from './schedule.mjs';
+import { sourceScopes } from './source-archive.mjs';
 const at = seconds => new Date(Date.UTC(2026,0,1)+seconds*1000).toISOString();
 // A first attempt: GitHub reports run_started_at equal to created_at.
 const run={head_sha:'abc',run_attempt:1,created_at:at(0),run_started_at:at(0),status:'completed',conclusion:'success'};
@@ -51,10 +52,11 @@ test('tag preflight admits238s but refuses239s with the full publication reserve
 test('actual publication command caps fit the tag reserve and remain below60s',()=>{
  const workflow=readFileSync(new URL('../../.github/workflows/release.yml',import.meta.url),'utf8');
  const jobs=jobsOf(workflowText('release.yml'));
- for(const job of ['test-node-linux','test-node-windows-x64']){
-  const folders=block(jobs.get(job),'sparse-checkout')?.trim().split(/\s+/)??[];
-  assert.ok(folders.some(folder=>'.github/workflows/release.yml'.startsWith(folder+'/')),`${job} checkout must include the workflow audited here`);
+ {
+  const folders=block(jobs.get('test-node-linux'),'sparse-checkout')?.trim().split(/\s+/)??[];
+  assert.ok(folders.some(folder=>'.github/workflows/release.yml'.startsWith(folder+'/')),'test-node-linux checkout must include the workflow audited here');
  }
+ assert.ok(sourceScopes.node.some(folder=>'.github/workflows/release.yml'.startsWith(folder+'/')),'Windows node source archive must include the workflow audited here');
  const accept=workflow.slice(workflow.indexOf('\n  accept:'));
  const npm=accept.match(/run: node scripts\/ci\/budget\.mjs (\d+) node scripts\/npm\/release\.mjs publish\b/);
  const github=accept.match(/run: node scripts\/ci\/budget\.mjs (\d+) bash scripts\/ci\/github-release\.sh\b/);
@@ -201,6 +203,26 @@ test('every system runs each Node group exactly once',()=>{
  const jobs=jobsOf(workflowText('release.yml'));
  const linNode=stepsOf(jobs.get('test-node-linux')),linUi=stepsOf(jobs.get('test-node-ui')),linExtra=stepsOf(jobs.get('test-node-linux-extra'));
  const winNode=stepsOf(jobs.get('test-node-windows-x64')),winExtra=stepsOf(jobs.get('test-node-windows-extra')),e2e=stepsOf(jobs.get('test-e2e'));
+ const winSourceRestore='node dist/node-source/win32-${{ runner.arch == \'ARM64\' && \'arm64\' || \'x64\' }}/restore-source.mjs restore dist/node-source/win32-${{ runner.arch == \'ARM64\' && \'arm64\' || \'x64\' }} "${{ github.sha }}"';
+ const winNativeName="native-win32-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}";
+ const coversFolder=(folders,target)=>folders.some(folder=>target===folder||target.startsWith(folder+'/'));
+ {
+  const target=jobs.get('target'),targetSteps=stepsOf(target),targetFolders=block(target,'sparse-checkout').trim().split(/\s+/);
+  for(const folder of sourceScopes.node)assert.ok(coversFolder(targetFolders,folder),`target sparse-checkout must cover node source folder ${folder}`);
+  const stage=targetSteps.find(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/source-archive.mjs stage dist/node-source/${{ matrix.platform }} node');
+  assert.ok(stage,'target must stage the node source archive');
+  assert.equal(field(stage,'if'),"matrix.goos == 'windows'");
+  assert.equal(field(stage,'timeout-minutes'),'1');
+  const upload=targetSteps.find(step=>step.includes('actions/upload-artifact@'));
+  assert.equal(field(upload,'path'),'dist');
+  const build=jobs.get('build'),buildSteps=stepsOf(build);
+  const buildDownload=buildSteps.find(step=>step.includes('actions/download-artifact@'));
+  assert.equal(field(buildDownload,'path'),'dist');
+  assert.equal(field(buildDownload,'merge-multiple'),'true');
+  assert.ok(buildSteps.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/npm/build.mjs --assemble dist/targets'));
+  const releaseUpload=buildSteps.find(step=>step.includes('actions/upload-artifact@'));
+  assert.ok(!block(releaseUpload,'path').includes('node-source'),'npm-release must not ship dist/node-source');
+ }
  const parseNeeds=head=>(field(head,'needs')??'').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).filter(Boolean).sort();
  {
   const text=jobs.get('test-node-linux'),head=text.slice(0,text.indexOf('\n    steps:'));
@@ -236,10 +258,14 @@ test('every system runs each Node group exactly once',()=>{
   assert.ok(parseNeeds(head).includes('target'),job);
  }
  {
-  const folders=block(jobs.get('test-node-windows-x64'),'sparse-checkout').trim().split(/\s+/);
-  for(const folder of ['.github/workflows','connectors','docs/protocol','internal/envelope','npm','scripts'])assert.ok(folders.includes(folder),folder);
-  assert.ok(!folders.includes('internal'),'Windows node jobs only need internal/envelope');
-  assert.equal(field(winNode.find(step=>step.includes('actions/checkout@')),'persist-credentials'),'false');
+  assert.ok(!winNode.some(step=>step.includes('actions/checkout@')),'Windows test-node restores committed source instead of checking out');
+  const autocrlf=winNode.findIndex(step=>field(step,'run')==='git config --global core.autocrlf false');
+  const setupNode=winNode.findIndex(step=>step.includes('uses: actions/setup-node@v6'));
+  const download=winNode.findIndex(step=>step.includes('actions/download-artifact@')&&field(step,'name')===winNativeName&&field(step,'path')==='dist');
+  const restore=winNode.findIndex(step=>field(step,'run')===winSourceRestore);
+  const temp=winNode.findIndex(step=>field(step,'run')==='node scripts/ci/windows-temp.mjs');
+  assert.ok(autocrlf>=0,'Windows test-node must preserve LF bytes');
+  assert.ok(setupNode>=0&&download>setupNode&&restore>download&&temp>restore,'Windows test-node must set up Node first, then download and restore source before scripts');
   for(const step of winNode)assert.equal(field(step,'timeout-minutes'),'1',step);
  }
  const winExtraRows=[];
@@ -253,13 +279,12 @@ test('every system runs each Node group exactly once',()=>{
   assert.deepEqual(parseNeeds(head),['build','target','test-compile-linux','test-compile-windows-arm','test-compile-windows-x64','test-node-windows-x64']);
   for(const m of head.matchAll(/- \{runner: ([\w.-]+), part: (\d+), first: (\d+)\}/g))winExtraRows.push({runner:m[1],part:Number(m[2]),first:Number(m[3])});
   assert.equal(winExtraRows.length,5);
-  const folders=block(text,'sparse-checkout').trim().split(/\s+/);
-  for(const folder of ['connectors','docs/protocol','internal/envelope','npm','scripts'])assert.ok(folders.includes(folder),folder);
-  assert.ok(!folders.includes('internal'),'Windows extra jobs only need internal/envelope');
-  assert.equal(field(winExtra.find(step=>step.includes('actions/checkout@')),'persist-credentials'),'false');
-  assert.ok(winExtra.some(step=>step.includes('actions/download-artifact@')&&field(step,'name')?.includes('native-win32-')));
-  assert.ok(winExtra.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs'));
-  assert.ok(winExtra.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs'));
+  assert.ok(!winExtra.some(step=>step.includes('actions/checkout@')),'Windows extra jobs restore committed source instead of checking out');
+  const download=winExtra.findIndex(step=>step.includes('actions/download-artifact@')&&field(step,'name')===winNativeName&&field(step,'path')==='dist');
+  const restore=winExtra.findIndex(step=>field(step,'run')===winSourceRestore);
+  const nativeNode=winExtra.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs');
+  const nativeInstall=winExtra.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs');
+  assert.ok(download>=0&&restore>download&&nativeNode>restore&&nativeInstall>nativeNode,'Windows extra must download and restore source before native setup');
   for(const step of winExtra)assert.equal(field(step,'timeout-minutes'),'1',step);
  }
  assert.equal(field(jobs.get('test-e2e'),'runner'),'[ubuntu-24.04, windows-2025, windows-11-arm]');
@@ -268,10 +293,17 @@ test('every system runs each Node group exactly once',()=>{
   const text=jobs.get('test-e2e'),head=text.slice(0,text.indexOf('\n    steps:'));
   assert.equal(field(head,'name'),undefined);assert.equal(field(head,'if'),undefined);
   assert.ok(parseNeeds(head).includes('target'));
-  const folders=block(text,'sparse-checkout').trim().split(/\s+/);
+  const checkout=e2e.find(step=>step.includes('actions/checkout@'));
+  assert.ok(checkout,'Linux test-e2e keeps its sparse checkout');
+  assert.equal(field(checkout,'if'),"runner.os != 'Windows'");
+  assert.equal(field(checkout,'persist-credentials'),'false');
+  const folders=block(checkout,'sparse-checkout').trim().split(/\s+/);
   for(const folder of ['connectors','docs/protocol','internal/envelope','npm','scripts'])assert.ok(folders.includes(folder),folder);
   assert.ok(!folders.includes('internal'),'e2e jobs only need internal/envelope');
-  assert.ok(e2e.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs'));
+  const download=e2e.findIndex(step=>step.includes('actions/download-artifact@')&&field(step,'path')==='dist');
+  const restore=e2e.findIndex(step=>field(step,'run')===winSourceRestore&&field(step,'if')==="runner.os == 'Windows'");
+  const nativeNode=e2e.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs');
+  assert.ok(download>=0&&restore>download&&nativeNode>restore,'Windows test-e2e must restore source from native artifact before native setup');
  }
  assert.deepEqual(e2e.map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs e2e 0 (\d+)$/)?.[1],field(step,'if')]).filter(([,group])=>group!==undefined),[0,1,2,3].map(g=>[`e2e complete group ${g+1} of 4`,String(g),undefined]));
  for(const step of [...linNode,...linUi,...linExtra,...winNode,...winExtra,...e2e])assert.equal(field(step,'continue-on-error'),undefined);
@@ -484,6 +516,7 @@ test('each test of the packed release has a step of its own on every system',()=
  const jobs=jobsOf(workflowText('release.yml')),steps=stepsOf(jobs.get('test-artifact-windows'));
  assert.match(jobs.get('test-artifact-windows'),/^    steps: &package-steps$/m);
  assert.match(jobs.get('test-artifact-linux'),/^    steps: \*package-steps$/m);
+ assert.ok(steps.some(step=>step.includes('actions/download-artifact@')&&field(step,'if')==="runner.os == 'Windows'"&&field(step,'name')==="native-win32-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}"&&field(step,'path')==='dist'),'Windows package tests must download native artifact into dist so dist/targets resolves');
  // Each installs the package on the slow system disk of the Windows runners. Beside each other they took up to 53 s.
  const runs=steps.filter(step=>/scripts\/npm\/package\S*\.test\.mjs/.test(step));
  assert.deepEqual(runs.map(step=>field(step,'run')),['package','package-launcher'].map(name=>`node scripts/ci/budget.mjs 53000 node --test scripts/npm/${name}.test.mjs`));
