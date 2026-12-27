@@ -27,14 +27,25 @@ function resumingHandle(handle: SessionHandle, job: JobRow, deps: LaunchDeps): S
     ...(handle.promptTaken ? {promptTaken:() => handle.promptTaken!()} : {}),
   };
 }
-function lost(job: JobRow, deps: LaunchDeps, reason?: string): ReattachOutcome {
+type StoredEnding = { ended: string; extra: Record<string, unknown>; accepted?: true };
+function lost(job: JobRow, deps: LaunchDeps, reason?: string, keepLaunchMark = false): ReattachOutcome {
   deps.ledger.tx(() => {
-    clearPending(job.jobId,deps);
-    if (hasCancelFor(deps.ledger,job)) {
-      deps.jobs.report(job.jobId,'cancelled',{branch:job.branch,workspace_kept:true});
-      const store = deps.ledger.kv(`lane:${job.jobId}`);
-      store.delete('ending'); store.delete('cancel');
-    } else deps.jobs.report(job.jobId,'failed',{error:'outcome_unknown',...(reason ? {reason} : {})});
+    const current = deps.ledger.job(job.jobId)!;
+    const store = deps.ledger.kv(`lane:${current.jobId}`);
+    const rawEnding = store.get('ending');
+    const ending = rawEnding ? JSON.parse(rawEnding) as StoredEnding : undefined;
+    if (keepLaunchMark) { if (recordEndedLaunchMiss(current.jobId,deps)) clearPending(current.jobId,deps); }
+    else clearPending(current.jobId,deps);
+    if (hasCancelFor(deps.ledger,current)) {
+      deps.jobs.report(current.jobId,'cancelled',{branch:current.branch,workspace_kept:true});
+    } else if (ending && !reason) {
+      const { ended, extra } = ending;
+      if (ended === 'expired' || ended === 'session_exited') deps.jobs.report(current.jobId,'failed',{...extra,error:ended});
+      else if (ended === 'requester_retired') deps.jobs.report(current.jobId,'cancelled',{reason:ended});
+      else if (ended === 'cancel') deps.jobs.report(current.jobId,'cancelled',{branch:current.branch,workspace_kept:true});
+      else deps.jobs.report(current.jobId,'succeeded',{...extra,ended,turns:current.turns,branch:current.branch,commits:[],pushed:false,summary:''});
+    } else deps.jobs.report(current.jobId,'failed',{error:'outcome_unknown',...(reason ? {reason} : {})});
+    store.delete('ending'); store.delete('cancel');
   });
   return {job:deps.ledger.job(job.jobId)!,outcome:'lost'};
 }
@@ -71,7 +82,18 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
     const ref = job.sessionRef ?? await backend.findByTag(`vl-${job.jobId}`);
     if (!ref) {
       if (wait) return unreachable(job,deps);
-      if (job.state === 'ended' && !job.sessionRef && !recordEndedLaunchMiss(job.jobId,deps)) return {job:deps.ledger.job(job.jobId)!,outcome:'unreachable'};
+      const resumes = deps.resumes?.(job.backend) !== false;
+      if (job.state === 'ended' && !job.sessionRef) {
+        if (resumes && !recordEndedLaunchMiss(job.jobId,deps)) return {job:deps.ledger.job(job.jobId)!,outcome:'unreachable'};
+        return lost(job,deps);
+      }
+      if (!job.sessionRef && (job.state === 'launching' || job.state === 'settling')) {
+        const rawEnding = deps.ledger.kv(`lane:${job.jobId}`).get('ending');
+        const ending = rawEnding ? JSON.parse(rawEnding) as StoredEnding : undefined;
+        // End the job on the first empty look so the requester gets its result right away,
+        // while keeping the pending mark (counting this look as miss 1) for backends whose sessions outlive the launcher.
+        return lost(job,deps,undefined,resumes && (job.state === 'launching' || !ending?.accepted));
+      }
       return lost(job,deps);
     }
     // Save a discovered ref before the next network call: if that call is

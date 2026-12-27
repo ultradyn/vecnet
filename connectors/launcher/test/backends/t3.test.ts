@@ -628,3 +628,64 @@ test('settle while t3_thread_launch is in flight waits up to 20s and posts a fir
   assert.deepEqual(h.replies(thread).map(r => r.content.text), ['t3 first turn reply']);
   assert.equal((await f.state()).threads[0].thread.settled, true);
 });
+
+for (const stopKind of ['crash', 'stop'] as const) {
+  test(`t3 settle during t3_thread_launch + ${stopKind} during 20s wait ends soon on first empty look, keeps pending mark, and settles late thread without readopting`, async t => {
+    const f = await fixture(t);
+    await f.update(s => { s.threads = []; });
+    const execOrig = f.ctx.exec;
+    let inLaunch!: () => void, releaseLaunch!: () => void, b1Dead = false;
+    let spawnRemote!: () => Promise<void>;
+    const launchEntered = new Promise<void>(r => { inLaunch = r; });
+    const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+    t.after(() => { b1Dead = true; releaseLaunch(); });
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 't3', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+      policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    f.ctx.exec = async (argv, opts) => {
+      if (b1Dead) throw new Error('killed');
+      if (argv.includes('t3_thread_launch')) {
+        const savedArgv = [...argv];
+        spawnRemote = async () => { await execOrig(savedArgv, { timeoutMs: 10_000 }); };
+        inLaunch();
+        await launchRelease;
+        throw new Error('killed');
+      }
+      return execOrig(argv, opts);
+    };
+    await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+    const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    await launchEntered;
+    const ctrl = message(thread, REQUESTER, 'settle');
+    ctrl.message.metadata = { 'launch.control': 'settle' };
+    await h.push('delivery', ctrl);
+    await settle(40);
+    // Still launching in the 20s settle wait.
+    assert.equal(h.inspect(l => l.job(jobId)!.state), 'launching');
+    if (stopKind === 'stop') await h.daemon.stop();
+    b1Dead = true; h.daemon.crash(); releaseLaunch();
+    await settle(30);
+    // Restart before the remote thread appears in t3_thread_list.
+    f.ctx.exec = execOrig;
+    await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+    await settle(40);
+    // First empty look ends the job immediately with what settle asked for, NOT after 5 minutes.
+    const terminals = h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    assert.deepEqual(terminals.map(s => s.state), ['succeeded'], 'requester gets one result soon after restart');
+    assert.equal((terminals[0].output as Record<string, unknown>).ended, 'settled');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'pending mark stays as miss 1');
+    // Now the remote thread appears within the 5-minute window: it is settled and never readopted.
+    await spawnRemote();
+    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settle(40); }
+    assert.equal((await f.state()).threads[0]?.thread.settled, true, 'late T3 thread settled');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
+    assert.equal(h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state)).length, 1, 'still exactly one terminal result');
+    assert.equal(h.statuses(jobId).some(s => s.state === 'running'), false, 'never readopted after result went out');
+  });
+}

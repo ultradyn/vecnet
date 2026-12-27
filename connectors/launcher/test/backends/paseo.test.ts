@@ -1008,3 +1008,58 @@ for (const how of ['cancel', 'settle'] as const) {
     assert.equal(state.agents[0]?.archived, true, 'paseo agent settled with returned agent_id');
   });
 }
+
+test('paseo settle during paseo launch + crash during 20s wait ends soon on first empty look, keeps pending mark, and archives late agent', async t => {
+  const p = await harness(t);
+  const execOrig = p.ctx.exec;
+  let inLaunch!: () => void, releaseLaunch!: () => void, b1Dead = false;
+  let launchTitle = '', launchCwd = '';
+  const launchEntered = new Promise<void>(r => { inLaunch = r; });
+  const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+  t.after(() => { b1Dead = true; releaseLaunch(); });
+  const h = await daemonHarness(t, { cfg: {
+    backends: [{ id: 'paseo', module: 'unused', config: {} }],
+    projects: { repo: { repo_root: p.repo, base_ref: 'main' } },
+    policies: { default: { backends: ['paseo'], permission_modes: ['full-access'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+  } });
+  p.ctx.now = () => new Date(h.clock.now());
+  p.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+  const dead = () => { throw new Error('killed'); };
+  const ctx1: PluginContext = {
+    ...p.ctx,
+    store: { get: k => b1Dead ? dead() : p.saved.get(k), set: (k, v) => { if (b1Dead) dead(); p.saved.set(k, v); }, delete: k => { if (b1Dead) dead(); p.saved.delete(k); }, keys: (pref = '') => b1Dead ? dead() : [...p.saved.keys()].filter(k => k.startsWith(pref)) },
+    exec: async (argv, opts) => {
+      if (b1Dead) dead();
+      if (argv[0] === 'fake-paseo-bridge' && argv[2] === 'launch') {
+        launchTitle = argv[argv.indexOf('--title') + 1];
+        launchCwd = argv[argv.indexOf('--cwd') + 1];
+        inLaunch(); await launchRelease; dead();
+      }
+      return execOrig(argv, opts);
+    },
+  };
+  await p.save();
+  await h.restart({ backends: new Map([['paseo', await plugin.create(p.config, ctx1)]]) });
+  const d = launchDelivery(h.clock.now(), { backend: 'paseo', preset: 'sol', permission_mode: 'full-access' });
+  const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+  await h.push('delivery', d); await launchEntered;
+  const ctrl = message(thread, REQUESTER, 'settle');
+  ctrl.message.metadata = { 'launch.control': 'settle' };
+  await h.push('delivery', ctrl); await settleWait(40);
+  assert.equal(h.inspect(l => l.job(jobId)!.state), 'launching');
+  b1Dead = true; h.daemon.crash(); releaseLaunch(); await settleWait(30);
+  await h.restart({ backends: new Map([['paseo', await plugin.create(p.config, p.ctx)]]) });
+  await settleWait(40);
+  const terminals = h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+  assert.deepEqual(terminals.map(s => s.state), ['succeeded'], 'requester gets one result soon');
+  assert.equal((terminals[0].output as Record<string, unknown>).ended, 'settled');
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'pending mark stays as miss 1');
+  const stateFile = join(p.root, 'state.json');
+  const st = JSON.parse(await readFile(stateFile, 'utf8'));
+  st.agents.push({ id: 'ag-late-f2b', name: launchTitle, cwd: launchCwd, status: 'running', archived: false });
+  await writeFile(stateFile, JSON.stringify(st));
+  for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settleWait(60); }
+  const after = JSON.parse(await readFile(stateFile, 'utf8')) as { agents: Array<{ id: string; archived: boolean }> };
+  assert.equal(after.agents[0]?.archived, true, 'late Paseo agent archived');
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
+});

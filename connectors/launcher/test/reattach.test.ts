@@ -274,6 +274,11 @@ for (const [name,before,output] of held) test(`before the first check of its bac
   assert.equal(job().state,state); assert.equal(job().terminal,null); assert.equal(job().reattachPending,true);
   assert.equal(launches,0); assert.deepEqual(reports(),told); assert.ok(backend.sessions().every(x => x.settles === 0));
   checked = true; clock.advance(30000); const [result] = await retryPending(deps);
+  if (name === 'launching without a ref, and its tag is not found') {
+    // Ends immediately with outcome_unknown, but keeps the pending mark for late sessions until the launch miss window elapses.
+    assert.equal(job().reattachPending,true);
+    clock.advance(300000); await retryPending(deps);
+  }
   assert.equal(job().reattachPending,false);
   if (state === 'accepted') { assert.equal(result.outcome,'launch_started'); assert.equal(job().state,'running'); assert.equal(launches,1); }
   else { assert.equal(result.outcome,'lost'); assert.deepEqual(reports().at(-1)!.output,output); assert.equal(launches,0); assert.equal(backend.sessions().length,sessions); }
@@ -384,4 +389,51 @@ test('an ended job without a session ref never clears its pending mark on a sing
   assert.equal((await retryPending(deps))[0].outcome,'lost');
   assert.equal(ledger.job(late.jobId)!.reattachPending,false);
   assert.equal(backend.sessions().length,0);
+});
+
+test('a plain crash during launch ends on first empty look, keeps pending mark as miss 1 for resumable backends, stops a late session without readopting, and clears immediately for non-resumable backends', async t => {
+  // 1. Resumable backend: session appears after first empty look -> settled, never readopted, only one result.
+  {
+    const {deps,clock,job,backend,reports} = setup(t);
+    deps.beforeRecordRef = () => { throw new Error('kill'); };
+    await assert.rejects(startLaunch(job(),deps));
+    backend.hideTagOnce(job().tag);
+    const [first] = await reattachAll(deps);
+    assert.equal(first.outcome,'lost');
+    assert.equal(job().state,'ended'); assert.equal(job().terminal,'failed');
+    assert.deepEqual(reports().map(r => r.state),['accepted','failed']);
+    assert.equal(job().reattachPending,true,'first empty look keeps mark as miss 1');
+    clock.advance(30_000);
+    const [second] = await retryPending(deps);
+    assert.equal(second.outcome,'lost','late session is settled, never readopted');
+    assert.equal(backend.sessions()[0].settles,1);
+    assert.equal(job().reattachPending,false);
+    assert.deepEqual(reports().map(r => r.state),['accepted','failed'],'never readopted or reported again');
+  }
+  // 2. Resumable backend: session never appears -> mark clears after ENDED_LAUNCH_MISS_MS and a second empty look.
+  {
+    const {deps,clock,job,backend} = setup(t);
+    deps.beforeRecordRef = () => { throw new Error('kill'); };
+    await assert.rejects(startLaunch(job(),deps));
+    backend.lose(job().jobId);
+    assert.equal((await reattachAll(deps))[0].outcome,'lost');
+    assert.equal(job().reattachPending,true,'kept after miss 1');
+    clock.advance(270_000);
+    assert.equal((await retryPending(deps))[0].outcome,'unreachable');
+    assert.equal(job().reattachPending,true,'still kept before 5 minutes');
+    clock.advance(30_000);
+    assert.equal((await retryPending(deps))[0].outcome,'lost');
+    assert.equal(job().reattachPending,false,'cleared after 5 minutes and >= 2 misses');
+  }
+  // 3. Non-resumable backend (deps.resumes === false): first empty look clears the mark immediately.
+  {
+    const {deps,job,backend} = setup(t);
+    deps.resumes = () => false;
+    deps.beforeRecordRef = () => { throw new Error('kill'); };
+    await assert.rejects(startLaunch(job(),deps));
+    backend.lose(job().jobId);
+    assert.equal((await reattachAll(deps))[0].outcome,'lost');
+    assert.equal(job().state,'ended'); assert.equal(job().terminal,'failed');
+    assert.equal(job().reattachPending,false,'non-resumable backend does not keep pending mark');
+  }
 });
