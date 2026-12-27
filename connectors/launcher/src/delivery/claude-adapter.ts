@@ -531,32 +531,39 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       if (!snapshot || !Array.isArray(snapshot.bindings)) throw new Error('snapshot_unavailable');
       let admitted = snapshot.bindings.filter(admittedRow);
       unread = snapshot.bindings.filter(unreadRow);
-      if (admitted.length > 1) {
+      const qualifying = [...admitted, ...unread];
+      const ambiguous = qualifying.length > 1;
+      if (ambiguous) {
         // The first canary is a single scope. More than one qualifying row
-        // means the record cannot be trusted: admit none (fail closed).
+        // (admitted or unread) means the record cannot be trusted: admit none,
+        // and hold already-established scopes paused instead of fencing open
+        // claims on an ambiguous pass.
         if (!ambiguousLogged) {
           ambiguousLogged = true;
-          log.warn('claude_delivery_canary_ambiguous', { count: admitted.length });
+          log.warn('claude_delivery_canary_ambiguous', { count: qualifying.length });
         }
         admitted = [];
       } else ambiguousLogged = false;
       admissions = new Map(admitted.map(row => [row.binding_key, row.generation]));
       const unknown = new Set(unread.map(row => row.binding_key));
       tellUnread(unread, unknown);
+      const held = ambiguous ? qualifying : unread;
+      const heldKeys = new Set(held.map(row => row.binding_key));
       // A proven snapshot ends any previous admission that it refuses: the
       // next pass that admits the key again re-baselines. A binding that could
-      // not be checked is only left alone in this pass.
+      // not be checked, or could not be chosen because more than one qualified,
+      // is only left alone in this pass.
       for (const key of [...established]) {
-        if (unknown.has(key)) pause(key);
+        if (heldKeys.has(key)) pause(key);
         else if (!admissions.has(key)) { established.delete(key); paused.delete(key); }
       }
-      subscribeWatches(admitted, unread);
+      subscribeWatches(admitted, held);
       // The snapshot is proven, so the admitted set is known (possibly
       // empty): one scan builds this pass's index, then the fence sweep
       // drains every claim of a scope that is no longer admitted, in its
       // own lane, even when nothing is admitted at all.
       index = buildIndex(claimRows());
-      const keep = new Set([...admitted, ...unread].map(row => row.binding_key));
+      const keep = new Set([...admitted, ...held].map(row => row.binding_key));
       await enqueue(FENCE_LANE, async () => fenceSweep(keep));
       if (admitted.length) {
         await Promise.all(admitted.map(row => enqueue(row.binding_key, () =>
