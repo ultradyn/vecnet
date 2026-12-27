@@ -75,28 +75,41 @@ become cheaper, or had stalled once, and their old hints kept space free that th
 slower tests needed. Attempt 2 of the last run was not used for the refresh.
 Replaying its costs lowers the modeled longest lane from 111s to 92s on x64 and
 from 109s to 92s on ARM64; the worst group stays near 33s and 30s.
-The newest refresh is for both platforms, from the first two complete runs after
+The refresh after that was for both platforms, from the first two complete runs after
 the Windows tests moved to the work disk, attempt 1 of each: 51740756785
-(`00db9bd6`) and 51741311268 (`98d6668c`). It keeps the larger of hint and
-measurement for each root, and no hint falls. Each run was replayed with hints
+(`00db9bd6`) and 51741311268 (`98d6668c`). It kept the larger of hint and
+measurement for each root, and no hint fell. Each run was replayed with hints
 refreshed from the other one, so that no run judged its own times. The modeled
-longest Windows lanes fall from 58s and 54s to 54s and 45s on x64, and from 49s and
+longest Windows lanes fell from 58s and 54s to 54s and 45s on x64, and from 49s and
 54s to 48s and 47s on ARM64. Replacing all Windows hints by the new times did worse
-than keeping the larger in all four cases, probably because times of single runs
+than keeping the larger from only two runs, because times of single runs
 vary: a tenth of the roots over half a second took at least 44% longer in the
 second run than in the first.
-The hints of 67 newer tests, those of hooks and claims on a slow line, come from a
+The hints of 67 newer tests, those of hooks and claims on a slow line, came from a
 development machine and not from CI: the slowest of three passes, for Windows under
-Wine. These tests consist mostly of fixed waits. The next refresh may raise them.
+Wine. These tests consist mostly of fixed waits.
+The newest refresh replaces both platforms' hints from five complete work-disk runs,
+attempt 1 of each: 52159579456 (`df09485b`), 52160742165 (`bf1255ea`), 52161336309
+(`ae833d66`), 52167651883 (`cf7b1ee6`) and 52168421608 (`cf7b1ee6`). Each root that
+ran takes the second largest of its complete PASS times (Windows: x64 and ARM64
+together, up to ten passes; Linux: up to five passes), floored at 0.01s; absent
+roots and all other fields stay unchanged. This adds 52 Windows and 64 Linux roots,
+raises 432 and 1,086, and intentionally lowers 2,655 Windows and 1,355 Linux hints
+whose stale system-disk maxima (roughly three times too high and unevenly so) skewed
+lane totals. Together with lane-first Windows placement (`windowsGroupTargetSeconds`
+= 20s in `schedule.mjs`), held-out replay (four runs planning the fifth) lowers the
+longest Windows x64 lane from 79, 79, 71, 74, 100s to 62, 59, 58, 59, 68s and ARM64
+from 81, 84, 82, 80, 67s to 57, 62, 55, 60, 56s, with the longest single Windows
+group unchanged at 36s (48.5s at 1.35x, below the 51.5s step owner).
 The file retains source/run/attempt, log SHA256 and metadata receipts. Placement
 estimates do not establish native throughput or waive the strict acceptance gates.
 
 Lane 0 group 1 of each platform prints how many discovered roots have no hint,
-and raises a workflow warning, not a failure, from 5%. To refresh, import a
-complete recent run into a separate file as below, then keep the larger of the
-old and new value for each root. Lower a hint only when several runs on both
-platforms stay far below it, as above. Never replace `go-timings.json` with the raw
-output: that drops the retained maxima and `rootHintAdjustments`.
+and raises a workflow warning, not a failure, from 5%. To refresh, import complete
+recent runs and either keep the larger hint per root or, when refreshing from at
+least five runs on the current runner disk, take the second largest complete PASS
+per root as above. Never replace `go-timings.json` with a single raw run: that drops
+retained metadata and `rootHintAdjustments` and amplifies single-run variance.
 
 Replay with `node scripts/ci/go-profile.mjs DIRECTORY OUTPUT SOURCE_SHA RUN_ID
 ATTEMPT [INVENTORY_JSON]`. Without inventory the importer emits root costs only,
@@ -179,7 +192,9 @@ isolation, root filter and deadlines. The repair root still runs all four
 original cases together, alone in its existing group slot: R16 recorded a
 27.95s repair PASS, then the ordinary tail ran out of the 53s group budget.
 Windows placement evaluates the serial prefix plus a six-worker packet
-makespan, with a soft 37s target and lane-total balancing. This is not a limit
+makespan, balancing whole lane totals first while each group stays within a
+soft 20s target (`windowsGroupTargetSeconds`) so lanes finish together without
+pushing any step near the 51.5s Windows owner. This is not a limit
 or a forecast. All-15 launcher-fixture caller serialization was rejected in
 replay because its stressed bins exceed the owner. Untested contention and
 native queue/acceptance remain open; Linux placement is unchanged. The R21
@@ -241,9 +256,16 @@ lanes took 60s to 95s in run 51737857787, with this change, and 90s to 150s in
 run 51734304442, before it. Two things are no longer covered outside the package
 tests: a launcher or runtime below C:\Users, and in the Node and e2e jobs a
 temporary path with a short 8.3 name.
-Most Windows timing hints still come from the system disk and are about three
-times too high. Placement mostly compares hints with each other, so this matters
-little. Do not reset them from a few runs: see the last refresh above.
+Windows timing hints were refreshed from five work-disk runs using the second
+largest complete PASS across x64 and ARM64 (up to ten passes per root, floored
+at 0.01s) and paired with lane-first Windows placement (`windowsGroupTargetSeconds`
+= 20s): stale system-disk maxima were roughly three times too high and unevenly
+so, which left trial 2's longest x64 Go lane at 156s while the others finished
+in 71 to 101s. Changing the planner without refreshing the hints makes lane
+balance worse. In held-out replay (four runs planning the fifth), both together
+lower the longest x64 lane from 79, 79, 71, 74, 100s to 62, 59, 58, 59, 68s and
+ARM64 from 81, 84, 82, 80, 67s to 57, 62, 55, 60, 56s, keeping the longest
+single group unchanged at 36s.
 
 Node file discovery remains exhaustive. Measured file costs place whole files
 across twelve groups with a positive fallback for unknown files. A hosted Linux or

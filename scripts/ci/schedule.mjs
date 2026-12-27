@@ -37,6 +37,9 @@ const cost = n => {
   if (!Number.isFinite(n) || n <= 0) throw new Error('invalid scheduling cost');
   return n;
 };
+// Soft per-group target on Windows: balance whole lane totals first while each
+// group stays within 20s, then avoid pushing any single step near the 51.5s limit.
+const windowsGroupTargetSeconds = 20;
 // Resource admission for discovered Windows roots, not coverage selection.
 const repairRoot = 'TestLauncherWindowsManagedRepairPreservesServiceIntent';
 const invitationMatrixRoot = 'TestInviteHubURLResponseRefusesUnsafe';
@@ -106,9 +109,10 @@ export function planGo(inventory, profile = {}, {platform=process.platform,lanes
         const sharesReserved=candidate.tasks.length>1&&candidate.tasks.some(t=>t.exclusive&&reservedWindowsRoots.has(t.selected[0]));
         // Give each observed long matrix one existing group with no competitors
         // or queued remainder. Discovery still places every other root.
-        // Balance group elapsed before lane totals so ordinary work cannot pile
-        // up beside an expensive lane prefix while other groups remain empty.
-        const score=[Number(sharesReserved),elapsed,laneLoad(i%lanes)+elapsed-bin.load,pressure];
+        // Balance whole lanes first while each group stays within the 20s target,
+        // so Windows lanes finish together without pushing any step near 51.5s.
+        const excess=Math.max(0,elapsed-Math.max(windowsGroupTargetSeconds,item.cost+0.1));
+        const score=[Number(sharesReserved),excess,laneLoad(i%lanes)+(elapsed-bin.load),elapsed,pressure];
         // Compare lexicographically; the first equal slot wins deterministically.
         const diff=best?.score.findIndex((v,j)=>v!==score[j]);
         if(!best||(diff>=0&&score[diff]<best.score[diff]))best={bin,tasks:candidate.tasks,elapsed,score};
