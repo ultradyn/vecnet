@@ -2836,8 +2836,12 @@ for (const restart of [false, true]) {
   test(`a launch whose prompt was lost with Codex ends as failed when Codex comes back without its policy${restart ? ', also when the launcher restarts meanwhile' : ''}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
     const s = await daemonHarness(t), { f, h } = s; f.daemon.failNext('turn/start', 'drop');
     f.daemon.retainStartPolicy(policy => { setImmediate(() => { policy.sandbox = { type: 'readOnly', networkAccess: false }; }); });
+    const look = restart ? f.daemon.holdNextResponse('thread/resume') : undefined;
     const d = launch(h.clock.now(), s.input), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d); await until(() => f.methods('turn/start').length === 1, 'the prompt');
-    if (restart) { await until(() => h.statuses(jobId).length === 2, 'the running job'); await s.restart(); }
+    if (restart) {
+      // The launcher asks Codex for the thread by itself. It must not have the answer before it restarts.
+      await look!.received; await until(() => h.statuses(jobId).length === 2, 'the running job'); await s.restart(); look!.release();
+    }
     await s.pass(() => h.statuses(jobId).some(x => x.state === 'failed'), 'the end'); assert.ok(h.clock.now() < T0 + 600_000);
     const out = h.statuses(jobId).at(-1)!.output as Record<string, unknown>; assert.match(String(out.reason), restart ? /effective_policy/ : /./); if (!restart) assert.deepEqual(out, { error: 'session_exited', reason: NO_POLICY });
     await until(() => s.receipts(d.delivery_id).length > 0, 'the receipt'); assert.deepEqual(s.receipts(d.delivery_id).map(r => r.state), ['failed']);
