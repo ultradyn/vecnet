@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { lstatSync, statSync } from 'node:fs';
-import { isAbsolute, join, resolve, sep, win32 } from 'node:path';
+import { isAbsolute, join, posix, resolve, sep, win32 } from 'node:path';
 import type { Writable } from 'node:stream';
 
 export type Environment = Readonly<Record<string, string | undefined>>;
@@ -40,7 +40,7 @@ export function windowsPathEntries(path: string): string[] {
 }
 /** Whether a path names the same place from every working directory. On Windows "\tools" is absolute too, but takes its drive from there. */
 export function isFixedPath(path: string, platform = sep === '\\' ? 'win32' : 'posix'): boolean {
-  return platform === 'win32' ? win32.isAbsolute(path) && win32.parse(path).root.length > 1 : isAbsolute(path);
+  return platform === 'win32' ? win32.isAbsolute(path) && win32.parse(path).root.length > 1 : posix.isAbsolute(path);
 }
 function executable(command: string, env: Environment, cwd: string): string {
   const explicit = /[\\/]/.test(command) || win32.parse(command).root !== '';
