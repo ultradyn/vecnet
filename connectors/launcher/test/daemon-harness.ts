@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHubClient } from '../../hub-client/src/client.ts';
 import type { EventStream, HubApi } from '../../hub-client/src/ports.ts';
-import type { Delivery, DirectoryEntry, EventType, JobStatusBody, ReceiptBody, SendRequest, VecnetEvent } from '../../hub-client/src/wire.ts';
+import type { Delivery, DirectoryEntry, EventType, JobStatusBody, ReceiptBody, SendRequest, SendResponse, VecnetEvent } from '../../hub-client/src/wire.ts';
 import { startFakeHub } from '../../hub-client/testing/fake-hub.ts';
 import type { FakeHub } from '../../hub-client/testing/fake-hub.ts';
 import { directoryEntry, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
@@ -103,7 +103,9 @@ export interface Harness {
 }
 
 export async function harness(t: Pick<TestContext, 'after'>, opts: { cfg?: Record<string, unknown>; peers?: DirectoryEntry[]; backend?: FakeBackend;
-  beforeRecordRef?: (jobId: string) => void; env?: NodeJS.ProcessEnv } = {}): Promise<Harness> {
+  beforeRecordRef?: (jobId: string) => void; env?: NodeJS.ProcessEnv;
+  /** Runs between the hub's answer to a post and the launcher that waits for it. */
+  answered?: (req: SendRequest, res: SendResponse) => Promise<SendResponse> } = {}): Promise<Harness> {
   const root = mkdtempSync(join(tmpdir(), 'launcher-daemon-')), dir = join(root, 'private');
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
   t.after(async () => {
@@ -127,7 +129,9 @@ export async function harness(t: Pick<TestContext, 'after'>, opts: { cfg?: Recor
   const launchOriginal = backend.launch.bind(backend);
   backend.launch = (...args) => { launches++; return launchOriginal(...args); };
   // The fake hub has no GET /v1/peers/me; `me` answers it, as the real hub would.
-  const client: HubApi & { me(): Promise<unknown> } = { ...createHubClient({ baseUrl: hub.url, credential: hub.bearer }), me: async () => ({ kind: 'peer', peer_id: LAUNCHER }) };
+  const real = createHubClient({ baseUrl: hub.url, credential: hub.bearer });
+  const client: HubApi & { me(): Promise<unknown> } = { ...real, me: async () => ({ kind: 'peer', peer_id: LAUNCHER }),
+    ...(opts.answered ? { send: async (req: SendRequest, signal?: AbortSignal) => opts.answered!(req, await real.send(req, signal)) } : {}) };
   const counter = { n: 0 };
   let stream = memoryStream(counter);
   daemon = await startDaemon({ cfg, hub: client, stream, clock, log, env, backends: new Map([['fake', backend]]), beforeRecordRef: opts.beforeRecordRef });

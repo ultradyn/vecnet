@@ -1,4 +1,4 @@
-import { definePlugin } from '../../backend.ts';
+import { definePlugin, SettleUnfinished } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, LaunchSpec, PermissionMode, PluginContext, SessionHandle,
   SessionHooks, SessionRef, SessionState, TurnCursor, TurnInput, SendMode, SendResult, ActivityReport, SettleMode, SettleResult, TurnEvent } from '../../backend.ts';
 import { createHash } from 'node:crypto';
@@ -145,7 +145,9 @@ class T3Session implements SessionHandle {
   async settle(mode: SettleMode): Promise<SettleResult> {
     const {thread}=await this.read();
     if (thread.activeRunId || this.state().kind === 'turn_running' || this.state().kind === 'waiting_approval') await this.interrupt(mode);
-    await this.bridge.call('t3_thread_organize',{threadId:this.ref.id,action:'settle'});
+    try { await this.bridge.call('t3_thread_organize',{threadId:this.ref.id,action:'settle'}); }
+    // The bridge was killed at its time limit: T3 can have the request.
+    catch (error) { throw error instanceof BridgeError && error.exitCode === -1 ? new SettleUnfinished(error.message) : error; }
     this.update({...this.snapshot,thread:{...this.snapshot.thread,settled:true}});
     return {branch:thread.branch ?? undefined,workspaceKept:true};
   }

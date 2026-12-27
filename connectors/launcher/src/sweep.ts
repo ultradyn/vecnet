@@ -20,6 +20,7 @@ const byHand: Record<string, string> = {
   mounted_directory: 'workspace has another file system or directory mounted in it or in its own Git directory and stays; unmount it, and the next look decides again',
   nested_repository: 'workspace has another Git repository or worktree in it and stays; save the files and commits that you need from there, then remove the workspace by hand',
   submodule_not_empty: 'workspace has files in the directory of a submodule and stays; save the files and commits that you need from there, then remove the workspace by hand',
+  session_kept: 'workspace stays because Codex did not give its session back, which another client archived or whose record is gone, and somebody may open it again; when nobody needs it any more, remove it by hand as the launcher guide says',
   files_hidden_from_status: 'workspace has new or changed files that git status does not show and stays; list them as the launcher guide says and save what you need, then remove the workspace by hand',
 };
 export async function sweep(deps: LaunchDeps & {graceMs: number; retentionMs: number; firstSeen: KeyValue}): Promise<SweepReport> {

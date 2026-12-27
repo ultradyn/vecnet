@@ -6,7 +6,9 @@ import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import type { SendRequest, Delivery } from '../../hub-client/src/wire.ts';
 import { newUlid } from '../../hub-client/src/ids.ts';
 import type { AgentQuestion, LaunchPermission, PermissionRequest } from '../src/backend.ts';
+import { HubError } from '../../hub-client/src/errors.ts';
 import { openLedger } from '../src/ledger.ts';
+import type { OutboxRow } from '../src/ledger.ts';
 import type { Directory } from '../src/directory.ts';
 import type { Outbox } from '../src/outbox.ts';
 import { parseConfig } from '../src/config.ts';
@@ -53,6 +55,7 @@ function setup(t: TestContext, config: Record<string, unknown> = {}) {
     for (const fn of sent) fn(row,result);
     return result;
   }
+  function sentAs(row: OutboxRow, message_id: string) { const result = {message_id,thread_id:'thr_job',deliveries:[],spilled:false}; ledger.markOutbox(row.id,'sent',result); for (const fn of sent) fn(row,result); }
   function reply(req: SendRequest, text: string, sender = 'peer_parent', meta: Record<string,unknown> = {}) {
     const result = deliverSend(req);
     const d = threadDelivery(result.thread_id,sender,text,'wake');
@@ -65,7 +68,7 @@ function setup(t: TestContext, config: Record<string, unknown> = {}) {
     return d;
   }
   const receipt = (d:Delivery) => rows().find(r=>r.key===`vl.rc.${d.delivery_id}.processed`)?.payload;
-  return {dir,clock,ledger,cfg,bridge,hooks,job,rows,sends,prompts,deliverSend,reply,response,receipt,events,log,rejected};
+  return {sentAs,dir,clock,ledger,cfg,bridge,hooks,job,rows,sends,prompts,deliverSend,reply,response,receipt,events,log,rejected};
 }
 
 test('structured question → launch.question to requester in_reply_to the launch message; text reply matching an option label resolves; reply consumed, not relayed',async t=>{
@@ -883,4 +886,43 @@ test('a request nested too deeply is refused with a logged code, and the next on
   }
   assert.deepEqual(s.log.entries.map(e=>e.meta?.code),['backend permission nested too deeply','backend permission nested too deeply']);assert.equal(s.prompts().length,0);
   const pending=s.hooks.onPermissionRequest(permission(),signal());assert.equal(s.prompts().length,1);s.bridge.abandonAll(s.job.jobId,'restart');await pending;
+});
+
+/** The requester answers a question whose send has no answer from the hub yet. */
+function earlyAnswer(t: TestContext) {
+  const s = setup(t), pending = s.hooks.onQuestion(question(), signal()), req = s.sends()[0], d = threadDelivery('thr_job', 'peer_parent', 'Blue', 'wake');
+  d.message.in_reply_to = 'msg_unknown'; let result: string | undefined;
+  return { ...s, pending, req, d, tick: () => new Promise<void>(resolve => setImmediate(resolve)), result: () => result,
+    go(stopping?: AbortSignal) { void s.bridge.handleThreadReply(d, stopping).then(r => { result = r; }); } };
+}
+test('an answer that comes before the hub has named the question waits for that, and then answers it', async t => {
+  const s = setup(t), pending = s.hooks.onQuestion(question(), signal()), req = s.sends()[0], row = s.rows().find(r => r.key === req.idempotency_key)!, d = threadDelivery('thr_job', 'peer_parent', 'Blue', 'wake');
+  d.message.in_reply_to = 'msg_question'; const answered = s.bridge.handleThreadReply(d); await new Promise(resolve => setImmediate(resolve)); assert.equal(s.receipt(d), undefined);
+  s.sentAs(row, 'msg_question'); assert.equal(await answered, 'consumed'); assert.deepEqual(await pending, { answers: { color: 'Blue' }, answeredBy: 'peer_parent' });
+  assert.deepEqual(s.receipt(d), { delivery_id: d.delivery_id, state: 'processed' });
+});
+test('a reply that may answer a question waits 30 s at most, and not once the hub refused the question', async t => {
+  const s = earlyAnswer(t); s.go(); await s.tick(); s.clock.advance(29_999); await s.tick(); assert.equal(s.result(), undefined); s.clock.advance(1); await s.tick(); assert.equal(s.result(), 'unrelated');
+  const r = earlyAnswer(t); r.go(); await r.tick(); const row = r.rows().find(x => x.key === r.req.idempotency_key)!; r.ledger.markOutbox(row.id, 'failed'); for (const fn of r.rejected) fn(row, new HubError(422, 'expired')); await r.tick(); assert.equal(r.result(), 'unrelated');
+});
+test('the wait of a reply counts from the post of the question, also when that is posted again later', async t => {
+  const s = earlyAnswer(t); s.clock.advance(20_000); s.go(); await s.tick(); s.clock.advance(9999); await s.tick(); assert.equal(s.result(), undefined); s.clock.advance(1); await s.tick(); assert.equal(s.result(), 'unrelated');
+  s.go(); await s.tick(); assert.equal(s.result(), 'unrelated');
+  const late = earlyAnswer(t); late.clock.advance(60_000); late.go(); await late.tick(); assert.equal(late.result(), 'unrelated');
+  const again = earlyAnswer(t), row = again.rows().find(x => x.key === again.req.idempotency_key)!; again.clock.advance(60_000); again.ledger.deferOutbox(row.id, again.clock.now() + 1000);
+  again.clock.advance(5000); again.go(); await again.tick(); assert.equal(again.result(), undefined); again.clock.advance(26_000); await again.tick(); assert.equal(again.result(), 'unrelated');
+});
+test('a reply that belongs to no unsent question goes its way at once', async t => {
+  const s = earlyAnswer(t), note = { idempotency_key: 'vl.nt.x', kind: 'message' as const, priority: 'wake' as const, thread_id: 'thr_job', content: { text: 'x' } }; s.ledger.enqueue('send', note.idempotency_key, note, 'x');
+  for (const parent of [s.deliverSend(note).message_id, null]) { s.d.message.in_reply_to = parent; assert.equal(await s.bridge.handleThreadReply(s.d), 'unrelated'); }
+  s.d.message.in_reply_to = 'msg_unknown'; s.deliverSend(s.req); assert.equal(await s.bridge.handleThreadReply(s.d), 'unrelated');
+});
+test('the posts of the outbox are looked through only while a question waits for its name', async t => {
+  const s = earlyAnswer(t), posted = s.ledger.posted; let looks = 0; s.ledger.posted = id => { looks++; return posted(id); };
+  s.go(); await s.tick(); assert.equal(s.result(), undefined); assert.equal(looks, 1); s.deliverSend(s.req); await s.tick(); assert.equal(s.result(), 'unrelated'); looks = 0;
+  for (const parent of ['msg_unknown', 'msg_other']) { s.d.message.in_reply_to = parent; assert.equal(await s.bridge.handleThreadReply(s.d), 'unrelated'); }
+  assert.equal(looks, 0);
+});
+test('a stop ends the wait of an answer without a decision', async t => {
+  const s = earlyAnswer(t), stop = new AbortController(); s.go(stop.signal); await s.tick(); stop.abort(); await s.tick(); assert.equal(s.result(), 'stopped'); assert.equal(s.receipt(s.d), undefined);
 });
