@@ -112,17 +112,26 @@ test('on Windows a batch shim child inherits PATH without relative or drive-rela
     assert.equal(out.keys.length, 1, label);
   }
   // Missing or undefined PATH falls back to process.env.PATH in libuv, so dirty process PATH must be cleaned too.
-  process.env.PATH = `bin;${bin};${nodeDir}`;
-  for (const [label, env] of [
-    ['missing PATH with dirty process PATH', { SystemRoot: process.env.SystemRoot, PATHEXT: '.COM;.EXE;.BAT;.CMD' }],
-    ['undefined PATH with dirty process PATH', { SystemRoot: process.env.SystemRoot, PATHEXT: '.COM;.EXE;.BAT;.CMD', PATH: undefined }],
+  // An undefined earlier spelling of PATH also shadows a clean mixed-case Path in Node's Windows env builder.
+  const cleanPath = `${bin};${nodeDir}`;
+  process.env.PATH = `bin;${cleanPath}`;
+  const baseEnv = { SystemRoot: process.env.SystemRoot, PATHEXT: '.COM;.EXE;.BAT;.CMD' };
+  for (const [label, env, argv] of [
+    ['missing PATH with dirty process PATH', baseEnv, ['tool']],
+    ['undefined PATH with dirty process PATH', { ...baseEnv, PATH: undefined }, ['tool']],
+    ['clean Path + undefined PATH (bare)', { ...baseEnv, Path: cleanPath, PATH: undefined }, ['tool']],
+    ['clean Path + undefined PATH (explicit)', { ...baseEnv, Path: cleanPath, PATH: undefined }, [join(bin, 'tool.cmd')]],
+    ['undefined PATH + clean Path (bare)', { ...baseEnv, PATH: undefined, Path: cleanPath }, ['tool']],
+    ['undefined PATH + clean Path (explicit)', { ...baseEnv, PATH: undefined, Path: cleanPath }, [join(bin, 'tool.cmd')]],
+    ['clean path + undefined Path (bare)', { ...baseEnv, path: cleanPath, Path: undefined }, ['tool']],
+    ['clean path + undefined Path (explicit)', { ...baseEnv, path: cleanPath, Path: undefined }, [join(bin, 'tool.cmd')]],
   ] as const) {
-    const command = commandInvocation(['tool'], env, ws);
+    const command = commandInvocation(argv, env, ws);
     const result = spawnSync(command.file, command.args, { env, ...command, cwd: ws, encoding: 'utf8', windowsHide: true });
     assert.equal(result.status, 0, `${label}: ${result.stdout} ${result.stderr}`);
     const out = JSON.parse(result.stdout) as { exe: string; path: string; keys: string[] };
     assert.equal(out.exe, process.execPath.toLowerCase(), label);
-    assert.equal(out.path, `${bin};${nodeDir}`, label);
+    assert.equal(out.path, cleanPath, label);
     assert.equal(out.keys.length, 1, label);
   }
   // When no fixed entry remains, PATH is empty and the shim fails instead of running the planted node.
@@ -201,6 +210,7 @@ test('on Windows commandInvocation strips non-fixed PATH entries only for batch 
     ['undefined PATH with dirty process PATH', { PATH: undefined }, `${ok};${node}`, `bin;${ok};${node}`],
     ['no PATH with clean process PATH', {}, undefined, `${ok};${node}`],
     ['undefined PATH with clean process PATH', { PATH: undefined }, undefined, `${ok};${node}`],
+    ['single clean mixed-case Path with dirty process PATH', { Path: `${first};${node}` }, undefined, `bin;${first};${node}`],
   ];
   for (const [label, extra, expected, procPath] of cases) {
     process.env.PATH = procPath ?? `${first};${second}`;
@@ -212,6 +222,22 @@ test('on Windows commandInvocation strips non-fixed PATH entries only for batch 
       assert.equal(inv.env.PATH, expected, label);
       assert.equal(inv.env.KEEP, 'yes', label);
       assert.deepEqual(Object.keys(inv.env).filter(k => k.toUpperCase() === 'PATH'), ['PATH'], label);
+    }
+  }
+  // An undefined earlier spelling shadows a clean mixed-case Path in Node's Windows spawn env builder,
+  // causing libuv to inject the dirty parent process.env.PATH unless rewritten to a single PATH key.
+  process.env.PATH = `bin;${first};${node}`;
+  for (const [label, extra] of [
+    ['clean Path + undefined PATH', { Path: `${first};${node}`, PATH: undefined }],
+    ['undefined PATH + clean Path', { PATH: undefined, Path: `${first};${node}` }],
+    ['clean path + undefined Path', { path: `${first};${node}`, Path: undefined }],
+  ] as const) {
+    for (const cmd of [['tool', 'x'], ['./first/tool.CMD', 'x']]) {
+      const inv = commandInvocation(cmd, { ...base, ...extra }, dir);
+      assert.ok(inv.env, `${label} (${cmd[0]}): expected rewritten env`);
+      assert.equal(inv.env.PATH, `${first};${node}`, `${label} (${cmd[0]})`);
+      assert.equal(inv.env.KEEP, 'yes', `${label} (${cmd[0]})`);
+      assert.deepEqual(Object.keys(inv.env).filter(k => k.toUpperCase() === 'PATH'), ['PATH'], `${label} (${cmd[0]})`);
     }
   }
 });

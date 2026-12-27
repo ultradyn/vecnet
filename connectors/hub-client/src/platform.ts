@@ -72,13 +72,16 @@ function cleanShimPath(raw: string): string {
 /** A copy of `env` with non-fixed and empty PATH entries removed for a Windows batch shim child,
  * leaving at most one PATH key. Returns undefined when the environment can pass through unchanged. */
 function shimEnvironment(env: Environment): Record<string, string | undefined> | undefined {
-  const pathKeys = Object.keys(env).filter(key => key.toUpperCase() === 'PATH' && env[key] !== undefined);
+  const allPathKeys = Object.keys(env).filter(key => key.toUpperCase() === 'PATH');
+  const pathKeys = allPathKeys.filter(key => env[key] !== undefined);
   const inherited = pathKeys.length === 0;
   // Without a defined PATH in env, libuv gives the child this process's PATH unchanged.
   const raw = envValue(inherited ? process.env : env, 'PATH', 'win32');
   if (raw === undefined) return undefined;
   const next = cleanShimPath(raw);
-  if (next === raw && (inherited || pathKeys.length === 1)) return undefined;
+  // Count undefined PATH spellings too: on Windows Node deduplicates keys case-insensitively
+  // before dropping undefined values, so an earlier undefined spelling drops a defined Path.
+  if (next === raw && (inherited || allPathKeys.length === 1)) return undefined;
   const cleaned: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(env)) {
     if (key.toUpperCase() !== 'PATH') cleaned[key] = value;
