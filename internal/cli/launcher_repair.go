@@ -485,7 +485,7 @@ func launcherImmutable(root *launcherRoot, name string, raw []byte, mode fs.File
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	tmp := launcherTempName(".immutable-")
+	tmp := launcherTempName(launcherImmutableTemp)
 	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
@@ -1078,6 +1078,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if runtime.GOOS != "windows" && state.Enabled == "enabled" && state.Active != "active" && a.repairNote != nil {
 			a.repairNote(fmt.Sprintf("launcher %s is enabled but not running; to start it, run %s", target.Meta.Profile, launcherInstallCommand(target.Meta, true)))
 		}
+		launcherPruneManagedTemps(root, unitRoot)
 		done.Hash = launcherHash(target.Raw)
 		done.Version = target.Meta.Version
 		return done, nil
@@ -1398,10 +1399,23 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			a.repairNote(fmt.Sprintf("launcher %s is enabled but not running; to start it, run %s", meta.Profile, launcherInstallCommand(target.Meta, true)))
 		}
 	}
+	launcherPruneManagedTemps(root, unitRoot)
 	launcherPruneBinaries(ctx, target.Meta, old.BinarySHA256)
 	done.Hash = launcherHash(target.Raw)
 	done.Version = target.Meta.Version
 	return done, nil
+}
+
+func launcherPruneManagedTemps(root, unitRoot *launcherRoot) {
+	launcherPruneTempFiles(root, launcherManagedTemp, ".managed-")
+	if history, err := root.OpenRoot("repair-history"); err == nil {
+		launcherPruneTempFiles(history, launcherImmutableTemp, ".immutable-")
+		history.Close()
+	}
+	if unitRoot != nil && unitRoot.Name() != root.Name() {
+		// Shared systemd user unit directory: remove only files carrying vecnet's own prefix.
+		launcherPruneTempFiles(unitRoot, launcherManagedTemp)
+	}
 }
 
 func launcherHasProject(values []string, want string) bool {

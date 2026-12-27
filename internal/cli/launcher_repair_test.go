@@ -2666,3 +2666,131 @@ func TestLauncherRepairClearsRestartingWhenRestartLeavesSameProcess(t *testing.T
 	}
 }
 
+// A killed repair can leave dot-prefixed temp files beside the managed files.
+// The next repair removes only stale regular files matching vecnet's temp pattern
+// and leaves newer files, non-regular entries, hard links, and unrelated files alone.
+func TestLauncherRepairPrunesStaleTempFiles(t *testing.T) {
+	f, a, project, art, _ := launcherUpgradeFixture(t, false)
+	managedDir := filepath.Dir(art.Path)
+	historyDir := filepath.Join(managedDir, "repair-history")
+	if err := os.MkdirAll(historyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unitDir := filepath.Dir(f.paths.Unit)
+
+	oldTime := time.Now().Add(-2 * time.Hour)
+	recentTime := time.Now().Add(-30 * time.Minute)
+	touch := func(path string, when time.Time) {
+		t.Helper()
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeAged := func(path string, when time.Time) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("tmp"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		touch(path, when)
+	}
+
+	// Files that MUST be removed during the upgrade pass.
+	removed := []string{
+		filepath.Join(managedDir, ".vecnet-managed-0123456789abcdef01234567"),
+		filepath.Join(managedDir, ".managed-fedcba9876543210fedcba98"),
+		filepath.Join(historyDir, ".vecnet-immutable-0123456789abcdef01234567"),
+		filepath.Join(historyDir, ".immutable-fedcba9876543210fedcba98"),
+		filepath.Join(unitDir, ".vecnet-managed-0123456789abcdef01234567"),
+	}
+	for _, p := range removed {
+		writeAged(p, oldTime)
+	}
+
+	// Files/entries that MUST be kept.
+	userTarget := filepath.Join(managedDir, "user-note.txt")
+	writeAged(userTarget, oldTime)
+	hardTarget := filepath.Join(managedDir, "user-hard.txt")
+	writeAged(hardTarget, oldTime)
+
+	kept := []string{
+		filepath.Join(managedDir, ".vecnet-managed-111111111111111111111111"), // too recent
+		filepath.Join(managedDir, ".managed-222222222222222222222222"),        // too recent
+		filepath.Join(managedDir, ".user-dotfile"),                            // unrelated dotfile
+		filepath.Join(managedDir, ".vecnet-managed-short"),                    // wrong length
+		filepath.Join(managedDir, ".vecnet-managed-0123456789abcdef0123456G"), // non-hex
+		filepath.Join(managedDir, ".vecnet-managed-0123456789abcdef0123456A"), // uppercase hex
+		filepath.Join(historyDir, ".vecnet-immutable-111111111111111111111111"),
+		filepath.Join(historyDir, ".other-history"),
+		filepath.Join(unitDir, ".managed-333333333333333333333333"),        // no vecnet prefix in shared unit dir
+		filepath.Join(unitDir, ".vecnet-managed-444444444444444444444444"), // too recent in unit dir
+		filepath.Join(unitDir, ".other-unit-file"),
+		userTarget,
+		hardTarget,
+	}
+	writeAged(kept[0], recentTime)
+	writeAged(kept[1], recentTime)
+	writeAged(kept[2], oldTime)
+	writeAged(kept[3], oldTime)
+	writeAged(kept[4], oldTime)
+	writeAged(kept[5], oldTime)
+	writeAged(kept[6], recentTime)
+	writeAged(kept[7], oldTime)
+	writeAged(kept[8], oldTime)
+	writeAged(kept[9], recentTime)
+	writeAged(kept[10], oldTime)
+
+	dirEntry := filepath.Join(managedDir, ".vecnet-managed-555555555555555555555555")
+	if err := os.Mkdir(dirEntry, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	touch(dirEntry, oldTime)
+	kept = append(kept, dirEntry)
+
+	symEntry := filepath.Join(managedDir, ".vecnet-managed-666666666666666666666666")
+	if err := os.Symlink(userTarget, symEntry); err != nil {
+		t.Fatal(err)
+	}
+	kept = append(kept, symEntry)
+
+	hardEntry := filepath.Join(managedDir, ".vecnet-managed-777777777777777777777777")
+	if err := os.Link(hardTarget, hardEntry); err != nil {
+		t.Fatal(err)
+	}
+	kept = append(kept, hardEntry)
+
+	// Pass 1: upgrade pass cleans stale temp files.
+	done, err := a.repairLauncherArtifactFor(project, art, true)
+	if err != nil || done.Version != "0.3.0" {
+		t.Fatalf("upgrade failed: %+v %v", done, err)
+	}
+	for _, p := range removed {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Errorf("upgrade pass did not remove stale temp %s: %v", p, err)
+		}
+	}
+	for _, p := range kept {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("upgrade pass removed %s: %v", p, err)
+		}
+	}
+
+	// Pass 2: steady-state pass (already at 0.3.0) also cleans newly aged temp files.
+	laterTemp := filepath.Join(managedDir, ".vecnet-managed-888888888888888888888888")
+	writeAged(laterTemp, oldTime)
+	laterUnitTemp := filepath.Join(unitDir, ".vecnet-managed-999999999999999999999999")
+	writeAged(laterUnitTemp, oldTime)
+	if _, err := a.repairLauncherArtifactFor(project, done, true); err != nil {
+		t.Fatalf("steady-state repair failed: %v", err)
+	}
+	for _, p := range []string{laterTemp, laterUnitTemp} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Errorf("steady-state pass did not remove stale temp %s: %v", p, err)
+		}
+	}
+	for _, p := range kept {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("steady-state pass removed %s: %v", p, err)
+		}
+	}
+}
+

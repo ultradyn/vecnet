@@ -13,8 +13,10 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -126,6 +128,71 @@ func launcherSyncDir(root *launcherRoot) error {
 	return platform.SyncDir(f)
 }
 
+const (
+	launcherManagedTemp   = ".vecnet-managed-"
+	launcherImmutableTemp = ".vecnet-immutable-"
+	launcherTempPruneAge  = time.Hour
+)
+
+func launcherTempMatch(name string, prefixes ...string) bool {
+	for _, prefix := range prefixes {
+		rest, ok := strings.CutPrefix(name, prefix)
+		if !ok || len(rest) != 24 {
+			continue
+		}
+		hexOK := true
+		for _, c := range rest {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				hexOK = false
+				break
+			}
+		}
+		if hexOK {
+			return true
+		}
+	}
+	return false
+}
+
+// launcherPruneTempFiles removes stale dot-prefixed temporary files left behind
+// by an interrupted write. Only regular, unlinked files owned by this user that
+// match vecnet's exact prefix+hex pattern and are older than an hour are removed.
+func launcherPruneTempFiles(root *launcherRoot, prefixes ...string) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return
+	}
+	entries, err := dir.ReadDir(-1)
+	dir.Close()
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !launcherTempMatch(name, prefixes...) {
+			continue
+		}
+		info, err := root.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if time.Since(info.ModTime()) < launcherTempPruneAge {
+			continue
+		}
+		if runtime.GOOS == "windows" {
+			if platform.CheckPath(filepath.Join(root.Name(), name), false, true) != nil {
+				continue
+			}
+		} else {
+			uid, links, ok := launcherFileIdentity(info)
+			if !ok || uid != os.Geteuid() || links != 1 {
+				continue
+			}
+		}
+		_ = root.Remove(name)
+	}
+}
+
 // Every rename that authorizes a later publication is durable before returning.
 func launcherDurableWrite(root *launcherRoot, name string, raw []byte, mode fs.FileMode) error {
 	return launcherDurableWriteIf(root, name, raw, mode, nil)
@@ -134,7 +201,7 @@ func launcherDurableWriteIf(root *launcherRoot, name string, raw []byte, mode fs
 	if _, err := launcherReadOwned(root, name, true); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	tmp := launcherTempName(".managed-")
+	tmp := launcherTempName(launcherManagedTemp)
 	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
