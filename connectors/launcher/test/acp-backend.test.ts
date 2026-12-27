@@ -11,7 +11,8 @@ import plugin from '../src/backends/acp/index.ts';
 import type { AcpConfig } from '../src/backends/acp/index.ts';
 import type { AcpLaunchSpec } from '../src/backends/acp/workspace.ts';
 import type { PluginContext, SessionHandle, SessionHooks, TurnEvent, TurnInput } from '../src/backend.ts';
-import { PermissionRefused } from '../src/backend.ts';
+import * as backendMod from '../src/backend.ts';
+const { PermissionRefused } = backendMod;
 import { redactText } from '../src/redact.ts';
 import { APPROVAL_WAIT } from '../src/session.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
@@ -515,15 +516,19 @@ for (const [scenario, thrown, code] of [
 for (const how of ['cancel', 'settle'] as const) for (const stage of ['allocate', 'initialize'] as const) {
   test(`acp launch ended by ${how} during ${stage} aborts cleanly, sends no session/prompt, and clears pending mark`, async t => {
     const f = await fixture(t, stage === 'initialize' ? 'init-hold' : 'normal');
+    // Keep request_timeout_ms well above until()'s timeout so exitConfirmed proves the launch abort signal stopped the child, not an RPC timeout.
+    if (stage === 'initialize') f.config.request_timeout_ms = 15_000;
     const repo = join(f.dir, 'repo'); await mkdir(repo);
-    let inAlloc!: () => void, allocAborted = false;
+    let inAlloc!: () => void, allocAborted = false, releaseAlloc: (() => void) | undefined;
     const allocEntered = new Promise<void>(r => { inAlloc = r; });
+    t.after(() => releaseAlloc?.());
     f.ctx.exec = async (argv, opts) => {
       if (argv.includes('rev-parse')) return { code: 0, stdout: 'deadbeef\n', stderr: '' };
       if (argv.includes('worktree')) {
         if (stage === 'allocate') {
           inAlloc();
           return new Promise((_res, rej) => {
+            releaseAlloc = () => rej(new Error('cleanup'));
             if (opts.signal?.aborted) { allocAborted = true; rej(new Error('aborted')); return; }
             opts.signal?.addEventListener('abort', () => { allocAborted = true; rej(new Error('aborted')); }, { once: true });
           });
@@ -559,7 +564,12 @@ for (const how of ['cancel', 'settle'] as const) for (const stage of ['allocate'
     const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
     await until(() => h.statuses(jobId).some(s => s.state === wanted), `acp job ended during ${stage}`);
     if (stage === 'allocate') await until(() => allocAborted, 'allocate aborted by launch signal');
+    else await until(() => {
+      const raw = f.ctx.store.get('session:vl-' + jobId);
+      return !!raw && JSON.parse(raw).exitConfirmed === true;
+    }, 'acp child process exited on launch abort');
     await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'pending mark cleared once exit/no-process confirmed');
+    assert.equal(h.inspect(l => l.kv('launch-failure').get(jobId)), undefined, 'clean abort writes no launch-failure fence');
     await settle(60);
     let calls: Array<Record<string, any>> = [];
     try { calls = await f.calls(); } catch { /* wire log absent when spawn never happened */ }
@@ -570,12 +580,17 @@ for (const how of ['cancel', 'settle'] as const) for (const stage of ['allocate'
 test('acp launch checks abort directly before sending session/prompt', async t => {
   const f = await fixture(t, 'normal');
   const ac = new AbortController();
-  let seenId = false;
-  const origSet = f.ctx.store.set;
-  f.ctx.store.set = (k, v) => {
-    origSet(k, v);
-    if (!seenId && k.startsWith('session:') && JSON.parse(v).id) { seenId = true; ac.abort(); }
-  };
-  await assert.rejects(f.backend.launch(f.spec(), f.hooks, ac.signal));
-  assert.equal((await f.calls()).filter(c => c.method === 'session/prompt').length, 0, 'no session/prompt after abort');
+  // Abort synchronously right after session/set_mode resolves (the 3rd RPC listener cleanup:
+  // initialize, session/new, session/set_mode), directly before launch checks signal?.aborted.
+  let cleanups = 0;
+  const origRemove = ac.signal.removeEventListener.bind(ac.signal);
+  ac.signal.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) => {
+    origRemove(type, listener, options);
+    if (type === 'abort' && ++cleanups === 3) ac.abort();
+  }) as typeof ac.signal.removeEventListener;
+  const LaunchAborted = (backendMod as { LaunchAborted?: new (...args: any[]) => Error }).LaunchAborted;
+  await assert.rejects(f.backend.launch(f.spec(), f.hooks, ac.signal), (err: unknown) => !!LaunchAborted && err instanceof LaunchAborted);
+  const calls = await f.calls();
+  assert.equal(calls.filter(c => c.method === 'session/set_mode').length, 1, 'session/set_mode completed before abort');
+  assert.equal(calls.filter(c => c.method === 'session/prompt').length, 0, 'no session/prompt after abort');
 });
