@@ -116,6 +116,52 @@ func TestLauncherEndsSessionsTerminalTransitions(t *testing.T) {
 				{launcherSays{sessions: -1, why: "it has not said yet how many"}, true, 2, 2},
 			},
 		},
+		"drain failure exact N does not cover stale at least N": {
+			input: "y\nn\n",
+			steps: []step{
+				{launcherSays{sessions: 2, age: 0, why: "it could not be asked to take no new job: full"}, false, 1, 1},
+				{launcherSays{sessions: 2, age: 0, why: "it could not be asked to take no new job: full"}, false, 1, 1},
+				{launcherSays{sessions: 1, age: 0, why: "it could not be asked to take no new job: full"}, false, 1, 1},
+				{launcherSays{sessions: 2}, false, 1, 1},
+				{launcherSays{sessions: 2, age: 2 * time.Minute, why: "it last said how many 2m0s ago"}, true, 2, 2},
+			},
+		},
+		"stale at least N does not cover drain failure exact N": {
+			input: "y\nn\n",
+			steps: []step{
+				{launcherSays{sessions: 2, age: 2 * time.Minute, why: "it last said how many 2m0s ago"}, false, 1, 1},
+				{launcherSays{sessions: 1, age: 2*time.Minute + 35*time.Second, why: "it last said how many 2m35s ago"}, false, 1, 1},
+				{launcherSays{sessions: 2}, false, 1, 1},
+				{launcherSays{sessions: 2, age: 0, why: "it could not be asked to take no new job: permission denied"}, true, 2, 2},
+			},
+		},
+		"stale at least N does not cover drain failure at 0": {
+			input: "y\nn\n",
+			steps: []step{
+				{launcherSays{sessions: 2, age: 2 * time.Minute, why: "it last said how many 2m0s ago"}, false, 1, 1},
+				{launcherSays{sessions: 0, age: 0, why: "it could not be asked to take no new job: permission denied"}, true, 2, 2},
+			},
+		},
+		"agreeing to both drain failure and stale covers same or better, asks on higher": {
+			input: "y\ny\nn\n",
+			steps: []step{
+				{launcherSays{sessions: 2, age: 0, why: "it could not be asked to take no new job: full"}, false, 1, 1},
+				{launcherSays{sessions: 2, age: 2 * time.Minute, why: "it last said how many 2m0s ago"}, false, 2, 2},
+				{launcherSays{sessions: 1, age: 0, why: "it could not be asked to take no new job: full"}, false, 2, 2},
+				{launcherSays{sessions: 2, age: 3 * time.Minute, why: "it last said how many 3m0s ago"}, false, 2, 2},
+				{launcherSays{sessions: 2}, false, 2, 2},
+				{launcherSays{sessions: 3}, true, 3, 3},
+			},
+		},
+		"yes warns separately for drain failure and stale without asking": {
+			yes: true,
+			steps: []step{
+				{launcherSays{sessions: 2, age: 0, why: "it could not be asked to take no new job: full"}, false, 0, 1},
+				{launcherSays{sessions: 2, age: 2 * time.Minute, why: "it last said how many 2m0s ago"}, false, 0, 2},
+				{launcherSays{sessions: 2, age: 2*time.Minute + 35*time.Second, why: "it last said how many 2m35s ago"}, false, 0, 2},
+				{launcherSays{sessions: 2}, false, 0, 2},
+			},
+		},
 		"unknown accepted asks again if known sessions appear": {
 			input: "y\nn\n",
 			steps: []step{

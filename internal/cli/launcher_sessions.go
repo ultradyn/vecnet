@@ -300,9 +300,10 @@ func launcherWriteDrain(root *launcherRoot, pid int) error {
 // worse than what was agreed.
 func (a *app) launcherEndsSessions(yes bool) func(meta launcherManaged, says launcherSays) error {
 	type agreement struct {
-		known   int  // highest known count agreed without why; -1 when none
-		knownW  int  // highest known count agreed with why; -1 when none
-		unknown bool // agreed to an unknown count
+		known        int  // highest known count agreed without caveat; -1 when none
+		knownNoDrain int  // highest known count agreed when drain could not be written; -1 when none
+		knownStale   int  // highest known count agreed from a stale count ("at least N"); -1 when none
+		unknown      bool // agreed to an unknown count
 	}
 	agreed, refused := map[string]agreement{}, map[string]error{} // by configuration file: two can name one profile
 	var in *bufio.Reader
@@ -312,16 +313,25 @@ func (a *app) launcherEndsSessions(yes bool) func(meta launcherManaged, says lau
 		if refused[launcher] != nil {
 			return refused[launcher]
 		}
-		if sessions == 0 && says.why == "" {
+		if sessions == 0 && says.why == "" && says.age == 0 {
 			return nil
 		}
 		ag, ok := agreed[launcher]
 		if !ok {
-			ag = agreement{known: -1, knownW: -1}
+			ag = agreement{known: -1, knownNoDrain: -1, knownStale: -1}
 		}
-		if sessions < 0 && ag.unknown ||
-			sessions >= 0 && says.why == "" && (sessions <= ag.known || sessions <= ag.knownW) ||
-			sessions >= 0 && says.why != "" && sessions <= ag.knownW {
+		var covered bool
+		switch {
+		case sessions < 0:
+			covered = ag.unknown
+		case says.age > 0:
+			covered = sessions <= ag.knownStale
+		case says.why != "":
+			covered = sessions <= ag.knownNoDrain
+		default:
+			covered = sessions <= max(ag.known, ag.knownNoDrain, ag.knownStale)
+		}
+		if covered {
 			return nil
 		}
 		count := launcherSessionCount(max(sessions, 0))
@@ -360,8 +370,10 @@ func (a *app) launcherEndsSessions(yes bool) func(meta launcherManaged, says lau
 			switch {
 			case sessions < 0:
 				ag.unknown = true
+			case says.age > 0:
+				ag.knownStale = max(ag.knownStale, sessions)
 			case says.why != "":
-				ag.knownW = max(ag.knownW, sessions)
+				ag.knownNoDrain = max(ag.knownNoDrain, sessions)
 			default:
 				ag.known = max(ag.known, sessions)
 			}
