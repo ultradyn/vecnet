@@ -689,3 +689,94 @@ for (const stopKind of ['crash', 'stop'] as const) {
     assert.equal(h.statuses(jobId).some(s => s.state === 'running'), false, 'never readopted after result went out');
   });
 }
+
+test('t3 settle during t3_thread_launch + restart during 20s wait after turn 1 completes keeps turn 1 text, while a pre-prompt settle ends immediately without waiting', async t => {
+  // 1. Prompt went out and turn 1 finished before restart -> restarted launcher reads and posts turn 1 text.
+  {
+    const f = await fixture(t);
+    await f.update(s => { s.threads = []; });
+    const execOrig = f.ctx.exec;
+    let inLaunch!: () => void, releaseLaunch!: () => void, b1Dead = false;
+    const launchEntered = new Promise<void>(r => { inLaunch = r; });
+    const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+    t.after(() => { b1Dead = true; releaseLaunch(); });
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 't3', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+      policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    f.ctx.exec = async (argv, opts) => {
+      if (b1Dead) throw new Error('killed');
+      if (argv.includes('t3_thread_launch')) {
+        await execOrig(argv, { timeoutMs: 10_000 });
+        await f.update(s => {
+          const e = s.threads[0];
+          e.thread.status = 'completed'; e.thread.activeRunId = null;
+          e.recentRuns[0].status = 'completed'; e.recentRuns[0].completedAt = time;
+          e.items.push({ itemId: 'item-1', position: 1, runId: 'run-1', createdBy: 'agent', type: 'assistant_message', text: 'important finished turn 1' });
+        });
+        inLaunch();
+        await launchRelease;
+        throw new Error('killed');
+      }
+      return execOrig(argv, opts);
+    };
+    await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+    const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d); await launchEntered;
+    const ctrl = message(thread, REQUESTER, 'settle');
+    ctrl.message.metadata = { 'launch.control': 'settle' };
+    await h.push('delivery', ctrl); await settle(40);
+    assert.equal(h.inspect(l => l.kv(`lane:${jobId}`).get('awaitingTurn')), '1', 'awaitingTurn persisted with ending');
+    b1Dead = true; h.daemon.crash(); releaseLaunch(); await settle(30);
+    f.ctx.exec = execOrig;
+    await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+    for (let n = 0; n < 20 && !h.statuses(jobId).some(s => s.state === 'succeeded'); n++) { h.clock.advance(1000); await settle(30); }
+    const terminal = h.statuses(jobId).find(s => s.state === 'succeeded');
+    assert.ok(terminal, 'job ended as succeeded');
+    assert.equal((terminal.output as Record<string, unknown>).turns, 1, 'turn 1 counted');
+    assert.deepEqual(h.replies(thread).map(r => r.content.text), ['important finished turn 1']);
+  }
+  // 2. Launch whose prompt never went out (held in models --json) ends immediately without waiting or persisting awaitingTurn.
+  {
+    const f = await fixture(t);
+    await f.update(s => { s.threads = []; });
+    const execOrig = f.ctx.exec;
+    let inT3Launch = false, inModels!: () => void;
+    const modelsEntered = new Promise<void>(r => { inModels = r; });
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 't3', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+      policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    f.ctx.exec = async (argv, opts) => {
+      if (inT3Launch && argv.includes('models')) {
+        inT3Launch = false; inModels();
+        return new Promise((_res, rej) => {
+          if (opts.signal?.aborted) { rej(new Error('aborted')); return; }
+          opts.signal?.addEventListener('abort', () => rej(new Error('aborted')), { once: true });
+        });
+      }
+      return execOrig(argv, opts);
+    };
+    const b = await f.backend();
+    const origLaunch = b.launch.bind(b);
+    b.launch = (spec, hooks, signal) => { inT3Launch = true; return origLaunch(spec, hooks, signal); };
+    await h.restart({ backends: new Map([['t3', b]]) });
+    const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d); await modelsEntered;
+    const before = h.clock.now();
+    const ctrl = message(thread, REQUESTER, 'settle');
+    ctrl.message.metadata = { 'launch.control': 'settle' };
+    await h.push('delivery', ctrl);
+    await until(() => h.statuses(jobId).some(s => s.state === 'succeeded'), 'pre-prompt settle ends immediately');
+    assert.equal(h.clock.now(), before, 'no clock advance needed when prompt never went out');
+    assert.equal(h.inspect(l => l.kv(`lane:${jobId}`).get('awaitingTurn')), undefined, 'awaitingTurn not persisted before prompt');
+  }
+});

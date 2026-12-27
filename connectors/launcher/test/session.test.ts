@@ -2093,3 +2093,37 @@ test('endLater logs session end not finished once per outage, not on every retry
   s.clock.advance(30_000); await tick();
   assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
 });
+
+test('waitUnread persists awaitingTurn atomically with ending when launch prompt went out, and does not wait when prompt never went out', async t => {
+  // 1. Atomic failure: if kv write for awaitingTurn fails, ending is not committed either.
+  {
+    const s = await setup(t, { attach: false });
+    const origKv = s.ledger.kv.bind(s.ledger);
+    let blockAwaiting = true;
+    const wrappedLedger = {
+      ...s.ledger,
+      kv: (ns: string) => {
+        const kv = origKv(ns);
+        return ns === 'lane:job_one' ? { ...kv, set: (k: string, v: string) => { if (blockAwaiting && k === 'awaitingTurn') throw new Error('disk'); kv.set(k, v); } } : kv;
+      },
+    };
+    const lane = createLane(s.ledger.job('job_one')!, { ...s.deps, ledger: wrappedLedger, launchPrompted: () => true });
+    t.after(() => lane.stop());
+    await lane.settle('requested', 'settled');
+    assert.equal(s.ledger.kv('lane:job_one').get('ending'), undefined, 'ending rolled back with awaitingTurn');
+    assert.equal(s.ledger.kv('lane:job_one').get('awaitingTurn'), undefined);
+    blockAwaiting = false;
+    s.clock.advance(2_000); await tick();
+    assert.ok(s.ledger.kv('lane:job_one').get('ending'), 'ending persisted once ledger recovers');
+    assert.equal(s.ledger.kv('lane:job_one').get('awaitingTurn'), '1', 'awaitingTurn persisted in same commit');
+  }
+  // 2. Prompt never went out (launchPrompted false): settle ends immediately with no awaitingTurn and no wait.
+  {
+    const s = await setup(t, { attach: false });
+    const before = s.clock.now();
+    await s.lane.settle('requested', 'settled');
+    assert.equal(s.clock.now(), before);
+    assert.equal(s.ledger.kv('lane:job_one').get('awaitingTurn'), undefined);
+    assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
+  }
+});

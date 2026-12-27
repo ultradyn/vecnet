@@ -645,7 +645,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   /** After the commit that ended the job. */
   function over() {
-    ending = undefined; jobOver = true; endBroken = undefined;
+    ending = undefined; launchWaitUntil = undefined; jobOver = true; endBroken = undefined;
     cancelRetries();
     controller?.abort(); deps.onEnded(jobId);
   }
@@ -974,10 +974,18 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       } else await finishEnd(true);
     } catch { endLater(); }
   }
+  function saveEnding() {
+    if (!ending) return;
+    if (launchWaitUntil !== undefined) ledger.tx(() => {
+      store.set('ending', JSON.stringify(ending));
+      store.set('awaitingTurn', '1');
+    });
+    else store.set('ending', JSON.stringify(ending));
+  }
   /** The end waits for a turn. When the session comes back it goes on at once, so until then it is not looked at every second. */
   function waitUnread() {
     endBroken = undefined; cancelAttempts = 0;
-    if (ending) store.set('ending', JSON.stringify(ending));
+    saveEnding();
     tryAgain(handle ? 1000 : launchWaitUntil !== undefined ? Math.max(1, Math.min(LAUNCH_SETTLE_WAIT_MS, launchWaitUntil - clock.now())) : 30_000);
   }
   function tryAgain(ms: number) {
@@ -987,7 +995,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     const msg = ending ? 'session end not finished; retrying' : 'session cancel failed; retrying';
     if (endBroken !== msg) log.warn(msg, { jobId });
     endBroken = msg;
-    if (ending) try { store.set('ending', JSON.stringify(ending)); } catch { /* The next try stores it. */ }
+    try { saveEnding(); } catch { /* The next try stores it. */ }
     unreadUntil = undefined; // A backend that cannot end the session may not have let the stream read its turn either: that gets its 10 s anew.
     tryAgain(backoff(cancelAttempts++));
     startPump(); // A turn can end meanwhile.
