@@ -983,9 +983,10 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	var drain launcherDrainRequest
 	defer drain.end()
 	waited, unasked := false, "" // why it is restarted without a number
-	mayRestart := func() error {
+	mayRestart := func(pid int) error {
+		start := procStart(pid)
 		if automatic {
-			if err := launcherStillDeferred(root, target.Raw); err != nil {
+			if err := launcherStillDeferred(root, target.Raw, pid, start); err != nil {
 				return err
 			}
 		}
@@ -993,14 +994,19 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			asked := time.Now()
 			says := drain.ask(config)
 			if automatic {
-				overdue, err := launcherDefer(root, target.Raw, says)
+				overdue, err := launcherDefer(root, target.Raw, says, pid, start)
 				if overdue && !waited {
 					waited = true
 					says = drain.wait(ctx, config)
 					if err := ctx.Err(); err != nil {
 						return err
 					}
-					overdue, err = launcherDefer(root, target.Raw, says)
+					if pid != 0 {
+						if now, e := a.launcherManagerInspect(meta, true); e == nil && now.Active == "active" && now.PID != 0 {
+							pid, start = now.PID, procStart(now.PID)
+						}
+					}
+					overdue, err = launcherDefer(root, target.Raw, says, pid, start)
 				}
 				if unasked = ""; overdue {
 					unasked = says.why
@@ -1144,7 +1150,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			return done, errors.New("launcher files changed during staging; preserve installation")
 		}
 		if state.Active == "active" {
-			if err = mayRestart(); err != nil {
+			if err = mayRestart(state.PID); err != nil {
 				return done, err
 			}
 		}
@@ -1207,7 +1213,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		}
 		started = !superseded && state.Active == "active" && launcherRuns(state.PID, target.Meta)
 		if state.Active == "active" && !started {
-			if err = mayRestart(); err != nil {
+			if err = mayRestart(state.PID); err != nil {
 				return done, err
 			}
 		}
@@ -1262,7 +1268,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	if intent.WasActive && !stopped {
 		if state.Active == "active" && !started {
 			// A job may have come in after all, when the steps above took long.
-			if err = mayRestart(); err != nil {
+			if err = mayRestart(state.PID); err != nil {
 				return done, err
 			}
 			intent.Unasked = unasked

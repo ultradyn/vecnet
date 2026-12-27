@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -940,4 +942,156 @@ func TestLauncherExplicitRepairGoesOnWithoutAStatus(t *testing.T) {
 	if code != 0 || !strings.Contains(launcherTestCommands(t, state), "--user restart ") || !strings.Contains(errs.String(), "does not say how many") {
 		t.Fatalf("exit %d\n%s\n%s", code, &out, &errs)
 	}
+}
+
+// The 24-hour unknown-session deferral belongs to one launcher process: restarting
+// the launcher starts a fresh 24-hour window, while an older record without process
+// identity still counts as before.
+func TestLauncherDeferralBelongsToAProcess(t *testing.T) {
+	spawnSleeper := func(t *testing.T) int {
+		t.Helper()
+		cmd := exec.Command("/bin/sleep", "60")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+		return cmd.Process.Pid
+	}
+
+	t.Run("new PID resets 24h limit", func(t *testing.T) {
+		f, a, project, art, state := launcherUpgradeFixture(t, true)
+		launcherTestSpeaks(t, 100*time.Millisecond, nil)
+		if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+			t.Fatal(err)
+		}
+		var deferred *launcherDeferredError
+		if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+			t.Fatalf("pass 1 not deferred: %v", err)
+		}
+		path := filepath.Join(filepath.Dir(art.Path), launcherDeferredFile)
+		var d launcherDeferred
+		if err := json.Unmarshal(launcherTestRead(t, path), &d); err != nil {
+			t.Fatal(err)
+		}
+		if d.PID != os.Getpid() || d.ProcessStart == "" || d.ProcessStart != procStart(os.Getpid()) {
+			t.Fatalf("deferral did not record process identity: %+v", d)
+		}
+
+		launcherTestDeferredFor(t, art, 25*time.Hour)
+		child := spawnSleeper(t)
+		if err := os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(child)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		before := time.Now()
+		if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+			t.Fatalf("new process was not deferred: %v", err)
+		}
+		if strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+			t.Fatal("restarted a new launcher process using an old process's deferral")
+		}
+		if deferred.until.Before(before.Add(launcherUnknownLimit - time.Minute)) {
+			t.Fatalf("new process did not get a fresh 24h deadline: until=%v", deferred.until)
+		}
+		var d2 launcherDeferred
+		if err := json.Unmarshal(launcherTestRead(t, path), &d2); err != nil {
+			t.Fatal(err)
+		}
+		if d2.PID != child || d2.ProcessStart != procStart(child) {
+			t.Fatalf("deferral did not update to new process: %+v", d2)
+		}
+	})
+
+	t.Run("same PID with different start time resets 24h limit", func(t *testing.T) {
+		f, a, project, art, state := launcherUpgradeFixture(t, true)
+		launcherTestSpeaks(t, 100*time.Millisecond, nil)
+		if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+			t.Fatal(err)
+		}
+		var deferred *launcherDeferredError
+		if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+			t.Fatalf("pass 1 not deferred: %v", err)
+		}
+		path := filepath.Join(filepath.Dir(art.Path), launcherDeferredFile)
+		var d launcherDeferred
+		if err := json.Unmarshal(launcherTestRead(t, path), &d); err != nil {
+			t.Fatal(err)
+		}
+		d.At = time.Now().Add(-25 * time.Hour)
+		d.Since = time.Now().Add(-25 * time.Hour)
+		d.ProcessStart = "reused-pid-old-start"
+		if err := os.WriteFile(path, launcherManagedJSON(d), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		before := time.Now()
+		if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+			t.Fatalf("reused PID was not deferred: %v", err)
+		}
+		if strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+			t.Fatal("restarted after PID reuse")
+		}
+		if deferred.until.Before(before.Add(launcherUnknownLimit - time.Minute)) {
+			t.Fatalf("reused PID did not get fresh 24h deadline: until=%v", deferred.until)
+		}
+	})
+
+	t.Run("legacy record without PID still counts", func(t *testing.T) {
+		f, a, project, art, state := launcherUpgradeFixture(t, true)
+		launcherTestSpeaks(t, 100*time.Millisecond, nil)
+		if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(filepath.Dir(art.Path), launcherDeferredFile)
+		// Legacy 23h-old record without pid/process_start keeps its Since deadline.
+		since23 := time.Now().UTC().Add(-23 * time.Hour)
+		legacy := fmt.Sprintf(`{"schema":1,"at":%q,"target":"old","sessions":-1,"why":"this version does not say how many","since":%q}`+"\n",
+			time.Now().UTC().Add(-10*time.Minute).Format(time.RFC3339Nano), since23.Format(time.RFC3339Nano))
+		if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var deferred *launcherDeferredError
+		if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+			t.Fatalf("23h legacy record not deferred: %v", err)
+		}
+		if deferred.until.After(since23.Add(launcherUnknownLimit + time.Minute)) {
+			t.Fatalf("23h legacy record reset deadline instead of keeping it: until=%v", deferred.until)
+		}
+		// Legacy 25h-old record without pid/process_start is overdue and restarts.
+		since25 := time.Now().UTC().Add(-25 * time.Hour)
+		legacyOverdue := fmt.Sprintf(`{"schema":1,"at":%q,"target":"old","sessions":-1,"why":"this version does not say how many","since":%q}`+"\n",
+			time.Now().UTC().Add(-10*time.Minute).Format(time.RFC3339Nano), since25.Format(time.RFC3339Nano))
+		if err := os.WriteFile(path, []byte(legacyOverdue), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		done, err := a.repairLauncherArtifactFor(project, art, true)
+		if err != nil || done.Version != "0.3.0" || !strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+			t.Fatalf("25h legacy record did not restart: %+v %v", done, err)
+		}
+	})
+
+	t.Run("new PID within 9m window is not held back", func(t *testing.T) {
+		f, a, project, art, state := launcherUpgradeFixture(t, true)
+		launcherTestSessions(t, f, 1)
+		var deferred *launcherDeferredError
+		if _, err := a.repairLauncherArtifactFor(project, art, true); !errors.As(err, &deferred) {
+			t.Fatalf("pass 1 not deferred: %v", err)
+		}
+		child := spawnSleeper(t)
+		if err := os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(child)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		launcherTestStatus(t, f, func(s *launcherSessions) {
+			s.PID = child
+			s.ProcessStart = procStart(child)
+			s.Sessions = 0
+		})
+		done, err := a.repairLauncherArtifactFor(project, art, true)
+		if err != nil || done.Version != "0.3.0" {
+			t.Fatalf("new process with 0 sessions stayed deferred: %+v %v", done, err)
+		}
+	})
 }

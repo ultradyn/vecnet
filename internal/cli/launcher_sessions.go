@@ -391,6 +391,11 @@ type launcherDeferred struct {
 	Why      string    `json:"why,omitempty"` // the number is not known
 	// Since is when the number was first not known, through all versions since then.
 	Since time.Time `json:"since,omitzero"`
+	// PID and ProcessStart identify the launcher process this deferral belongs to.
+	// Records from earlier versions (and Windows, where the manager does not report
+	// a PID) omit both fields and count as before.
+	PID          int    `json:"pid,omitempty"`
+	ProcessStart string `json:"process_start,omitempty"`
 }
 
 func launcherReadDeferral(root *launcherRoot) (d launcherDeferred, ok bool) {
@@ -398,9 +403,18 @@ func launcherReadDeferral(root *launcherRoot) (d launcherDeferred, ok bool) {
 	return d, err == nil && launcherDecode(raw, &d) == nil && d.Schema == 1
 }
 
-func launcherStillDeferred(root *launcherRoot, target []byte) error {
+func launcherDeferralMatchesProcess(d launcherDeferred, pid int, start string) bool {
+	// Legacy records without a PID (and Windows, where the manager does not report
+	// a PID) apply without process matching.
+	if d.PID == 0 || pid == 0 {
+		return true
+	}
+	return d.PID == pid && d.ProcessStart == start
+}
+
+func launcherStillDeferred(root *launcherRoot, target []byte, pid int, start string) error {
 	d, ok := launcherReadDeferral(root)
-	if !ok || d.Target != launcherHash(target) {
+	if !ok || d.Target != launcherHash(target) || !launcherDeferralMatchesProcess(d, pid, start) {
 		return nil
 	}
 	if age := time.Since(d.At); age < 0 || age >= launcherDeferral {
@@ -413,15 +427,15 @@ func launcherStillDeferred(root *launcherRoot, target []byte) error {
 // restart ends nothing. overdue is set when it has not said anything of use for so
 // long that the upgrade goes on. No pass may have looked in between, so an old
 // number counts too: the launcher was not silent before that.
-func launcherDefer(root *launcherRoot, target []byte, says launcherSays) (overdue bool, err error) {
+func launcherDefer(root *launcherRoot, target []byte, says launcherSays, pid int, start string) (overdue bool, err error) {
 	if says.sessions == 0 && says.why == "" {
 		return false, nil
 	}
 	now := time.Now().UTC()
-	d := launcherDeferred{Schema: 1, At: now, Target: launcherHash(target), Sessions: says.sessions}
+	d := launcherDeferred{Schema: 1, At: now, Target: launcherHash(target), Sessions: says.sessions, PID: pid, ProcessStart: start}
 	if says.sessions < 0 || says.age > 0 || says.sessions == 0 {
 		d.Sessions, d.Why, d.Since = -1, says.why, now
-		if last, ok := launcherReadDeferral(root); ok && !last.Since.IsZero() && !last.Since.After(now) {
+		if last, ok := launcherReadDeferral(root); ok && !last.Since.IsZero() && !last.Since.After(now) && launcherDeferralMatchesProcess(last, pid, start) {
 			d.Since = last.Since
 			if spoke := now.Add(-says.age); says.age > 0 && spoke.After(d.Since) {
 				d.Since = spoke
