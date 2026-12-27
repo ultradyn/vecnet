@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -21,30 +22,33 @@ const leaseStatusPaths = new WeakMap<DeliveryLease, string>();
 /** The helper owns LockFileEx, NOT a stale PID/file sentinel. Stdin EOF (also
  * when Node crashes) releases the lock. Readiness is bounded and exact; an old
  * CLI or malformed output must never make a connector appear ready. */
-function windowsLock(path: string, env: Environment, onLost: () => void): Promise<DeliveryLease | undefined> {
+export function windowsLock(path: string, env: Environment, onLost: () => void): Promise<DeliveryLease | undefined> {
   return new Promise(resolve => {
-    let command;
-    try { command = commandInvocation([envValue(env, 'VECNET_BIN') || 'vecnet', 'local-platform', 'lock', path], env); }
-    catch { resolve(undefined); return; }
-    const child = spawn(command.file, command.args, { ...command, env: cliEnvironment(env), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    let command, child: ChildProcess;
+    try {
+      command = commandInvocation([envValue(env, 'VECNET_BIN') || 'vecnet', 'local-platform', 'lock', path], env);
+      child = spawn(command.file, command.args, { ...command, env: cliEnvironment(env), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    } catch { resolve(undefined); return; }
     let ready = false, live = true, closing = false, output = '';
     const timeout = setTimeout(() => { child.kill(); resolve(undefined); }, 5000);
+    child.once('error', () => { live = false; clearTimeout(timeout); resolve(undefined); });
+    if (!child.stdin || !child.stdout) { live = false; clearTimeout(timeout); if (child.pid) child.kill(); resolve(undefined); return; }
     const closed = new Promise<void>(done => {
       // The lock is gone with the process.
       child.once('exit', () => { live = false; if (ready && !closing) onLost(); });
       child.once('close', () => { live = false; clearTimeout(timeout); if (!ready) resolve(undefined); done(); });
     });
     closeAfterExit(child);
-    child.once('error', () => { live = false; clearTimeout(timeout); resolve(undefined); });
-    child.stdin.on('error', () => {});
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+    const { stdin, stdout } = child;
+    stdin.on('error', () => {});
+    stdout.setEncoding('utf8').on('data', (chunk: string) => {
       output += chunk;
       if (output.length > 7 || !'locked\n'.startsWith(output)) { live = false; child.kill(); resolve(undefined); return; }
       if (!ready && live && output === 'locked\n') {
         ready = true; clearTimeout(timeout);
         resolve({ valid: () => live && !closing, async close() {
           if (closing) { await closed; return; }
-          closing = true; child.stdin.end();
+          closing = true; stdin.end();
           const deadline = setTimeout(() => child.kill(), 2000);
           try { await closed; } finally { clearTimeout(deadline); }
         } });

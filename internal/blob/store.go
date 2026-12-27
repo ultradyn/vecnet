@@ -183,6 +183,13 @@ func (c ctxReader) Read(p []byte) (int, error) {
 // empty mediaType is application/octet-stream. The temp file is removed on
 // every error path.
 func (s *Store) Put(ctx context.Context, uploader string, r io.Reader, mediaType string, ttl time.Duration) (Meta, error) {
+	return s.PutChecked(ctx, uploader, r, mediaType, ttl, nil)
+}
+
+// PutChecked is Put with an optional check that runs inside the committing
+// transaction before any row is written, quota is charged or bytes are placed
+// on disk (for rechecking a credential that may have ended during the upload).
+func (s *Store) PutChecked(ctx context.Context, uploader string, r io.Reader, mediaType string, ttl time.Duration, check func(ctx context.Context, tx *sql.Tx) error) (Meta, error) {
 	if uploader == "" {
 		return Meta{}, errors.New("blob: empty uploader")
 	}
@@ -254,6 +261,11 @@ func (s *Store) Put(ctx context.Context, uploader string, r io.Reader, mediaType
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err = s.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if check != nil {
+			if err := check(ctx, tx); err != nil {
+				return err
+			}
+		}
 		used, err := usedQuota(ctx, tx, uploader, day) // a concurrent upload may have charged since
 		if err != nil {
 			return err

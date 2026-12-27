@@ -1083,3 +1083,26 @@ func TestAutomaticEnsureLeavesManualUnit(t *testing.T) {
 		t.Fatal("explicit call did not adopt the manual installation")
 	}
 }
+
+func TestMissingNodeMentionsRelativePathEntriesOnlyWhenPresent(t *testing.T) {
+	o, _ := fixture(t)
+	o.Node = ""
+	o.Getenv = func(k string) string {
+		if k == "PATH" {
+			return "." + string(os.PathListSeparator) + t.TempDir()
+		}
+		return ""
+	}
+	if _, err := localruntime.Ensure(context.Background(), o); err == nil || !strings.Contains(strings.ToLower(err.Error()), "relative") {
+		t.Fatalf("with relative PATH entry, got %v", err)
+	}
+	o.Getenv = func(k string) string {
+		if k == "PATH" {
+			return t.TempDir() + string(os.PathListSeparator)
+		}
+		return ""
+	}
+	if _, err := localruntime.Ensure(context.Background(), o); err == nil || strings.Contains(strings.ToLower(err.Error()), "relative") {
+		t.Fatalf("without relative PATH entry, got %v", err)
+	}
+}

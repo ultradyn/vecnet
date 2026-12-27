@@ -71,7 +71,8 @@ func readPreferencePatch(w http.ResponseWriter, r *http.Request) (string, prefs.
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, prefs.MaxPatchBytes))
 	if err != nil {
 		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
+		var authErr adminRecheckError
+		if errors.As(err, &maxErr) || errors.As(err, &authErr) {
 			return "", patch, err
 		}
 		return "", patch, &prefs.Error{Code: prefs.CodeInvalidBody}

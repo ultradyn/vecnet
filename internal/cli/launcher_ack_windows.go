@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 	"unsafe"
 
+	"github.com/XertroV/vecnet/internal/localruntime"
 	"golang.org/x/sys/windows"
 )
 
@@ -71,15 +73,6 @@ func (p launcherLiveProcesses) alive() bool {
 	}
 	return true
 }
-func launcherProcessImage(handle windows.Handle) (string, error) {
-	path := make([]uint16, 32768)
-	n := uint32(len(path))
-	err := windows.QueryFullProcessImageName(handle, 0, &path[0], &n)
-	if err != nil {
-		return "", err
-	}
-	return windows.UTF16ToString(path[:n]), nil
-}
 func launcherPinStartProcesses(ack launcherStartAck, powershell string) (launcherLiveProcesses, error) {
 	var p launcherLiveProcesses
 	var err error
@@ -93,11 +86,11 @@ func launcherPinStartProcesses(ack launcherStartAck, powershell string) (launche
 		return p, err
 	}
 	fail := func(err error) (launcherLiveProcesses, error) { p.Close(); return launcherLiveProcesses{}, err }
-	childPath, err := launcherProcessImage(p.child)
+	childPath, err := localruntime.ProcessImage(p.child)
 	if err != nil {
 		return fail(err)
 	}
-	hostPath, err := launcherProcessImage(p.host)
+	hostPath, err := localruntime.ProcessImage(p.host)
 	if err != nil {
 		return fail(err)
 	}
@@ -114,23 +107,55 @@ func launcherPinStartProcesses(ack launcherStartAck, powershell string) (launche
 	}
 	// Pin both process handles, then verify the acknowledged child really has
 	// this host as its parent. PID reuse cannot satisfy the host creation check.
-	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	child, err := launcherIsChild(ack.PID, ack.HostPID)
 	if err != nil {
 		return fail(err)
 	}
-	defer windows.CloseHandle(snapshot)
-	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
-	found := false
-	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
-		if entry.ProcessID == ack.PID {
-			found = entry.ParentProcessID == ack.HostPID
-			break
-		}
-	}
-	if !found || !p.alive() {
+	if !child || !p.alive() {
 		return fail(errors.New("launcher acknowledgement is not a live scheduled child"))
 	}
 	return p, nil
+}
+
+// launcherHostWaits reports that the script of the running task is between two runs
+// of its launcher: the last acknowledgement is from this script, and the Node that wrote
+// it has gone. engine is the process id of the script.
+func launcherHostWaits(def launcherTaskDefinition, engine uint32) bool {
+	dir := filepath.Dir(def.Args[4])
+	root, err := launcherOpenDir(dir, dir, false)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	info, err := root.Lstat("launcher-active.json")
+	if err != nil {
+		return false
+	}
+	raw, err := launcherReadFromNode(root, "launcher-active.json")
+	var ack launcherStartAck
+	if err != nil || launcherDecode(raw, &ack) != nil || engine == 0 || ack.HostPID != engine || ack.HostCreated != procStart(int(engine)) {
+		return false
+	}
+	return localruntime.NodeEnded(ack.PID, ack.Node, info.ModTime())
+}
+
+// launcherIsChild reports whether the process runs and has this parent.
+func launcherIsChild(pid, parent uint32) (bool, error) {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseHandle(snapshot)
+	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if entry.ProcessID == pid {
+			return entry.ParentProcessID == parent, nil
+		}
+	}
+	if err != windows.ERROR_NO_MORE_FILES {
+		return false, err
+	}
+	return false, nil
 }
 func (c *launcherScheduler) waitForStart(ctx context.Context, before launcherSchedulerReply, request launcherStartRequest, def launcherTaskDefinition, root *launcherRoot) error {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -138,6 +163,9 @@ func (c *launcherScheduler) waitForStart(ctx context.Context, before launcherSch
 	for {
 		final, err := c.inspect(ctx, def.Name)
 		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("launcher startup acknowledgement pending: %w", ctx.Err())
+			}
 			return err
 		}
 		if !final.Exists || final.Task != before.Task || final.Enabled != before.Enabled {
@@ -164,11 +192,17 @@ func (c *launcherScheduler) waitForStart(ctx context.Context, before launcherSch
 				if e != nil {
 					return e
 				}
-				return errors.New("launcher scheduled child exited or changed during activation")
+				if launcherHostWaits(def, ack.HostPID) {
+					return errLauncherEnded
+				}
+				return launcherEndedError("launcher scheduled child exited or changed during activation")
+			}
+			if launcherHostWaits(def, ack.HostPID) {
+				return errLauncherEnded
 			}
 		}
 		if final.State != 4 && final.State != 2 {
-			return errors.New("launcher task stopped before child startup acknowledgement")
+			return launcherEndedError("launcher task stopped before child startup acknowledgement")
 		}
 		if !sleepCtx(ctx, 100*time.Millisecond) {
 			return fmt.Errorf("launcher startup acknowledgement pending: %w", ctx.Err())
@@ -179,10 +213,12 @@ func (c *launcherScheduler) waitForStart(ctx context.Context, before launcherSch
 // The bootstrap runs inside Node, not the scheduled PowerShell host. Ack is
 // emitted only after the entry's module graph loads. It conveys software/process
 // startup, not a hub credential, backend authority, or successful delivery.
+// The rename fails while another program has the old file open.
 const launcherWindowsBootstrap = `import {writeFileSync,renameSync} from 'node:fs';import {pathToFileURL} from 'node:url';
 const d=JSON.parse(Buffer.from(process.env.VECNET_LAUNCHER_BOOTSTRAP,'base64').toString('utf8'));delete process.env.VECNET_LAUNCHER_BOOTSTRAP;
 process.argv=[process.execPath,...d.args.slice(1)];
 await import(pathToFileURL(d.args[1]).href);
 const ack={...d.request,pid:process.pid,host_pid:d.host_pid,host_created:d.host_created,node:process.execPath,entry:d.args[1],config:d.args[4]};
-const tmp=d.ack+'.'+process.pid+'.tmp';writeFileSync(tmp,JSON.stringify(ack),{flag:'wx',mode:0o600});renameSync(tmp,d.ack);
+const tmp=d.ack+'.'+process.pid+'.tmp';writeFileSync(tmp,JSON.stringify(ack),{flag:'wx',mode:0o600});
+for(const end=Date.now()+2000;;)try{renameSync(tmp,d.ack);break;}catch(e){if(!['EPERM','EACCES','EBUSY'].includes(e.code)||Date.now()>end)throw e;await new Promise(r=>setTimeout(r,50));}
 `

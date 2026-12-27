@@ -35,7 +35,9 @@ export async function stageSource(root,bundle,scope='go'){
   if(!selected.length)throw new Error('empty native source inventory');
   await mkdir(bundle,{recursive:true});
   const archive=path.join(bundle,'source.tar.gz');
-  git(root,['archive','--format=tar.gz','--output='+archive,revision,'--',...selected]);
+  // Without --worktree-attributes git reads the whole tree to look for .gitattributes, and in CI's
+  // partial checkout it then fetches every file that the job left out. The checkout has the same ones.
+  git(root,['archive','--worktree-attributes','--format=tar.gz','--output='+archive,revision,'--',...selected]);
   await writeFile(path.join(bundle,'source.json'),JSON.stringify({revision,scope,sha256:hash(await readFile(archive))}));
   await copyFile(fileURLToPath(import.meta.url),path.join(bundle,'restore-source.mjs'));
 }
