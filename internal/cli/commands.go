@@ -1488,7 +1488,7 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 	}
 	raw, resp, err := a.postSend(c, req)
 	if err != nil {
-		return err
+		return expiredThreadError(req, err)
 	}
 	a.rememberMessages(ch, map[string]string{resp.MessageID: resp.ThreadID})
 	if a.json {
@@ -1512,6 +1512,32 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 	fmt.Fprintln(a.stdout)
 	a.sendWarnings(raw)
 	return nil
+}
+
+// expiredThreadHint returns closed-thread advice using details.expires_at when
+// present, sanitized for terminal output.
+func expiredThreadHint(details map[string]any, nextStep string) string {
+	when := ""
+	if exp, ok := details["expires_at"].(string); ok {
+		when = strings.TrimSpace(displayText(exp))
+	}
+	if when != "" {
+		return "this thread closed at " + when + "; " + nextStep
+	}
+	return "this thread is closed; " + nextStep
+}
+
+// expiredThreadError adds closed-thread advice on reply and threaded send by
+// the hub's "expired" code so older hubs give the same next step.
+func expiredThreadError(req envelope.SendRequest, err error) error {
+	if (req.ThreadID == nil || *req.ThreadID == "") && (req.InReplyTo == nil || *req.InReplyTo == "") {
+		return err
+	}
+	var he *hubError
+	if errors.As(err, &he) && he.Code == "expired" && he.Hint == "" {
+		he.Hint = expiredThreadHint(he.Details, "start a new thread with `vecnet send <recipient> ...` (without --thread)")
+	}
+	return err
 }
 
 // sendReceipt is what the CLI prints of the hub's answer to a send.

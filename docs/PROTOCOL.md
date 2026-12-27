@@ -154,7 +154,7 @@ The hub MUST:
 | `not_replyable` | 422 [§17.4] | `in_reply_to` names a Message of kind `reaction` |
 | `max_depth_exceeded` | 422 [T16] | Reply depth would exceed `max_depth` |
 | `thread_budget_exhausted` | 422 [T16] | Thread budget is 0 |
-| `expired` | 422 [T16] | Parent `expires_at` has passed; on a dead-letter retry, the Delivery's own (section 5.5) |
+| `expired` | 422 [T16] | Parent `expires_at` has passed (default 24 h after the first message, preference `agents.default_ttl`; §6); on a dead-letter retry, the Delivery's own (section 5.5) |
 | `scope_denied` | 403 [R02] | Send scopes forbid a recipient |
 | `unknown_recipient` | 404 [R02] | Id not enrolled / not a group |
 | `name_not_an_address` | 422 [R02] | Display name in `recipients` |
@@ -1058,7 +1058,7 @@ The hub fills `loop` on every Message [ENV]:
 |---|---|---|
 | `depth` | 0 for a fresh message (one that starts a thread); a reply is parent.depth + 1. The parent is the `in_reply_to` message, or, for a send into an existing thread without `in_reply_to`, the thread's latest message: leaving `in_reply_to` out never resets `depth`, `max_depth`, `expires_at` or `sender_chain`, except for a source event (section 10) | — |
 | `max_depth` | Inherited down a reply chain; any sender MAY lower it for its own message; a reply MUST NOT raise it; range 1–64 | 16 |
-| `expires_at` | Wall-clock TTL; sender MAY lower it; a reply MUST NOT raise an inherited value; a value the hub takes as given (a fresh message, an operator reply) is at most now + 7 days (§18.3) | now + 24 h |
+| `expires_at` | Wall-clock TTL; sender MAY lower it; a reply MUST NOT raise an inherited value; a value the hub takes as given (a fresh message, an operator reply) is at most now + 7 days (§18.3) | now + 24 h (`agents.default_ttl`) |
 | `sender_chain` | Last 32 originators (peers or sources), oldest first: parent's chain + sender | — |
 
 [T16, SCH, ENV §2]
