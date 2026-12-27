@@ -1224,3 +1224,199 @@ func TestLauncherExplicitRepairAsksInATerminal(t *testing.T) {
 		})
 	}
 }
+
+// sayUnasked names whether the 24-hour per-process limit or the 72-hour
+// cross-restart cap forced an automatic restart, without adding a new JSON field
+// to repair-pending.json.
+func TestLauncherUnaskedNoticeNamesWhichLimitFired(t *testing.T) {
+	const (
+		said24 = "had not said for 24 hours how many it has: this version does not say how many"
+		said72 = "had not said for 72 hours across restarts how many it has: this version does not say how many"
+	)
+	spawnSleeper := func(t *testing.T) int {
+		t.Helper()
+		cmd := exec.Command("/bin/sleep", "60")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+		return cmd.Process.Pid
+	}
+	seedDefer := func(t *testing.T, art localArtifact, sinceAge, firstAge time.Duration, pid int, start string) {
+		t.Helper()
+		now := time.Now().UTC()
+		d := launcherDeferred{
+			Schema:       1,
+			At:           now.Add(-launcherDeferral - time.Minute),
+			Target:       "old",
+			Sessions:     -1,
+			Why:          "this version does not say how many",
+			Since:        now.Add(-sinceAge),
+			FirstSince:   now.Add(-firstAge),
+			PID:          pid,
+			ProcessStart: start,
+		}
+		if err := os.WriteFile(filepath.Join(filepath.Dir(art.Path), launcherDeferredFile), launcherManagedJSON(d), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("24h per-process limit", func(t *testing.T) {
+		f, a, project, art, _ := launcherUpgradeFixture(t, true)
+		launcherTestSpeaks(t, 100*time.Millisecond, nil)
+		if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+			t.Fatal(err)
+		}
+		var notes []string
+		a.repairUnasked = func(u launcherUnasked) { notes = append(notes, u.Reason) }
+		seedDefer(t, art, 25*time.Hour, 25*time.Hour, os.Getpid(), procStart(os.Getpid()))
+		if done, err := a.repairLauncherArtifactFor(project, art, true); err != nil || done.Version != "0.3.0" {
+			t.Fatalf("repair failed: %+v %v", done, err)
+		}
+		if len(notes) != 1 || !strings.Contains(notes[0], said24) || strings.Contains(notes[0], "72 hours") {
+			t.Fatalf("notes = %q, want %q", notes, said24)
+		}
+	})
+
+	t.Run("24h per-process limit when single process silent over 72h", func(t *testing.T) {
+		f, a, project, art, _ := launcherUpgradeFixture(t, true)
+		launcherTestSpeaks(t, 100*time.Millisecond, nil)
+		if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+			t.Fatal(err)
+		}
+		var notes []string
+		a.repairUnasked = func(u launcherUnasked) { notes = append(notes, u.Reason) }
+		seedDefer(t, art, 73*time.Hour, 73*time.Hour, os.Getpid(), procStart(os.Getpid()))
+		if done, err := a.repairLauncherArtifactFor(project, art, true); err != nil || done.Version != "0.3.0" {
+			t.Fatalf("repair failed: %+v %v", done, err)
+		}
+		if len(notes) != 1 || !strings.Contains(notes[0], said24) || strings.Contains(notes[0], "72 hours") {
+			t.Fatalf("notes = %q, want %q", notes, said24)
+		}
+	})
+
+	t.Run("72h cross-restart cap", func(t *testing.T) {
+		f, a, project, art, state := launcherUpgradeFixture(t, true)
+		launcherTestSpeaks(t, 100*time.Millisecond, nil)
+		if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+			t.Fatal(err)
+		}
+		var notes []string
+		a.repairUnasked = func(u launcherUnasked) { notes = append(notes, u.Reason) }
+		seedDefer(t, art, 2*time.Hour, 73*time.Hour, os.Getpid(), procStart(os.Getpid()))
+		child := spawnSleeper(t)
+		if err := os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(child)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if done, err := a.repairLauncherArtifactFor(project, art, true); err != nil || done.Version != "0.3.0" {
+			t.Fatalf("repair failed: %+v %v", done, err)
+		}
+		if len(notes) != 1 || !strings.Contains(notes[0], said72) || strings.Contains(notes[0], "24 hours") {
+			t.Fatalf("notes = %q, want %q", notes, said72)
+		}
+	})
+
+	t.Run("72h cap survives interrupted restart with master-compatible repair-pending.json", func(t *testing.T) {
+		f, a, project, art, state := launcherUpgradeFixture(t, true)
+		launcherTestSpeaks(t, 100*time.Millisecond, nil)
+		if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+			t.Fatal(err)
+		}
+		seedDefer(t, art, 2*time.Hour, 73*time.Hour, os.Getpid(), procStart(os.Getpid()))
+		child := spawnSleeper(t)
+		if err := os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(child)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+		script := filepath.Join(f.env["PATH"], "systemctl")
+		raw := bytes.Replace(launcherTestRead(t, script), []byte(" restart) "), []byte(` restart) if [ -f "$state/capture" ]; then . "$state/capture"; fi; `), 1)
+		if err := os.WriteFile(script, raw, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		launcherTestOnRestart(t, state, "capture", fmt.Sprintf("/bin/cp '%s' \"$state/begun\"; exit 1", pending))
+		if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+			t.Fatal("pass 1 unexpectedly succeeded")
+		}
+		os.Remove(filepath.Join(state, "capture"))
+		savedRaw := launcherTestRead(t, filepath.Join(state, "begun"))
+		var keys map[string]any
+		if err := json.Unmarshal(savedRaw, &keys); err != nil {
+			t.Fatal(err)
+		}
+		masterKeys := map[string]bool{
+			"schema": true, "old_metadata": true, "new_metadata": true,
+			"old_manifest": true, "new_manifest": true, "old_unit": true, "new_unit": true,
+			"was_active": true, "enabled": true, "restart_at": true,
+			"restarting": true, "unasked": true, "checksum": true,
+		}
+		for k := range keys {
+			if !masterKeys[k] {
+				t.Fatalf("repair-pending.json has new field %q unreadable by master: %v", k, keys)
+			}
+		}
+		// Simulate the cut-off restart having brought up the upgraded launcher.
+		if err := os.WriteFile(pending, savedRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		upgraded := launcherTestProcess(t, f)
+		if err := os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(upgraded)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		launcherTestSessions(t, f, 0)
+		launcherTestStatus(t, f, func(s *launcherSessions) { s.PID, s.ProcessStart = upgraded, procStart(upgraded) })
+		var notes []string
+		a.repairUnasked = func(u launcherUnasked) { notes = append(notes, u.Reason) }
+		if done, err := a.repairLauncherArtifactFor(project, art, true); err != nil || done.Version != "0.3.0" {
+			t.Fatalf("pass 2 failed: %+v %v", done, err)
+		}
+		if len(notes) != 1 || !strings.Contains(notes[0], said72) || strings.Contains(notes[0], "24 hours") {
+			t.Fatalf("pass 2 notes = %q, want %q", notes, said72)
+		}
+	})
+
+	t.Run("master repair-pending.json without cap prefix formats 24h text", func(t *testing.T) {
+		f, a, project, art, state := launcherUpgradeFixture(t, true)
+		launcherTestSpeaks(t, 100*time.Millisecond, nil)
+		if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+			t.Fatal(err)
+		}
+		seedDefer(t, art, 25*time.Hour, 25*time.Hour, os.Getpid(), procStart(os.Getpid()))
+		pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+		script := filepath.Join(f.env["PATH"], "systemctl")
+		raw := bytes.Replace(launcherTestRead(t, script), []byte(" restart) "), []byte(` restart) if [ -f "$state/capture" ]; then . "$state/capture"; fi; `), 1)
+		if err := os.WriteFile(script, raw, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		launcherTestOnRestart(t, state, "capture", fmt.Sprintf("/bin/cp '%s' \"$state/begun\"; exit 1", pending))
+		if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+			t.Fatal("pass 1 unexpectedly succeeded")
+		}
+		os.Remove(filepath.Join(state, "capture"))
+		var intent launcherRepairIntent
+		if err := json.Unmarshal(launcherTestRead(t, filepath.Join(state, "begun")), &intent); err != nil {
+			t.Fatal(err)
+		}
+		intent.Unasked = "this version does not say how many"
+		intent.Checksum = intent.checksum()
+		if err := os.WriteFile(pending, launcherManagedJSON(intent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		upgraded := launcherTestProcess(t, f)
+		if err := os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(upgraded)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		launcherTestSessions(t, f, 0)
+		launcherTestStatus(t, f, func(s *launcherSessions) { s.PID, s.ProcessStart = upgraded, procStart(upgraded) })
+		var notes []string
+		a.repairUnasked = func(u launcherUnasked) { notes = append(notes, u.Reason) }
+		if done, err := a.repairLauncherArtifactFor(project, art, true); err != nil || done.Version != "0.3.0" {
+			t.Fatalf("pass 2 failed: %+v %v", done, err)
+		}
+		if len(notes) != 1 || !strings.Contains(notes[0], said24) || strings.Contains(notes[0], "72 hours") {
+			t.Fatalf("pass 2 notes = %q, want %q", notes, said24)
+		}
+	})
+}

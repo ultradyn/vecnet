@@ -36,6 +36,9 @@ const (
 	// within one process, nor longer than launcherUnknownCap across restarts.
 	launcherUnknownLimit = 24 * time.Hour
 	launcherUnknownCap   = 72 * time.Hour
+	// launcherUnaskedCapPrefix marks intent.Unasked when the 72-hour cross-restart
+	// cap forced the restart, without adding a new JSON field to repair-pending.json.
+	launcherUnaskedCapPrefix = "72 hours across restarts: "
 )
 
 var (
@@ -445,12 +448,13 @@ func launcherStillDeferred(root *launcherRoot, target []byte, pid int, start str
 }
 
 // launcherDefer puts an automatic upgrade off, unless the launcher says that a
-// restart ends nothing. overdue is set when it has not said anything of use for so
-// long that the upgrade goes on. No pass may have looked in between, so an old
-// number counts too: the launcher was not silent before that.
-func launcherDefer(root *launcherRoot, target []byte, says launcherSays, pid int, start string) (overdue bool, err error) {
+// restart ends nothing. overdue is launcherUnknownLimit or launcherUnknownCap when
+// it has not said anything of use for so long that the upgrade goes on. No pass
+// may have looked in between, so an old number counts too: the launcher was not
+// silent before that.
+func launcherDefer(root *launcherRoot, target []byte, says launcherSays, pid int, start string) (overdue time.Duration, err error) {
 	if says.sessions == 0 && says.why == "" {
-		return false, nil
+		return 0, nil
 	}
 	now := time.Now().UTC()
 	d := launcherDeferred{Schema: 1, At: now, Target: launcherHash(target), Sessions: says.sessions, PID: pid, ProcessStart: start}
@@ -479,12 +483,15 @@ func launcherDefer(root *launcherRoot, target []byte, says launcherSays, pid int
 				d.FirstSince = spoke
 			}
 		}
-		if now.Sub(d.Since) >= launcherUnknownLimit || now.Sub(d.FirstSince) >= launcherUnknownCap {
-			return true, nil
+		if now.Sub(d.Since) >= launcherUnknownLimit {
+			return launcherUnknownLimit, nil
+		}
+		if now.Sub(d.FirstSince) >= launcherUnknownCap {
+			return launcherUnknownCap, nil
 		}
 	}
 	if err := launcherAtomicWrite(root, launcherDeferredFile, launcherManagedJSON(d)); err != nil {
-		return false, err
+		return 0, err
 	}
-	return false, &launcherDeferredError{d.Sessions, d.Why, d.deadline()}
+	return 0, &launcherDeferredError{d.Sessions, d.Why, d.deadline()}
 }

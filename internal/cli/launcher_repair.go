@@ -1008,7 +1008,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			says := drain.ask(config)
 			if automatic {
 				overdue, err := launcherDefer(root, target.Raw, says, pid, start)
-				if overdue && !waited {
+				if overdue > 0 && !waited {
 					waited = true
 					says = drain.wait(ctx, config)
 					if err := ctx.Err(); err != nil {
@@ -1029,8 +1029,11 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 					}
 					overdue, err = launcherDefer(root, target.Raw, says, pid, start)
 				}
-				if unasked = ""; overdue {
+				if unasked = ""; overdue > 0 {
 					unasked = says.why
+					if overdue == launcherUnknownCap {
+						unasked = launcherUnaskedCapPrefix + says.why
+					}
 				}
 				return err
 			}
@@ -1053,7 +1056,11 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	}
 	sayUnasked := func(version string) {
 		if intent.Unasked != "" && a.repairUnasked != nil {
-			a.repairUnasked(launcherUnasked{artifact.Path, version, intent.RestartAt, fmt.Sprintf("launcher %s was restarted on %s for its upgrade to %s, and it is not known which sessions that ended, because it had not said for %.0f hours how many it has: %s", meta.Profile, intent.RestartAt.Local().Format("2006-01-02 15:04"), version, launcherUnknownLimit.Hours(), intent.Unasked)})
+			why := fmt.Sprintf("for %.0f hours how many it has: %s", launcherUnknownLimit.Hours(), intent.Unasked)
+			if rest, ok := strings.CutPrefix(intent.Unasked, launcherUnaskedCapPrefix); ok {
+				why = fmt.Sprintf("for %.0f hours across restarts how many it has: %s", launcherUnknownCap.Hours(), rest)
+			}
+			a.repairUnasked(launcherUnasked{artifact.Path, version, intent.RestartAt, fmt.Sprintf("launcher %s was restarted on %s for its upgrade to %s, and it is not known which sessions that ended, because it had not said %s", meta.Profile, intent.RestartAt.Local().Format("2006-01-02 15:04"), version, why)})
 		}
 	}
 	// restarted notes that the restart that intent began is over. said is set when it
