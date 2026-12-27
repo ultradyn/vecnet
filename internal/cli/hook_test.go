@@ -1737,3 +1737,316 @@ func TestHookMarksCutRespacedAndSpilled(t *testing.T) {
 		}
 	}
 }
+
+func TestHookAutoAckStopsBeforeCutMessage(t *testing.T) {
+	t.Run("stops before cut after respaced and stays unacked across later turns until agent acks", func(t *testing.T) {
+		var acks []string
+		ackedIdx := 0 // 0 means nothing acked; k means events[0..k-1] acked (cursor e1.k)
+		events := []envelope.Event{
+			hookEvent(1, "whole message"),
+			hookEvent(2, "line1\n  line2\tindented"),
+			hookEvent(3, strings.Repeat("L", 301)),
+			hookEvent(4, "after cut"),
+		}
+		env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/ack" {
+				var b struct {
+					Cursor string `json:"cursor"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+					t.Error(err)
+				}
+				acks = append(acks, b.Cursor)
+				for i, ev := range events {
+					if ev.Cursor == b.Cursor && i+1 > ackedIdx {
+						ackedIdx = i + 1
+					}
+				}
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			after := r.URL.Query().Get("after")
+			start := ackedIdx
+			if after != "" {
+				start = 0
+				for i, ev := range events {
+					if ev.Cursor == after {
+						start = i + 1
+						break
+					}
+				}
+			}
+			next := events[len(events)-1].Cursor
+			hookPage(w, events[start:], next)
+		})
+		seedHook(t, path, "e1.0")
+
+		// Turn 1: e1.1 (whole), e1.2 (respaced only), e1.3 (cut), e1.4 (whole).
+		// All four are shown; ack must stop at e1.2 (before cut e1.3).
+		out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		ctx := contextOf(t, out)
+		for _, want := range []string{"delivery=dly_1 ", "delivery=dly_2 ", "delivery=dly_3 ", "delivery=dly_4 "} {
+			if !strings.Contains(ctx, want) {
+				t.Fatalf("turn 1 missing %q: %q", want, ctx)
+			}
+		}
+		if !reflect.DeepEqual(acks, []string{"e1.2"}) {
+			t.Fatalf("turn 1 acks=%q, want [e1.2]", acks)
+		}
+		s := readHookState(t, path)
+		if s.PollCursor != "e1.4" || s.BacklogClear || !reflect.DeepEqual(s.Displayed, []string{"dly_1", "dly_2", "dly_3", "dly_4"}) {
+			t.Fatalf("turn 1 state=%+v", s)
+		}
+
+		// Turn 2: no new events; cut e1.3 and e1.4 are not shown again, and nothing new is acked.
+		out, _ = runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if out != "" {
+			t.Fatalf("turn 2 re-showed cut message: %q", out)
+		}
+		if !reflect.DeepEqual(acks, []string{"e1.2"}) {
+			t.Fatalf("turn 2 acked past cut message: %q", acks)
+		}
+
+		// Turn 3: new short message e1.5 arrives while cut e1.3 is still unacked.
+		// e1.5 is shown, PollCursor advances, and e1.3 is NOT cumulatively acked.
+		events = append(events, hookEvent(5, "later short"))
+		out, _ = runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, "delivery=dly_5 ") || strings.Contains(ctx, "delivery=dly_3 ") {
+			t.Fatalf("turn 3 ctx=%q", ctx)
+		}
+		if !reflect.DeepEqual(acks, []string{"e1.2"}) {
+			t.Fatalf("turn 3 cumulatively acked past cut e1.3: %q", acks)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.5" || s.BacklogClear {
+			t.Fatalf("turn 3 state=%+v", s)
+		}
+
+		// Turn 4: agent explicitly acks e1.3 on the hub; then e1.6 arrives and auto-ack resumes.
+		ackedIdx = 3
+		events = append(events, hookEvent(6, "after manual ack"))
+		out, _ = runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, "delivery=dly_6 ") {
+			t.Fatalf("turn 4 ctx=%q", ctx)
+		}
+		if !reflect.DeepEqual(acks, []string{"e1.2", "e1.6"}) {
+			t.Fatalf("turn 4 acks=%q, want [e1.2 e1.6]", acks)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.6" || !s.BacklogClear {
+			t.Fatalf("turn 4 state=%+v", s)
+		}
+	})
+
+	t.Run("first message cut acks nothing and resets BacklogClear", func(t *testing.T) {
+		var acks []string
+		events := []envelope.Event{
+			hookEvent(1, strings.Repeat("M", 301)),
+			hookEvent(2, "second whole"),
+		}
+		env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/ack" {
+				var b struct {
+					Cursor string `json:"cursor"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&b)
+				acks = append(acks, b.Cursor)
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			after := r.URL.Query().Get("after")
+			start := 0
+			for i, ev := range events {
+				if ev.Cursor == after {
+					start = i + 1
+					break
+				}
+			}
+			hookPage(w, events[start:], events[len(events)-1].Cursor)
+		})
+		// Seed with BacklogClear=true to verify cut resets it before future turns.
+		if err := (stateFile{path}).update(context.Background(), func(s *hookState) error {
+			s.PollCursor = "e1.0"
+			s.BacklogClear = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, " cut=true ") || !strings.Contains(ctx, "delivery=dly_2 ") {
+			t.Fatalf("turn 1 ctx=%q", ctx)
+		}
+		if len(acks) != 0 {
+			t.Fatalf("acks=%q, want none", acks)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.2" || s.BacklogClear {
+			t.Fatalf("state=%+v, want PollCursor=e1.2 BacklogClear=false", s)
+		}
+		// Next turn with short message must not cumulatively ack e1.1.
+		events = append(events, hookEvent(3, "short later"))
+		out, _ = runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, "delivery=dly_3 ") {
+			t.Fatalf("turn 2 ctx=%q", ctx)
+		}
+		if len(acks) != 0 {
+			t.Fatalf("turn 2 acks=%q, want none", acks)
+		}
+	})
+
+	t.Run("hub spilled message stops auto-ack even with short preview", func(t *testing.T) {
+		var acks []string
+		sha := strings.Repeat("e", 64)
+		events := []envelope.Event{
+			hookEvent(1, "clean first"),
+			hookSpillEvent(2, "short preview", sha, 10000),
+			hookEvent(3, "clean third"),
+		}
+		env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/ack" {
+				var b struct {
+					Cursor string `json:"cursor"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&b)
+				acks = append(acks, b.Cursor)
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			after := r.URL.Query().Get("after")
+			start := 0
+			for i, ev := range events {
+				if ev.Cursor == after {
+					start = i + 1
+					break
+				}
+			}
+			hookPage(w, events[start:], events[len(events)-1].Cursor)
+		})
+		seedHook(t, path, "e1.0")
+		out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, " cut=true spill="+sha) {
+			t.Fatalf("ctx=%q", ctx)
+		}
+		if !reflect.DeepEqual(acks, []string{"e1.1"}) {
+			t.Fatalf("acks=%q, want [e1.1]", acks)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.3" || s.BacklogClear {
+			t.Fatalf("state=%+v", s)
+		}
+	})
+
+	t.Run("exact 300 runes and respaced-only messages are auto-acked", func(t *testing.T) {
+		var acks []string
+		events := []envelope.Event{
+			hookEvent(1, strings.Repeat("z", 300)),
+			hookEvent(2, "key:\n  sub: val\n\ttabbed"),
+		}
+		env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/ack" {
+				var b struct {
+					Cursor string `json:"cursor"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&b)
+				acks = append(acks, b.Cursor)
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			hookPage(w, events, "e1.2")
+		})
+		seedHook(t, path, "e1.0")
+		runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if !reflect.DeepEqual(acks, []string{"e1.2"}) {
+			t.Fatalf("acks=%q, want [e1.2]", acks)
+		}
+		if s := readHookState(t, path); !s.BacklogClear {
+			t.Fatalf("want BacklogClear=true: %+v", s)
+		}
+	})
+
+	t.Run("non-delivery before cut is acked without acking cut delivery", func(t *testing.T) {
+		var acks []string
+		events := []envelope.Event{
+			{Cursor: "e1.1", Type: "presence", Data: []byte(`{}`)},
+			hookEvent(2, strings.Repeat("p", 350)),
+		}
+		env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/ack" {
+				var b struct {
+					Cursor string `json:"cursor"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&b)
+				acks = append(acks, b.Cursor)
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			hookPage(w, events, "e1.2")
+		})
+		seedHook(t, path, "e1.0")
+		runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if !reflect.DeepEqual(acks, []string{"e1.1"}) {
+			t.Fatalf("acks=%q, want [e1.1]", acks)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.2" || s.BacklogClear {
+			t.Fatalf("state=%+v", s)
+		}
+	})
+
+	t.Run("batch cap after cut message still stops ack before cut and preserves 0.3.0 state schema", func(t *testing.T) {
+		var acks []string
+		events := make([]envelope.Event, 10)
+		for i := range events {
+			if i == 1 {
+				events[i] = hookEvent(i+1, strings.Repeat("C", 301))
+			} else {
+				events[i] = hookEvent(i+1, "short")
+			}
+		}
+		env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/ack" {
+				var b struct {
+					Cursor string `json:"cursor"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&b)
+				acks = append(acks, b.Cursor)
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			hookPage(w, events, "e1.10")
+		})
+		// Write a 0.3.0-shaped state file without backlog_clear.
+		if err := cliFixtureMkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := cliFixtureWriteFile(path, []byte(`{"poll_cursor":"e1.0","shown":[],"displayed":[]}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, "(+2 more") || !strings.Contains(ctx, " cut=true ") {
+			t.Fatalf("ctx=%q", ctx)
+		}
+		if !reflect.DeepEqual(acks, []string{"e1.1"}) {
+			t.Fatalf("acks=%q, want [e1.1]", acks)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.8" || s.BacklogClear || len(s.Displayed) != 8 {
+			t.Fatalf("state=%+v", s)
+		}
+		// Verify written JSON contains only fields 0.3.0 understands.
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		allowed := map[string]bool{
+			"hub": true, "caller": true, "as": true, "cred": true,
+			"app_cursor": true, "replay": true, "claims": true,
+			"poll_cursor": true, "shown": true, "displayed": true,
+			"backlog_clear": true, "last_post_tool_poll": true,
+			"poll_stalls": true, "poll_short": true, "poll_small": true, "app_small": true,
+		}
+		for k := range fields {
+			if !allowed[k] {
+				t.Fatalf("unexpected new state key %q in %s", k, raw)
+			}
+		}
+	})
+}

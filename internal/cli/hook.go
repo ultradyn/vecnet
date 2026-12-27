@@ -80,6 +80,18 @@ func hookTrimTrailingNL(s string) string {
 	return strings.TrimSuffix(s, "\n")
 }
 
+func hookItemCut(item hookItem, textRunes int) bool {
+	return item.Spilled || utf8.RuneCountInString(hookCollapse(item.Text)) > textRunes
+}
+
+func hookEventCut(ev envelope.Event) bool {
+	item, err := hookItemOf(ev, nil)
+	if err != nil {
+		return true
+	}
+	return hookItemCut(item, hookTextRunes)
+}
+
 func inert(s string, n int) string {
 	s = hookAngles.Replace(unbidi(flatten(s)))
 	s = strings.Join(strings.Fields(s), " ")
@@ -1139,6 +1151,10 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	var output string
 	var shown []string // the deliveries in output
 	var processed string
+	// ackCursor stops before the first delivery that was not shown whole, so
+	// --auto-ack never acknowledges a cut or hub-spilled message unread.
+	var ackCursor string
+	ackStopped := false
 	ackSafe := false
 	displayVerified := false
 	// backlogClear says that an ack may cover the deliveries between the hub's
@@ -1162,7 +1178,13 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		ackSafe = displayVerified && len(s.Claims) == 0 && !slices.ContainsFunc(s.Shown, func(id string) bool {
 			return !slices.Contains(s.Displayed, id)
 		})
+		// Capture whether the backlog before this run was already proved clear,
+		// then clear the flag if this run advanced PollCursor past a cut message
+		// so later runs cannot cumulatively ack over it.
 		backlogClear = s.BacklogClear
+		if ackStopped {
+			s.BacklogClear = false
+		}
 		return ctx.Err()
 	}
 	unconfirmed := func() error {
@@ -1312,6 +1334,9 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				}
 				if ev.Type != "delivery" {
 					processed = ev.Cursor
+					if !ackStopped {
+						ackCursor = ev.Cursor
+					}
 					continue
 				}
 				// Without a verified caller no proof can be recorded, and a claim
@@ -1322,6 +1347,11 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				id := page.ids[i]
 				if slices.Contains(shown, id) || slices.Contains(s.Displayed, id) {
 					processed = ev.Cursor
+					if hookEventCut(ev) {
+						ackStopped = true
+					} else if !ackStopped {
+						ackCursor = ev.Cursor
+					}
 					continue
 				}
 				item, e := hookItemOf(ev, names)
@@ -1360,9 +1390,17 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				claimed = append(claimed, ev)
 				shown = append(shown, id)
 				processed = ev.Cursor
+				if hookItemCut(item, hookTextRunes) {
+					ackStopped = true
+				} else if !ackStopped {
+					ackCursor = ev.Cursor
+				}
 			}
 			if !cut {
 				processed = page.NextCursor
+				if !ackStopped {
+					ackCursor = page.NextCursor
+				}
 			}
 			if len(items) == hookMaxItems || !cut && !page.more {
 				s.PollShort, s.PollSmall = false, false
@@ -1419,10 +1457,10 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			_ = f.update(ctx, inTime)
 		}
 	}
-	// The pi hook never acknowledges anything (docs/connectors/pi.md; the
-	// installer refuses --auto-ack for pi). A hand-written pi integration
-	// passing the flag gets delivery without the ack.
-	acks := func() bool { return o.has("auto-ack") && !pi && ackSafe && processed != "" }
+	// The agy and pi hooks never acknowledge anything (docs/connectors/agy.md,
+	// docs/connectors/pi.md; the installer refuses --auto-ack for both). A
+	// hand-written integration passing the flag gets delivery without the ack.
+	acks := func() bool { return o.has("auto-ack") && !agy && !pi && ackSafe && ackCursor != "" }
 	e = f.update(ctx, func(s *hookState) error {
 		if err := claim(s); err != nil {
 			return err
@@ -1458,29 +1496,31 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		}
 		e = f.update(ctx, func(s *hookState) error {
 			// A cursor moved since by another run is not the one checked here.
-			if s.PollCursor != processed || !backlogDisplayed(page, processed, s.Displayed) {
+			if s.PollCursor != processed || !backlogDisplayed(page, ackCursor, s.Displayed) {
 				return errDisplayDeferred
 			}
-			s.BacklogClear = true
+			if !ackStopped {
+				s.BacklogClear = true
+			}
 			return nil
 		})
 		if e != nil || ctx.Err() != nil {
 			return hookResult{}
 		}
 	}
-	_ = a.ack(c, processed)
+	_ = a.ack(c, ackCursor)
 	return hookResult{}
 }
 
 // backlogDisplayed reports whether a page polled from the hub's acked cursor
 // is complete and every delivery on it, up to the event at through, was
-// displayed. An ack of through says nothing about what follows it.
+// displayed whole. An ack of through says nothing about what follows it.
 func backlogDisplayed(page hookEvents, through string, displayed []string) bool {
 	if page.more {
 		return false
 	}
 	for i, ev := range page.Events {
-		if ev.Type == "delivery" && !slices.Contains(displayed, page.ids[i]) {
+		if ev.Type == "delivery" && (!slices.Contains(displayed, page.ids[i]) || hookEventCut(ev)) {
 			return false
 		}
 		if ev.Cursor == through {

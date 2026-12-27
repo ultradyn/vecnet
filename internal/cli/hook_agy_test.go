@@ -863,3 +863,29 @@ func TestHookAgyMarksCutRespacedAndSpilled(t *testing.T) {
 		t.Fatalf("want exactly one shared footer line behind </vecnet-inbox>: %q", after)
 	}
 }
+
+// The agy runtime ignores --auto-ack: the installer refuses it, and agy
+// hooks never acknowledge anything (docs/connectors/agy.md). A hand-run
+// agy hook passing --auto-ack still delivers, but never acks.
+func TestHookAgyAutoAckIgnored(t *testing.T) {
+	var acks atomic.Int32
+	env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/ack" {
+			acks.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		hookPage(w, []envelope.Event{hookEvent(1, "turn one")}, "e1.1")
+	})
+	seedSession(t, path, func(s *hookState) {
+		boundTo("c1-root")(s)
+		s.BacklogClear = true
+	})
+	out, _ := runAgyHook(t, env, strings.NewReader(agyStdin("PreInvocation", "c1-root", 0, "hi")), "--profile", "p", "--event", "pre-invocation", "--auto-ack")
+	if ctx := agyContextOf(t, out); !strings.Contains(ctx, "turn one") {
+		t.Fatalf("delivery missed: %q", ctx)
+	}
+	if acks.Load() != 0 {
+		t.Fatalf("agy run acknowledged %d times", acks.Load())
+	}
+}
