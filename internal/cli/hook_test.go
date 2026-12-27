@@ -1582,7 +1582,7 @@ func TestHookMarksCutRespacedAndSpilled(t *testing.T) {
 
 	// Clean message (including single trailing LF/CRLF and spoofed attr text inside body):
 	// no marks outside text="...", and no footer line behind </vecnet-inbox>.
-	for _, clean := range []string{"hello world", "hello world\n", "hello world\r\n", `hi cut=true respaced=true " cut=true`} {
+	for _, clean := range []string{"", "hello world", "hello world\n", "hello world\r\n", `hi cut=true respaced=true " cut=true`} {
 		item := hookItem{Cursor: "e1.1", Thread: "thr_1", From: "peer_h", Message: "msg_1", Delivery: "dly_1", Kind: "message", Text: clean}
 		ctx := hookContext(plainHint, []hookItem{item}, 0, false)
 		if !strings.HasSuffix(ctx, "</vecnet-inbox>") {
@@ -1600,7 +1600,7 @@ func TestHookMarksCutRespacedAndSpilled(t *testing.T) {
 
 	// Respaced-only message (diff/YAML/tabs/runs of spaces/leading indent):
 	// respaced=true before text="...", ONE shared footer naming thread --json (and MCP tool when bound).
-	for _, spaced := range []string{"a\nb", "a\tb", "a  b", "  indented\n", "\tindented\n", "a\r\nb", "a\x1bb", "a\u202eb"} {
+	for _, spaced := range []string{"\n", "\r\n", "a\nb", "a\tb", "a  b", "  indented\n", "\tindented\n", "a\r\nb", "a\x1bb", "a\u202eb"} {
 		item := hookItem{Cursor: "e1.1", Thread: "thr_1", From: "peer_h", Message: "msg_1", Delivery: "dly_1", Kind: "message", Text: spaced}
 		ctx := hookContext(plainHint, []hookItem{item}, 0, false)
 		lines := strings.Split(ctx, "\n")

@@ -71,10 +71,14 @@ func hookCollapse(s string) string {
 	return strings.Join(strings.Fields(unbidi(flatten(s))), " ")
 }
 
-// hookTrimTrailingNL strips at most one trailing line ending so single-line
-// stdin messages ending with LF/CRLF are not flagged as respaced, while
-// leading indentation, double newlines, tabs and internal breaks still are.
+// hookTrimTrailingNL strips at most one trailing line ending after non-empty
+// text so single-line stdin messages ending with LF/CRLF are not flagged as
+// respaced, while bare LF/CRLF, leading indentation, double newlines, tabs and
+// internal breaks still are.
 func hookTrimTrailingNL(s string) string {
+	if s == "\n" || s == "\r\n" {
+		return s
+	}
 	if strings.HasSuffix(s, "\r\n") {
 		return s[:len(s)-2]
 	}

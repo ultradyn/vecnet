@@ -1073,6 +1073,17 @@ func TestHookAppServerMarksCutRespacedAndZeroText(t *testing.T) {
 		t.Fatalf("missing thread --json footer in app-server entry: %q", entry.Value)
 	}
 
+	// Bare LF and CRLF messages count as respaced (not silent empty text).
+	for _, nl := range []string{"\n", "\r\n"} {
+		nlEntry, ok := appServerRender(newHookHint("p", "", ""), hookItem{
+			Cursor: "e1.1", Thread: "thr_X", From: "peer_h",
+			Message: "msg_1", Delivery: "dly_1", Kind: "message", Text: nl,
+		})
+		if !ok || !strings.Contains(nlEntry.Value, ` respaced=true text=""`) || !strings.Contains(nlEntry.Value, "vecnet --net p thread <thread> --json") {
+			t.Fatalf("bare %q app-server entry=%q ok=%v", nl, nlEntry.Value, ok)
+		}
+	}
+
 	// End-to-end: respaced, cut (>300), and hub-spilled messages through app-server.
 	f := newAppHookFixture(t)
 	sha := strings.Repeat("b", 64)
