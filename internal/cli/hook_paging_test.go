@@ -152,6 +152,95 @@ func TestHookPollTime(t *testing.T) {
 	}
 }
 
+// A read timer that already fired counts as late even if its AfterFunc
+// callback goroutine has not yet executed late.Store(true) when hookPoll
+// calls timer.Stop().
+func TestHookPollFiredTimerCountsAsLate(t *testing.T) {
+	firedTimer := func() *time.Timer {
+		done := make(chan struct{})
+		tm := time.AfterFunc(0, func() { close(done) })
+		<-done
+		return tm
+	}
+	setFiredHookPollTimer := func(t *testing.T) (delayed func()) {
+		t.Helper()
+		previous := hookPollAfterFunc
+		var mu sync.Mutex
+		var callbacks []func()
+		hookPollAfterFunc = func(_ time.Duration, f func()) *time.Timer {
+			mu.Lock()
+			callbacks = append(callbacks, f)
+			mu.Unlock()
+			return firedTimer()
+		}
+		t.Cleanup(func() {
+			hookPollAfterFunc = previous
+			awaitHookWorkers(t)
+		})
+		awaitHookWorkers(t)
+		return func() {
+			mu.Lock()
+			cbs := slices.Clone(callbacks)
+			mu.Unlock()
+			for _, cb := range cbs {
+				cb()
+			}
+		}
+	}
+
+	t.Run("patient full page", func(t *testing.T) {
+		h := (&pagingHub{}).receipts(hookPollLimit)
+		srv := httptest.NewServer(http.HandlerFunc(h.serve))
+		t.Cleanup(srv.Close)
+		runDelayed := setFiredHookPollTimer(t)
+		a := &app{ctx: t.Context()}
+		page, err := a.hookPoll(newClient(srv.URL, "vn_peer_test"), hookRead{after: "e1.0", limit: hookPollLimit, patient: true})
+		if err != nil {
+			t.Fatalf("hookPoll: %v", err)
+		}
+		if !page.late {
+			t.Fatalf("page.late = false after timer already fired (Stop() == false)")
+		}
+		runDelayed()
+	})
+
+	t.Run("paging loop stops after fired timer", func(t *testing.T) {
+		h := (&pagingHub{}).receipts(hookPollLimit).deliveries(1, "later")
+		env, path := hookFixture(t, h.serve)
+		seedHook(t, path, "e1.0")
+		runDelayed := setFiredHookPollTimer(t)
+		out, _ := runHook(t, env, "--event", "user-prompt")
+		runDelayed()
+		if got := h.asked(); !slices.Equal(got, []string{"e1.0 32"}) {
+			t.Fatalf("polls=%q out=%q, want stop after late first page", got, out)
+		}
+		if s := readHookState(t, path); !s.PollShort || s.PollCursor != "e1.32" {
+			t.Fatalf("state=%+v, want PollShort at e1.32", s)
+		}
+	})
+
+	t.Run("cursor_purged preserves late", func(t *testing.T) {
+		h := &pagingHub{}
+		h.answer = func(_ int, w http.ResponseWriter, _ *http.Request) bool {
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"error":{"code":"cursor_purged","details":{"oldest_cursor":"e1.1"}}}`)
+			return true
+		}
+		srv := httptest.NewServer(http.HandlerFunc(h.serve))
+		t.Cleanup(srv.Close)
+		runDelayed := setFiredHookPollTimer(t)
+		a := &app{ctx: t.Context()}
+		page, err := a.hookPoll(newClient(srv.URL, "vn_peer_test"), hookRead{after: "e1.0", limit: hookPollLimit, patient: true})
+		runDelayed()
+		if !hookPurged(err) {
+			t.Fatalf("err=%v, want cursor_purged", err)
+		}
+		if !page.late {
+			t.Fatalf("page.late = false on late cursor_purged error")
+		}
+	})
+}
+
 func TestHookAsksForASmallPage(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

@@ -461,6 +461,10 @@ func hookPast(s *hookState, room int, takes func(envelope.Event) bool) func(enve
 // it is here already, and the connection then serves the next read.
 const hookPollRest = 50 * time.Millisecond
 
+// hookPollAfterFunc schedules hookPoll's read timer; tests may replace it to
+// exercise a timer that already fired before its callback ran.
+var hookPollAfterFunc = time.AfterFunc
+
 var errHookPollCut = errors.New("hook poll stopped with what had arrived")
 
 // hookPoll reads one page and decodes the events as they arrive.
@@ -475,7 +479,7 @@ func (a *app) hookPoll(c *client, r hookRead) (hookEvents, error) {
 		wait = min(wait, time.Until(r.by))
 	}
 	var late, arrived atomic.Bool
-	timer := time.AfterFunc(wait, func() {
+	timer := hookPollAfterFunc(wait, func() {
 		late.Store(true)
 		if !r.patient || arrived.Load() {
 			stop(errHookPollCut)
@@ -500,11 +504,13 @@ func (a *app) hookPoll(c *client, r hookRead) (hookEvents, error) {
 			time.AfterFunc(hookPollRest, func() { stop(errHookPollCut) })
 		}
 	})
-	timer.Stop()
+	stopped := timer.Stop()
 	page.cut = errors.Is(err, errHookPollCut)
-	page.late = late.Load()
+	// Stop returns false when the timer already fired, even if its AfterFunc
+	// goroutine has not yet executed late.Store(true).
+	page.late = wait <= 0 || !stopped || late.Load()
 	if err != nil && !page.cut {
-		return hookEvents{}, err
+		return hookEvents{late: page.late}, err
 	}
 	if page.cut {
 		page.NextCursor = r.after
@@ -1147,7 +1153,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			page, e := read(hookRead{})
 			purged := hookPurged(e)
 			if purged {
-				if oldest, ok := oldestCursor(e); ok && readTime.more(true, time.Since(start)) {
+				if oldest, ok := oldestCursor(e); ok && !page.late && readTime.more(true, time.Since(start)) {
 					page, e = read(hookRead{after: oldest, by: readTime.save})
 				}
 			}
