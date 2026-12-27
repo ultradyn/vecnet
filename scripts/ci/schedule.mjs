@@ -71,8 +71,8 @@ export function planGo(inventory, profile = {}, {platform=process.platform,lanes
     const weight = name => cost(profile.roots?.[row.pkg]?.[name] ?? fallback);
     const measured = profile.packageElapsed?.[row.pkg];
     if (measured !== undefined) cost(measured);
-    // ~70s remaining across four groups gives ~17.5s/group. An 8s threshold
-    // leaves placement headroom; it is policy, not a measured runtime forecast.
+    // Split packages over 8s so long whole-package units do not crowd a group
+    // (2 groups on Linux, 5 on Windows); this is policy, not a runtime forecast.
     const exclusive = name => platform==='win32' && exclusiveGoRoots.get(row.pkg)?.includes(name);
     const rootSum = row.names.reduce((n,name)=>n+weight(name),0);
     const split = row.names.some(exclusive) || row.names.length >= 20 || (row.names.length >= 2 && (measured ?? (platform==='win32'?rootSum:0)) > 8);
