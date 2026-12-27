@@ -2610,3 +2610,176 @@ func TestLauncherWindowsInstallSurvivesLateRegistration(t *testing.T) {
 		}
 	})
 }
+
+// launcherTestStandInScheduler creates a native launcherScheduler backed by a
+// stand-in command function and private copies of the current executable so
+// executable pinning works without touching Task Scheduler or Node.
+func launcherTestStandInScheduler(t *testing.T) (*launcherScheduler, launcherTaskDefinition, string) {
+	t.Helper()
+	const id = "p-0123456789abcdef"
+	controller, err := launcherNativeTaskController(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := controller.(*launcherScheduler)
+	home := filepath.Join(t.TempDir(), "home")
+	dir := filepath.Join(home, ".config", "vecnet", "launcher", id)
+	if err := platform.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyPrivate := func(name string) string {
+		dst := filepath.Join(home, name)
+		f, err := platform.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, err := os.Open(exe)
+		if err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		_, err = copyFixtureImage(f, src)
+		src.Close()
+		if err2 := f.Close(); err == nil {
+			err = err2
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dst
+	}
+	nodeExe := copyPrivate("node.exe")
+	vecnetExe := copyPrivate("vecnet.exe")
+	m := launcherInstall{
+		Node:      nodeExe,
+		Entry:     filepath.Join(home, ".local", "share", "vecnet-launcher", "snapshots", strings.Repeat("a", 64), "connectors", "launcher", "src", "main.ts"),
+		VecnetBin: vecnetExe,
+		Source:    "embedded",
+		Snapshot:  filepath.Join(home, ".local", "share", "vecnet-launcher", "snapshots", strings.Repeat("a", 64)),
+	}
+	raw, err := launcherWindowsUnit(m, filepath.Join(dir, "config.json"), filepath.Join(home, ".config", "vecnet", "config.toml"), home, `C:\tools`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	def, err := launcherDecodeTask([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return scheduler, def, dir
+}
+
+// Register and Restart must tolerate a task starting or ending between two looks
+// when the task XML is unchanged, while still refusing a changed XML/definition.
+func TestLauncherWindowsSchedulerComparesXMLNotState(t *testing.T) {
+	ctx := context.Background()
+	errRestartReached := errors.New("stand-in restart reached")
+
+	for _, tc := range []struct {
+		name               string
+		firstState, second int
+		changeXML          bool
+		tamperTask         bool
+	}{
+		{"ends between looks (4->3)", 4, 3, false, false},
+		{"starts between looks (3->4)", 3, 4, false, false},
+		{"XML changed with same state", 4, 4, true, false},
+		{"definition tampered with same XML", 4, 4, false, true},
+	} {
+		t.Run("Register/"+tc.name, func(t *testing.T) {
+			scheduler, def, _ := launcherTestStandInScheduler(t)
+			task := scheduler.definition(def)
+			reply := launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: tc.firstState, XML: "<task>v1</task>", Task: task}
+			var ops []string
+			scheduler.run = func(_ context.Context, op string, got launcherSchedulerTask, expected string, enabled bool) (launcherSchedulerReply, error) {
+				ops = append(ops, op)
+				switch op {
+				case "inspect":
+					return reply, nil
+				case "register":
+					if expected != reply.XML {
+						return launcherSchedulerReply{}, fmt.Errorf("expected XML %q, got %q", reply.XML, expected)
+					}
+					return launcherSchedulerReply{Exists: true, Safe: true, Enabled: enabled, State: reply.State, XML: "<task>v2</task>", Task: got}, nil
+				default:
+					return launcherSchedulerReply{}, fmt.Errorf("unexpected op %s", op)
+				}
+			}
+
+			if _, err := scheduler.Inspect(ctx, def.Name); err != nil {
+				t.Fatalf("Inspect: %v", err)
+			}
+			reply.State = tc.second
+			if tc.changeXML {
+				reply.XML = "<task>edited</task>"
+			}
+			if tc.tamperTask {
+				reply.Task.Description = "edited by somebody else"
+			}
+			err := scheduler.Register(ctx, def, true)
+			if tc.changeXML || tc.tamperTask {
+				if err == nil {
+					t.Fatal("Register accepted changed/tampered task")
+				}
+				if slices.Contains(ops, "register") {
+					t.Fatalf("Register overwrote changed/tampered task: %v", ops)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Register refused state change %d->%d with unchanged XML: %v", tc.firstState, tc.second, err)
+			}
+			if !slices.Contains(ops, "register") {
+				t.Fatalf("Register did not invoke scheduler register: %v", ops)
+			}
+		})
+
+		t.Run("Restart/"+tc.name, func(t *testing.T) {
+			scheduler, def, _ := launcherTestStandInScheduler(t)
+			task := scheduler.definition(def)
+			reply := launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: tc.firstState, XML: "<task>v1</task>", Task: task}
+			var ops []string
+			scheduler.run = func(_ context.Context, op string, _ launcherSchedulerTask, expected string, _ bool) (launcherSchedulerReply, error) {
+				ops = append(ops, op)
+				switch op {
+				case "inspect":
+					return reply, nil
+				case "restart":
+					if expected != reply.XML {
+						return launcherSchedulerReply{}, fmt.Errorf("expected XML %q, got %q", reply.XML, expected)
+					}
+					return launcherSchedulerReply{}, errRestartReached
+				default:
+					return launcherSchedulerReply{}, fmt.Errorf("unexpected op %s", op)
+				}
+			}
+
+			if _, err := scheduler.Inspect(ctx, def.Name); err != nil {
+				t.Fatalf("Inspect: %v", err)
+			}
+			reply.State = tc.second
+			if tc.changeXML {
+				reply.XML = "<task>edited</task>"
+			}
+			if tc.tamperTask {
+				reply.Task.Description = "edited by somebody else"
+			}
+			err := scheduler.Restart(ctx, def.Name)
+			if tc.changeXML || tc.tamperTask {
+				if err == nil || errors.Is(err, errRestartReached) {
+					t.Fatalf("Restart accepted changed/tampered task: %v", err)
+				}
+				if slices.Contains(ops, "restart") {
+					t.Fatalf("Restart called scheduler restart on changed/tampered task: %v", ops)
+				}
+				return
+			}
+			if !errors.Is(err, errRestartReached) {
+				t.Fatalf("Restart refused state change %d->%d with unchanged XML: %v", tc.firstState, tc.second, err)
+			}
+		})
+	}
+}
