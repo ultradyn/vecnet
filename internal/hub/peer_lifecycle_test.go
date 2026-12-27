@@ -533,3 +533,203 @@ func TestIdleSweepSparesWorkingRoutePastPrune(t *testing.T) {
 		}
 	})
 }
+
+// Archiving an already archived, disabled peer runs endPeerAccessTx to clear
+// any leftover OAuth login, credentials, unspent codes or bearer subscriptions
+// from an older hub, audits when something was ended, leaves archived_at,
+// disabled_by and the directory unchanged, writes nothing when nothing was
+// left to end, and leaves link refused for a disabled peer. The idle sweep
+// writes nothing for already-archived peers.
+func TestArchiveAgainOnArchivedDisabledPeerEndsLeftoverAccess(t *testing.T) {
+	ctx := context.Background()
+	const archivedAt = "2026-11-01T00:00:00.000Z"
+
+	dirEvents := func(t *testing.T, env *testhub.Env) int {
+		t.Helper()
+		return count(t, env, `SELECT count(*) FROM events WHERE type = 'directory_updated'`)
+	}
+	assertPeerUnchanged := func(t *testing.T, env *testhub.Env, peer, wantDisabledBy string) {
+		t.Helper()
+		var gotArchived, gotDisabledBy string
+		var disabled int
+		if err := env.Hub.DB.QueryRow(`SELECT coalesce(archived_at,''), disabled, coalesce(disabled_by,'') FROM peers WHERE peer_id = ?`, peer).
+			Scan(&gotArchived, &disabled, &gotDisabledBy); err != nil {
+			t.Fatal(err)
+		}
+		if gotArchived != archivedAt || disabled != 1 || gotDisabledBy != wantDisabledBy {
+			t.Fatalf("peer = (archived_at=%q disabled=%d disabled_by=%q), want (%q, 1, %q)",
+				gotArchived, disabled, gotDisabledBy, archivedAt, wantDisabledBy)
+		}
+	}
+
+	t.Run("oauth login", func(t *testing.T) {
+		env := testhub.Start(t)
+		now := env.Now.Now()
+		prn, _ := env.NewPrincipal("oauth-owner")
+		peer, _, err := env.Hub.AddPeer(ctx, "dot", "stuck-dot", prn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate migration 0043 leaving an archived+disabled dot peer with a live OAuth login.
+		archiveExec(t, env, `UPDATE peers SET archived_at=?, disabled=1, disabled_by='operator', enrolled_at=? WHERE peer_id=?`,
+			archivedAt, "2026-10-01T00:00:00.000Z", peer)
+		exp := envelope.FormatTime(now.Add(time.Hour))
+		created := envelope.FormatTime(now.Add(-time.Hour))
+		archiveExec(t, env, `INSERT INTO oauth_principals(prn_id, subject, peer_id, created_at) VALUES (?, 'sub-stuck', ?, ?)`, prn, peer, created)
+		archiveExec(t, env, `INSERT INTO oauth_tokens(token_hash, kind, client_id, principal_id, scope, resource, expires_at, created_at) VALUES
+			('hash-acc', 'access', 'cli-1', ?, 'vecnet', 'https://hub.example/mcp', ?, ?),
+			('hash-ref', 'refresh', 'cli-1', ?, 'vecnet', 'https://hub.example/mcp', ?, ?)`,
+			prn, exp, created, prn, exp, created)
+		archiveExec(t, env, `INSERT INTO oauth_codes(code_hash, client_id, redirect_uri, scope, code_challenge, resource, principal_id, expires_at) VALUES
+			('hash-code', 'cli-1', 'https://client.example/cb', 'vecnet', 'chal', 'https://hub.example/mcp', ?, ?)`, prn, exp)
+
+		// Link stays refused for a disabled peer.
+		if _, err := env.Hub.DotLink(ctx, peer); err == nil {
+			t.Fatal("DotLink unexpectedly succeeded on disabled peer")
+		} else {
+			provisionError(t, err, http.StatusUnprocessableEntity, "invalid_value")
+		}
+
+		// Idle sweep must write nothing for already-archived peers (even with all kinds enabled).
+		runtimePatch(t, env.Hub, map[string]prefs.Value{"agents.auto_archive_all_kinds": prefs.Bool(true)})
+		auditsBefore := count(t, env, `SELECT count(*) FROM audit`)
+		if n, err := env.Hub.ArchiveIdlePeers(ctx, now); err != nil || n != 0 {
+			t.Fatalf("ArchiveIdlePeers = %d, %v; want 0", n, err)
+		}
+		if got := count(t, env, `SELECT count(*) FROM audit`); got != auditsBefore {
+			t.Fatalf("ArchiveIdlePeers wrote %d audit rows for already-archived peer", got-auditsBefore)
+		}
+		if n := count(t, env, `SELECT count(*) FROM oauth_principals WHERE peer_id = ?`, peer); n != 1 {
+			t.Fatalf("ArchiveIdlePeers unbound already-archived peer's OAuth login")
+		}
+
+		// Archiving again ends the leftover OAuth login without altering archived_at, disabled_by or directory.
+		dirBefore := dirEvents(t, env)
+		env.Now.Advance(2 * time.Hour)
+		if err := env.Hub.SetPeerArchived(ctx, peer, true); err != nil {
+			t.Fatalf("SetPeerArchived(true): %v", err)
+		}
+		if n := count(t, env, `SELECT count(*) FROM oauth_principals WHERE peer_id = ?`, peer); n != 0 {
+			t.Fatalf("oauth_principals still bound after archive again: %d", n)
+		}
+		if n := count(t, env, `SELECT count(*) FROM oauth_tokens WHERE principal_id = ? AND revoked_at IS NULL`, prn); n != 0 {
+			t.Fatalf("oauth_tokens still live after archive again: %d", n)
+		}
+		if n := count(t, env, `SELECT count(*) FROM oauth_codes WHERE principal_id = ? AND used_at IS NULL`, prn); n != 0 {
+			t.Fatalf("oauth_codes still unspent after archive again: %d", n)
+		}
+		assertPeerUnchanged(t, env, peer, "operator")
+		if got := dirEvents(t, env); got != dirBefore {
+			t.Fatalf("directory_updated events changed from %d to %d", dirBefore, got)
+		}
+		if n := count(t, env, `SELECT count(*) FROM audit WHERE action = 'oauth_principal_retire' AND target_ids LIKE ?`, "%"+peer+"%"); n != 1 {
+			t.Fatalf("oauth_principal_retire audits = %d, want 1", n)
+		}
+		if n := count(t, env, `SELECT count(*) FROM audit WHERE actor = 'operator' AND action = 'peer_archive' AND target_ids LIKE ?`, "%"+peer+"%"); n != 1 {
+			t.Fatalf("peer_archive audits = %d, want 1", n)
+		}
+
+		// Archiving a third time has nothing left to end and writes nothing.
+		auditsAfter := count(t, env, `SELECT count(*) FROM audit`)
+		if err := env.Hub.SetPeerArchived(ctx, peer, true); err != nil {
+			t.Fatalf("third SetPeerArchived(true): %v", err)
+		}
+		if got := count(t, env, `SELECT count(*) FROM audit`); got != auditsAfter {
+			t.Fatalf("archive with nothing left to end wrote %d audit rows", got-auditsAfter)
+		}
+		assertPeerUnchanged(t, env, peer, "operator")
+		if got := dirEvents(t, env); got != dirBefore {
+			t.Fatalf("directory_updated events changed on no-op archive: %d -> %d", dirBefore, got)
+		}
+	})
+
+	t.Run("bearer, enrol token and subscription", func(t *testing.T) {
+		env := testhub.Start(t)
+		now := env.Now.Now()
+		prn, _ := env.NewPrincipal("owner")
+		peer, enrolTok, err := env.Hub.AddPeer(ctx, "session", "stuck-session", prn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := env.Hub.Auth.Enrol(ctx, enrolTok); err != nil {
+			t.Fatal(err)
+		}
+		// Add an unspent enrol token and an unpaused bearer subscription, then mark peer archived+disabled.
+		archiveExec(t, env, `INSERT INTO enrol_tokens(token_hash, peer_id, expires_at) VALUES ('hash-enrol', ?, ?)`,
+			peer, envelope.FormatTime(now.Add(time.Hour)))
+		nowS := envelope.FormatTime(now)
+		archiveExec(t, env, `INSERT INTO event_subscriptions(sub_id,principal_kind,principal_id,peer_id,name,arguments,url,secret_enc,cursor_epoch,cursor_seq,types,expires_at,verified_at,created_at,updated_at)
+			VALUES('sub_stuck','vecnet',?,?,'vecnet.message','{}','https://example.test/cb','enc',1,0,'["delivery"]',?,?,?,?)`,
+			peer, peer, envelope.FormatTime(now.Add(time.Hour)), nowS, nowS, nowS)
+		archiveExec(t, env, `UPDATE peers SET archived_at=?, disabled=1, disabled_by=?, enrolled_at=? WHERE peer_id=?`,
+			archivedAt, prn, "2026-10-01T00:00:00.000Z", peer)
+
+		// Idle sweep must leave already-archived peers alone.
+		auditsBefore := count(t, env, `SELECT count(*) FROM audit`)
+		if n, err := env.Hub.ArchiveIdlePeers(ctx, now); err != nil || n != 0 {
+			t.Fatalf("ArchiveIdlePeers = %d, %v; want 0", n, err)
+		}
+		if got := count(t, env, `SELECT count(*) FROM audit`); got != auditsBefore {
+			t.Fatalf("ArchiveIdlePeers wrote %d audit rows", got-auditsBefore)
+		}
+
+		dirBefore := dirEvents(t, env)
+		if err := env.Hub.SetPeerArchived(ctx, peer, true); err != nil {
+			t.Fatalf("SetPeerArchived(true): %v", err)
+		}
+		if n := count(t, env, `SELECT count(*) FROM credentials WHERE subject_id = ? AND revoked_at IS NULL`, peer); n != 0 {
+			t.Fatalf("live credentials remaining = %d, want 0", n)
+		}
+		if n := count(t, env, `SELECT count(*) FROM enrol_tokens WHERE peer_id = ? AND used_at IS NULL`, peer); n != 0 {
+			t.Fatalf("unspent enrol_tokens remaining = %d, want 0", n)
+		}
+		if n := count(t, env, `SELECT count(*) FROM event_subscriptions WHERE sub_id = 'sub_stuck' AND paused_reason = 'credential_rotated'`); n != 1 {
+			t.Fatalf("bearer subscription was not paused as credential_rotated")
+		}
+		assertPeerUnchanged(t, env, peer, prn)
+		if got := dirEvents(t, env); got != dirBefore {
+			t.Fatalf("directory_updated events changed from %d to %d", dirBefore, got)
+		}
+		if n := count(t, env, `SELECT count(*) FROM audit WHERE actor = 'operator' AND action = 'peer_archive' AND target_ids LIKE ?`, "%"+peer+"%"); n != 1 {
+			t.Fatalf("peer_archive audits = %d, want 1", n)
+		}
+
+		// Calling archive again writes nothing once everything is ended.
+		auditsAfter := count(t, env, `SELECT count(*) FROM audit`)
+		if err := env.Hub.SetPeerArchived(ctx, peer, true); err != nil {
+			t.Fatal(err)
+		}
+		if got := count(t, env, `SELECT count(*) FROM audit`); got != auditsAfter {
+			t.Fatalf("second archive wrote %d audit rows", got-auditsAfter)
+		}
+	})
+
+	t.Run("dot link code only", func(t *testing.T) {
+		env := testhub.Start(t)
+		peer, _ := env.NewPeer("dot", "stuck-link")
+		archiveExec(t, env, `UPDATE peers SET archived_at=?, disabled=1, disabled_by='operator' WHERE peer_id=?`, archivedAt, peer)
+		archiveExec(t, env, `INSERT INTO dot_links(code_hash, peer_id, expires_at) VALUES ('hash-link', ?, ?)`,
+			peer, envelope.FormatTime(env.Now.Now().Add(time.Hour)))
+		dirBefore := dirEvents(t, env)
+		if err := env.Hub.SetPeerArchived(ctx, peer, true); err != nil {
+			t.Fatal(err)
+		}
+		if n := count(t, env, `SELECT count(*) FROM dot_links WHERE peer_id = ? AND used_at IS NULL`, peer); n != 0 {
+			t.Fatalf("unspent dot_links remaining = %d, want 0", n)
+		}
+		assertPeerUnchanged(t, env, peer, "operator")
+		if got := dirEvents(t, env); got != dirBefore {
+			t.Fatalf("directory_updated events changed from %d to %d", dirBefore, got)
+		}
+		if n := count(t, env, `SELECT count(*) FROM audit WHERE actor = 'operator' AND action = 'peer_archive' AND target_ids LIKE ?`, "%"+peer+"%"); n != 1 {
+			t.Fatalf("peer_archive audits = %d, want 1", n)
+		}
+		auditsAfter := count(t, env, `SELECT count(*) FROM audit`)
+		if err := env.Hub.SetPeerArchived(ctx, peer, true); err != nil {
+			t.Fatal(err)
+		}
+		if got := count(t, env, `SELECT count(*) FROM audit`); got != auditsAfter {
+			t.Fatalf("no-op archive wrote %d audit rows", got-auditsAfter)
+		}
+	})
+}

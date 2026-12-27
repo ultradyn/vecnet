@@ -2143,7 +2143,7 @@ stopped. It works again after the enable, also after an archive, until it expire
 
 A hub up to 0.2.8 left the OAuth login bound when it archived a peer. The upgrade
 ends such a login, unless it was used again since that archive and the peer was
-enabled after it. A new link code, once used, or another archive ends that one too.
+enabled after it. Archive the agent again to end that one too.
 
 #### Automatic peer and thread archival (2026-11-15)
 
