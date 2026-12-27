@@ -2165,3 +2165,32 @@ test('a cancel queued in ingress stops flush and wrapupAgain from sending anothe
     assert.equal(backend.sessions()[0].sent.length, 0, 'P9: wrapup prompt must not be resent while cancel is queued');
   }
 });
+
+test('an accepted launch skipped for a queued cancel still launches if that cancel write fails and is refused', async t => {
+  const h = await harness(t);
+  const bot = 'peer_01JD3Q2K8M4N6P8R0T2V4X6Z8H';
+  h.hub.setPeers([
+    directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' }),
+    directoryEntry({ peer_id: REQUESTER, name: 'requester', kind: 'session' }),
+    directoryEntry({ peer_id: OPERATOR, name: 'operator', kind: 'operator' }),
+    directoryEntry({ peer_id: bot, name: 'new bot', kind: 'session' }),
+  ]);
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+  d.message.sender = bot;
+  h.hub.failNext('/v1/peers', 503);
+  await h.push('delivery', d);
+  await until(() => h.log.entries.some(e => e.msg === 'launch waits for the peer directory' && e.meta!.jobId === jobId), 'the wait');
+  const cancel = message(thread, bot, 'cancelled');
+  cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: jobId, sequence: 1, state: 'cancelled' };
+  const heal = failWrites(h, 'INSERT ON kv', "NEW.key = 'cancel'");
+  await h.push('delivery', cancel);
+  h.clock.advance(1000);
+  await until(() => finals(h, cancel).length > 0, 'cancel refused');
+  assert.deepEqual(finals(h, cancel), ['failed internal_error']);
+  assert.equal(h.launches(), 0, 'startLaunch must skip while cancel is queued');
+  heal();
+  // Because the cancel was refused, retryPending must pick up the accepted job and launch it.
+  for (let k = 0; k < 2 && !h.statuses(jobId).some(s => s.state === 'running'); k++) { h.clock.advance(30_000); await settle(10); }
+  await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'accepted job launched after refused cancel');
+  assert.equal(h.launches(), 1);
+});

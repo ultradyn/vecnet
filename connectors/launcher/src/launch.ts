@@ -219,7 +219,9 @@ export async function startLaunch(job: JobRow, deps: LaunchDeps, signal?: AbortS
     const claimed = deps.ledger.tx(() => {
       const current = deps.ledger.job(job.jobId);
       if (!current || current.terminal !== null || current.state !== 'accepted' ||
-          deps.ledger.kv(`lane:${job.jobId}`).get('cancel') !== undefined || queuedCancelFor(deps.ledger,current)) return false;
+          deps.ledger.kv(`lane:${job.jobId}`).get('cancel') !== undefined) return false;
+      // Leave the job retryable in case dispatch later refuses this cancel on a failed write.
+      if (queuedCancelFor(deps.ledger,current)) { markPending(job.jobId,deps); return false; }
       deps.ledger.updateJob(job.jobId,{state:'launching'});
       return true;
     });

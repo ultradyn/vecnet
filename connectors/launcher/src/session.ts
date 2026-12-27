@@ -9,7 +9,7 @@ import type { Directory } from './directory.ts';
 import type { Ledger, JobRow, InputRow } from './ledger.ts';
 import type { Outbox } from './outbox.ts';
 import type { JobReporter } from './jobs.ts';
-import { markPending, settleUnattached, unknownEnd } from './launch.ts';
+import { clearPending, markPending, settleUnattached, unknownEnd } from './launch.ts';
 import { planInput } from './input-plan.ts';
 import { cancelsJob, formatRelayed, queuedCancelFor, relayDecision } from './relay.ts';
 import { redactText } from './redact.ts';
@@ -53,7 +53,7 @@ export interface SessionLane {
 }
 type Ended = EndReason | 'cancel' | 'session_exited';
 /** An end of the job that has begun. With a result the backend session is over. neverRan: the agent did not get its launch prompt. launching: ended without a handle while the launch was in flight. */
-interface Ending { mode: SettleMode; ended: Ended; extra: Record<string, unknown>; result?: SettleResult; pushed?: boolean; neverRan?: true; launching?: true }
+interface Ending { mode: SettleMode; ended: Ended; extra: Record<string, unknown>; result?: SettleResult; pushed?: boolean; neverRan?: true; launching?: true; accepted?: true }
 const laneStore = (ledger: Pick<Ledger, 'kv'>, jobId: string) => ledger.kv(`lane:${jobId}`);
 type ControlDecision = { command: 'interrupt' | 'settle' | 'extend'; state: 'claimed' | 'done'; turnSeq: number; turnId?: string };
 /** Whether the lane has taken the cancel of this job: it goes on until the job has ended, also after a restart. */
@@ -589,6 +589,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (!e.result) {
       ledger.tx(() => {
         if (!handle && job().state === 'launching') e.launching = true;
+        if (!handle && job().state === 'accepted') e.accepted = true;
         ledger.updateJob(jobId, { state: 'settling' });
         store.set('ending', JSON.stringify(e));
       });
@@ -629,6 +630,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       ledger.updateJob(jobId, { sessionKind: 'ended' });
       // Its launch was already claimed; only this mark lets a later start of the launcher stop the agent.
       if (!handle && !e.result && job().sessionRef === null && (e.launching || job().state === 'launching')) markPending(jobId, deps);
+      else if (!handle && !e.result && job().sessionRef === null && e.accepted) clearPending(jobId, deps);
       if (ended === 'expired' || ended === 'session_exited') deps.jobs.report(jobId, 'failed', { ...extra, error: ended });
       else if (ended === 'requester_retired') deps.jobs.report(jobId, 'cancelled', { reason: ended });
       else if (ended === 'cancel') deps.jobs.report(jobId, 'cancelled', { branch: result.branch ?? job().branch, head_sha: result.headSha, workspace_kept: result.workspaceKept });

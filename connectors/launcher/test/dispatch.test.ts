@@ -266,14 +266,10 @@ test('a launch that expires soon is refused while its thread still takes the ref
   assert.deepEqual(h.statuses(jobId).map(s => [s.state, (s.output as { error: string }).error]), [['failed', 'directory_unavailable']]);
 });
 
-test('a launch cancelled while it waits for the directory, on a backend that starts at once, frees its slot and is settled once', async t => {
+test('a launch cancelled while it waits for the directory never starts a session and frees its slot', async t => {
   const h = await harness(t, { cfg: { limits: { max_sessions: 1, max_open_sessions: 1 } } });
-  // The cancel meets the attach only at one point of the launch: let it take one more microtask each time.
-  let turns = 0;
-  const start = h.backend.launch.bind(h.backend);
-  h.backend.launch = async (...args) => { const handle = await start(...args); for (let n = 0; n < turns; n++) await Promise.resolve(); return handle; };
-  for (; turns < 5; turns++) {
-    const { d, jobId } = newBotLaunch(h, NEW_BOT.slice(0, -2) + '01234'[turns] + 'G'), at = `with ${turns} microtasks`;
+  for (let n = 0; n < 3; n++) {
+    const { d, jobId } = newBotLaunch(h, NEW_BOT.slice(0, -2) + '012'[n] + 'G'), at = `run ${n}`;
     h.hub.failNext('/v1/peers', 503);
     await h.push('delivery', d);
     await until(() => h.log.entries.some(e => e.msg === 'launch waits for the peer directory' && e.meta!.jobId === jobId), 'the wait');
@@ -281,6 +277,37 @@ test('a launch cancelled while it waits for the directory, on a backend that sta
     cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: jobId, sequence: 1, state: 'cancelled' };
     await h.push('delivery', cancel);
     h.clock.advance(1000);
+    await until(() => h.statuses(jobId).some(s => s.state === 'cancelled'), `the cancel ${at}`); await settle(20);
+    h.inspect(l => { const job = l.job(jobId)!; assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'cancelled', false], at); assert.equal(l.counts().open, 0, at); });
+    assert.deepEqual(h.backend.sessions().filter(s => s.spec.jobId === jobId), [], at);
+    assert.deepEqual(h.statuses(jobId).map(s => s.state), ['accepted', 'cancelled'], at);
+  }
+  await launched(h);
+});
+
+test('a launch cancelled as its backend returns a handle frees its slot and is settled once', async t => {
+  const h = await harness(t, { cfg: { limits: { max_sessions: 1, max_open_sessions: 1 } } });
+  // The cancel meets the attach only at one point of the launch: let it take one more microtask each time.
+  let turns = 0, entered = () => {}, release = () => {};
+  const start = h.backend.launch.bind(h.backend);
+  h.backend.launch = async (spec, hooks) => {
+    const handle = await start(spec, hooks);
+    if (turns >= 5) return handle;
+    entered();
+    await new Promise<void>(r => { release = r; });
+    for (let n = 0; n < turns; n++) await Promise.resolve();
+    return handle;
+  };
+  for (; turns < 5; turns++) {
+    const at = `with ${turns} microtasks`, ready = new Promise<void>(r => { entered = r; });
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string;
+    await h.push('delivery', d);
+    await ready;
+    const cancel = message(d.message.thread_id, d.message.sender, 'cancelled');
+    cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: jobId, sequence: 1, state: 'cancelled' };
+    const pushed = h.push('delivery', cancel);
+    release();
+    await pushed;
     await until(() => h.statuses(jobId).some(s => s.state === 'cancelled'), `the cancel ${at}`); await settle(20);
     h.inspect(l => { const job = l.job(jobId)!; assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'cancelled', false], at); assert.equal(l.counts().open, 0, at); });
     assert.deepEqual(h.backend.sessions().filter(s => s.spec.jobId === jobId).map(s => [s.state.kind, s.settles]), [['ended', 1]], at);
