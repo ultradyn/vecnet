@@ -332,25 +332,25 @@ type watcher struct {
 	// always verifies (zero value: on).
 	identityOff bool
 
-	cursor       string        // last event id seen ("" until the hub names one: start at the acked cursor)
-	connected    bool          // a stream was open before: resume with Last-Event-ID, not ?after=
-	retry        time.Duration // the hub's "retry:" value
-	seen         *dedupe
-	pendingAck   string
-	shown        *stateFile
-	identity     *hookIdentity // binds shown to this run's hub and caller
+	cursor            string        // last event id seen ("" until the hub names one: start at the acked cursor)
+	connected         bool          // a stream was open before: resume with Last-Event-ID, not ?after=
+	retry             time.Duration // the hub's "retry:" value
+	seen              *dedupe
+	pendingAck        string
+	shown             *stateFile
+	identity          *hookIdentity // binds shown to this run's hub and caller
 	replayed          bool
 	replayBefore      map[string]struct{} // Displayed IDs present before replay() started
 	replaySnapshotted bool                // snapshotReplayDisplayed succeeded for this watch
 	deferred          *monitorDeferred
-	name         string
-	profile      Profile
-	move         *envelope.HubNotice
-	moveTimer    *time.Timer
-	moveC        <-chan time.Time
-	moveDue      time.Time
-	restartUntil time.Time     // restart grace: failures until then neither back off nor fall back
-	restartDelay time.Duration // the hub's jittered retry_after_ms hint
+	name              string
+	profile           Profile
+	move              *envelope.HubNotice
+	moveTimer         *time.Timer
+	moveC             <-chan time.Time
+	moveDue           time.Time
+	restartUntil      time.Time     // restart grace: failures until then neither back off nor fall back
+	restartDelay      time.Duration // the hub's jittered retry_after_ms hint
 
 	bootstrapDisplay      bool // initial absence only; cleared after the first successful locked preparation
 	displayStarted        bool // a followed hub cannot renew initial bootstrap permission

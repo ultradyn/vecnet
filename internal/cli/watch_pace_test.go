@@ -779,9 +779,9 @@ func TestUTF16LineUnitsMatchesStdlib(t *testing.T) {
 }
 
 type paceDelayWriter struct {
-	inner     io.Writer
-	before    func()
-	after     func()
+	inner  io.Writer
+	before func()
+	after  func()
 }
 
 func (d *paceDelayWriter) Write(p []byte) (int, error) {
@@ -984,15 +984,29 @@ func TestWatchMonitorPaceSlidingWindowAndDiskLatency(t *testing.T) {
 	}
 }
 
+// firstWrite notes when the first line was written.
+type firstWrite struct {
+	io.Writer
+	at time.Time
+}
+
+func (f *firstWrite) Write(b []byte) (int, error) {
+	if f.at.IsZero() {
+		f.at = time.Now()
+	}
+	return f.Writer.Write(b)
+}
+
 // Real wall clock + real stateFile + real flock contention from a concurrent
 // hook holding state.lock across the 150 ms boundary must neither cut a
 // notification nor emit two batches within 2 s.
 func TestWatchMonitorPaceRealWallClockLockContention(t *testing.T) {
 	f := newDisplayFixture(t)
 	sim := newMonitorSim(time.Now)
+	stdout := &firstWrite{Writer: sim}
 	w := &watcher{
 		identityOff: true,
-		a:           &app{ctx: t.Context(), stdout: sim, stderr: io.Discard, getenv: func(k string) string { return f.env[k] }},
+		a:           &app{ctx: t.Context(), stdout: stdout, stderr: io.Discard, getenv: func(k string) string { return f.env[k] }},
 		c:           newClient(f.hub, "vn_peer_test"),
 		name:        "p",
 		forMonitor:  true,
@@ -1003,12 +1017,12 @@ func TestWatchMonitorPaceRealWallClockLockContention(t *testing.T) {
 	}
 
 	body := strings.Repeat("a", 1350)
-	ev1Start := time.Now()
 	ev1 := hookEvent(1, "RW1-"+body)
 	if err := w.handle(ev1.Type, mustMarshalEvent(t, ev1), false); err != nil {
 		t.Fatal(err)
 	}
-	if rem := 130*time.Millisecond - time.Since(ev1Start); rem > 0 {
+	// From the write, not from the call: saving the event can take longer than the 150 ms.
+	if rem := 130*time.Millisecond - time.Since(stdout.at); rem > 0 {
 		time.Sleep(rem)
 	}
 	unlock, err := lockPath(t.Context(), f.path+".lock")
@@ -1027,7 +1041,7 @@ func TestWatchMonitorPaceRealWallClockLockContention(t *testing.T) {
 	if err := w.handle(ev3.Type, mustMarshalEvent(t, ev3), false); err != nil {
 		t.Fatal(err)
 	}
-	elapsed := time.Since(ev1Start)
+	elapsed := time.Since(stdout.at)
 	sim.flush()
 	if sim.cut != 0 || (len(sim.delivered) > 1 && elapsed < 2*time.Second) {
 		t.Fatalf("real wall-clock lock contention violated pacing: cut=%d delivered=%d elapsed=%v",
@@ -1431,12 +1445,16 @@ func TestWatchMonitorMoveDueDuringSystemLineWaitCarriedOut(t *testing.T) {
 		noticeCalls atomic.Int32
 		mu          sync.Mutex
 		validNotice envelope.HubNotice
+		asked       = make(chan struct{}) // the watch has verified the hub and asks for its notices
+		posted      = make(chan struct{})
 	)
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/hub/notices" {
 			n := noticeCalls.Add(1)
 			if n == 1 {
+				close(asked)
+				<-posted
 				// Forward to Hub A so watch gets the signed moving notice and arms w.moveTimer.
 				rec := httptest.NewRecorder()
 				rp.ServeHTTP(rec, r)
@@ -1505,15 +1523,6 @@ func TestWatchMonitorMoveDueDuringSystemLineWaitCarriedOut(t *testing.T) {
 	t.Cleanup(srv.Close)
 	a.Hub.Cfg.PublicURL = srv.URL
 
-	// Schedule the move ~1 s ahead so w.moveTimer fires during systemLine's 2.05 s wait.
-	at := envelope.FormatTime(time.Now().Add(1200 * time.Millisecond))
-	resp, raw := a.Do(a.OperatorSecret, "POST", "/v1/admin/notices", map[string]any{
-		"kind": "moving", "message": "Move now", "at": at, "new_url": b.URL,
-	})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("post moving notice: %d %s", resp.StatusCode, raw)
-	}
-
 	path, env := pinTestEnv(t, fmt.Sprintf("[profiles.p]\nhub = %q\nhub_pubkey = %q\nsecret = %q\n",
 		srv.URL, a.Hub.IdentityKey().Pubkey(), a.OperatorSecret))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1535,7 +1544,24 @@ func TestWatchMonitorMoveDueDuringSystemLineWaitCarriedOut(t *testing.T) {
 	}
 	t.Cleanup(stop)
 
-	awaitNotice(t, func() bool { return strings.Contains(out.String(), "- hub_moved - hub hub:") }, 7*time.Second)
+	// Schedule the move from here, so that a slow start does not use up its time: it is due
+	// after the first line, and during the 2.05 s that systemLine waits after that.
+	select {
+	case <-asked:
+	case <-time.After(15 * time.Second):
+		close(posted)
+		t.Fatalf("watch did not ask for the notices: %s", errs.String())
+	}
+	at := envelope.FormatTime(time.Now().Add(1500 * time.Millisecond))
+	resp, raw := a.Do(a.OperatorSecret, "POST", "/v1/admin/notices", map[string]any{
+		"kind": "moving", "message": "Move now", "at": at, "new_url": b.URL,
+	})
+	close(posted)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("post moving notice: %d %s", resp.StatusCode, raw)
+	}
+
+	awaitNotice(t, func() bool { return strings.Contains(out.String(), "- hub_moved - hub hub:") }, 15*time.Second)
 	if !strings.Contains(out.String(), "relocation_unverified") {
 		t.Fatalf("expected relocation_unverified systemLine before move, got:\n%s", out.String())
 	}
