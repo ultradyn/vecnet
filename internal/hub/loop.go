@@ -78,7 +78,11 @@ func (h *Hub) buildLoopSnapshot(snapshot prefs.Snapshot, parent *envelope.Messag
 			pExp = now // an unreadable stored expiry is treated as passed
 		}
 		if !operator && !pExp.After(now) {
-			e := E(http.StatusUnprocessableEntity, "expired", "the parent message's expires_at has passed")
+			msg := "this thread is closed; start a new thread"
+			if err == nil && parent.Loop.ExpiresAt != "" {
+				msg = "this thread closed at " + parent.Loop.ExpiresAt + "; start a new thread"
+			}
+			e := E(http.StatusUnprocessableEntity, "expired", msg)
 			e.Details["expires_at"] = parent.Loop.ExpiresAt
 			e.Details["in_reply_to"] = parent.MessageID
 			return envelope.Loop{}, e
