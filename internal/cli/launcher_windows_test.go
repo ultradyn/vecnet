@@ -35,6 +35,8 @@ type launcherFakeTasks struct {
 	unanswered                bool // the scheduler registers the task, and the answer is lost
 	flip                      int  // the inspection before which the task starts or ends
 	ends                      bool // the launcher ends right after its start
+	waits                     bool // and its task goes on
+	restartErr                error
 	earlier, seen             bool // for launcherWindowsRepairOfAStopped
 }
 
@@ -75,8 +77,8 @@ func (m *launcherFakeTasks) Restart(ctx context.Context, name string) error {
 	if m.failRestart {
 		return errors.New("injected restart failure")
 	}
-	m.state.Active = !m.ends
-	return nil
+	m.state.Active, m.state.Waiting = !m.ends, m.waits
+	return m.restartErr
 }
 func launcherUseFakeTasks(t *testing.T) *launcherFakeTasks {
 	t.Helper()
@@ -1702,6 +1704,33 @@ func launcherWindowsInstallAfterUpgrades(t *testing.T, then string) {
 	}
 }
 
+// The same command would only start the launcher again that has just ended.
+func TestLauncherWindowsInstallOfALauncherThatEnds(t *testing.T) {
+	f, _, manager, args := launcherWindowsFixture(t, preparedLauncherNode)
+	args = append(args, "--write")
+	for _, tc := range []struct {
+		err   error
+		check bool
+	}{{errLauncherEnded, true}, {launcherEndedError("ended before it was up"), true}, {errors.New("injected restart failure"), false}} {
+		manager.restartErr, manager.waits = tc.err, tc.err == errLauncherEnded
+		if manager.waits {
+			manager.restartErr = nil // it was up for the check of its start
+		}
+		code, _, errs := f.run(t, append(slices.Clone(args), "--start")...)
+		if code == 0 || !strings.Contains(errs, tc.err.Error()) || strings.Contains(errs, "without --start, and then vecnet --net 'launcher/test' launcher check") != tc.check || strings.Contains(errs, "so run the same launcher install --write command again") == tc.check {
+			t.Errorf("exit %d: %s", code, errs)
+		}
+	}
+	// What the advice says has to work while the task goes on.
+	manager.restartErr, manager.state.Active, manager.state.Waiting = nil, true, true
+	if code, _, errs := f.run(t, args...); code != 0 {
+		t.Fatal(errs)
+	}
+	if code, _, errs := f.run(t, "check"); code != 0 {
+		t.Fatal(errs)
+	}
+}
+
 // The files take time to write, and the task may start or end meanwhile.
 func TestLauncherWindowsInstallBesideATaskThatStartsOrEnds(t *testing.T) {
 	f, _, manager, args := launcherWindowsFixture(t, preparedLauncherNode)
@@ -1736,10 +1765,18 @@ func TestLauncherWindowsLauncherThatDoesNotStayUp(t *testing.T) {
 	if calls := strings.Join(manager.calls, "\n"); strings.Contains(calls, "register ") || strings.Contains(calls, "restart ") {
 		t.Errorf("task calls: %s", calls)
 	}
-	// The next version may be the one that repairs it.
+	// While the task goes on, the scheduler does not know the code of the launcher.
 	localVersion = "0.2.9"
 	launcherTestBinary(t, []byte("the program of 0.2.9"))
-	if done, err = a.repairLauncherArtifact(project, done); err != nil || done.Version != "0.2.9" || strings.Count(strings.Join(manager.calls, "\n"), "restart ") != 1 {
+	manager.waits = true
+	if _, err := a.repairLauncherArtifact(project, done); err == nil || !strings.Contains(err.Error(), "it ended with an error, and its task starts it again") || strings.Contains(err.Error(), "with which code") {
+		t.Errorf("an upgrade to a launcher that ends: %v", err)
+	}
+	manager.waits, manager.calls = false, nil
+	// The next version may be the one that repairs it.
+	localVersion = "0.3.0"
+	launcherTestBinary(t, []byte("the program of 0.3.0"))
+	if done, err = a.repairLauncherArtifact(project, done); err != nil || done.Version != "0.3.0" || strings.Count(strings.Join(manager.calls, "\n"), "restart ") != 1 {
 		t.Errorf("not upgraded: %+v %v; task calls: %v", done, err, manager.calls)
 	}
 }

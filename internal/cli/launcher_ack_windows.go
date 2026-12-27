@@ -160,7 +160,6 @@ func launcherIsChild(pid, parent uint32) (bool, error) {
 func (c *launcherScheduler) waitForStart(ctx context.Context, before launcherSchedulerReply, request launcherStartRequest, def launcherTaskDefinition, root *launcherRoot) error {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	ended := errors.New("the launcher ended with an error right after its start; its task goes on and starts it again")
 	for {
 		final, err := c.inspect(ctx, def.Name)
 		if err != nil {
@@ -194,16 +193,16 @@ func (c *launcherScheduler) waitForStart(ctx context.Context, before launcherSch
 					return e
 				}
 				if launcherHostWaits(def, ack.HostPID) {
-					return ended
+					return errLauncherEnded
 				}
-				return errors.New("launcher scheduled child exited or changed during activation")
+				return launcherEndedError("launcher scheduled child exited or changed during activation")
 			}
 			if launcherHostWaits(def, ack.HostPID) {
-				return ended
+				return errLauncherEnded
 			}
 		}
 		if final.State != 4 && final.State != 2 {
-			return errors.New("launcher task stopped before child startup acknowledgement")
+			return launcherEndedError("launcher task stopped before child startup acknowledgement")
 		}
 		if !sleepCtx(ctx, 100*time.Millisecond) {
 			return fmt.Errorf("launcher startup acknowledgement pending: %w", ctx.Err())
