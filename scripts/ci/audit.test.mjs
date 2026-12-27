@@ -189,7 +189,9 @@ test('every system runs each Node group exactly once',()=>{
  // The loop below reads the steps once for all three systems: these jobs must run them, each on its own system, and nothing may switch one off.
  for(const [job,runner,steps] of [['test-node-linux','ubuntu-24.04','&node-steps'],['test-node-windows-x64','windows-2025','*node-steps'],['test-node-windows-arm','windows-11-arm','*node-steps']]){
   const text=jobs.get(job),head=text.slice(0,text.indexOf('\n    steps:'));
+  assert.equal(field(head,'name'),`test-node (${runner})`,job);
   assert.equal(field(head,'runs-on'),runner,job);assert.equal(field(text,'steps'),steps,job);assert.equal(field(head,'if'),undefined,job);
+  assert.ok(field(head,'needs').split(/[\[\], ]+/).includes('target'),job);
  }
  {
   const text=jobs.get('test-node-linux-extra'),head=text.slice(0,text.indexOf('\n    steps:'));
@@ -199,10 +201,19 @@ test('every system runs each Node group exactly once',()=>{
   assert.equal(field(head,'VECNET_BIN'),'${{ github.workspace }}/bin/vecnet');
   assert.equal(field(head,'if'),undefined);
   assert.deepEqual(field(head,'needs').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).sort(),['build','target']);
+  // It has a checkout of its own, and without the tests in it the job could not run them.
+  const folders=block(text,'sparse-checkout').trim().split(/\s+/);
+  for(const folder of ['connectors','npm','scripts'])assert.ok(folders.includes(folder),folder);
   assert.ok(extra.some(step=>field(step,'pattern')==='native-linux-x64'&&step.includes('actions/download-artifact@')));
   assert.ok(extra.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs'));
  }
  assert.equal(field(jobs.get('test-e2e'),'runner'),'[ubuntu-24.04, windows-2025, windows-11-arm]');
+ {
+  // Without a name GitHub calls the jobs "test-e2e (<runner>)", which is what the audit looks for.
+  const text=jobs.get('test-e2e'),head=text.slice(0,text.indexOf('\n    steps:'));
+  assert.equal(field(head,'name'),undefined);assert.equal(field(head,'if'),undefined);
+  assert.ok(field(head,'needs').split(/[\[\], ]+/).includes('target'));
+ }
  assert.deepEqual(e2e.map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs e2e 0 (\d+)$/)?.[1],field(step,'if')]).filter(([,group])=>group!==undefined),[0,1,2,3].map(g=>[`e2e complete group ${g+1} of 4`,String(g),undefined]));
  for(const step of [...shared,...extra,...e2e])assert.equal(field(step,'continue-on-error'),undefined);
  for(const [os,arch,runner] of [['Linux','X64','ubuntu-24.04'],['Windows','X64','windows-2025'],['Windows','ARM64','windows-11-arm']]){
@@ -299,7 +310,7 @@ test('audit rejects a missing Go lane or a missing or skipped Go group step',()=
  const full=[...all,{...job,id:id++,name:'accept',completed_at:at(130)}];
  assert.equal(full.length,releaseJobCount());
  assert.deepEqual(audit(run,full,{sha:'abc',expectedJobs:releaseJobCount()}).violations,[]);
- // Dropping any single Go lane fails the audit, even if total job count stays 34.
+ // Dropping any single Go lane fails the audit, even if the number of jobs stays the same.
  for(const dropped of ['test-go-linux (4)','test-go-windows-x64 (4)','test-go-windows-arm (4)']){
   const short=full.filter(j=>j.name!==dropped);
   assert.ok(audit(run,short,{sha:'abc',expectedJobs:releaseJobCount()}).violations.some(v=>v.includes('missing/unexpected jobs')),dropped);
@@ -329,7 +340,7 @@ test('audit rejects a missing Go lane or a missing or skipped Go group step',()=
  assert.equal(audit(run,noGoCompleted,{sha:'abc',expectedJobs:releaseJobCount()}).violations.filter(v=>v.startsWith('missing Go lane ')).length,15);
  const noGoPreflight=[...Array.from({length:releaseJobCount()-1},(_,i)=>({...job,id:i+1,name:`renamed-${i}`})),liveAccept];
  assert.equal(audit(preflightRun,noGoPreflight,preflightOpts).violations.filter(v=>v.startsWith('missing Go lane ')).length,15);
- // An extra or duplicate Go lane masking a dropped non-Go job at total 34 fails closed.
+ // An extra or duplicate Go lane that hides a dropped non-Go job fails closed.
  const extraLane=[...all.slice(0,-1),goJob(998,'test-go-windows-x64 (5)',nativeGoGroups('win32')),full.at(-1)];
  assert.equal(extraLane.length,releaseJobCount());
  assert.ok(audit(run,extraLane,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes('unexpected Go lane test-go-windows-x64 (5)'));
