@@ -337,6 +337,7 @@ test('every system runs each Node group exactly once',()=>{
   const firstSuite=e2e.findIndex(step=>field(step,'run')?.includes('scripts/ci/suite.mjs'));
   assert.ok(autocrlf>=0&&autocrlf<firstSuite,'Windows test-e2e must preserve LF bytes before suite.mjs');
   assert.ok(download>=0&&restore>download&&temp>restore&&ownerOnly>temp&&nativeNode>ownerOnly&&nativeInstall>nativeNode&&firstSuite>nativeInstall,'test-e2e must restore source, stage Windows temp/owner, select native Node and install native binary before suite.mjs');
+  for(const step of e2e)assert.equal(field(step,'timeout-minutes'),'1',step);
  }
  assert.deepEqual(e2e.map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs e2e 0 (\d+)$/)?.[1],field(step,'if')]).filter(([,group])=>group!==undefined),[0,1,2,3].map(g=>[`e2e complete group ${g+1} of 4`,String(g),undefined]));
  for(const step of [...linNode,...linUi,...linExtra,...winNode,...winExtra,...e2e])assert.equal(field(step,'continue-on-error'),undefined);
