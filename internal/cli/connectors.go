@@ -107,9 +107,17 @@ func (a *app) readKeyFile(path string) (string, error) {
 }
 
 func (a *app) cmdSource(args []string) error {
-	o, err := parseFlags("source", args, map[string]flagKind{
-		"kind": strFlag, "name": strFlag, "route": strFlag, "events": multiFlag, "priority": strFlag,
-	})
+	specs := map[string]map[string]flagKind{
+		"add":  {"kind": strFlag, "name": strFlag, "route": strFlag, "events": multiFlag, "priority": strFlag},
+		"list": {},
+	}
+	allFlags := map[string]flagKind{}
+	for _, spec := range specs {
+		for name, kind := range spec {
+			allFlags[name] = kind
+		}
+	}
+	o, err := parseFlags("source", args, allFlags)
 	if err != nil {
 		return err
 	}
@@ -117,6 +125,11 @@ func (a *app) cmdSource(args []string) error {
 	sub := ""
 	if len(o.pos) > 0 {
 		sub = o.pos[0]
+	}
+	if spec, ok := specs[sub]; ok {
+		if err := rejectForeignFlags("source "+sub, o, spec); err != nil {
+			return err
+		}
 	}
 	switch {
 	case sub == "add" && len(o.pos) == 1 && o.str("kind") != "" && o.str("name") != "" && o.str("route") != "":

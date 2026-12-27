@@ -532,12 +532,14 @@ func TestRouteUpdate(t *testing.T) {
 	// Usage: nothing to change, or flags that belong to add.
 	for _, args := range [][]string{
 		{"route", "update", httpID},
-		{"route", "update", httpID, "--url", "http://127.0.0.1:9/x", "--owner", owner},
 		{"route", "update", "--url", "http://127.0.0.1:9/x"},
 	} {
 		if code, _, errs := op.run(args...); code != 1 || !strings.Contains(errs, "usage") {
 			t.Fatalf("%v = %d %q, want a usage error", args, code, errs)
 		}
+	}
+	if code, _, errs := op.run("route", "update", httpID, "--url", "http://127.0.0.1:9/x", "--owner", owner); code != 1 || !strings.Contains(errs, "unknown flag --owner") {
+		t.Fatalf("route update --owner = %d %q, want unknown flag --owner", code, errs)
 	}
 	// The hub refuses a key for an http route and does not echo it.
 	if code, out, errs := op.run("route", "update", httpID, "--key-file", keyFile); code != 2 || strings.Contains(out+errs, next) {

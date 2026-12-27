@@ -2580,13 +2580,45 @@ func scopeSummary(lists map[string][]string, may string) string {
 	return fmt.Sprintf("allow %d deny %d: %s %s", allow, deny, may, whom)
 }
 
+// rejectForeignFlags refuses any parsed flag not in allowed, naming the
+// subcommand in the same form as cmdPrincipal.
+func rejectForeignFlags(cmd string, o opts, allowed map[string]flagKind) error {
+	var extra []string
+	for name := range o.vals {
+		if _, ok := allowed[name]; !ok {
+			extra = append(extra, name)
+		}
+	}
+	if len(extra) == 0 {
+		return nil
+	}
+	sort.Strings(extra)
+	return usageErr(fmt.Sprintf("%s: unknown flag --%s", cmd, extra[0]))
+}
+
 func (a *app) cmdPeer(args []string) error {
-	o, err := parseFlags("peer", args, map[string]flagKind{
-		"kind": strFlag, "name": strFlag, "principal": strFlag,
-		"allow": multiFlag, "deny": multiFlag,
-		"sends-per-min": strFlag, "threads-per-hour": strFlag, "clear": boolFlag,
-		"ttl": strFlag, "profile": strFlag, "open-name": boolFlag, "copy": boolFlag,
-	})
+	specs := map[string]map[string]flagKind{
+		"add":       {"kind": strFlag, "name": strFlag, "principal": strFlag},
+		"invite":    {"kind": strFlag, "name": strFlag, "open-name": boolFlag, "principal": strFlag, "ttl": strFlag, "profile": strFlag, "copy": boolFlag},
+		"move":      {"principal": strFlag},
+		"link":      {},
+		"avatar":    {"clear": boolFlag},
+		"rotate":    {},
+		"scope":     {"allow": multiFlag, "deny": multiFlag, "clear": boolFlag},
+		"limits":    {"sends-per-min": strFlag, "threads-per-hour": strFlag},
+		"rename":    {},
+		"disable":   {},
+		"enable":    {},
+		"archive":   {},
+		"unarchive": {},
+	}
+	allFlags := map[string]flagKind{}
+	for _, spec := range specs {
+		for name, kind := range spec {
+			allFlags[name] = kind
+		}
+	}
+	o, err := parseFlags("peer", args, allFlags)
 	if err != nil {
 		return err
 	}
@@ -2604,6 +2636,11 @@ func (a *app) cmdPeer(args []string) error {
 	for _, name := range []string{"sends-per-min", "threads-per-hour"} {
 		if o.has(name) && sub != "limits" {
 			return usageErr("peer: --" + name + " sets no limits here and nothing was done; use `vecnet peer limits <peer>` for an existing peer")
+		}
+	}
+	if spec, ok := specs[sub]; ok {
+		if err := rejectForeignFlags("peer "+sub, o, spec); err != nil {
+			return err
 		}
 	}
 	switch {
@@ -2692,9 +2729,30 @@ func (a *app) cmdRoute(args []string) error {
 	if len(args) > 0 && args[0] == "stats" {
 		return a.cmdRouteStats(args[1:])
 	}
-	o, err := parseFlags("route", args, map[string]flagKind{"owner": strFlag, "url": strFlag, "kind": strFlag, "grokbot-transport": strFlag, "key-file": strFlag})
+	specs := map[string]map[string]flagKind{
+		"add":    {"owner": strFlag, "url": strFlag, "kind": strFlag, "grokbot-transport": strFlag, "key-file": strFlag},
+		"list":   {},
+		"rotate": {"key-file": strFlag},
+		"update": {"url": strFlag, "key-file": strFlag, "grokbot-transport": strFlag},
+		"remove": {},
+		"verify": {},
+	}
+	allFlags := map[string]flagKind{}
+	for _, spec := range specs {
+		for name, kind := range spec {
+			allFlags[name] = kind
+		}
+	}
+	o, err := parseFlags("route", args, allFlags)
 	if err != nil {
 		return err
+	}
+	if len(o.pos) > 0 {
+		if spec, ok := specs[o.pos[0]]; ok {
+			if err := rejectForeignFlags("route "+o.pos[0], o, spec); err != nil {
+				return err
+			}
+		}
 	}
 	switch {
 	case len(o.pos) == 1 && o.pos[0] == "add" && o.str("owner") != "" && o.str("url") != "":
@@ -2749,7 +2807,7 @@ func (a *app) cmdRoute(args []string) error {
 			return err
 		}
 		return a.ok("rotated " + o.pos[1])
-	case len(o.pos) == 2 && o.pos[0] == "update" && (o.str("url") != "" || o.str("key-file") != "" || o.has("grokbot-transport")) && !o.has("owner") && !o.has("kind"):
+	case len(o.pos) == 2 && o.pos[0] == "update" && (o.str("url") != "" || o.str("key-file") != "" || o.has("grokbot-transport")):
 		// PATCH /v1/admin/routes/{id}: change a route in place. An http
 		// route's new URL needs route verify before it pushes again.
 		body := map[string]string{}

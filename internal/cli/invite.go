@@ -150,6 +150,20 @@ type inviteAnswer struct {
 // or with --open-name, the agent picks its name at enrol and --name is only
 // a suggestion.
 func (a *app) peerInvite(o opts) error {
+	if len(o.pos) >= 2 && (o.pos[1] == "status" || o.pos[1] == "revoke") {
+		if err := rejectForeignFlags("peer invite "+o.pos[1], o, nil); err != nil {
+			return err
+		}
+		if len(o.pos) != 3 {
+			return usageErr(inviteUsage)
+		}
+		return a.inviteState(o.pos[1], o.pos[2])
+	}
+	if len(o.pos) == 2 {
+		if err := rejectForeignFlags("peer invite", o, map[string]flagKind{"ttl": strFlag, "profile": strFlag, "copy": boolFlag}); err != nil {
+			return err
+		}
+	}
 	ttl, err := parseTTL(o.str("ttl"))
 	if err != nil {
 		return err
@@ -164,11 +178,6 @@ func (a *app) peerInvite(o opts) error {
 	var out inviteAnswer
 	suggested := false
 	switch {
-	case len(o.pos) >= 2 && (o.pos[1] == "status" || o.pos[1] == "revoke"):
-		if len(o.pos) != 3 || len(o.vals) != 0 {
-			return usageErr(inviteUsage)
-		}
-		return a.inviteState(o.pos[1], o.pos[2])
 	case len(o.pos) == 1:
 		kind := o.str("kind")
 		if kind == "" {
@@ -195,7 +204,7 @@ func (a *app) peerInvite(o opts) error {
 		if err := a.call(http.MethodPost, "/v1/admin/peers", body, &out); err != nil {
 			return err
 		}
-	case len(o.pos) == 2 && !o.has("name") && !o.has("open-name"):
+	case len(o.pos) == 2:
 		var body any
 		if ttl > 0 {
 			body = map[string]any{"enrol_ttl_seconds": ttl}

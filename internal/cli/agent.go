@@ -122,6 +122,9 @@ func (a *app) agentAdd(o opts) error {
 	if err != nil {
 		return err
 	}
+	if o.has("confirm-revoke") && !wantsGuidedLink(spec, inputs, "created") {
+		return usageErr("agent add: --confirm-revoke applies only when requesting a link")
+	}
 	id := o.str("request-id")
 	if id == "" {
 		id = a.retainedRequestID
