@@ -62,6 +62,17 @@ function executable(command: string, env: Environment, cwd: string): string {
   return explicit ? command : join(systemRoot(env), `<${command} is not in PATH${note}>`);
 }
 
+export type CommandRefusalReason = 'line_break' | 'too_long';
+/** Refusal before any process is started. Its message names the file only, never an argument. */
+export class CommandRefusedError extends Error {
+  readonly reason: CommandRefusalReason;
+  constructor(reason: CommandRefusalReason, message: string) {
+    super(message);
+    this.name = 'CommandRefusedError';
+    this.reason = reason;
+  }
+}
+
 // cmd parses metacharacters twice when invoking a batch/npm shim. Quote for
 // CommandLineToArgvW first, then escape cmd's syntax on each parse, with delayed
 // expansion disabled. Never concatenate unquoted user text or enable shell:true.
@@ -81,11 +92,11 @@ export function commandInvocation(argv: readonly string[], env: Environment = pr
   // Protocol payloads belong on stdin or in JSON-escaped argv, never shell lines.
   // The messages name the file only: an argument can hold a prompt.
   const name = win32.basename(file), instead = 'Use a native .exe, or node.exe with the path of the script.';
-  if (argv.some(arg => /[\r\n]/.test(arg))) throw new Error(`${name} is a batch file, which cannot take an argument with a line break. ${instead}`);
+  if (argv.some(arg => /[\r\n]/.test(arg))) throw new CommandRefusedError('line_break', `${name} is a batch file, which cannot take an argument with a line break. ${instead}`);
   const shell = join(systemRoot(env), 'System32', 'cmd.exe');
   const line = [file.replace(cmdMeta, '^$1'), ...argv.slice(1).map(batchArgument)].join(' ');
   // cmd's 8191-character limit includes its wrapper.
-  if (line.length > 8000) throw new Error(`The command with its quoting is too long for the batch file ${name}. ${instead}`);
+  if (line.length > 8000) throw new CommandRefusedError('too_long', `The command with its quoting is too long for the batch file ${name}. ${instead}`);
   // The shims of npm, pnpm and yarn start a bare "node", and cmd.exe would take one in the working directory before that of
   // PATH. The variable must be there while the shim runs, so the program behind the shim inherits it.
   return { file: shell, args: ['/d', '/s', '/v:off', '/c', `"set NoDefaultCurrentDirectoryInExePath=1&${line}"`], windowsVerbatimArguments: true };

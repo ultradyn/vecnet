@@ -66,8 +66,9 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
     warn: (msg, meta) => inner.warn(msg, { ...meta, plugin: a.id }),
     error: (msg, meta) => inner.error(msg, { ...meta, plugin: a.id }),
   };
+  const store = { ...a.ledger.kv(`plugin:${a.id}`), tx: <T>(fn: () => T) => a.ledger.tx(fn) };
   return {
-    host: a.host, log, store: a.ledger.kv(`plugin:${a.id}`), readSecretFile,
+    host: a.host, log, store, readSecretFile,
     now: () => new Date(a.clock.now()),
     sleep: (ms, signal) => a.clock.sleep(ms, signal),
     redact: s => redactText(s).text,

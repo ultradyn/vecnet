@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, readdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve, relative, isAbsolute } from 'node:path';
-import { cleanupGit, definePlugin, hasMount, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
+import { cleanupGit, CommandRefusedError, definePlugin, hasMount, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec } from '../../backend.ts';
 import { Bridge, fullAccessModes } from './bridge.ts';
 import type { PaseoConfig, Agent, Preset } from './bridge.ts';
@@ -60,7 +60,7 @@ class PaseoBackend implements Backend {
       if (doctor.pin?.version) version = this.ctx.redact(doctor.pin.version);
       for (const check of doctor.checks ?? []) if (!check.ok) degraded.push(this.ctx.redact(`doctor: ${check.name}`));
       if (!doctor.ok || result.code !== 0) degraded.push('doctor failed');
-    } catch { if (signal?.aborted) throw signal.reason; degraded.push('doctor unavailable'); }
+    } catch (error) { if (signal?.aborted) throw signal.reason; degraded.push(error instanceof CommandRefusedError ? error.message : 'doctor unavailable'); }
     if (process.platform === 'linux') try {
       const failed = await this.ctx.exec(['systemctl', '--user', 'is-failed', ...units], { timeoutMs: 90_000, signal });
       const states = failed.stdout.trim().split(/\r?\n/);
@@ -104,7 +104,7 @@ class PaseoBackend implements Backend {
       }
       return new PaseoSession(this, ref, hooks);
     } catch (error) {
-      if (!settled) {
+      if (!settled && !(error instanceof CommandRefusedError)) {
         // A failed save must not strand an agent whose ID we already know.
         // The local ref retains workspace provenance even if the store is full.
         const found = ref.id ? ref : await this.findByTag(spec.tag);
@@ -203,9 +203,24 @@ class PaseoSession implements SessionHandle {
     const batchId = hash(JSON.stringify(ids));
     const key = `batch:${tag}:${batchId}`;
     if (this.backend.ctx.store.get(key)) return { mode: 'start' } as const;
-    this.backend.ctx.store.set(key, 'attempted'); // Do not retry even if exec fails after dispatch.
-    for (const id of ids) this.backend.ctx.store.set(deliveryKey(id), batchId);
-    await this.backend.bridge.json(['send', this.ref.id, '--text', items.map(i => i.text).join('\n\n')]);
+    const tx = <T>(fn: () => T) => this.backend.ctx.store.tx ? this.backend.ctx.store.tx(fn) : fn();
+    tx(() => {
+      this.backend.ctx.store.set(key, 'attempted'); // Do not retry even if exec fails after dispatch.
+      for (const id of ids) this.backend.ctx.store.set(deliveryKey(id), batchId);
+    });
+    try {
+      await this.backend.bridge.json(['send', this.ref.id, '--text', items.map(i => i.text).join('\n\n')]);
+    } catch (error) {
+      if (error instanceof CommandRefusedError) {
+        // No bridge process started: roll back this send's dedupe keys atomically so a split or retry is real.
+        tx(() => {
+          this.backend.ctx.store.delete(key);
+          for (const id of ids) this.backend.ctx.store.delete(deliveryKey(id));
+        });
+        throw new Error(error.reason === 'too_long' ? 'input_too_large' : 'input_line_break_unsupported', { cause: error });
+      }
+      throw error;
+    }
     // Count accepted sends. A failure reported again with no send in between is
     // the same failure (wait keeps reporting an inactive error); after new input
     // an identical error text is a new failed turn and must be emitted.

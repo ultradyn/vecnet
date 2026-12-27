@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CommandRefusedError } from '../../hub-client/src/platform.ts';
 import { createHubClient } from '../../hub-client/src/client.ts';
 import { HubError } from '../../hub-client/src/errors.ts';
 import type { BlobRef } from '../../hub-client/src/ports.ts';
@@ -1219,6 +1220,49 @@ test('a backend input_too_large refusal fails just that input, splits its batch 
   // A later lone input still reaches the backend.
   const next=s.message('later');await s.lane.handleMessage(next);
   assert.deepEqual(s.sends.at(-1)!.input.items.map(i=>i.deliveryId),[next.delivery_id]);
+});
+test('a batch file line-break or size refusal splits batches, puts the fixed way-out text in receipts and logs without secrets, and skips wrap-up', async t => {
+  const s = await setup(t, { kind: 'turn_running' });
+  const send = s.handle.send.bind(s.handle);
+  const lineBreakDetail = 'paseo-bridge.cmd is a batch file, which cannot take an argument with a line break. Use a native .exe, or node.exe with the path of the script.';
+  const tooLongDetail = 'The command with its quoting is too long for the batch file t3-bridge.cmd. Use a native .exe, or node.exe with the path of the script.';
+  // Emulate a .cmd bridge where any batch (>1 item) is joined with \n\n and refused, a single item with SECRET_NL is refused for line_break, and SECRET_BIG is refused for too_long.
+  s.handle.send = async (input, mode) => {
+    if (input.items.length > 1 || input.items.some(i => i.text.includes('SECRET_NL'))) {
+      throw new Error('input_line_break_unsupported', { cause: new CommandRefusedError('line_break', lineBreakDetail) });
+    }
+    if (input.items.some(i => i.text.includes('SECRET_BIG'))) {
+      throw new Error('input_too_large', { cause: new CommandRefusedError('too_long', tooLongDetail) });
+    }
+    return send(input, mode);
+  };
+  const nl = s.message('SECRET_NL\nline2', 'wake_idle');
+  const big = s.message('SECRET_BIG', 'wake_idle');
+  const ok = s.message('plain message', 'wake_idle');
+  await s.lane.handleMessage(nl);
+  await s.lane.handleMessage(big);
+  await s.lane.handleMessage(ok);
+  await s.emit(finished());
+  // The batch was split: nl and big failed with their fixed receipt notes, while ok still dispatched!
+  assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[ok.delivery_id]]);
+  assert.deepEqual(s.receipts().filter(r => r.delivery_id === nl.delivery_id), [
+    { delivery_id: nl.delivery_id, state: 'failed', note: `input_line_break_unsupported: ${lineBreakDetail}` },
+  ]);
+  assert.deepEqual(s.receipts().filter(r => r.delivery_id === big.delivery_id), [
+    { delivery_id: big.delivery_id, state: 'failed', note: `input_too_large: ${tooLongDetail}` },
+  ]);
+  const logged = s.log.text();
+  assert.match(logged, /paseo-bridge\.cmd is a batch file.*Use a native \.exe/);
+  assert.match(logged, /too long for the batch file t3-bridge\.cmd.*Use a native \.exe/);
+  assert.ok(!logged.includes('SECRET_NL') && !logged.includes('SECRET_BIG'));
+  assert.ok(!JSON.stringify(s.receipts()).includes('SECRET_NL') && !JSON.stringify(s.receipts()).includes('SECRET_BIG'));
+  // Neither refused input is retried.
+  s.clock.advance(120_000); await tick();
+  assert.equal(s.sends.length, 1);
+
+  // Wrap-up refusal with input_line_break_unsupported settles without retrying.
+  const w = await wrapupFails(t, new Error('input_line_break_unsupported', { cause: new CommandRefusedError('line_break', lineBreakDetail) }), own => own());
+  assert.deepEqual([w.ends(), w.asked(), w.calls], [[['succeeded', 'Bearer [redacted]']], 1, ['settle:wrapup']]);
 });
 /** A lane whose first send is lost. `answer` is what the backend says each time the lane asks about it. */
 async function lostSend(t: TestContext) {

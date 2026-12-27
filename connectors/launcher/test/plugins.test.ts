@@ -11,6 +11,7 @@ import { PassThrough } from 'node:stream';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CommandRefusedError } from '../../hub-client/src/platform.ts';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import type { PluginContext } from '../src/backend.ts';
 import { ConfigError } from '../src/config.ts';
@@ -276,4 +277,31 @@ test('pluginContext.sleep runs on the daemon Clock, never a real timer', async t
   clock.advance(3000);
   await sleeping;
   assert.equal(woke, true);
+});
+
+test('pluginContext.exec passes CommandRefusedError through unchanged without spawning, while spawn errors stay exec failed', async t => {
+  const dir = tmp(t), shim = join(dir, 'bridge.cmd');
+  writeFileSync(shim, '@echo off\r\n');
+  const clock = fakeClock(0), ledger = openLedger(':memory:', clock);
+  t.after(() => ledger.close());
+  const ctx = pluginContext({ host: 'h', log: memoryLog(), ledger, id: 'fake', clock });
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  const spawned = t.mock.method(childProcess, 'spawn');
+  syncBuiltinESMExports();
+  t.after(() => { Object.defineProperty(process, 'platform', platform); spawned.mock.restore(); syncBuiltinESMExports(); });
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  await assert.rejects(ctx.exec([shim, 'secret\nline'], { timeoutMs: 1000 }),
+    (err: unknown) => err instanceof CommandRefusedError && err.reason === 'line_break' && /bridge\.cmd/.test(err.message) && !err.message.includes('secret'));
+  await assert.rejects(ctx.exec([shim, 'secret '.repeat(1300)], { timeoutMs: 1000 }),
+    (err: unknown) => err instanceof CommandRefusedError && err.reason === 'too_long' && /bridge\.cmd/.test(err.message) && !err.message.includes('secret'));
+  assert.equal(spawned.mock.callCount(), 0, 'spawn must not run after CommandRefusedError');
+  Object.defineProperty(process, 'platform', platform);
+  spawned.mock.restore(); syncBuiltinESMExports();
+  await assert.rejects(ctx.exec([join(dir, 'missing-binary')], { timeoutMs: 1000 }),
+    (err: unknown) => err instanceof Error && !(err instanceof CommandRefusedError) && err.message === 'exec failed');
+  // store.tx commits and rolls back atomically on the ledger.
+  ctx.store.tx!(() => { ctx.store.set('a', '1'); ctx.store.set('b', '2'); });
+  assert.deepEqual([ctx.store.get('a'), ctx.store.get('b')], ['1', '2']);
+  assert.throws(() => ctx.store.tx!(() => { ctx.store.delete('a'); throw new Error('boom'); }), /boom/);
+  assert.deepEqual([ctx.store.get('a'), ctx.store.get('b')], ['1', '2']);
 });

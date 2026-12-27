@@ -9,7 +9,7 @@ import { rm } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { cliEnvironment, closeAfterExit, commandInvocation, endInput, envValue, isFixedPath, terminateProcess, userHome, windowsPathEntries } from '../src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, CommandRefusedError, endInput, envValue, isFixedPath, terminateProcess, userHome, windowsPathEntries } from '../src/platform.ts';
 
 function directory(t: { after(fn: () => void | Promise<void>): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'vecnet-platform-'));
@@ -185,10 +185,17 @@ test('on Windows a path without an extension means the shim or program with that
 });
 test('a batch file refuses a line break and a too long command in plain words, without the text of the arguments', t => {
   const { run } = windowsLookup(t, 'first/tool.CMD', 'first/native.EXE');
-  for (const [arg, says] of [['secret\nwhoami', /^tool\.CMD is a batch file, which cannot take an argument with a line break\./], ['secret'.repeat(1400), /^the command with its quoting is too long for the batch file tool\.CMD\./i]] as const) {
-    assert.throws(() => run('tool', arg), (error: Error) => says.test(error.message) && / Use a native \.exe\b/.test(error.message) && !error.message.includes('secret'));
+  for (const [arg, reason, says] of [
+    ['secret\nwhoami', 'line_break', /^tool\.CMD is a batch file, which cannot take an argument with a line break\./],
+    ['secret'.repeat(1400), 'too_long', /^the command with its quoting is too long for the batch file tool\.CMD\./i],
+  ] as const) {
+    assert.throws(() => run('tool', arg), (error: unknown) =>
+      error instanceof CommandRefusedError && error.reason === reason &&
+      says.test(error.message) && / Use a native \.exe\b/.test(error.message) && !error.message.includes('secret'));
     assert.deepEqual(run('native', arg).args, [arg]);
   }
+  // Other validation errors do not carry CommandRefusedError.
+  assert.throws(() => run('tool', 'bad\0arg'), (error: unknown) => error instanceof Error && !(error instanceof CommandRefusedError) && error.message === 'invalid_command');
 });
 test('a command closes soon after its end, with all that it wrote, although a process holds its output', { timeout: 20000 }, async t => {
   // On Linux more than the stream reads ahead, and less than the pipe holds: the command must not wait for its reader.
