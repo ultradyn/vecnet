@@ -1334,6 +1334,17 @@ for (const [what, nth, ends] of [['settle', 2, ['succeeded']], ['cancel', 1, ['c
 test('a turn that ends by itself between the last look at it and the archive of a settle is posted', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   assert.deepEqual(await turnEndsMeanwhile(t, 'settle', 1), { refused: 0, ends: ['succeeded'], texts: ['the result'], receipts: [['processed'], ['processed']] });
 });
+test('a settle waits once for a turn that ran at the last look, and not at all when its result has been handed on', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  for (const read of [false, true]) {
+    const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), [turn] = f.daemon.threads.get(handle.ref.id)!.turns, stop = new AbortController();
+    assert.equal((await handle.activity()).turnRunning, true); f.daemon.complete(turn.id, [final('the result')]);
+    if (read) {
+      const rows = handle.turns(undefined, stop.signal)[Symbol.asyncIterator](); assert.equal((await rows.next()).value?.event.type, 'turn_finished');
+      const rest = rows.next(); await settle(20); stop.abort(); await rest; // The launcher asks for the next one when it has recorded this one.
+    } else await assert.rejects(handle.settle('requested'), SettleUnfinished);
+    await handle.settle('requested'); assert.equal(f.owned().settled, true); assert.equal(f.methods('turn/interrupt').length, 0);
+  }
+});
 test('only the refusal of Codex for a turn that is over counts as an interrupt that is done', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec(), f.hooks);
   for (const error of [{ code: -32600, message: 'no active turn' }, { code: -32603, message: 'no active turn to interrupt' }, { code: -32600, message: 'cannot interrupt' }]) {
