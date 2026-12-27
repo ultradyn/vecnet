@@ -58,8 +58,8 @@ export function audit(run,jobs,{sha,now=new Date().toISOString(),preflight=false
   if(goMatch){
    const required=nativeGoGroups(goMatch[1]==='linux'?'linux':'win32');
    for(let g=1;g<=required;g++){
-    const pattern=new RegExp(`^Complete Go roots group ${g}(?: of \\d+)?$`);
-    if(!job.steps?.some(s=>s.conclusion==='success'&&pattern.test(s.name)))violations.push(`${job.name}: missing completed Go group ${g}`);
+    const stepName=`Complete Go roots group ${g}`;
+    if(!job.steps?.some(s=>s.conclusion==='success'&&s.name===stepName))violations.push(`${job.name}: missing completed Go group ${g}`);
    }
   }
  }

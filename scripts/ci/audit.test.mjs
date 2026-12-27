@@ -275,6 +275,15 @@ test('audit rejects a missing Go lane or a missing or skipped Go group step',()=
  assert.ok(audit(run,linSkipped,{sha:'abc',expectedJobs:releaseJobCount()}).violations.some(v=>v.includes('test-go-linux (0)')&&v.includes('group 2')));
  const winOmitted=full.map(j=>j.name==='test-go-windows-x64 (0)'?{...j,steps:j.steps.filter(s=>s.name!=='Complete Go roots group 5')}:j);
  assert.ok(audit(run,winOmitted,{sha:'abc',expectedJobs:releaseJobCount()}).violations.some(v=>v.includes('test-go-windows-x64 (0)')&&v.includes('group 5')));
+ // Legacy "of N" Go group step names are refused so stale 4-group layouts cannot slip through.
+ const legacySteps=full.map(j=>j.name==='test-go-linux (0)'?{...j,steps:[
+  {name:'Complete Go roots group 1 of 4',conclusion:'success',started_at:at(20),completed_at:at(28)},
+  {name:'Complete Go roots group 2 of 4',conclusion:'success',started_at:at(30),completed_at:at(38)},
+  {name:'Complete Go roots group 3 of 4',conclusion:'skipped',started_at:at(40),completed_at:at(40)},
+  {name:'Complete Go roots group 4 of 4',conclusion:'skipped',started_at:at(40),completed_at:at(40)},
+ ]}:j);
+ assert.ok(audit(run,legacySteps,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes('test-go-linux (0): missing completed Go group 1'));
+ assert.ok(audit(run,legacySteps,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes('test-go-linux (0): missing completed Go group 2'));
  // Preflight of a whole Release run accepts all 15 Go lanes and refuses a run with zero test-go-* jobs.
  const liveAccept={id:999,name:'accept',run_attempt:1,status:'in_progress',steps:[]};
  const preflightRun={...run,status:'in_progress',conclusion:null};
