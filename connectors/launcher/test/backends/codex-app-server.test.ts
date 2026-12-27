@@ -3241,3 +3241,63 @@ test('an unsure follow-up after skipping the launch prompt reports policy refusa
   assert.equal(notes.length, 1);
   assert.match(notes[0].content.text, /Codex effective sandbox mismatch/);
 });
+
+test('takenBy re-verifies the connection on mid-lookup disconnects and concurrent park', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks);
+  const thread = f.daemon.threads.get(handle.ref.id)!;
+  f.daemon.complete(thread.turns[0].id, [final('t0')]);
+  // Add 5 more completed turns so wholeTurns() needs two pages (limit=5).
+  for (let i = 1; i <= 5; i++) thread.turns.push({ id: `turn-${i}`, status: 'completed', items: [final(`t${i}`)] });
+  f.daemon.failNext('turn/start', 'drop');
+  await assert.rejects(handle.send(input(['mid-lookup']), 'start'));
+  const origEffective = { ...thread.effective! };
+
+  // 1. Disconnect between page 1 and page 2, then initialize rejects with a JSON-RPC error -> propagates error, not input_unresolved.
+  {
+    const hold = f.daemon.holdNextResponse('thread/turns/list');
+    const lookup = handle.send(input(['mid-lookup']), 'start');
+    await hold.received;
+    let entered!: () => void, release!: () => void;
+    const atGap = new Promise<void>(r => { entered = r; });
+    const gap = readInTurn(() => { entered(); return new Promise<void>(r => { release = r; }); }, new AbortController().signal);
+    hold.release();
+    await atGap;
+    f.daemon.disconnect();
+    await until(() => !f.daemon.peers(), 'disconnected before page 2');
+    f.daemon.failNext('initialize', { code: -32603, message: 'init refused' });
+    release(); await gap;
+    await assert.rejects(lookup, (e: unknown) => e instanceof CodexRpcError && e.code === -32603 && e.message === 'init refused');
+  }
+
+  // 2. Disconnect between page 1 and page 2, Codex resumes with disallowed policy and page 2 returns a JSON-RPC error -> SessionRefused(unconfirmed).
+  {
+    const hold = f.daemon.holdNextResponse('thread/turns/list');
+    const lookup = handle.send(input(['mid-lookup']), 'start');
+    await hold.received;
+    let entered!: () => void, release!: () => void;
+    const atGap = new Promise<void>(r => { entered = r; });
+    const gap = readInTurn(() => { entered(); return new Promise<void>(r => { release = r; }); }, new AbortController().signal);
+    hold.release();
+    await atGap;
+    f.daemon.disconnect();
+    await until(() => !f.daemon.peers(), 'disconnected before page 2');
+    thread.effective!.sandbox = { type: 'readOnly', networkAccess: false };
+    f.daemon.failNext('thread/turns/list', { code: -32603, message: 'not resumed' });
+    release(); await gap;
+    await assert.rejects(lookup, (e: unknown) => e instanceof SessionRefused && e.unconfirmed === true && /Codex effective sandbox mismatch/.test(e.message));
+    thread.effective = { ...origEffective };
+  }
+
+  // 3. Concurrent park() during wholeTurns() + policy change before probe() -> probe() still unparks and verifies policy as unconfirmed refusal.
+  {
+    thread.turns.splice(1); // 1 page is enough for probe()
+    const hold = f.daemon.holdNextResponse('thread/turns/list');
+    const lookup = handle.send(input(['mid-lookup']), 'start');
+    await hold.received;
+    await handle.park!();
+    thread.effective!.sandbox = { type: 'readOnly', networkAccess: false };
+    hold.release();
+    await assert.rejects(lookup, (e: unknown) => e instanceof SessionRefused && e.unconfirmed === true && /Codex effective sandbox mismatch/.test(e.message));
+    thread.effective = { ...origEffective };
+  }
+});

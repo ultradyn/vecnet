@@ -406,8 +406,8 @@ export default definePlugin<CodexConfig>({
         this.update(thread); return thread;
       }
       /** Resumes and verifies the thread for a lookup, applying the same terminal refusal rules as elsewhere. */
-      private async ensureForLookup(clientId: string, unpark = true) {
-        try { await this.ensure(unpark); }
+      private async ensureForLookup(clientId: string): Promise<CodexRpc> {
+        try { return await this.ensure(); }
         catch (e) {
           if (clientId === this.o.tag + '-initial' && !this.o.initialSent && !unanswered.has(clientId)) {
             if (noRollout(e, this.ref.id)) throw new PromptNeverTaken('the launch instructions never reached Codex; launch again if the work is still needed');
@@ -432,9 +432,9 @@ export default definePlugin<CodexConfig>({
           if (keeps(e, this.o)) throw sessionKept(e, this.o);
         };
         const probe = async () => {
-          await this.ensureForLookup(clientId, false);
+          const r = await this.ensureForLookup(clientId);
           try {
-            const thread = obj((await call('thread/read', { threadId: this.ref.id, includeTurns: false })).thread);
+            const thread = obj((await r.call<Obj>('thread/read', { threadId: this.ref.id, includeTurns: false }, 15000)).thread);
             this.update(thread); return thread;
           } catch (e) { terminal(e); throw e; }
         };
@@ -442,7 +442,11 @@ export default definePlugin<CodexConfig>({
           if (this.closed.signal.aborted) throw e;
           terminal(e);
           if (e instanceof CodexRpcError) {
-            if (e.code !== -1) throw new Error('input_unresolved');
+            if (e.code !== -1) {
+              if (!connection) throw e;
+              if (!this.verified || this.subscribedTo !== connection) { await this.ensureForLookup(clientId); throw e; }
+              throw new Error('input_unresolved');
+            }
             if (e.message === 'response_too_large' || e.message === 'response_timeout') {
               await probe(); // Throws when Codex cannot be reached or refuses the session.
               throw new Error('input_unresolved');
