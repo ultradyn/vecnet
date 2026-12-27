@@ -231,9 +231,17 @@ test('every system runs each Node group exactly once',()=>{
   assert.equal(field(head,'timeout-minutes'),'5');
   assert.equal(field(head,'needs'),undefined);assert.equal(field(head,'if'),undefined);
   const folders=block(text,'sparse-checkout').trim().split(/\s+/);
-  for(const folder of ['.github/workflows','connectors','npm','scripts'])assert.ok(folders.includes(folder),folder);
+  for(const folder of ['.github/workflows','connectors','internal/testfixture','npm','scripts'])assert.ok(folders.includes(folder),folder);
   assert.ok(!folders.includes('internal'),'Linux guards do not need the full internal tree');
   assert.equal(field(linNode.find(step=>step.includes('actions/checkout@')),'persist-credentials'),'false');
+  const dlGo=linNode.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/toolchain.mjs download');
+  const extGo=linNode.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/toolchain.mjs extract');
+  const cons=linNode.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node --test scripts/ci/suite.test.mjs scripts/ci/go-bundle.test.mjs scripts/ci/source-archive.test.mjs');
+  assert.ok(dlGo>=0&&extGo>dlGo&&cons>extGo,'test-node-linux must install pinned Go before compiled Go conservation tests');
+  assert.equal(field(linNode[cons],'name'),'Test compiled Go execution conservation');
+  assert.equal(field(linNode[cons],'if'),undefined);
+  assert.equal(field(linNode[cons],'continue-on-error'),undefined);
+  assert.ok(!stepsOf(jobs.get('test-compile-linux')).some(step=>step.includes('suite.test.mjs')||step.includes('go-bundle.test.mjs')||step.includes('source-archive.test.mjs')),'conservation tests must leave test-compile-linux so Linux Go lanes start earlier');
   for(const step of linNode)assert.equal(field(step,'timeout-minutes'),'1',step);
  }
  {

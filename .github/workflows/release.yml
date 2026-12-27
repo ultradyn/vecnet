@@ -286,10 +286,6 @@ jobs:
       - name: Cold dependency stage 4 of 4
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs prepare-go 3
-      - name: Test compiled Go execution conservation
-        if: env.CI_GO_PLATFORM == 'linux-x64'
-        timeout-minutes: 1
-        run: node scripts/ci/budget.mjs 53000 node --test scripts/ci/suite.test.mjs scripts/ci/go-bundle.test.mjs scripts/ci/source-archive.test.mjs
       - name: Compile complete native Go test bundle group 1 of 6
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/go-bundle.mjs compile ${{ env.CI_GO_PLATFORM }} 0
@@ -450,12 +446,19 @@ jobs:
           sparse-checkout: |
             .github/workflows
             connectors
+            internal/testfixture
             npm
             scripts
       - uses: actions/setup-node@v6
         timeout-minutes: 1
         with:
           node-version: '24'
+      - name: Download and verify pinned Go archive
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/toolchain.mjs download
+      - name: Extract Go with native tar (no .NET ZIP expansion)
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/toolchain.mjs extract
       - name: Test command ownership and acceptance policies
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 scripts/ci/budget.test.mjs scripts/ci/ownership.test.mjs scripts/ci/partition.test.mjs scripts/ci/schedule.test.mjs scripts/ci/go-profile.test.mjs scripts/ci/node-schedule.test.mjs scripts/ci/native-node.test.mjs scripts/ci/windows-owner.test.mjs scripts/ci/windows-temp.test.mjs scripts/ci/audit.test.mjs scripts/ci/status.test.mjs scripts/npm/assemble.test.mjs
@@ -465,6 +468,9 @@ jobs:
       - name: Test offline Codex busy delivery acceptance
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=1 scripts/codex-busy-rpc-tap.test.mjs scripts/codex-busy-fly-smoke.test.mjs scripts/codex-isolation-smoke.test.mjs
+      - name: Test compiled Go execution conservation
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node --test scripts/ci/suite.test.mjs scripts/ci/go-bundle.test.mjs scripts/ci/source-archive.test.mjs
 
   test-node-ui:
     name: test-node-ui (ubuntu-24.04)
