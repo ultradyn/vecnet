@@ -2,12 +2,16 @@ package hub_test
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/XertroV/vecnet/internal/auth"
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/hub"
+	"github.com/XertroV/vecnet/internal/prefs"
+	"github.com/XertroV/vecnet/internal/store"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
 
@@ -392,4 +396,140 @@ func TestIdleSweepLimitCountsArchivedPeers(t *testing.T) {
 	if n := archiveCount(t, env, `SELECT count(*) FROM peers WHERE prn_id=? AND archived_at IS NOT NULL`, prn); n != 0 {
 		t.Fatalf("%d protected peers were archived", n)
 	}
+}
+
+// A route's newest accepted push survives the 7-day and 1,000-row prunes in
+// InsertRouteAttempt so ArchiveIdlePeers spares peers on a working principal
+// route up to agents.auto_archive_after, without letting an accepted push from
+// before a URL change and re-verification count or falsifying RouteStats.
+func TestIdleSweepSparesWorkingRoutePastPrune(t *testing.T) {
+	ctx := context.Background()
+	const day = 24 * time.Hour
+	failClass := "http_5xx"
+	status503 := 503
+
+	setAutoArchiveAfter := func(t *testing.T, env *testhub.Env, d time.Duration) {
+		t.Helper()
+		runtimePatch(t, env.Hub, map[string]prefs.Value{"agents.auto_archive_after": prefs.Duration(int64(d / time.Second))})
+	}
+
+	setup := func(t *testing.T, autoAfter, verifiedAgo time.Duration) (*testhub.Env, string, string, string, time.Time) {
+		t.Helper()
+		env := testhub.Start(t)
+		now := env.Now.Now()
+		setAutoArchiveAfter(t, env, autoAfter)
+		prn, _ := env.NewPrincipal("shared")
+		peerA, enrolTok, err := env.Hub.AddPeer(ctx, "session", "quiet-a", prn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, secretA, err := env.Hub.Auth.Enrol(ctx, enrolTok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		route, _, err := env.Hub.AddRoute(ctx, "principal", prn, env.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archiveExec(t, env, `UPDATE routes SET verified_at=? WHERE route_id=?`, envelope.FormatTime(now.Add(-verifiedAgo)), route)
+		archiveExec(t, env, `UPDATE peers SET last_seen=?1,enrolled_at=?1 WHERE peer_id=?2`, envelope.FormatTime(now.Add(-35*day)), peerA)
+		return env, route, peerA, secretA, now
+	}
+
+	t.Run("older than 7 days", func(t *testing.T) {
+		env, route, _, secretA, now := setup(t, 30*day, 40*day)
+		if err := store.InsertRouteAttempt(ctx, env.Hub.DB, store.RouteAttemptInsert{
+			RouteID: route, DeliveryID: "dly_ok", At: envelope.FormatTime(now.Add(-10 * day)), Outcome: "ok",
+		}, now.Add(-10*day)); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.InsertRouteAttempt(ctx, env.Hub.DB, store.RouteAttemptInsert{
+			RouteID: route, DeliveryID: "dly_fail", At: envelope.FormatTime(now.Add(-day)),
+			Outcome: "fail", HTTPStatus: &status503, ErrorClass: &failClass,
+		}, now.Add(-day)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := env.Hub.ArchiveIdlePeers(ctx, now); err != nil || n != 0 {
+			t.Fatalf("archived %d, %v; want 0", n, err)
+		}
+		if resp, body := env.Do(secretA, http.MethodGet, "/v1/peers/me", nil); resp.StatusCode != http.StatusOK {
+			t.Fatalf("peerA auth after sweep: %d %s", resp.StatusCode, body)
+		}
+		// RouteStats still reports only the in-window failure.
+		opCaller, err := env.Hub.Auth.Resolve(ctx, env.OperatorSecret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats, err := env.Hub.RouteStats(ctx, opCaller, route)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stats.Routes) != 1 || stats.Routes[0].Requests != 1 || stats.Routes[0].OK != 0 || stats.Routes[0].Fail != 1 {
+			t.Fatalf("RouteStats = %+v, want 1 fail in 168h window", stats.Routes)
+		}
+	})
+
+	t.Run("more than 1000 later failures", func(t *testing.T) {
+		env, route, _, secretA, now := setup(t, 30*day, 40*day)
+		if err := store.InsertRouteAttempt(ctx, env.Hub.DB, store.RouteAttemptInsert{
+			RouteID: route, DeliveryID: "dly_ok", At: envelope.FormatTime(now.Add(-2 * day)), Outcome: "ok",
+		}, now.Add(-2*day)); err != nil {
+			t.Fatal(err)
+		}
+		// Seed 1,005 failures then run one real InsertRouteAttempt to trigger prune.
+		archiveExec(t, env, `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1005)
+			INSERT INTO route_attempts(route_id,delivery_id,at,outcome,http_status,error_class,body_bytes,latency_ms)
+			SELECT ?,'dly_f'||i,?,'fail',503,'http_5xx',1,1 FROM n`, route, envelope.FormatTime(now.Add(-day)))
+		if err := store.InsertRouteAttempt(ctx, env.Hub.DB, store.RouteAttemptInsert{
+			RouteID: route, DeliveryID: "dly_flast", At: envelope.FormatTime(now.Add(-time.Hour)),
+			Outcome: "fail", HTTPStatus: &status503, ErrorClass: &failClass,
+		}, now.Add(-time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := env.Hub.ArchiveIdlePeers(ctx, now); err != nil || n != 0 {
+			t.Fatalf("archived %d, %v; want 0", n, err)
+		}
+		if resp, body := env.Do(secretA, http.MethodGet, "/v1/peers/me", nil); resp.StatusCode != http.StatusOK {
+			t.Fatalf("peerA auth after sweep: %d %s", resp.StatusCode, body)
+		}
+		opCaller, err := env.Hub.Auth.Resolve(ctx, env.OperatorSecret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats, err := env.Hub.RouteStats(ctx, opCaller, route)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stats.Routes) != 1 || stats.Routes[0].Requests != 1000 || stats.Routes[0].OK != 0 || stats.Routes[0].Fail != 1000 {
+			t.Fatalf("RouteStats = %+v, want 1000 fails (capped sample)", stats.Routes)
+		}
+	})
+
+	t.Run("url changed and verified again", func(t *testing.T) {
+		env, route, _, _, now := setup(t, 30*day, 40*day)
+		// Accepted push 10 days ago, then URL changed and re-verified 5 days ago, then a failure 1 day ago.
+		if err := store.InsertRouteAttempt(ctx, env.Hub.DB, store.RouteAttemptInsert{
+			RouteID: route, DeliveryID: "dly_old_ok", At: envelope.FormatTime(now.Add(-10 * day)), Outcome: "ok",
+		}, now.Add(-10*day)); err != nil {
+			t.Fatal(err)
+		}
+		newURL := env.URL + "/moved"
+		if err := env.Hub.UpdateRoute(ctx, route, hub.RouteUpdate{URL: &newURL}); err != nil {
+			t.Fatal(err)
+		}
+		archiveExec(t, env, `UPDATE routes SET verified_at=? WHERE route_id=?`, envelope.FormatTime(now.Add(-5*day)), route)
+		if err := store.InsertRouteAttempt(ctx, env.Hub.DB, store.RouteAttemptInsert{
+			RouteID: route, DeliveryID: "dly_fail", At: envelope.FormatTime(now.Add(-day)),
+			Outcome: "fail", HTTPStatus: &status503, ErrorClass: &failClass,
+		}, now.Add(-day)); err != nil {
+			t.Fatal(err)
+		}
+		// The old accepted push is still in route_attempts, but came before re-verification so does not count.
+		if n := archiveCount(t, env, `SELECT count(*) FROM route_attempts WHERE route_id=? AND delivery_id='dly_old_ok'`, route); n != 1 {
+			t.Fatalf("preserved old ok rows = %d, want 1", n)
+		}
+		if n, err := env.Hub.ArchiveIdlePeers(ctx, now); err != nil || n != 1 {
+			t.Fatalf("archived %d, %v; want 1", n, err)
+		}
+	})
 }
