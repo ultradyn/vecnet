@@ -68,7 +68,7 @@ func (m *launcherFakeTasks) Restart(ctx context.Context, name string) error {
 		return err
 	}
 	m.calls = append(m.calls, "restart "+name)
-	m.state.Active = false
+	m.state.Active, m.state.Waiting = false, false
 	if m.failRestart {
 		return errors.New("injected restart failure")
 	}
@@ -833,6 +833,321 @@ func TestLauncherWindowsRepairLockAndCancellation(t *testing.T) {
 	}
 }
 
+// launcherTestHost makes a definition whose entry is the given module, for the real
+// script of the task.
+func launcherTestHost(t *testing.T, module string) (def launcherTaskDefinition, dir string) {
+	t.Helper()
+	f := newLauncherFixture(t, "launcher")
+	node, err := launcherFixtureNode(f.env["HOME"], preparedLauncherNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir = filepath.Dir(f.paths.Config)
+	if err := platform.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(dir, "entry.mjs")
+	if err := os.WriteFile(entry, []byte(module), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := launcherWindowsUnit(launcherInstall{Node: node, Entry: entry, VecnetBin: filepath.Join(dir, "vecnet.exe")}, f.paths.Config, f.env["VECNET_CONFIG"], f.env["HOME"], filepath.Dir(node))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def, err = launcherDecodeTask([]byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	return def, dir
+}
+
+// launcherTestQuickHost is the script of the task, which names its waits. They last a
+// hundredth, and a run that leaves the file long counts as a long one.
+func launcherTestQuickHost(t *testing.T, def launcherTaskDefinition) string {
+	t.Helper()
+	script, dir := launcherTaskHost(def), filepath.Dir(def.Args[4])
+	for _, change := range [][2]string{{"Start-Sleep -Seconds $wait", "[Console]::Out.WriteLine('waits '+$wait);Start-Sleep -Milliseconds (10*$wait)"}, {".TotalMinutes -ge 10", ".TotalMinutes -ge 0 -and (Test-Path -LiteralPath '" + filepath.Join(dir, "long") + "')"}} {
+		if strings.Count(script, change[0]) != 1 {
+			t.Fatalf("the script does not have %q once", change[0])
+		}
+		script = strings.Replace(script, change[0], change[1], 1)
+	}
+	return script
+}
+
+// launcherTestScript starts the script as the task does.
+func launcherTestScript(t *testing.T, ctx context.Context, script string) *exec.Cmd {
+	t.Helper()
+	controller, err := launcherNativeTaskController(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, controller.(*launcherScheduler).powershell, append(strings.Fields(launcherHostArguments), launcherEncodePowerShell(script))...)
+	cmd.Env = append(os.Environ(), "VECNET_PROFILE=of the shell")
+	platform.Background(cmd)
+	platform.CancelTree(cmd)
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+func launcherTestNeedsPowerShell(t *testing.T) {
+	t.Helper()
+	if out, err := launcherTestScript(t, t.Context(), "[Console]::Out.Write(6*7)").Output(); err != nil || string(out) != "42" {
+		if os.Getenv("GITHUB_ACTIONS") == "true" {
+			t.Fatalf("PowerShell does not run: %v %q", err, out)
+		}
+		t.Skipf("no PowerShell here: %v %q", err, out)
+	}
+}
+
+// The task runs this script once, so the script has to start a launcher again that
+// ended with an error. Nothing of a run may be left when the next one starts.
+func TestLauncherWindowsHostStartsAnEndedLauncherAgain(t *testing.T) {
+	launcherTestNeedsPowerShell(t)
+	def, dir := launcherTestHost(t, `import {appendFileSync,readFileSync,writeFileSync} from 'node:fs';import {spawn} from 'node:child_process';import {join,dirname} from 'node:path';import {fileURLToPath} from 'node:url';
+const dir=dirname(fileURLToPath(import.meta.url)),log=join(dir,'runs.txt');
+let runs=[];try{runs=readFileSync(log,'utf8').trim().split('\n').map(line=>JSON.parse(line));}catch{}
+const run=runs.length+1,began=Date.now();let left=null,child=0;
+if(run===1)child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore'}).pid;
+if(run===2)try{process.kill(runs[0].child,0);left=true;}catch{left=false;}
+setTimeout(()=>{if(run===4)writeFileSync(join(dir,'long'),'');appendFileSync(log,JSON.stringify({pid:process.pid,child,left,began,ended:Date.now(),env:Object.keys(process.env).map(k=>k.toUpperCase()).sort(),path:process.env.PATH,args:process.argv.slice(1),cwd:process.cwd()})+'\n');process.exit([1,7,1,1,3][run-1]??9);},100);
+`)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	out, err := launcherTestScript(t, ctx, launcherTestQuickHost(t, def)).CombinedOutput()
+	type run struct {
+		PID, Child   int
+		Left         *bool
+		Began, Ended int64
+		Env, Args    []string
+		Path, Cwd    string
+	}
+	var runs []run
+	raw, _ := os.ReadFile(filepath.Join(dir, "runs.txt"))
+	for line := range strings.Lines(string(raw)) {
+		var r run
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		runs = append(runs, r)
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 3 || len(runs) != 5 {
+		t.Fatalf("%d runs, want 5, of which the last ends for good with code 3: %v: %s", len(runs), err, out)
+	}
+	if runs[1].Left == nil || *runs[1].Left {
+		t.Error("a process of the first run was still there in the second one")
+	}
+	// The fourth run was a long one.
+	if waits := strings.Fields(strings.ReplaceAll(string(out), "waits", "")); !slices.Equal(waits, []string{"10", "20", "40", "10"}) {
+		t.Errorf("waited %q", waits)
+	}
+	if waited := runs[3].Began - runs[2].Ended; waited < 380 {
+		t.Errorf("the third wait lasted %d ms, want 400", waited)
+	}
+	for i, r := range runs {
+		if !slices.Equal(r.Args, def.Args[1:]) || r.Path != def.Environment["PATH"] || !strings.EqualFold(filepath.Clean(r.Cwd), def.Directory) {
+			t.Errorf("run %d was started with %q in %s, PATH %s", i+1, r.Args, r.Cwd, r.Path)
+		}
+		for _, name := range []string{"HOME", "USERPROFILE", "VECNET_BIN", "VECNET_CONFIG", "SYSTEMROOT", "TEMP", "TMP"} {
+			if !slices.Contains(r.Env, name) {
+				t.Errorf("run %d does not have the variable %s", i+1, name)
+			}
+		}
+		for _, name := range []string{"VECNET_PROFILE", "VECNET_LAUNCHER_BOOTSTRAP"} {
+			if slices.Contains(r.Env, name) {
+				t.Errorf("run %d has the variable %s", i+1, name)
+			}
+		}
+	}
+}
+
+// One that ends in order, for good, or before it is up is not started again.
+func TestLauncherWindowsHostEndsWithTheLauncher(t *testing.T) {
+	launcherTestNeedsPowerShell(t)
+	for name, tc := range map[string]struct {
+		module string
+		code   int
+	}{
+		"in order":         {"setTimeout(()=>process.exit(0),200);", 0},
+		"before its start": {"throw new Error('broken');", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			def, dir := launcherTestHost(t, `import {appendFileSync} from 'node:fs';import {join,dirname} from 'node:path';import {fileURLToPath} from 'node:url';
+appendFileSync(join(dirname(fileURLToPath(import.meta.url)),'runs.txt'),'run\n');`+tc.module)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			cmd := launcherTestScript(t, ctx, launcherTestQuickHost(t, def))
+			out, _ := cmd.CombinedOutput()
+			if runs := string(launcherTestRead(t, filepath.Join(dir, "runs.txt"))); runs != "run\n" || cmd.ProcessState.ExitCode() != tc.code {
+				t.Fatalf("exit %d, want %d, after %q: %s", cmd.ProcessState.ExitCode(), tc.code, runs, out)
+			}
+		})
+	}
+}
+
+// The scheduler shows a task as running also while its script waits. And whoever ends
+// the script, as the scheduler does, ends its launcher.
+func TestLauncherWindowsHostBetweenTwoRuns(t *testing.T) {
+	launcherTestNeedsPowerShell(t)
+	def, dir := launcherTestHost(t, `import {existsSync} from 'node:fs';import {join,dirname} from 'node:path';import {fileURLToPath} from 'node:url';
+const end=join(dirname(fileURLToPath(import.meta.url)),'end');setInterval(()=>{if(existsSync(end))process.exit(1);},50);`)
+	root, err := launcherOpenDir(dir, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	until := func(what string, done func() bool) {
+		t.Helper()
+		for !done() {
+			if !sleepCtx(ctx, 50*time.Millisecond) {
+				t.Fatalf("not reached: %s", what)
+			}
+		}
+	}
+	start := func() (host *exec.Cmd, launcher uint32) {
+		t.Helper()
+		host = launcherTestScript(t, ctx, launcherTaskHost(def))
+		if err := host.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = host.Process.Kill(); _ = host.Wait() })
+		until("the launcher is up", func() bool {
+			raw, err := launcherReadFromNode(root, "launcher-active.json")
+			var ack launcherStartAck
+			if err != nil || launcherDecode(raw, &ack) != nil || int(ack.HostPID) != host.Process.Pid {
+				return false
+			}
+			launcher = ack.PID
+			return true
+		})
+		return host, launcher
+	}
+	host, launcher := start()
+	engine := uint32(host.Process.Pid)
+	if launcherHostWaits(def, engine) {
+		t.Fatal("a launcher that runs counts as ended")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "end"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	until("the script waits", func() bool { return launcherHostWaits(def, engine) })
+	if launcherHostWaits(def, launcher) {
+		t.Error("the acknowledgement counts for another script")
+	}
+	_ = host.Process.Kill()
+	if err := os.Remove(filepath.Join(dir, "end")); err != nil {
+		t.Fatal(err)
+	}
+	host, launcher = start()
+	if child, err := launcherIsChild(launcher, uint32(host.Process.Pid)); err != nil || !child {
+		t.Fatalf("the launcher is not a child of the script: %v", err)
+	}
+	if err := host.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	until("the launcher ends with its script", func() bool {
+		child, err := launcherIsChild(launcher, uint32(host.Process.Pid))
+		return err == nil && !child
+	})
+}
+
+// Only a real Task Scheduler shows what a stop does and that the task goes on between
+// two runs. The name of this task is not that of a launcher, because other tests list
+// those meanwhile. CI allows 50 s, so the script waits a tenth of a second and not ten.
+func TestLauncherWindowsScheduledTaskStartsTheLauncherAgain(t *testing.T) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" && os.Getenv("VECNET_TEST_WINDOWS_LAUNCHER_TASK") != "1" {
+		t.Skip("set VECNET_TEST_WINDOWS_LAUNCHER_TASK=1 to register a task of this user for a moment")
+	}
+	def, dir := launcherTestHost(t, `import {appendFileSync,existsSync} from 'node:fs';import {join,dirname} from 'node:path';import {fileURLToPath} from 'node:url';
+const dir=dirname(fileURLToPath(import.meta.url)),first=!existsSync(join(dir,'runs.txt'));appendFileSync(join(dir,'runs.txt'),process.pid+'\n');setTimeout(()=>{if(first)process.exit(1);},first?300:2**30);`)
+	controller, err := launcherNativeTaskController(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := controller.(*launcherScheduler)
+	task := scheduler.definition(def)
+	task.Name = "vecnet-test-" + launcherTempName("")
+	task.Arguments = launcherHostArguments + launcherEncodePowerShell(launcherTestQuickHost(t, def))
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	began := time.Now()
+	call := func(op string, before launcherSchedulerReply) launcherSchedulerReply {
+		t.Helper()
+		reply, err := scheduler.command(ctx, op, task, before.XML, true)
+		if err != nil && (strings.Contains(err.Error(), "0x80070005") || strings.Contains(err.Error(), "E_ACCESSDENIED") || strings.Contains(err.Error(), "Access is denied")) {
+			t.Skipf("this user may not %s a task: %v", op, err)
+		}
+		if err != nil && (strings.Contains(err.Error(), "0x80041320") || strings.Contains(err.Error(), "0x800704DD")) {
+			t.Skipf("this user has no session in which a task can run: %v", err)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%s after %s: state %d", op, time.Since(began).Round(time.Millisecond), reply.State)
+		return reply
+	}
+	t.Cleanup(func() {
+		script := fmt.Sprintf("$s=New-Object -ComObject Schedule.Service;$s.Connect();$f=$s.GetFolder('\\');foreach($t in @($f.GetTasks(1)|Where-Object {$_.Name -eq '%[1]s'})){$t.Stop(0);$f.DeleteTask('%[1]s',0)}", task.Name)
+		cmd := exec.Command(scheduler.powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", launcherEncodePowerShell(script))
+		platform.Background(cmd)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("the task %s may still be there: %v %s", task.Name, err, out)
+		}
+	})
+	state := call("register", launcherSchedulerReply{})
+	if state.Task != task || !state.Enabled {
+		t.Fatalf("registered as %+v", state)
+	}
+	state = call("restart", state)
+	runs := func(n int) (last uint32) {
+		t.Helper()
+		for {
+			raw, _ := os.ReadFile(filepath.Join(dir, "runs.txt"))
+			if lines := strings.Fields(string(raw)); len(lines) >= n {
+				fmt.Sscan(lines[n-1], &last)
+				return last
+			}
+			if time.Since(began) > 32*time.Second || !sleepCtx(ctx, 100*time.Millisecond) {
+				state := call("inspect", launcherSchedulerReply{})
+				if n == 1 && state.State != 4 {
+					t.Skipf("the scheduler does not run a task of this user, who may have no interactive session: state %d", state.State)
+				}
+				t.Fatalf("no run %d; state %d", n, state.State)
+			}
+		}
+	}
+	runs(1)
+	second := runs(2)
+	state = call("inspect", launcherSchedulerReply{})
+	if child, err := launcherIsChild(second, state.EnginePID); state.State != 4 || err != nil || !child {
+		t.Fatalf("the second run is not one of the task: %t %v, state %d", child, err, state.State)
+	}
+	if state = call("stop", state); state.State == 4 {
+		state = call("inspect", launcherSchedulerReply{})
+	}
+	for {
+		if child, err := launcherIsChild(second, state.EnginePID); err == nil && !child && !launcherTestRuns(second) {
+			break
+		}
+		if !sleepCtx(ctx, 100*time.Millisecond) {
+			t.Fatal("the launcher is still there after its task was stopped")
+		}
+	}
+	// Longer than the script waits.
+	if !sleepCtx(ctx, time.Second) {
+		t.Fatal(ctx.Err())
+	}
+	if raw := launcherTestRead(t, filepath.Join(dir, "runs.txt")); strings.Count(string(raw), "\n") != 2 {
+		t.Fatalf("something started a stopped launcher: %q", raw)
+	}
+}
+func launcherTestRuns(pid uint32) bool {
+	alive, known := procAlive(int(pid))
+	return alive || !known
+}
+
 // Opt-in because it creates exactly one isolated per-user scheduled task. The
 // finally cleanup deletes only this test's exact SID/profile-hashed task name.
 func TestLauncherWindowsLiveTaskScheduler(t *testing.T) {
@@ -1056,6 +1371,70 @@ func TestLauncherWindowsInstallBesideATaskThatStartsOrEnds(t *testing.T) {
 	}
 }
 
+// The task goes on while the script waits to start the launcher again, and that is no
+// launcher that runs.
+func TestLauncherWindowsLauncherThatDoesNotStayUp(t *testing.T) {
+	localPolicyVersion(t, "0.2.8")
+	f, a, manager, project, art := launcherWindowsRepairFixture(t, true, true)
+	launcherTestBinary(t, []byte("the program of 0.2.8"))
+	done, err := a.repairLauncherArtifact(project, art)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.state.Waiting, manager.calls = true, nil
+	if active, note := launcherWindowsTestStatus(t, f); active != "activating" || !strings.Contains(note, "about to be started again") {
+		t.Errorf("status %s: %q", active, note)
+	}
+	if _, err := a.repairLauncherArtifact(project, done); err == nil || !strings.Contains(err.Error(), "does not stay up") || !strings.Contains(err.Error(), "launcher install --write --start") {
+		t.Errorf("a repair without an upgrade: %v", err)
+	}
+	if calls := strings.Join(manager.calls, "\n"); strings.Contains(calls, "register ") || strings.Contains(calls, "restart ") {
+		t.Errorf("task calls: %s", calls)
+	}
+	// The next version may be the one that repairs it.
+	localVersion = "0.2.9"
+	launcherTestBinary(t, []byte("the program of 0.2.9"))
+	if done, err = a.repairLauncherArtifact(project, done); err != nil || done.Version != "0.2.9" || strings.Count(strings.Join(manager.calls, "\n"), "restart ") != 1 {
+		t.Errorf("not upgraded: %+v %v; task calls: %v", done, err, manager.calls)
+	}
+}
+
+// Nothing starts a launcher that its user has stopped, so somebody has to say it.
+func TestLauncherWindowsEnabledLauncherThatIsStoppedIsReported(t *testing.T) {
+	f, a, manager, project, art := launcherWindowsRepairFixture(t, true, true)
+	launcherTestBinary(t, []byte("a small program"))
+	var notes []string
+	a.repairNote = func(note string) { notes = append(notes, note) }
+	done, err := a.repairLauncherArtifact(project, art)
+	if err != nil || len(notes) != 0 {
+		t.Fatalf("%v %q", err, notes)
+	}
+	for _, tc := range []struct{ active, enabled bool }{{true, true}, {false, false}, {false, true}} {
+		manager.state.Active, manager.state.Enabled, manager.calls, notes = tc.active, tc.enabled, nil, nil
+		if _, err := a.repairLauncherArtifact(project, done); err != nil {
+			t.Fatal(err)
+		}
+		_, note := launcherWindowsTestStatus(t, f)
+		for _, said := range []string{strings.Join(notes, "\n"), note} {
+			if stopped := tc.enabled && !tc.active; strings.Contains(said, "is enabled but not running") != stopped || strings.Contains(said, "launcher install --write --start") != stopped {
+				t.Errorf("%+v: %q", tc, said)
+			}
+		}
+		if calls := strings.Join(manager.calls, "\n"); strings.Contains(calls, "register ") || strings.Contains(calls, "restart ") {
+			t.Errorf("%+v: task calls: %s", tc, calls)
+		}
+	}
+}
+func launcherWindowsTestStatus(t *testing.T, f launcherFixture) (active, note string) {
+	t.Helper()
+	code, out, errs := f.run(t, "status")
+	var status struct{ Active, Note string }
+	if err := json.Unmarshal([]byte(out), &status); code != 0 || err != nil {
+		t.Fatalf("exit %d: %v %s", code, err, errs)
+	}
+	return status.Active, status.Note
+}
+
 // Each drift case is an independent root so native whole-root scheduling can
 // place it without a many-fixture indivisible straggler. Assertions stay shared.
 func TestLauncherWindowsRepairTakesOverWhetherTheTaskIsEnabled(t *testing.T) {
@@ -1224,6 +1603,7 @@ func TestLauncherWindowsKnowsEveryReleasedHost(t *testing.T) {
 	// Every text that a release has registered, oldest first, and then the current one.
 	released := []string{
 		"45f04ae3fb1d468f19165d5e7b64d0ef9d4241de45cb7f4db91eca719f59baa5", // 0.2.5 to 0.3.0
+		"cd1e48e1723dc83ef134578e289fc4d591daa609e3731e9014b7197e6341b658", // starts the launcher again
 	}
 	if got := launcherHash([]byte(launcherTestEarlierHost(t))); got != released[0] {
 		t.Fatalf("the fixture is not what 0.2.5 registered: %s", got)

@@ -520,7 +520,9 @@ func (a *app) launcherHintRestart(root *launcherRoot) {
 	if launcherDecode(raw, &meta) != nil {
 		return
 	}
-	if state, err := a.launcherManagerInspect(meta, true); err == nil && state.Active == "active" {
+	state, err := a.launcherManagerInspect(meta, true)
+	// On Windows also one that is about to be started again keeps its old definition.
+	if err == nil && (state.Active == "active" || runtime.GOOS == "windows" && state.Active == "activating") {
 		a.warn("launcher %s is still running what it was started with; to restart it, which ends its ACP sessions, run %s", meta.Profile, launcherInstallCommand(meta, true))
 	}
 }

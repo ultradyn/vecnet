@@ -4,6 +4,13 @@ package localruntime
 
 // The hidden scheduler action owns a kill-on-close job containing Node. A
 // scheduler stop therefore cannot strand delivery from the previous release.
+//
+// Task Scheduler does not start an action again that ran, so the script starts Node
+// again after it ended with an error, in a new job. It stops with a Node that ended
+// in order, or before its acknowledgement, which the check of a start must see at
+// once. When Node itself cannot be started, for example while an installer replaces
+// it, only delivery that ran before is retried. Another program can have the
+// acknowledgement open for a moment, so it is read again.
 const windowsHost = `param([Parameter(Mandatory=$true)][string]$Node,[Parameter(Mandatory=$true)][string]$HomePath,[Parameter(Mandatory=$true)][string]$WindowsRoot,[Parameter(Mandatory=$true)][string]$ReleasePath)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
@@ -11,6 +18,7 @@ $source=@"
 using System;
 using System.Runtime.InteropServices;
 public static class VecnetDeliveryJob {
+ public static UInt32 Id;
  [StructLayout(LayoutKind.Sequential)] struct Basic { public Int64 PerProcessUserTimeLimit,PerJobUserTimeLimit; public UInt32 LimitFlags; public UIntPtr MinimumWorkingSetSize,MaximumWorkingSetSize; public UInt32 ActiveProcessLimit; public UIntPtr Affinity; public UInt32 PriorityClass,SchedulingClass; }
  [StructLayout(LayoutKind.Sequential)] struct IO { public UInt64 ReadOperationCount,WriteOperationCount,OtherOperationCount,ReadTransferCount,WriteTransferCount,OtherTransferCount; }
  [StructLayout(LayoutKind.Sequential)] struct Extended { public Basic BasicLimitInformation; public IO IoInfo; public UIntPtr ProcessMemoryLimit,JobMemoryLimit,PeakProcessMemoryUsed,PeakJobMemoryUsed; }
@@ -31,7 +39,7 @@ public static class VecnetDeliveryJob {
   try {
    if(!CreateProcess(app,new System.Text.StringBuilder(command),IntPtr.Zero,IntPtr.Zero,false,0x08000404,block,cwd,ref startup,out info)) throw new System.ComponentModel.Win32Exception();
    if(!AssignProcessToJobObject(job,info.process) || ResumeThread(info.thread)==UInt32.MaxValue) {TerminateProcess(info.process,1);CloseHandle(info.process);throw new System.ComponentModel.Win32Exception();}
-   return info.process;
+   Id=info.processId; return info.process;
   } finally {Marshal.FreeHGlobal(block);if(info.thread!=IntPtr.Zero)CloseHandle(info.thread);}
  }
  public static int Wait(IntPtr process) { UInt32 code; if(WaitForSingleObject(process,UInt32.MaxValue)!=0 || !GetExitCodeProcess(process,out code)) throw new System.ComponentModel.Win32Exception(); return unchecked((int)code); }
@@ -39,15 +47,27 @@ public static class VecnetDeliveryJob {
 "@
 Add-Type -TypeDefinition $source
 function QuoteArg([string]$s) { return '"'+[regex]::Replace([regex]::Replace($s,'(\\*)"','$1$1\"'),'(\\+)$','$1$1')+'"' }
-$job=[VecnetDeliveryJob]::Create()
-$child=[IntPtr]::Zero
-try {
- $command=(QuoteArg $Node)+' --disable-warning=ExperimentalWarning --experimental-strip-types '+(QuoteArg (Join-Path $ReleasePath 'windows-delivery.mjs'))+' '+(QuoteArg $HomePath)+' '+(QuoteArg $WindowsRoot)
- $envBlock=@(('HOME='+$HomePath),('PATH='+(Split-Path $Node)+';'+(Join-Path $WindowsRoot 'System32')),('SystemRoot='+$WindowsRoot),('USERPROFILE='+$HomePath),'VECNET_LOCAL_MAINTENANCE=0',('WINDIR='+$WindowsRoot))
- $child=[VecnetDeliveryJob]::Start($job,$Node,$command,$ReleasePath,$envBlock)
- $code=[VecnetDeliveryJob]::Wait($child)
-} catch { [Console]::Error.WriteLine('managed Codex delivery host failed'); $code=1 }
-finally { [void][VecnetDeliveryJob]::CloseHandle($job);if($child -ne [IntPtr]::Zero){[void][VecnetDeliveryJob]::CloseHandle($child)} }
+$command=(QuoteArg $Node)+' --disable-warning=ExperimentalWarning --experimental-strip-types '+(QuoteArg (Join-Path $ReleasePath 'windows-delivery.mjs'))+' '+(QuoteArg $HomePath)+' '+(QuoteArg $WindowsRoot)
+$envBlock=@(('HOME='+$HomePath),('PATH='+(Split-Path $Node)+';'+(Join-Path $WindowsRoot 'System32')),('SystemRoot='+$WindowsRoot),('USERPROFILE='+$HomePath),'VECNET_LOCAL_MAINTENANCE=0',('WINDIR='+$WindowsRoot))
+$ack=Join-Path (Split-Path $ReleasePath) 'delivery-active.json'
+$wait=10;$ran=$false
+while($true) {
+ $job=[IntPtr]::Zero;$child=[IntPtr]::Zero;$clock=[Diagnostics.Stopwatch]::StartNew()
+ try {
+  $job=[VecnetDeliveryJob]::Create()
+  $child=[VecnetDeliveryJob]::Start($job,$Node,$command,$ReleasePath,$envBlock)
+  $code=[VecnetDeliveryJob]::Wait($child)
+ } catch { [Console]::Error.WriteLine('managed Codex delivery host failed'); $code=1 }
+ finally { foreach($handle in $job,$child){if($handle -ne [IntPtr]::Zero){[void][VecnetDeliveryJob]::CloseHandle($handle)}} }
+ if($code -eq 0){break}
+ if($child -ne [IntPtr]::Zero){
+  $ran=$false
+  foreach($n in 1..5){try{$v=[IO.File]::ReadAllText($ack)|ConvertFrom-Json;$ran=$v.pid -eq [VecnetDeliveryJob]::Id -and $v.release -eq $ReleasePath;break}catch{Start-Sleep -Milliseconds 100}}
+ }
+ if(!$ran){break}
+ if($clock.Elapsed.TotalMinutes -ge 10){$wait=10}
+ Start-Sleep -Seconds $wait;$wait=[Math]::Min(2*$wait,300)
+}
 exit $code
 `
 

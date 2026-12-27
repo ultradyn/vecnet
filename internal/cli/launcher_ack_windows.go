@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 	"unsafe"
@@ -114,27 +115,57 @@ func launcherPinStartProcesses(ack launcherStartAck, powershell string) (launche
 	}
 	// Pin both process handles, then verify the acknowledged child really has
 	// this host as its parent. PID reuse cannot satisfy the host creation check.
-	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	child, err := launcherIsChild(ack.PID, ack.HostPID)
 	if err != nil {
 		return fail(err)
 	}
-	defer windows.CloseHandle(snapshot)
-	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
-	found := false
-	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
-		if entry.ProcessID == ack.PID {
-			found = entry.ParentProcessID == ack.HostPID
-			break
-		}
-	}
-	if !found || !p.alive() {
+	if !child || !p.alive() {
 		return fail(errors.New("launcher acknowledgement is not a live scheduled child"))
 	}
 	return p, nil
 }
+
+// launcherHostWaits reports that the script of the running task is between two runs
+// of its launcher: the last acknowledgement is from this script, and the process that
+// wrote it has gone. engine is the process id of the script.
+func launcherHostWaits(def launcherTaskDefinition, engine uint32) bool {
+	dir := filepath.Dir(def.Args[4])
+	root, err := launcherOpenDir(dir, dir, false)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	raw, err := launcherReadFromNode(root, "launcher-active.json")
+	var ack launcherStartAck
+	if err != nil || launcherDecode(raw, &ack) != nil || engine == 0 || ack.HostPID != engine || ack.HostCreated != procStart(int(engine)) {
+		return false
+	}
+	child, err := launcherIsChild(ack.PID, engine)
+	return err == nil && !child
+}
+
+// launcherIsChild reports whether the process runs and has this parent.
+func launcherIsChild(pid, parent uint32) (bool, error) {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseHandle(snapshot)
+	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if entry.ProcessID == pid {
+			return entry.ParentProcessID == parent, nil
+		}
+	}
+	if err != windows.ERROR_NO_MORE_FILES {
+		return false, err
+	}
+	return false, nil
+}
 func (c *launcherScheduler) waitForStart(ctx context.Context, before launcherSchedulerReply, request launcherStartRequest, def launcherTaskDefinition, root *launcherRoot) error {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	ended := errors.New("the launcher ended with an error right after its start; its task goes on and starts it again")
 	for {
 		final, err := c.inspect(ctx, def.Name)
 		if err != nil {
@@ -164,7 +195,13 @@ func (c *launcherScheduler) waitForStart(ctx context.Context, before launcherSch
 				if e != nil {
 					return e
 				}
+				if launcherHostWaits(def, ack.HostPID) {
+					return ended
+				}
 				return errors.New("launcher scheduled child exited or changed during activation")
+			}
+			if launcherHostWaits(def, ack.HostPID) {
+				return ended
 			}
 		}
 		if final.State != 4 && final.State != 2 {

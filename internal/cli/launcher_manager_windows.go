@@ -93,7 +93,7 @@ func launcherTaskHost(def launcherTaskDefinition) string {
 
 // launcherTaskScript is all of the host that does not depend on the launcher.
 func launcherTaskScript() string {
-	return "$launcherBootstrap='" + base64.StdEncoding.EncodeToString([]byte(launcherWindowsBootstrap)) + "'\n" + launcherWindowsHost
+	return "$launcherBootstrap=@'\n" + launcherWindowsBootstrap + "'@\n" + launcherWindowsHost
 }
 func (c *launcherScheduler) definition(def launcherTaskDefinition) launcherSchedulerTask {
 	return launcherSchedulerTask{Name: def.Name, SID: c.sid, Description: "vecnet managed profile launcher v1", Command: c.powershell, Arguments: launcherHostArguments + launcherEncodePowerShell(launcherTaskHost(def)), Directory: def.Directory}
@@ -192,7 +192,9 @@ func (c *launcherScheduler) Inspect(ctx context.Context, name string) (launcherT
 	if reply.State != 1 && reply.State != 3 && reply.State != 4 {
 		return state, errors.New("launcher Task Scheduler state is uncertain")
 	}
-	state.Definition, err = c.project(reply.Task)
+	if state.Definition, err = c.project(reply.Task); err == nil && state.Active {
+		state.Waiting = launcherHostWaits(state.Definition, reply.EnginePID)
+	}
 	return state, err
 }
 func (c *launcherScheduler) Register(ctx context.Context, def launcherTaskDefinition, enabled bool) error {
@@ -317,41 +319,75 @@ if(!$t){@{engine_pid=0;instance='';exists=$false;safe=$true;enabled=$false;state
 else{$p=ProjectTask $t;@{engine_pid=$engine;instance=$instance;exists=$true;safe=((SafeTask $t) -and $null -ne $p);enabled=[bool]$t.Enabled;state=[int]$t.State;xml=[string]$t.Xml;task=$p}|ConvertTo-Json -Compress -Depth 8}
 `
 
-// The host joins its own kill-on-close job before starting Node. Descendants
-// inherit containment from birth, so a scheduler stop cannot orphan backends.
+// The host starts Node, and again after it ended with an error, because Task
+// Scheduler does not start an action again that ran. It stops with a launcher that
+// ended in order (0) or for good (3), or before its acknowledgement, which a start
+// that is being checked must see at once. When Node itself cannot be started, for
+// example while an installer replaces it, only a launcher that ran before is retried.
+// Another program can have the acknowledgement open for a moment, so it is read again.
+//
+// Each run has a kill-on-close job of its own, so that nothing of it is left beside
+// the next one. The host is in another one, so that a scheduler stop also ends a Node
+// that is not in its job yet. That handle stays open: closing it ends the host.
+//
+// Every character here takes 2.7 of the command line, whose length is limited. So the
+// structures are arrays, laid out as on 64-bit Windows, the only one vecnet is built
+// for: 144 bytes of job limits with the flags at 16 (0x2000, kill on close), 104 of
+// STARTUPINFO, which begins with its size, and PROCESS_INFORMATION, the handles of
+// process and thread and then both ids. The process flags are no window, a Unicode
+// environment and suspended.
 const launcherWindowsHost = `$ErrorActionPreference='Stop'
 $d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($launcherData))|ConvertFrom-Json
-$source=@"
-using System;using System.Diagnostics;using System.Runtime.InteropServices;
+Add-Type -TypeDefinition @"
+using System;using System.Runtime.InteropServices;using System.Text;
 public static class VecnetLauncherJob {
- [StructLayout(LayoutKind.Sequential)] struct Basic {public Int64 A,B;public UInt32 Flags;public UIntPtr C,D;public UInt32 E;public UIntPtr F;public UInt32 G,H;}
- [StructLayout(LayoutKind.Sequential)] struct IO {public UInt64 A,B,C,D,E,F;}
- [StructLayout(LayoutKind.Sequential)] struct Extended {public Basic Basic;public IO IO;public UIntPtr A,B,C,D;}
- [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr a,string n);
- [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetInformationJobObject(IntPtr j,int c,ref Extended i,uint n);
- [DllImport("kernel32.dll",SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr j,IntPtr p);
- [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
- public static IntPtr Enter(){var h=CreateJobObject(IntPtr.Zero,null);if(h==IntPtr.Zero)throw new System.ComponentModel.Win32Exception();var x=new Extended();x.Basic.Flags=0x2000;if(!SetInformationJobObject(h,9,ref x,(uint)Marshal.SizeOf(x))||!AssignProcessToJobObject(h,Process.GetCurrentProcess().Handle)){CloseHandle(h);throw new System.ComponentModel.Win32Exception();}return h;}
+ const string K="kernel32.dll";public static int Id;
+ [DllImport(K)] static extern IntPtr CreateJobObjectW(IntPtr a,IntPtr n);
+ [DllImport(K)] static extern bool SetInformationJobObject(IntPtr j,int c,byte[] i,int n);
+ [DllImport(K)] static extern bool AssignProcessToJobObject(IntPtr j,IntPtr p);
+ [DllImport(K,CharSet=CharSet.Unicode)] static extern bool CreateProcessW(string a,StringBuilder c,IntPtr p,IntPtr t,bool h,int f,byte[] e,string d,byte[] s,[Out] IntPtr[] i);
+ [DllImport(K)] static extern int ResumeThread(IntPtr t);
+ [DllImport(K)] static extern bool TerminateProcess(IntPtr p,int c);
+ [DllImport(K)] static extern int WaitForSingleObject(IntPtr p,int m);
+ [DllImport(K)] static extern bool GetExitCodeProcess(IntPtr p,ref int c);
+ [DllImport(K)] static extern IntPtr GetCurrentProcess();
+ [DllImport(K)] static extern bool CloseHandle(IntPtr h);
+ static void Need(bool ok){if(!ok)throw new Exception();}
+ static IntPtr Job(){var j=CreateJobObjectW(IntPtr.Zero,IntPtr.Zero);var x=new byte[144];x[17]=0x20;Need(SetInformationJobObject(j,9,x,144));return j;}
+ public static void Enter(){Need(AssignProcessToJobObject(Job(),GetCurrentProcess()));}
+ public static int Run(string node,string command,string cwd,string env){
+  Id=0;int code=1;var s=new byte[104];s[0]=104;var p=new IntPtr[3];var job=Job();
+  try{
+   Need(CreateProcessW(node,new StringBuilder(command),IntPtr.Zero,IntPtr.Zero,false,0x08000404,Encoding.Unicode.GetBytes(env),cwd,s,p));
+   if(!AssignProcessToJobObject(job,p[0])){TerminateProcess(p[0],1);Need(false);}
+   Need(ResumeThread(p[1])>=0);Id=(int)p[2].ToInt64();
+   Need(WaitForSingleObject(p[0],-1)==0&&GetExitCodeProcess(p[0],ref code));return code;
+  }finally{CloseHandle(job);CloseHandle(p[0]);CloseHandle(p[1]);}
+ }
 }
 "@
-Add-Type -TypeDefinition $source
 function QuoteArg([string]$s){return '"'+[regex]::Replace([regex]::Replace($s,'(\\*)"','$1$1\"'),'(\\+)$','$1$1')+'"'}
-$profile=Split-Path -Parent $d.args[4];$requestPath=Join-Path $profile 'launcher-start.json';$definitionSHA=[Security.Cryptography.SHA256]::Create();try{$definitionHash=([BitConverter]::ToString($definitionSHA.ComputeHash([Convert]::FromBase64String($launcherData)))).Replace('-','').ToLowerInvariant()}finally{$definitionSHA.Dispose()}
-$request=@{schema=1;token=[Guid]::NewGuid().ToString('N');task=$d.name;definition_sha256=$definitionHash}
-if(Test-Path -LiteralPath $requestPath){$candidate=[IO.File]::ReadAllText($requestPath)|ConvertFrom-Json;if($candidate.schema -eq 1 -and $candidate.task -ceq $d.name -and $candidate.definition_sha256 -ceq $definitionHash){$request=$candidate}}
-$boot=@{args=$d.args;request=$request;host_pid=$PID;host_created=([Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().ToFileTimeUtc().ToString());ack=(Join-Path $profile 'launcher-active.json')}|ConvertTo-Json -Compress -Depth 8
-$job=[VecnetLauncherJob]::Enter();$p=New-Object Diagnostics.Process
-try{
- $p.StartInfo.FileName=$d.executable;$p.StartInfo.Arguments='--disable-warning=ExperimentalWarning --input-type=module --eval '+(QuoteArg ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($launcherBootstrap))));$p.StartInfo.WorkingDirectory=$d.directory;$p.StartInfo.UseShellExecute=$false;$p.StartInfo.CreateNoWindow=$true
- $p.StartInfo.EnvironmentVariables.Clear();foreach($v in $d.environment.PSObject.Properties){$p.StartInfo.EnvironmentVariables[$v.Name]=[string]$v.Value}
- $p.StartInfo.EnvironmentVariables['VECNET_LAUNCHER_BOOTSTRAP']=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($boot))
- foreach($key in @('SystemRoot','WINDIR','TEMP','TMP')){if([Environment]::GetEnvironmentVariable($key)){$p.StartInfo.EnvironmentVariables[$key]=[Environment]::GetEnvironmentVariable($key)}}
- if(!$p.Start()){throw 'cannot start launcher'};$p.WaitForExit();$code=$p.ExitCode
-}catch{[Console]::Error.WriteLine('managed launcher host failed');$code=1}
-finally{$p.Dispose()}
-# Keep the job handle until process teardown: closing a kill-on-close job while
-# its host is still inside it would destroy the intended Node exit status.
-# Windows closes the handle on host exit/termination, containing all descendants.
+$dir=Split-Path -Parent $d.args[4];$requestPath=Join-Path $dir 'launcher-start.json';$ack=Join-Path $dir 'launcher-active.json'
+$hash=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Convert]::FromBase64String($launcherData))).Replace('-','').ToLowerInvariant()
+$request=@{schema=1;token=[Guid]::NewGuid().ToString('N');task=$d.name;definition_sha256=$hash}
+if(Test-Path -LiteralPath $requestPath){$r=[IO.File]::ReadAllText($requestPath)|ConvertFrom-Json;if($r.schema -eq 1 -and $r.task -ceq $d.name -and $r.definition_sha256 -ceq $hash){$request=$r}}
+$created=[Diagnostics.Process]::GetCurrentProcess().StartTime.ToFileTimeUtc().ToString()
+$boot=@{args=$d.args;request=$request;host_pid=$PID;host_created=$created;ack=$ack}|ConvertTo-Json -Compress -Depth 8
+$command=(QuoteArg $d.executable)+' --disable-warning=ExperimentalWarning --input-type=module --eval '+(QuoteArg $launcherBootstrap)
+[string[]]$vars=@($d.environment.PSObject.Properties|ForEach-Object {$_.Name+'='+$_.Value})+('VECNET_LAUNCHER_BOOTSTRAP='+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($boot)))
+foreach($key in 'SystemRoot','WINDIR','TEMP','TMP'){$v=[Environment]::GetEnvironmentVariable($key);if($v){$vars+=$key+'='+$v}}
+[Array]::Sort($vars,[StringComparer]::OrdinalIgnoreCase);$block=($vars -join [char]0)+[char]0+[char]0
+[VecnetLauncherJob]::Enter()
+$wait=10;$ran=$false
+while($true){
+ $clock=[Diagnostics.Stopwatch]::StartNew()
+ try{$code=[VecnetLauncherJob]::Run($d.executable,$command,$d.directory,$block)}catch{[Console]::Error.WriteLine('managed launcher host failed');$code=1}
+ if($code -eq 0 -or $code -eq 3){break}
+ if([VecnetLauncherJob]::Id){$ran=$false;foreach($n in 1..5){try{$a=[IO.File]::ReadAllText($ack)|ConvertFrom-Json;$ran=$a.pid -eq [VecnetLauncherJob]::Id -and $a.host_pid -eq $PID -and $a.host_created -ceq $created;break}catch{Start-Sleep -Milliseconds 100}}}
+ if(!$ran){break}
+ if($clock.Elapsed.TotalMinutes -ge 10){$wait=10}
+ Start-Sleep -Seconds $wait;$wait=[Math]::Min(2*$wait,300)
+}
 exit $code
 `
 

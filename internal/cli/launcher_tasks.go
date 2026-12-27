@@ -27,8 +27,27 @@ type launcherTaskDefinition struct {
 }
 type launcherTaskState struct {
 	Exists, Active, Enabled bool
-	Definition              launcherTaskDefinition
+	// Waiting is set for an active task whose launcher ended with an error and has
+	// not been started again yet.
+	Waiting    bool
+	Definition launcherTaskDefinition
 }
+
+// status is the state in the words of systemd.
+func (s launcherTaskState) status() (active, enabled string) {
+	active, enabled = "inactive", "disabled"
+	if s.Active {
+		active = "active"
+	}
+	if s.Waiting {
+		active = "activating"
+	}
+	if s.Enabled {
+		enabled = "enabled"
+	}
+	return active, enabled
+}
+
 type launcherTaskController interface {
 	Inspect(context.Context, string) (launcherTaskState, error)
 	Register(context.Context, launcherTaskDefinition, bool) error
@@ -113,7 +132,7 @@ func launcherWindowsManagerExec(state launcherManagerState, meta launcherManaged
 	want, err := launcherExpectedTask(meta)
 	return err == nil && reflect.DeepEqual(actual, want)
 }
-func (a *app) launcherWindowsManagerInspect(meta launcherManaged, _ bool) (launcherManagerState, error) {
+func (a *app) launcherWindowsManagerInspect(meta launcherManaged, recovering bool) (launcherManagerState, error) {
 	expected, err := launcherExpectedTask(meta)
 	if err != nil {
 		return launcherManagerState{}, err
@@ -132,12 +151,15 @@ func (a *app) launcherWindowsManagerInspect(meta launcherManaged, _ bool) (launc
 	if err = launcherValidateTask(state.Definition); err != nil {
 		return launcherManagerState{}, err
 	}
-	active, enabled := "inactive", "disabled"
-	if state.Active {
-		active = "active"
-	}
-	if state.Enabled {
-		enabled = "enabled"
+	active, enabled := state.status()
+	if !recovering {
+		// Where an installation is only looked at, or a repair is done with it.
+		if state.Waiting {
+			return launcherManagerState{}, fmt.Errorf("the launcher does not stay up: it ended with an error and is about to be started again; to restart it at once, run %s", launcherInstallCommand(meta, true))
+		}
+		if state.Enabled && !state.Active && a.repairNote != nil {
+			a.repairNote("launcher " + meta.Profile + " " + launcherStopped(meta))
+		}
 	}
 	return launcherManagerState{Active: active, Enabled: enabled, Fragment: meta.UnitPath, Exec: string(launcherManagedJSON(state.Definition))}, nil
 }
@@ -223,7 +245,7 @@ func (a *app) launcherWindowsPrepareInstall(p launcherPaths, raw []byte, enable,
 		if e != nil {
 			return e
 		}
-		if !final.Exists || !reflect.DeepEqual(final.Definition, def) || final.Enabled != enabled || (start && !final.Active) || (!start && !now.Active && final.Active) {
+		if !final.Exists || !reflect.DeepEqual(final.Definition, def) || final.Enabled != enabled || (start && (!final.Active || final.Waiting)) || (!start && !now.Active && final.Active) {
 			return errors.New("launcher task final installation verification failed")
 		}
 		return nil
@@ -287,7 +309,7 @@ func (a *app) launcherWindowsManagerRestart(meta launcherManaged) error {
 }
 func (a *app) launcherWindowsStatus(p launcherPaths, configured, installed bool, m launcherInstall) error {
 	active, enabled := "unknown", "unknown"
-	managerError := ""
+	managerError, note := "", ""
 	if installed {
 		ctl, err := newLauncherTaskController(a)
 		if err == nil {
@@ -298,12 +320,17 @@ func (a *app) launcherWindowsStatus(p launcherPaths, configured, installed bool,
 				if !state.Exists {
 					active, enabled = "not-found", "not-found"
 				} else {
-					active, enabled = "inactive", "disabled"
-					if state.Active {
-						active = "active"
-					}
-					if state.Enabled {
-						enabled = "enabled"
+					active, enabled = state.status()
+					switch {
+					case state.Waiting:
+						note = "the launcher ended with an error and is about to be started again"
+					case state.Enabled && !state.Active:
+						var meta launcherManaged
+						raw, e := launcherReadPath(filepath.Join(filepath.Dir(p.Manifest), "managed.json"), true)
+						if e != nil || launcherDecode(raw, &meta) != nil {
+							meta = launcherManaged{Profile: p.Name, Node: m.Node, SourceDefault: true, PublicBinDefault: true}
+						}
+						note = "the launcher " + launcherStopped(meta)
 					}
 				}
 			}
@@ -313,7 +340,17 @@ func (a *app) launcherWindowsStatus(p launcherPaths, configured, installed bool,
 			managerError = fmt.Sprint(err)
 		}
 	}
-	return a.emitValue(map[string]any{"profile": p.Name, "configured": configured, "installed": installed, "config_path": p.Config, "unit": p.Unit, "manager": "windows-task-scheduler", "active": active, "enabled": enabled, "runtime": m, "manager_error": managerError})
+	report := map[string]any{"profile": p.Name, "configured": configured, "installed": installed, "config_path": p.Config, "unit": p.Unit, "manager": "windows-task-scheduler", "active": active, "enabled": enabled, "runtime": m, "manager_error": managerError}
+	if note != "" {
+		report["note"] = note
+	}
+	return a.emitValue(report)
+}
+
+// launcherStopped is about an enabled launcher whose task does not run. A repair does
+// not start it, because its user may have stopped it.
+func launcherStopped(meta launcherManaged) string {
+	return "is enabled but not running; it starts at the next logon; to start it now, run " + launcherInstallCommand(meta, true)
 }
 
 func launcherNodeOutput(ctx context.Context, node string) ([]byte, error) {
