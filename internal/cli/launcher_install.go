@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/connectors"
+	"github.com/XertroV/vecnet/internal/localruntime"
 	"github.com/XertroV/vecnet/internal/platform"
 )
 
@@ -509,13 +510,17 @@ func launcherSystemdQuote(s string, argument bool) (string, error) {
 }
 
 func launcherUnit(template []byte, m launcherInstall, config, vecnetConfig, home, path string) (string, error) {
+	return launcherUnitWith(template, m, config, vecnetConfig, home, path, false)
+}
+
+func launcherUnitWith(template []byte, m launcherInstall, config, vecnetConfig, home, path string, doubleNodeDollar bool) (string, error) {
 	if runtime.GOOS == "windows" {
 		return launcherWindowsUnit(m, config, vecnetConfig, home, path)
 	}
 	unit := string(template)
 	replacements := []string{}
 	for key, value := range map[string]string{"NODE": m.Node, "ENTRY": m.Entry, "CONFIG": config, "ENV_VECNET_BIN": "VECNET_BIN=" + m.VecnetBin, "ENV_VECNET_CONFIG": "VECNET_CONFIG=" + vecnetConfig, "ENV_HOME": "HOME=" + home, "ENV_PATH": "PATH=" + path} {
-		q, err := launcherSystemdQuote(value, key == "ENTRY" || key == "CONFIG")
+		q, err := launcherSystemdQuote(value, key == "ENTRY" || key == "CONFIG" || doubleNodeDollar && key == "NODE")
 		if err != nil {
 			return "", err
 		}
@@ -601,6 +606,11 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	node, err = launcherFindExecutable(node, searchPath, launcherPinNode)
 	if err != nil {
 		return err
+	}
+	if runtime.GOOS == "linux" {
+		if bad := localruntime.SystemdUnstartable(node); bad != "" {
+			return usageErr(fmt.Sprintf("launcher Node path has %s, and systemd starts no such program; pass --node /absolute/path/to/node without it", bad))
+		}
 	}
 	bin := o.str("vecnet-bin")
 	if bin == "" {
