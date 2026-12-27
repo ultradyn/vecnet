@@ -409,7 +409,7 @@ export default definePlugin<CodexConfig>({
       private async ensureForLookup(clientId: string, unpark = true) {
         try { await this.ensure(unpark); }
         catch (e) {
-          if (!this.o.initialSent && !unanswered.has(clientId)) {
+          if (clientId === this.o.tag + '-initial' && !this.o.initialSent && !unanswered.has(clientId)) {
             if (noRollout(e, this.ref.id)) throw new PromptNeverTaken('the launch instructions never reached Codex; launch again if the work is still needed');
             // A Codex that starts again forgets the policy of a thread without a turn.
             if (e instanceof EffectivePolicyRefusal && await untouched(this.ref.id).catch(() => false)) throw new PromptNeverTaken(
@@ -428,7 +428,7 @@ export default definePlugin<CodexConfig>({
         let absent = !unanswered.has(clientId), newest: string | undefined;
         const look = (turn: Obj, unread: boolean) => ({ id: turn.id as string, held: holds(turn, clientId), doubt: unread || turn.status === 'inProgress' });
         const terminal = (e: unknown) => {
-          if (!this.o.initialSent && !unanswered.has(clientId) && noRollout(e, this.ref.id)) throw new PromptNeverTaken('the launch instructions never reached Codex; launch again if the work is still needed');
+          if (clientId === this.o.tag + '-initial' && !this.o.initialSent && !unanswered.has(clientId) && noRollout(e, this.ref.id)) throw new PromptNeverTaken('the launch instructions never reached Codex; launch again if the work is still needed');
           if (keeps(e, this.o)) throw sessionKept(e, this.o);
         };
         const probe = async () => {

@@ -3194,3 +3194,50 @@ test('startInitial verifies effective policy after a disconnect and sends no tur
   assert.equal(thread.turns.length, 0);
   ac.abort();
 });
+
+test('an unsure follow-up after skipping the launch prompt reports policy refusal instead of PromptNeverTaken', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  // 1. Direct handle check while initialSent is still false on a zero-turn thread.
+  const f0 = await fixture(t), b0 = await f0.create();
+  f0.daemon.failNext('turn/start', 'drop');
+  const h0 = await b0.launch(f0.spec(), f0.hooks), t0 = f0.daemon.threads.get(h0.ref.id)!;
+  f0.daemon.failNext('turn/start', 'drop');
+  await assert.rejects(h0.send(input(['after-skip']), 'start'));
+  const origEffective = { ...t0.effective! };
+  t0.effective!.sandbox = { type: 'readOnly', networkAccess: false };
+  await assert.rejects(h0.send(input(['after-skip']), 'start'), (e: unknown) =>
+    e instanceof SessionRefused && e.unconfirmed === true && /Codex effective sandbox mismatch/.test(e.message));
+  t0.effective = origEffective;
+  f0.daemon.failNext('thread/resume', { code: -32600, message: `no rollout found for thread id ${h0.ref.id}` });
+  await assert.rejects(h0.send(input(['after-skip']), 'start'), (e: unknown) =>
+    e instanceof CodexRpcError && e.code === -32600);
+
+  // 2. End-to-end daemonHarness: skipLaunchPrompt dispatches a follow-up before streamRetry runs turns(withoutPrompt).
+  const s = await daemonHarness(t), { f, h } = s;
+  f.daemon.failNext('turn/start', 'drop');
+  const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+  await h.push('delivery', first);
+  await until(() => h.statuses(jobId).length === 2, 'running job');
+  f.daemon.setMethodUnavailable('thread/turns/list', { code: -32603, message: 'broken' });
+  await s.restart();
+
+  const d = message(thread, REQUESTER, 'follow-up after skipped launch');
+  await h.push('delivery', d);
+  await until(() => h.inspect(l => l.inputs(jobId, ['buffered']).length === 1), 'follow-up buffered');
+
+  f.daemon.failNext('turn/start', 'drop');
+  for (let n = 0; n < 30 && !h.inspect(l => l.job(jobId)!.turnCursor); n++) { h.clock.advance(30_000); await settle(10); }
+  assert.equal(h.inspect(l => l.job(jobId)!.turnCursor), '{"withoutPrompt":true}');
+  await until(() => h.inspect(l => l.inputs(jobId, ['sending']).length === 1), 'follow-up entered sending');
+
+  // History recovers, Codex disconnects, and policy changes while initialSent is still false (streamRetry is 30 s away).
+  f.daemon.setMethodUnavailable('thread/turns/list');
+  f.daemon.disconnect();
+  await settle(20);
+  s.thread().effective!.sandbox = { type: 'readOnly', networkAccess: false };
+
+  for (let n = 0; n < 15 && !s.receipts(d.delivery_id).length; n++) { h.clock.advance(1000); await settle(10); }
+  assert.deepEqual(s.receipts(d.delivery_id), [{ delivery_id: d.delivery_id, state: 'failed', note: 'unconfirmed' }]);
+  const notes = h.replies(thread).filter(r => r.idempotency_key.includes('.unconfirmed.') && r.content.text.includes(d.message.message_id));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].content.text, /Codex effective sandbox mismatch/);
+});
