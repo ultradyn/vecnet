@@ -699,7 +699,10 @@ that gate so all 15 Go lanes enter GitHub's queue before the seven post-Go
 Windows jobs even on cold-compile runs (eliminating the cold-compile tie where
 a fast `test-node (windows-2025)` finished before a 105s compile).
 
-In random-speed queue simulations calibrated to both trials (`mc8.mjs`, 4,000
+Two hosted trials of the 46-job layout (`1022ace8`) began their preflight audit
+at 194s (run 52176812217) and 217s (run 52177382943).
+
+In random-speed queue simulations calibrated to the first two trials (4,000
 runs), tag runs refused at 20 runners / 19 runners / 20 runners with a cold Go
 cache / normal runs over 300s with a cold Go cache fall from 48% / 66% / 97% /
 11.5% on the 45-job layout to 11% / 27% / 79% / 1.2% with all five changes.

@@ -282,7 +282,7 @@ test('every system runs each Node group exactly once',()=>{
   const ownerOnly=winNode.findIndex(step=>field(step,'run')==='node scripts/ci/native.mjs --owner-only');
   const nativeInstall=winNode.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs');
   const firstTest=winNode.findIndex(step=>field(step,'run')?.includes('node --test'));
-  assert.ok(autocrlf>=0,'Windows test-node must preserve LF bytes');
+  assert.ok(autocrlf>=0&&autocrlf<firstTest,'Windows test-node must preserve LF bytes before its tests');
   assert.ok(setupNode>=0&&download>setupNode&&restore>download&&temp>restore&&ownerOnly>temp&&nativeInstall>ownerOnly&&firstTest>nativeInstall,'Windows test-node must set up Node first, then download, restore source, stage temp/owner/binary before tests');
   for(const step of winNode)assert.equal(field(step,'timeout-minutes'),'1',step);
  }
@@ -307,7 +307,7 @@ test('every system runs each Node group exactly once',()=>{
   const nativeNode=winExtra.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs');
   const nativeInstall=winExtra.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs');
   const firstSuite=winExtra.findIndex(step=>field(step,'run')?.includes('scripts/ci/suite.mjs'));
-  assert.ok(autocrlf>=0,'Windows extra must preserve LF bytes');
+  assert.ok(autocrlf>=0&&autocrlf<firstSuite,'Windows extra must preserve LF bytes before suite.mjs');
   assert.ok(download>=0&&restore>download&&temp>restore&&ownerOnly>temp&&nativeNode>ownerOnly&&nativeInstall>nativeNode&&firstSuite>nativeInstall,'Windows extra must download, restore source, stage temp/owner, select native Node and install native binary before suite.mjs');
   for(const step of winExtra)assert.equal(field(step,'timeout-minutes'),'1',step);
  }
@@ -320,20 +320,22 @@ test('every system runs each Node group exactly once',()=>{
   assert.ok(parseNeeds(head).includes('target'));
   const autocrlf=e2e.findIndex(step=>field(step,'run')==='git config --global core.autocrlf false'&&field(step,'if')==="runner.os == 'Windows'");
   const checkout=e2e.find(step=>step.includes('actions/checkout@'));
-  assert.ok(autocrlf>=0,'Windows test-e2e must preserve LF bytes');
   assert.ok(checkout,'Linux test-e2e keeps its sparse checkout');
   assert.equal(field(checkout,'if'),"runner.os != 'Windows'");
   assert.equal(field(checkout,'persist-credentials'),'false');
   const folders=block(checkout,'sparse-checkout').trim().split(/\s+/);
   for(const folder of ['connectors','docs/protocol','internal/envelope','npm','scripts'])assert.ok(folders.includes(folder),folder);
   assert.ok(!folders.includes('internal'),'e2e jobs only need internal/envelope');
-  const download=e2e.findIndex(step=>step.includes('actions/download-artifact@')&&field(step,'path')==='dist');
+  // A pattern without merge-multiple puts each artifact into a folder of its own.
+  const download=e2e.findIndex(step=>step.includes('actions/download-artifact@')&&field(step,'path')==='dist'&&field(step,'merge-multiple')==='true'
+   &&field(step,'pattern')==="native-${{ runner.os == 'Windows' && 'win32' || 'linux' }}-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}");
   const restore=e2e.findIndex(step=>field(step,'run')===winSourceRestore&&field(step,'if')==="runner.os == 'Windows'");
   const temp=e2e.findIndex(step=>field(step,'run')==='node scripts/ci/windows-temp.mjs'&&field(step,'if')==="runner.os == 'Windows'");
   const ownerOnly=e2e.findIndex(step=>field(step,'run')==='node scripts/ci/native.mjs --owner-only'&&field(step,'if')==="runner.os == 'Windows'");
   const nativeNode=e2e.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs');
   const nativeInstall=e2e.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs');
   const firstSuite=e2e.findIndex(step=>field(step,'run')?.includes('scripts/ci/suite.mjs'));
+  assert.ok(autocrlf>=0&&autocrlf<firstSuite,'Windows test-e2e must preserve LF bytes before suite.mjs');
   assert.ok(download>=0&&restore>download&&temp>restore&&ownerOnly>temp&&nativeNode>ownerOnly&&nativeInstall>nativeNode&&firstSuite>nativeInstall,'test-e2e must restore source, stage Windows temp/owner, select native Node and install native binary before suite.mjs');
  }
  assert.deepEqual(e2e.map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs e2e 0 (\d+)$/)?.[1],field(step,'if')]).filter(([,group])=>group!==undefined),[0,1,2,3].map(g=>[`e2e complete group ${g+1} of 4`,String(g),undefined]));
