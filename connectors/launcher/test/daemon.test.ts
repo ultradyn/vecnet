@@ -2248,3 +2248,97 @@ test('a queued cancel committed in finishEnd gets a processed receipt even if la
     assert.equal(backend.sessions()[0].settles, 0);
   }
 });
+
+test('reattachAll re-reads each job before reattach so a job ended during an earlier reattach is not processed with a stale snapshot', async t => {
+  // 1. Launching job ended by noAnswer while an earlier job reattaches: keeps reattachPending=true and never gets a second terminal outcome.
+  {
+    const b1 = createFakeBackend({ clock: fakeClock(T0) }), b2 = createFakeBackend({ clock: fakeClock(T0) });
+    Object.defineProperty(b1, 'id', { value: 'b1' }); Object.defineProperty(b2, 'id', { value: 'b2' });
+    let holdB1Reattach!: () => void, b1InReattach!: () => void;
+    const b1Entered = new Promise<void>(r => { b1InReattach = r; }), b1Wait = new Promise<void>(r => { holdB1Reattach = r; });
+    let holdB2Check = false, releaseB2Check!: () => void, b2CheckEntered!: () => void;
+    const b2CheckIn = new Promise<void>(r => { b2CheckEntered = r; }), b2CheckWait = new Promise<void>(r => { releaseB2Check = r; });
+    const origB2Health = b2.health.bind(b2);
+    b2.health = async () => { if (holdB2Check) { b2CheckEntered(); await b2CheckWait; } return origB2Health(); };
+
+    const h = await harness(t, { cfg: {
+      backends: [{ id: 'b1', module: 'unused', config: {} }, { id: 'b2', module: 'unused', config: {} }],
+      policies: { default: { backends: ['b1', 'b2'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 4, max_open_sessions: 4, launches_per_hour: 30 } },
+    } });
+    await h.restart({ backends: new Map([['b1', b1], ['b2', b2]]) });
+    const d1 = launch(h.clock.now(), { backend: 'b1' }), j1 = d1.message.metadata['vecnet.job_id'] as string;
+    await h.push('delivery', d1); await until(() => h.statuses(j1).some(s => s.state === 'running'), 'j1 running');
+
+    let b2LaunchEntered!: () => void, releaseB2Launch!: () => void;
+    const b2In = new Promise<void>(r => { b2LaunchEntered = r; }), b2Rel = new Promise<void>(r => { releaseB2Launch = r; });
+    t.after(() => { releaseB2Launch(); releaseB2Check(); holdB1Reattach(); });
+    const origB2Launch = b2.launch.bind(b2);
+    b2.launch = async (...a) => { b2LaunchEntered(); await b2Rel; return origB2Launch(...a); };
+    const d2 = launch(h.clock.now() + 10_000, { backend: 'b2' }), j2 = d2.message.metadata['vecnet.job_id'] as string, th2 = d2.message.thread_id;
+    await h.push('delivery', d2); await b2In;
+    const c2 = control(th2, j2, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c2.delivery_id, cursor: 'c-f6', threadId: th2, messageId: c2.message.message_id, sender: REQUESTER, delivery: c2, receivedAt: h.clock.now() }));
+    h.daemon.crash();
+
+    holdB2Check = true;
+    const origB1Reattach = b1.reattach.bind(b1);
+    b1.reattach = async (...a) => { b1InReattach(); await b1Wait; return origB1Reattach(...a); };
+    b2.findByTag = async () => null;
+    const restarting = h.restart({ backends: new Map([['b1', b1], ['b2', b2]]) });
+    await b2CheckIn; h.clock.advance(11_000);
+    await b1Entered;
+    await until(() => h.inspect(l => l.job(j2)!.state === 'ended' && l.job(j2)!.reattachPending === true), 'noAnswer ended j2');
+    holdB2Check = false; releaseB2Check(); await settle(20);
+    holdB1Reattach(); await restarting; await settle(40);
+    const j2After = h.inspect(l => l.job(j2)!);
+    assert.equal(j2After.state, 'ended');
+    assert.equal(j2After.terminal, 'cancelled');
+    assert.equal(j2After.reattachPending, true);
+  }
+  // 2. Accepted job ended by noAnswer while an earlier job reattaches: skipped without calling startLaunch or findByTag.
+  {
+    const b1 = createFakeBackend({ clock: fakeClock(T0) }), b2 = createFakeBackend({ clock: fakeClock(T0) });
+    Object.defineProperty(b1, 'id', { value: 'b1' }); Object.defineProperty(b2, 'id', { value: 'b2' });
+    let holdB1Reattach!: () => void, b1InReattach!: () => void;
+    const b1Entered = new Promise<void>(r => { b1InReattach = r; }), b1Wait = new Promise<void>(r => { holdB1Reattach = r; });
+    let holdB2Check = false, releaseB2Check!: () => void, b2CheckEntered!: () => void;
+    const b2CheckIn = new Promise<void>(r => { b2CheckEntered = r; }), b2CheckWait = new Promise<void>(r => { releaseB2Check = r; });
+    const origB2Health = b2.health.bind(b2);
+    b2.health = async () => { if (holdB2Check) { b2CheckEntered(); await b2CheckWait; } return origB2Health(); };
+
+    const h = await harness(t, { cfg: {
+      backends: [{ id: 'b1', module: 'unused', config: {} }, { id: 'b2', module: 'unused', config: {} }],
+      policies: { default: { backends: ['b1', 'b2'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 4, max_open_sessions: 4, launches_per_hour: 30 } },
+    } });
+    await h.restart({ backends: new Map([['b1', b1], ['b2', b2]]) });
+    const d1 = launch(h.clock.now(), { backend: 'b1' }), j1 = d1.message.metadata['vecnet.job_id'] as string;
+    await h.push('delivery', d1); await until(() => h.statuses(j1).some(s => s.state === 'running'), 'j1 running');
+
+    let b2CapsEntered!: () => void, releaseB2Caps!: () => void, holdB2Caps = true;
+    const b2In = new Promise<void>(r => { b2CapsEntered = r; }), b2Rel = new Promise<void>(r => { releaseB2Caps = r; });
+    t.after(() => { releaseB2Caps(); releaseB2Check(); holdB1Reattach(); });
+    const origB2Caps = b2.capabilities.bind(b2);
+    b2.capabilities = async () => { if (holdB2Caps) { holdB2Caps = false; b2CapsEntered(); await b2Rel; } return origB2Caps(); };
+    const d2 = launch(h.clock.now() + 10_000, { backend: 'b2' }), j2 = d2.message.metadata['vecnet.job_id'] as string, th2 = d2.message.thread_id;
+    await h.push('delivery', d2); await b2In;
+    assert.equal(h.inspect(l => l.job(j2)!.state), 'accepted');
+    const c2 = control(th2, j2, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c2.delivery_id, cursor: 'c-f6-acc', threadId: th2, messageId: c2.message.message_id, sender: REQUESTER, delivery: c2, receivedAt: h.clock.now() }));
+    h.daemon.crash();
+
+    holdB2Check = true;
+    let b2Lookups = 0;
+    const origB1Reattach = b1.reattach.bind(b1);
+    b1.reattach = async (...a) => { b1InReattach(); await b1Wait; return origB1Reattach(...a); };
+    b2.findByTag = async () => { b2Lookups++; return null; };
+    b2.launch = async () => { b2Lookups++; throw new Error('must not launch'); };
+    const restarting = h.restart({ backends: new Map([['b1', b1], ['b2', b2]]) });
+    await b2CheckIn; h.clock.advance(11_000);
+    await b1Entered;
+    await until(() => h.inspect(l => l.job(j2)!.state === 'ended' && l.job(j2)!.reattachPending === false), 'noAnswer ended accepted j2');
+    holdB2Check = false; releaseB2Check(); await settle(20);
+    holdB1Reattach(); await restarting; await settle(40);
+    assert.equal(b2Lookups, 0, 'ended accepted job with no pending mark must not be looked up or launched');
+    assert.equal(h.inspect(l => l.job(j2)!.reattachPending), false);
+  }
+});

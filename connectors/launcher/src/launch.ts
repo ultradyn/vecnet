@@ -173,13 +173,19 @@ interface FailureFence { reason: string; branch?: string }
 export async function recoverFailedLaunch(job: JobRow, backend: Backend, deps: LaunchDeps, retryLookup: boolean): Promise<'lost' | 'unreachable'> {
   const store = deps.ledger.kv('launch-failure');
   const fence: FailureFence = JSON.parse(store.get(job.jobId)!);
-  let ref = job.sessionRef;
+  let ref = job.sessionRef, missChecked = false;
   try {
     if (!ref) {
       const found = retryLookup ? await findByTagWithRetry(backend,`vl-${job.jobId}`,deps) : await backend.findByTag(`vl-${job.jobId}`);
       if (found === 'unreachable') { markPending(job.jobId,deps); return 'unreachable'; }
-      if (!found && job.state === 'ended' && !job.sessionRef && !recordEndedLaunchMiss(job.jobId,deps)) return 'unreachable';
-      ref = found;
+      const current = deps.ledger.job(job.jobId)!;
+      if (!found) {
+        if (current.sessionRef) ref = current.sessionRef;
+        else if (current.state === 'ended') {
+          missChecked = true;
+          if (deps.resumes?.(current.backend) !== false && !recordEndedLaunchMiss(job.jobId,deps)) return 'unreachable';
+        }
+      } else ref = found;
     }
     let settled = false;
     if (ref) {
@@ -194,16 +200,26 @@ export async function recoverFailedLaunch(job: JobRow, backend: Backend, deps: L
         if (result.found !== 'none') { await result.handle.settle('lost'); settled = true; }
       }
     }
-    deps.ledger.tx(() => {
+    const beforeClear = deps.ledger.job(job.jobId)!;
+    if (!ref && beforeClear.sessionRef) { markPending(job.jobId,deps); return 'unreachable'; }
+    if (!ref && !missChecked && beforeClear.state === 'ended' && !beforeClear.sessionRef) {
+      missChecked = true;
+      if (deps.resumes?.(beforeClear.backend) !== false && !recordEndedLaunchMiss(job.jobId,deps)) return 'unreachable';
+    }
+    return deps.ledger.tx(() => {
+      const latest = deps.ledger.job(job.jobId)!;
+      if (!ref && latest.sessionRef) { markPending(job.jobId,deps); return 'unreachable' as const; }
+      if (!ref && !missChecked && latest.state === 'ended' && !latest.sessionRef &&
+          deps.resumes?.(latest.backend) !== false && !recordEndedLaunchMiss(job.jobId,deps)) return 'unreachable' as const;
       clearPending(job.jobId,deps);
       const lane = deps.ledger.kv(`lane:${job.jobId}`);
-      if (lane.get('cancel') !== undefined || queuedCancelFor(deps.ledger,job)) {
-        deps.jobs.report(job.jobId,'cancelled',{branch:job.branch,workspace_kept:true});
+      if (lane.get('cancel') !== undefined || queuedCancelFor(deps.ledger,latest)) {
+        deps.jobs.report(job.jobId,'cancelled',{branch:latest.branch,workspace_kept:true});
         lane.delete('ending'); lane.delete('cancel');
       } else deps.jobs.report(job.jobId,'failed',{error:'backend_error',reason:fence.reason,...(settled ? {settled_orphan:true} : {})});
       store.delete(job.jobId);
+      return 'lost' as const;
     });
-    return 'lost';
   } catch {
     markPending(job.jobId,deps);
     return 'unreachable';
@@ -242,7 +258,7 @@ export async function startLaunch(job: JobRow, deps: LaunchDeps, signal?: AbortS
       // Keep the requested branch across a kill before recording a ref, including
       // plugins that cannot report the branch until their next backend read.
       deps.ledger.updateJob(job.jobId,{branch:branch || null});
-      handle = await backend.launch(spec,deps.hooks(job),effectiveSignal);
+      handle = await backend.launch(spec,deps.hooks(deps.ledger.job(job.jobId)!),effectiveSignal);
     } catch (err) {
       if (err instanceof LaunchAborted && deps.ledger.job(job.jobId)?.state === 'ended') {
         clearPending(job.jobId,deps);

@@ -73,39 +73,46 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
   // Read before the backend is asked: what it says before its first check has ended ends no job.
   const wait = deps.unanswered?.(job.backend) ?? false;
   if (wait && (job.state === 'accepted' || deps.ledger.kv('launch-failure').get(job.jobId))) return unreachable(job,deps);
-  if (job.state === 'accepted') return hasCancelFor(deps.ledger,job) ? lost(job,deps) : {job,outcome:'launch_started',result:await startLaunch(job,deps)};
+  if (job.state === 'accepted') {
+    if (hasCancelFor(deps.ledger,job)) return lost(job,deps);
+    const result = await startLaunch(job,deps);
+    return {job:deps.ledger.job(job.jobId)!,outcome:'launch_started',result};
+  }
   if (deps.ledger.kv('launch-failure').get(job.jobId)) {
     const outcome = await recoverFailedLaunch(job,backend,deps,false);
     return {job:deps.ledger.job(job.jobId)!,outcome};
   }
   try {
     const ref = job.sessionRef ?? await backend.findByTag(`vl-${job.jobId}`);
+    const current = deps.ledger.job(job.jobId)!;
     if (!ref) {
-      if (wait) return unreachable(job,deps);
-      const resumes = deps.resumes?.(job.backend) !== false;
-      if (job.state === 'ended' && !job.sessionRef) {
-        if (resumes && !recordEndedLaunchMiss(job.jobId,deps)) return {job:deps.ledger.job(job.jobId)!,outcome:'unreachable'};
-        return lost(job,deps);
+      if (wait) return unreachable(current,deps);
+      const resumes = deps.resumes?.(current.backend) !== false;
+      if (current.state === 'ended' && !current.sessionRef) {
+        if (resumes && !recordEndedLaunchMiss(current.jobId,deps)) return {job:deps.ledger.job(current.jobId)!,outcome:'unreachable'};
+        return lost(current,deps);
       }
-      if (!job.sessionRef && (job.state === 'launching' || job.state === 'settling')) {
-        const rawEnding = deps.ledger.kv(`lane:${job.jobId}`).get('ending');
+      if (!current.sessionRef && (current.state === 'launching' || current.state === 'settling')) {
+        const rawEnding = deps.ledger.kv(`lane:${current.jobId}`).get('ending');
         const ending = rawEnding ? JSON.parse(rawEnding) as StoredEnding : undefined;
         // End the job on the first empty look so the requester gets its result right away,
         // while keeping the pending mark (counting this look as miss 1) for backends whose sessions outlive the launcher.
-        return lost(job,deps,undefined,resumes && (job.state === 'launching' || !ending?.accepted));
+        return lost(current,deps,undefined,resumes && (current.state === 'launching' || !ending?.accepted));
       }
-      return lost(job,deps);
+      return lost(current,deps);
     }
     // Save a discovered ref before the next network call: if that call is
     // unreachable, subsequent retries address this exact session directly.
-    if (!job.sessionRef) deps.ledger.updateJob(job.jobId,{sessionRef:ref});
+    const hadRef = current.sessionRef !== null;
+    if (!hadRef) deps.ledger.updateJob(current.jobId,{sessionRef:ref});
     const result = await backend.reattach(ref,deps.hooks(deps.ledger.job(job.jobId)!));
-    if (result.found === 'none') return wait ? unreachable(job,deps) : gone(job,deps);
-    if (!recordRunning(job,result.handle,deps)) {
+    const afterReattach = deps.ledger.job(job.jobId)!;
+    if (result.found === 'none') return wait ? unreachable(afterReattach,deps) : gone(afterReattach,deps);
+    if (!recordRunning(afterReattach,result.handle,deps)) {
       await settleLateHandle(deps.ledger.job(job.jobId)!,result.handle,deps);
       return {job:deps.ledger.job(job.jobId)!,outcome:'lost'};
     }
-    return {job:deps.ledger.job(job.jobId)!,outcome:job.sessionRef ? result.found : 'adopted',handle:resumingHandle(result.handle,job,deps)};
+    return {job:deps.ledger.job(job.jobId)!,outcome:hadRef ? result.found : 'adopted',handle:resumingHandle(result.handle,afterReattach,deps)};
   } catch (error) {
     const refusal = error instanceof Error ? (error as Error & { [OWNED_LAUNCH_REFUSAL]?: OwnedLaunchRefusal })[OWNED_LAUNCH_REFUSAL] : undefined;
     const current = deps.ledger.job(job.jobId)!;
@@ -127,14 +134,18 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
       const outcome = await recoverFailedLaunch(current,backend,deps,false);
       return {job:deps.ledger.job(job.jobId)!,outcome};
     }
-    return {...unreachable(job,deps),...(wait ? {} : error instanceof SessionRefused ? {refused:error.message} : error instanceof SessionKept ? {kept:true as const} : {})};
+    return {...unreachable(current,deps),...(wait ? {} : error instanceof SessionRefused ? {refused:error.message} : error instanceof SessionKept ? {kept:true as const} : {})};
   }
 }
 /** The job with the nearest deadline has the least time to wait for the others. */
 const byDeadline = (jobs: JobRow[]) => jobs.sort((a,b) => a.deadlineAt - b.deadlineAt);
 export async function reattachAll(deps: LaunchDeps, ready: (job: JobRow) => boolean = () => true): Promise<ReattachOutcome[]> {
   const results: ReattachOutcome[] = [];
-  for (const job of byDeadline(deps.ledger.openJobs())) if (ready(job)) results.push(await reattach(job,deps));
+  for (const {jobId} of byDeadline(deps.ledger.openJobs())) {
+    const current = deps.ledger.job(jobId);
+    if (!current || (current.state === 'ended' && !current.reattachPending) || !ready(current)) continue;
+    results.push(await reattach(current,deps));
+  }
   return results;
 }
 /**

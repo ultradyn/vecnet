@@ -780,3 +780,52 @@ test('t3 settle during t3_thread_launch + restart during 20s wait after turn 1 c
     assert.equal(h.inspect(l => l.kv(`lane:${jobId}`).get('awaitingTurn')), undefined, 'awaitingTurn not persisted before prompt');
   }
 });
+
+test('recoverFailedLaunch re-reads job state after findByTagWithRetry so an expired launch settle wait keeps reattachPending and settles a late T3 thread', async t => {
+  const f = await fixture(t);
+  await f.update(s => { s.threads = []; });
+  const execOrig = f.ctx.exec;
+  let inLaunch!: () => void, releaseLaunch!: () => void, listLooks = 0;
+  let delayedArgv: string[] | undefined;
+  const launchEntered = new Promise<void>(r => { inLaunch = r; });
+  const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+  t.after(() => releaseLaunch());
+  const h = await daemonHarness(t, { cfg: {
+    backends: [{ id: 't3', module: 'unused', config: {} }],
+    projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+    policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+  } });
+  f.ctx.now = () => new Date(h.clock.now());
+  f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+  f.ctx.exec = async (argv, opts) => {
+    if (argv.includes('t3_thread_launch')) {
+      delayedArgv = [...argv];
+      inLaunch();
+      await launchRelease;
+      return { code: 1, stdout: '', stderr: 'timeout' };
+    }
+    if (argv.includes('t3_thread_list') && delayedArgv) {
+      if (++listLooks >= 6) {
+        const saved = delayedArgv; delayedArgv = undefined;
+        await execOrig(saved, { timeoutMs: 10_000 });
+      }
+    }
+    return execOrig(argv, opts);
+  };
+  await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+  const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+  const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+  await h.push('delivery', d); await launchEntered;
+  const ctrl = message(thread, REQUESTER, 'settle');
+  ctrl.message.metadata = { 'launch.control': 'settle' };
+  await h.push('delivery', ctrl); await settle(40);
+  // Launch fails while settle is waiting in its 20 s launch window; thread appears on the 6th list look.
+  releaseLaunch();
+  for (let i = 0; i < 20; i++) { h.clock.advance(2_000); await settle(40); }
+  for (let i = 0; i < 20 && h.inspect(l => l.job(jobId)!.reattachPending); i++) { h.clock.advance(30_000); await settle(40); }
+  const after = await f.state();
+  const job = h.inspect(l => l.job(jobId)!);
+  assert.equal(delayedArgv, undefined, `late thread must be discovered (listLooks=${listLooks}, reattachPending=${job.reattachPending})`);
+  assert.equal(after.threads[0]?.thread.settled, true, 'late T3 thread settled');
+  assert.equal(job.reattachPending, false);
+});

@@ -437,3 +437,59 @@ test('a plain crash during launch ends on first empty look, keeps pending mark a
     assert.equal(job().reattachPending,false,'non-resumable backend does not keep pending mark');
   }
 });
+
+test('reattach re-reads job row after findByTag so a job ended during findByTag returns unreachable instead of lost', async t => {
+  const {deps,ledger,clock,job,backend} = setup(t);
+  ledger.updateJob(job().jobId,{state:'launching'});
+  backend.findByTag = async () => {
+    deps.jobs.report(job().jobId,'cancelled');
+    ledger.kv('reattach').set(job().jobId,JSON.stringify({since:clock.now(),nextAt:clock.now()+30_000,noted:false}));
+    ledger.updateJob(job().jobId,{reattachPending:true});
+    return null;
+  };
+  const [r] = await reattachAll(deps);
+  assert.equal(r.outcome,'unreachable','ended launching job returns unreachable on miss 1');
+  assert.equal(job().reattachPending,true);
+});
+
+test('recoverFailedLaunch re-reads job row directly before its clearing transaction so a late end keeps reattachPending', async t => {
+  const {deps,ledger,clock,job,backend} = setup(t);
+  ledger.updateJob(job().jobId,{state:'launching'});
+  ledger.kv('launch-failure').set(job().jobId,JSON.stringify({reason:'launch failed'}));
+  backend.findByTag = async () => null;
+  // Simulate job transitioning to ended right before the final transaction inside recoverFailedLaunch.
+  const origTx = ledger.tx.bind(ledger);
+  let flipped = false;
+  ledger.tx = fn => {
+    if (!flipped && ledger.job(job().jobId)!.state === 'launching') {
+      flipped = true;
+      origTx(() => {
+        deps.jobs.report(job().jobId,'cancelled');
+        ledger.kv('reattach').set(job().jobId,JSON.stringify({since:clock.now(),nextAt:clock.now()+30_000,noted:false}));
+        ledger.updateJob(job().jobId,{reattachPending:true});
+      });
+    }
+    return origTx(fn);
+  };
+  const [r] = await reattachAll(deps);
+  assert.equal(r.outcome,'unreachable');
+  assert.equal(job().reattachPending,true,'pending mark preserved when job ended before clearing tx');
+});
+
+test('reattachAll re-reads each job before reattach so an accepted job ended during an earlier job is never launched', async t => {
+  const {deps,ledger,job,backend} = setup(t);
+  await startLaunch(job(),deps);
+  const second = {...job(),jobId:'job_two',threadId:'thr_two',tag:'vl-job_two',state:'accepted' as const,terminal:null,endedAt:null,sessionRef:null,sessionKind:null,deadlineAt:job().deadlineAt+1000};
+  ledger.createJob(second); deps.jobs.report(second.jobId,'accepted');
+  const origReattach = backend.reattach.bind(backend);
+  backend.reattach = async (...a) => {
+    deps.jobs.report(second.jobId,'cancelled');
+    return origReattach(...a);
+  };
+  let launchedSecond = 0;
+  const origLaunch = backend.launch.bind(backend);
+  backend.launch = async (spec, ...rest) => { if (spec.jobId === second.jobId) launchedSecond++; return origLaunch(spec, ...rest); };
+  const outcomes = await reattachAll(deps);
+  assert.equal(launchedSecond,0);
+  assert.equal(outcomes.length,1,'ended accepted job with no pending mark skipped by reattachAll');
+});
