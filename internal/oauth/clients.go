@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -40,6 +41,9 @@ const (
 	cimdMaxFetches  = 8           // running at once
 	cimdFailureTTL  = time.Minute // how long a failed URL is not tried again
 	cimdMaxFailures = 1024        // remembered URLs; a flood costs only this memory
+
+	// POST /oauth/register is public, so a full-table warning is rate-limited.
+	clientCapWarnInterval = time.Minute
 )
 
 var (
@@ -172,6 +176,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	}
 	switch err := s.storeClient(r.Context(), "dcr", &m); {
 	case errors.Is(err, errTooManyClients):
+		s.warnClientCapFull()
 		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "registration is closed for now")
 		return
 	case err != nil:
@@ -299,9 +304,25 @@ func isCIMD(id string) bool { return strings.HasPrefix(id, "https://") }
 // cimdGate limits fetches: one of each URL and cimdMaxFetches in all at a time,
 // and none of a URL that failed within cimdFailureTTL. Its zero value is ready.
 type cimdGate struct {
-	mu      sync.Mutex
-	running map[string]chan struct{} // url → closed when its fetch has ended
-	failed  map[string]time.Time     // url → retry time
+	mu          sync.Mutex
+	running     map[string]chan struct{} // url → closed when its fetch has ended
+	failed      map[string]time.Time     // url → retry time
+	capWarnedAt time.Time                // last time /oauth/register logged maxClients
+}
+
+// warnClientCapFull logs why /oauth/register answered 503 when the client table
+// is full, at most once per clientCapWarnInterval because the route is public.
+func (s *Server) warnClientCapFull() {
+	now := s.now()
+	s.cimd.mu.Lock()
+	due := s.cimd.capWarnedAt.IsZero() || now.Sub(s.cimd.capWarnedAt) >= clientCapWarnInterval
+	if due {
+		s.cimd.capWarnedAt = now
+	}
+	s.cimd.mu.Unlock()
+	if due {
+		slog.Warn("oauth: registration cap reached", "limit", maxClients)
+	}
 }
 
 // enter reports whether the caller is to fetch id now; if so, it calls leave
