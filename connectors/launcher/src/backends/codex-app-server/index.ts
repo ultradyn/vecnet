@@ -352,6 +352,7 @@ export default definePlugin<CodexConfig>({
         if (this.check?.on === r && !this.check.ended) return this.check.done;
         const run = async () => {
           this.verified = false;
+          this.subscribedTo = undefined;
           const result = started ?? await r.call<Obj>('thread/resume', { threadId: this.ref.id, excludeTurns: true,
             ...(spawnPolicy(this.o.mode).sandbox === 'workspace-write' ? { config: workspaceWrite } : {}) }, 15000);
           noteKept(this.o, false);

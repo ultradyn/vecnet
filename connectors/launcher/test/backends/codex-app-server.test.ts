@@ -3521,3 +3521,21 @@ test('settle 300ms after a 60ms ledger outage at turn/start still posts the fini
   assert.deepEqual(s.receipts(end.d!.delivery_id), [{ delivery_id: end.d!.delivery_id, state: 'processed' }]);
   assert.equal(s.thread().archived, true);
 });
+
+test('subscribe clears subscribedTo when setting verified false so a failed policy check never lets a later prompt bypass verification', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), b = await f.create();
+  f.daemon.failNext('turn/start', 'drop');
+  const h = await b.launch(f.spec(), f.hooks);
+  const thread = f.daemon.threads.get(h.ref.id)!;
+  f.daemon.disconnect(); await settle(20);
+  // Verifies and sets subscribedTo = r1.
+  await h.activity();
+  // On the same connection r1, thread/archive returns noRollout -> settle calls subscribe(r1) -> validateEffective fails with readOnly.
+  f.daemon.failNext('thread/archive', { code: -32600, message: `no rollout found for thread id ${h.ref.id}` });
+  thread.effective!.sandbox = { type: 'readOnly', networkAccess: false };
+  await assert.rejects(h.settle('requested'));
+  const startsBefore = f.methods('turn/start').length;
+  await assert.rejects(h.send(input(['after-no-rollout']), 'start'), (e: unknown) =>
+    e instanceof SessionRefused && /Codex effective sandbox mismatch/.test(e.message));
+  assert.equal(f.methods('turn/start').length, startsBefore, 'no turn/start sent after failed policy check');
+});
