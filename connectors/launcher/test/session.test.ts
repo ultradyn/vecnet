@@ -1963,3 +1963,31 @@ test('settle does not stall when promptTaken throws SessionRefused or SessionKep
     assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
   }
 });
+
+test('a clock setback never subtracts from the 10-minute unconfirmed wait for a follow-up or launch prompt', async t => {
+  // 1. Follow-up input_unresolved with a 1-hour wall-clock setback.
+  const s = await setup(t, { attach: false });
+  let offset = 10_000_000;
+  const baseNow = s.clock.now.bind(s.clock);
+  s.clock.now = () => baseNow() + offset;
+  let asked = 0;
+  s.handle.send = async () => { if (asked++) throw new Error('input_unresolved'); throw new Error('connection_closed'); };
+  s.lane.attach(s.handle); await tick();
+  const d = s.message('lost');
+  await assert.rejects(s.lane.handleMessage(d));
+  s.clock.advance(1000); await tick(); // first input_unresolved records wait.since
+  offset -= 3_600_000; // wall clock steps back 1 hour
+  for (let n = 0; n < 30; n++) { s.clock.advance(30_000); await tick(); } // 15 minutes of retries
+  assert.deepEqual(s.receipts(), [{ delivery_id: d.delivery_id, state: 'failed', note: 'unconfirmed' }]);
+
+  // 2. Launch prompt input_unresolved with a 1-hour wall-clock setback.
+  const l = await setup(t, { attach: false });
+  let launchOffset = 10_000_000;
+  const launchBaseNow = l.clock.now.bind(l.clock);
+  l.clock.now = () => launchBaseNow() + launchOffset;
+  l.handle.turns = () => (async function* () { throw Object.assign(new Error('input_unresolved'), { cursor: '{"withoutPrompt":true}' }); })();
+  l.lane.attach(l.handle); await tick(); // first input_unresolved records wait.since
+  launchOffset -= 3_600_000; // wall clock steps back 1 hour
+  for (let n = 0; n < 30; n++) { l.clock.advance(30_000); await tick(); } // 15 minutes of retries
+  assert.equal(l.ledger.job('job_one')!.turnCursor, '{"withoutPrompt":true}');
+});

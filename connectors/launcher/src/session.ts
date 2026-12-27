@@ -246,7 +246,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   function waitedOut(key: string, error: unknown): boolean {
     const wait = unconfirmed.get(key) ?? { waited: 0 }, now = clock.now();
     if (!unresolved(error)) { wait.since = undefined; return false; }
-    if (wait.since !== undefined) wait.waited += Math.min(now - wait.since, UNCONFIRMED_STEP_MS);
+    if (wait.since !== undefined) wait.waited += Math.max(0, Math.min(now - wait.since, UNCONFIRMED_STEP_MS));
     wait.since = now; unconfirmed.set(key, wait);
     if (wait.waited < UNCONFIRMED_MS) return false;
     unconfirmed.delete(key); return true;
