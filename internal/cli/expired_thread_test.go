@@ -220,6 +220,9 @@ func TestCLIAndMCPRelayAddExpiredThreadAdviceForOlderHub(t *testing.T) {
 					t.Errorf("%v stderr = %q, missing %q", args, errs, want)
 				}
 			}
+			if strings.Count(errs, "new thread") != 1 {
+				t.Errorf("%v stderr repeated advice: %q", args, errs)
+			}
 		}
 
 		replies := relayOK(t, bob, []string{
@@ -239,6 +242,19 @@ func TestCLIAndMCPRelayAddExpiredThreadAdviceForOlderHub(t *testing.T) {
 				if !strings.Contains(got, want) {
 					t.Errorf("e2e MCP %s = %s, missing %q", name, got, want)
 				}
+			}
+			var parsed struct {
+				StructuredContent struct {
+					Error struct {
+						Message string `json:"message"`
+					} `json:"error"`
+				} `json:"structuredContent"`
+			}
+			if err := json.Unmarshal(replies[idx+1].Result, &parsed); err != nil {
+				t.Fatalf("e2e MCP %s unmarshal: %v", name, err)
+			}
+			if strings.Count(parsed.StructuredContent.Error.Message, "new thread") != 1 {
+				t.Errorf("e2e MCP %s repeated advice: %q", name, parsed.StructuredContent.Error.Message)
 			}
 		}
 	})

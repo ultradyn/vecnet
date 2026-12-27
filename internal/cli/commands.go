@@ -1514,17 +1514,26 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 	return nil
 }
 
-// expiredThreadHint returns closed-thread advice using details.expires_at when
-// present, sanitized for terminal output.
-func expiredThreadHint(details map[string]any, nextStep string) string {
-	when := ""
+// expiredThreadHint returns closed-thread advice and the sanitized expiry
+// timestamp (if present) from details.
+func expiredThreadHint(details map[string]any, nextStep string) (hint, when string) {
 	if exp, ok := details["expires_at"].(string); ok {
 		when = strings.TrimSpace(displayText(exp))
 	}
 	if when != "" {
-		return "this thread closed at " + when + "; " + nextStep
+		return "this thread closed at " + when + "; " + nextStep, when
 	}
-	return "this thread is closed; " + nextStep
+	return "this thread is closed; " + nextStep, ""
+}
+
+// expiredThreadAlreadyExplained reports whether the hub's own message already
+// tells the caller that the thread closed, when it ended, and to start a new
+// thread, so a newer hub's answer is not repeated verbatim.
+func expiredThreadAlreadyExplained(msg, when string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "closed") &&
+		strings.Contains(lower, "new thread") &&
+		(when == "" || strings.Contains(msg, when))
 }
 
 // expiredThreadError adds closed-thread advice on reply and threaded send by
@@ -1535,7 +1544,10 @@ func expiredThreadError(req envelope.SendRequest, err error) error {
 	}
 	var he *hubError
 	if errors.As(err, &he) && he.Code == "expired" && he.Hint == "" {
-		he.Hint = expiredThreadHint(he.Details, "start a new thread with `vecnet send <recipient> ...` (without --thread)")
+		hint, when := expiredThreadHint(he.Details, "start a new thread with `vecnet send <recipient> ...` (without --thread)")
+		if !expiredThreadAlreadyExplained(he.Message, when) {
+			he.Hint = hint
+		}
 	}
 	return err
 }
