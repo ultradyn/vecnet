@@ -157,7 +157,7 @@ func (a *app) launcherWindowsManagerInspect(meta launcherManaged, recovering boo
 		if state.Waiting {
 			return launcherManagerState{}, fmt.Errorf("the launcher does not stay up: it ended with an error and is about to be started again; to restart it at once, run %s", launcherInstallCommand(meta, true))
 		}
-		if state.Enabled && !state.Active && a.repairNote != nil {
+		if state.Enabled && !state.Active && a.repairNote != nil && !launcherStoppedMeanwhile(meta) {
 			a.repairNote("launcher " + meta.Profile + " " + launcherStopped(meta))
 		}
 	}
@@ -351,6 +351,20 @@ func (a *app) launcherWindowsStatus(p launcherPaths, configured, installed bool,
 // not start it, because its user may have stopped it.
 func launcherStopped(meta launcherManaged) string {
 	return "is enabled but not running; it starts at the next logon; to start it now, run " + launcherInstallCommand(meta, true)
+}
+
+// launcherStoppedMeanwhile reports whether the launcher ran when its pending upgrade
+// began. The repair that ends that upgrade says itself that the launcher stays stopped.
+func launcherStoppedMeanwhile(meta launcherManaged) bool {
+	dir := filepath.Dir(meta.ManifestPath)
+	root, err := launcherOpenDir(dir, dir, false)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	raw, err := launcherManagedRead(root, "repair-pending.json")
+	var intent launcherRepairIntent
+	return err == nil && launcherDecode(raw, &intent) == nil && intent.WasActive
 }
 
 func launcherNodeOutput(ctx context.Context, node string) ([]byte, error) {

@@ -1544,6 +1544,30 @@ func TestLauncherWindowsEnabledLauncherThatIsStoppedIsReported(t *testing.T) {
 		}
 	}
 }
+
+// The repair that ends a pending upgrade has its own words for a launcher that was
+// stopped meanwhile. One that was down before the upgrade is only reported as such.
+func TestLauncherWindowsStoppedLauncherIsReportedOnce(t *testing.T) {
+	for wasActive, says := range map[bool]string{true: "stays stopped", false: "is enabled but not running"} {
+		localPolicyVersion(t, "0.2.8")
+		_, a, manager, project, art := launcherWindowsRepairFixture(t, wasActive, true)
+		var notes []string
+		a.repairNote = func(note string) { notes = append(notes, note) }
+		localVersion = "0.2.9"
+		launcherTestBinary(t, []byte("the program of 0.2.9"))
+		manager.failRegister = true
+		if _, err := a.repairLauncherArtifact(project, art); err == nil {
+			t.Fatal("not interrupted")
+		}
+		manager.failRegister, manager.state.Active = false, false
+		if done, err := a.repairLauncherArtifact(project, art); err != nil || done.Version != "0.2.9" {
+			t.Fatalf("not upgraded: %+v %v", done, err)
+		}
+		if len(notes) != 1 || !strings.Contains(notes[0], says) || !strings.Contains(notes[0], "launcher install --write --start") {
+			t.Errorf("the launcher ran before: %t; notes: %q", wasActive, notes)
+		}
+	}
+}
 func launcherWindowsTestStatus(t *testing.T, f launcherFixture) (active, note string) {
 	t.Helper()
 	code, out, errs := f.run(t, "status")
