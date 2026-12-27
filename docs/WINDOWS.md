@@ -226,8 +226,9 @@ its length. With a `PATH` of more than about 4,000 characters the installation i
 run it from a shell with a shorter one.
 
 vecnet 0.3.0 and older refuse a task that a later version registered. To go back to one of
-them, delete the launcher's task in Task Scheduler, then run `launcher install --write` with
-the older version.
+them, end the launcher's task in Task Scheduler and delete it, then run
+`launcher install --write --enable --start` with the older version. Without `--enable` and
+`--start` the launcher stays off.
 
 Native Codex still requires the existing daemon; ACP requires its provider's
 Windows-capable executable. T3 and Paseo require their corresponding host bridges;
