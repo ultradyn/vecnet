@@ -721,6 +721,59 @@ func TestLauncherEndsSessionsAsksForEachLauncher(t *testing.T) {
 	}
 }
 
+// Silent 0 and known counts do not cover a later unknown count or a new reason.
+func TestLauncherEndsSessionsDoesNotCoverWorseLook(t *testing.T) {
+	meta := launcherManaged{Profile: "p1", ConfigPath: "/a/config.json"}
+	var errs bytes.Buffer
+	a := &app{ctx: context.Background(), stdin: strings.NewReader(""), stdout: io.Discard, stderr: &errs}
+	ends := a.launcherEndsSessions(true)
+	if err := ends(meta, launcherSays{sessions: 0}); err != nil || errs.Len() != 0 {
+		t.Fatalf("silent 0: err=%v stderr=%q", err, &errs)
+	}
+	if err := ends(meta, launcherSays{sessions: -1, why: "this version does not say how many"}); err != nil {
+		t.Fatalf("0 -> -1 with --yes: %v", err)
+	}
+	if got := strings.Count(errs.String(), "if it has any"); got != 1 {
+		t.Fatalf("0 -> -1 with --yes: warnings=%d stderr=%q", got, &errs)
+	}
+	// Repeating unknown does not warn again.
+	if err := ends(meta, launcherSays{sessions: -1, why: "it last said how many 2m ago"}); err != nil {
+		t.Fatalf("-1 -> -1 with --yes: %v", err)
+	}
+	if got := strings.Count(errs.String(), "if it has any"); got != 1 {
+		t.Fatalf("-1 -> -1 with --yes: warnings=%d stderr=%q", got, &errs)
+	}
+
+	// Non-TTY without --yes: unknown warns and allows, then known > 0 refuses.
+	errs.Reset()
+	ends = a.launcherEndsSessions(false)
+	if err := ends(meta, launcherSays{sessions: 0}); err != nil {
+		t.Fatalf("silent 0: %v", err)
+	}
+	if err := ends(meta, launcherSays{sessions: -1, why: "this version does not say how many"}); err != nil {
+		t.Fatalf("0 -> -1 non-TTY: %v", err)
+	}
+	if got := strings.Count(errs.String(), "if it has any"); got != 1 {
+		t.Fatalf("0 -> -1 non-TTY: warnings=%d stderr=%q", got, &errs)
+	}
+	if err := ends(meta, launcherSays{sessions: 2}); err == nil || !strings.Contains(err.Error(), "vecnet repair --yes") {
+		t.Fatalf("-1 -> 2 non-TTY: got err=%v", err)
+	}
+
+	// Silent 0 then drain failure warns.
+	errs.Reset()
+	ends = a.launcherEndsSessions(false)
+	if err := ends(meta, launcherSays{sessions: 0}); err != nil {
+		t.Fatalf("silent 0: %v", err)
+	}
+	if err := ends(meta, launcherSays{sessions: 0, why: "it could not be asked to take no new job: full"}); err != nil {
+		t.Fatalf("0 -> 0+why non-TTY: %v", err)
+	}
+	if !strings.Contains(errs.String(), "a job that starts before that ends with it") {
+		t.Fatalf("0 -> 0+why non-TTY: stderr=%q", &errs)
+	}
+}
+
 // A stopped launcher has no sessions, whatever its last file says.
 func TestLauncherAutomaticRepairOfAStoppedLauncherAsksNothing(t *testing.T) {
 	for _, deferred := range []bool{false, true} {
