@@ -343,6 +343,19 @@ jobs:
       CI_GO_COMPILE_JOBS: '4'
     steps: *compile-go-steps
 
+  # Small gate job so every Go lane enters GitHub's queue ahead of the seven
+  # post-Go Windows jobs, including when a cold compile finishes late.
+  # Display name avoids the test-go-* Go-lane prefix enforced by audit.mjs.
+  test-go-queued:
+    name: go-queued
+    needs: [test-compile-linux, test-compile-windows-x64, test-compile-windows-arm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Confirm Go test lanes are queued
+        timeout-minutes: 1
+        run: echo "All Go test producers finished; Go lanes are queued."
+
   # Each native platform waits only for its own source-bound bundle. Avoid
   # imposing the slowest producer's tail on both already-ready Windows bundles.
   test-go-linux:
@@ -623,12 +636,11 @@ jobs:
       VECNET_BIN: ${{ github.workspace }}/bin/vecnet.exe
     steps: *node-windows-steps
 
-  # Short Windows connector pairs wait for all Go producers and the short x64
-  # Node milestone so every Go lane enters the queue ahead of them, including
-  # cold-compile runs.
+  # Short Windows connector pairs wait for test-go-queued so every Go lane
+  # enters the queue ahead of them, including on cold-compile runs.
   test-node-windows-extra:
     name: test-node-extra-${{ matrix.part }} (${{ matrix.runner }})
-    needs: [target, build, test-compile-linux, test-compile-windows-x64, test-compile-windows-arm, test-node-windows-x64]
+    needs: [target, build, test-go-queued]
     strategy:
       fail-fast: false
       matrix:
@@ -771,11 +783,10 @@ jobs:
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 11
 
-  # Let every Go lane become runnable before Windows package tests claim slots.
-  # Windows packages additionally wait for the x64 Node completion milestone.
+  # Let every Go lane enter the queue before Windows package tests claim slots.
   test-artifact-windows:
     name: test-artifact (${{ matrix.runner }})
-    needs: [build, test-compile-linux, test-compile-windows-x64, test-compile-windows-arm, test-node-windows-x64]
+    needs: [build, test-go-queued]
     strategy:
       fail-fast: false
       matrix:
@@ -845,7 +856,7 @@ jobs:
   accept:
     # Always run the audit: skipped/failed dependencies must not become green.
     if: always()
-    needs: [target, test-compile-linux, test-compile-windows-x64, test-compile-windows-arm, build, test-go-linux, test-go-windows-x64, test-go-windows-arm, test-node-linux, test-node-ui, test-node-linux-extra, test-node-windows-x64, test-node-windows-arm, test-node-windows-extra, test-e2e, test-artifact-windows, test-artifact-linux]
+    needs: [target, test-compile-linux, test-compile-windows-x64, test-compile-windows-arm, test-go-queued, build, test-go-linux, test-go-windows-x64, test-go-windows-arm, test-node-linux, test-node-ui, test-node-linux-extra, test-node-windows-x64, test-node-windows-arm, test-node-windows-extra, test-e2e, test-artifact-windows, test-artifact-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

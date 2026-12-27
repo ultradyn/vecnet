@@ -284,7 +284,7 @@ test('every system runs each Node group exactly once',()=>{
   assert.equal(field(head,'timeout-minutes'),'5');
   assert.equal(field(head,'fail-fast'),'false');
   assert.equal(field(head,'if'),undefined);
-  assert.deepEqual(parseNeeds(head),['build','target','test-compile-linux','test-compile-windows-arm','test-compile-windows-x64','test-node-windows-x64']);
+  assert.deepEqual(parseNeeds(head),['build','target','test-go-queued']);
   for(const m of head.matchAll(/- \{runner: ([\w.-]+), part: (\d+), first: (\d+)\}/g))winExtraRows.push({runner:m[1],part:Number(m[2]),first:Number(m[3])});
   assert.equal(winExtraRows.length,5);
   assert.ok(!winExtra.some(step=>step.includes('actions/checkout@')),'Windows extra jobs restore committed source instead of checking out');
@@ -411,10 +411,14 @@ test('audit rejects a missing Go lane or a missing or skipped Go group step',()=
  for(let i=0;i<nativeGoLanes('linux');i++)all.push(goJob(id++,`test-go-linux (${i})`,nativeGoGroups('linux'),[3,4,5]));
  for(const p of ['windows-x64','windows-arm'])for(let i=0;i<nativeGoLanes('win32');i++)all.push(goJob(id++,`test-go-${p} (${i})`,nativeGoGroups('win32')));
  for(const [name,groups] of Object.entries(nodeJobGroups))all.push(nodeJob(id++,name,groups));
+ // All 46 Release jobs include the go-queued gate (whose display name avoids the test-go-* lane prefix).
+ all.push({...job,id:id++,name:'go-queued'});
  while(all.length<releaseJobCount()-1)all.push({...job,id:id++,name:`other-${id}`});
  const full=[...all,{...job,id:id++,name:'accept',completed_at:at(130)}];
  assert.equal(full.length,releaseJobCount());
  assert.deepEqual(audit(run,full,{sha:'abc',expectedJobs:releaseJobCount()}).violations,[]);
+ const badGate=full.map(j=>j.name==='go-queued'?{...j,name:'test-go-queued'}:j);
+ assert.ok(audit(run,badGate,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes('unexpected Go lane test-go-queued'));
  // Dropping any single Go lane fails the audit, even if the number of jobs stays the same.
  for(const dropped of ['test-go-linux (4)','test-go-windows-x64 (4)','test-go-windows-arm (4)']){
   const short=full.filter(j=>j.name!==dropped);
@@ -540,11 +544,29 @@ test('package tests and extra Windows jobs do not delay the Go test wave',()=>{
  }
  // Linux guards, web UI and Wave-1 connector jobs need no target binary and finish before the Go wave saturates.
  for(const name of ['test-node-linux','test-node-ui','test-node-linux-extra'])assert.deepEqual(needs(name),[],name);
+ // The small gate job queues after all three Go producers so every Go lane enters GitHub's queue ahead of post-Go Windows jobs.
+ {
+  const gate=jobs.get('test-go-queued');
+  assert.ok(gate,'test-go-queued gate job must exist');
+  const head=gate.slice(0,gate.indexOf('\n    steps:')),gateSteps=stepsOf(gate);
+  const displayName=field(head,'name');
+  assert.ok(displayName&&!/^test-go-|^test-(?:node|e2e)/.test(displayName),`gate display name ${displayName} must avoid audit lane/Node prefixes`);
+  assert.equal(field(head,'runs-on'),'ubuntu-24.04');
+  assert.equal(field(head,'timeout-minutes'),'5');
+  assert.equal(field(head,'if'),undefined);
+  assert.deepEqual(needs('test-go-queued'),['test-compile-linux','test-compile-windows-arm','test-compile-windows-x64']);
+  assert.equal(gateSteps.length,1,'gate job runs one small step with no checkout');
+  assert.ok(!gateSteps[0].includes('actions/checkout@'));
+  assert.equal(field(gateSteps[0],'timeout-minutes'),'1');
+  assert.equal(field(gateSteps[0],'if'),undefined);
+  assert.equal(field(gateSteps[0],'continue-on-error'),undefined);
+  assert.ok(field(gateSteps[0],'run'),'gate step must run a command');
+ }
  // Linux package tests wait for build and test-go-linux so they do not take runners from long Windows jobs.
  assert.deepEqual(needs('test-artifact-linux'),['build','test-go-linux']);
- // Windows package tests and extra connector jobs wait until every Go producer and the short x64 Node milestone have finished.
- assert.deepEqual(needs('test-artifact-windows'),['build','test-compile-linux','test-compile-windows-arm','test-compile-windows-x64','test-node-windows-x64']);
- assert.deepEqual(needs('test-node-windows-extra'),['build','target','test-compile-linux','test-compile-windows-arm','test-compile-windows-x64','test-node-windows-x64']);
+ // Windows package tests and extra connector jobs wait for the gate job (and build/target) instead of test-node-windows-x64.
+ assert.deepEqual(needs('test-artifact-windows'),['build','test-go-queued']);
+ assert.deepEqual(needs('test-node-windows-extra'),['build','target','test-go-queued']);
 });
 
 test('the Go cache workflow runs only for a push to master or by hand on master',()=>{
