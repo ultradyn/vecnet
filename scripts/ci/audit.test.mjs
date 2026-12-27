@@ -275,6 +275,29 @@ test('audit rejects a missing Go lane or a missing or skipped Go group step',()=
  assert.ok(audit(run,linSkipped,{sha:'abc',expectedJobs:releaseJobCount()}).violations.some(v=>v.includes('test-go-linux (0)')&&v.includes('group 2')));
  const winOmitted=full.map(j=>j.name==='test-go-windows-x64 (0)'?{...j,steps:j.steps.filter(s=>s.name!=='Complete Go roots group 5')}:j);
  assert.ok(audit(run,winOmitted,{sha:'abc',expectedJobs:releaseJobCount()}).violations.some(v=>v.includes('test-go-windows-x64 (0)')&&v.includes('group 5')));
+ // Preflight of a whole Release run accepts all 15 Go lanes and refuses a run with zero test-go-* jobs.
+ const liveAccept={id:999,name:'accept',run_attempt:1,status:'in_progress',steps:[]};
+ const preflightRun={...run,status:'in_progress',conclusion:null};
+ const preflightOpts={sha:'abc',preflight:true,reserve:8,currentJob:999,expectedJobs:releaseJobCount()-1,now:at(150)};
+ assert.deepEqual(audit(preflightRun,[...all,liveAccept],preflightOpts).violations,[]);
+ const noGoCompleted=Array.from({length:releaseJobCount()},(_,i)=>({...job,id:i+1,name:i===releaseJobCount()-1?'accept':`other-${i}`}));
+ assert.equal(audit(run,noGoCompleted,{sha:'abc',expectedJobs:releaseJobCount()}).violations.filter(v=>v.startsWith('missing Go lane ')).length,15);
+ const noGoPreflight=[...Array.from({length:releaseJobCount()-1},(_,i)=>({...job,id:i+1,name:`renamed-${i}`})),liveAccept];
+ assert.equal(audit(preflightRun,noGoPreflight,preflightOpts).violations.filter(v=>v.startsWith('missing Go lane ')).length,15);
+ // An extra or duplicate Go lane masking a dropped non-Go job at total 34 fails closed.
+ const extraLane=[...all.slice(0,-1),goJob(998,'test-go-windows-x64 (5)',nativeGoGroups('win32')),full.at(-1)];
+ assert.equal(extraLane.length,releaseJobCount());
+ assert.ok(audit(run,extraLane,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes('unexpected Go lane test-go-windows-x64 (5)'));
+ const duplicateLane=[...all.slice(0,-1),goJob(998,'test-go-linux (0)',nativeGoGroups('linux')),full.at(-1)];
+ assert.equal(duplicateLane.length,releaseJobCount());
+ assert.ok(audit(run,duplicateLane,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes('duplicate Go lane test-go-linux (0)'));
+ // Renaming all 15 Go lanes (even with skipped groups) or replacing them with unrelated jobs fails closed.
+ const allRenamed=full.map(j=>j.name.startsWith('test-go-')?{...j,name:j.name.replace('test-go-','go-'),steps:[j.steps[0],{name:'Complete Go roots group 1',conclusion:'skipped',started_at:at(20),completed_at:at(20)}]}:j);
+ assert.equal(audit(run,allRenamed,{sha:'abc',expectedJobs:releaseJobCount()}).violations.filter(v=>v.startsWith('missing Go lane ')).length,15);
+ const allReplaced=Array.from({length:releaseJobCount()},(_,i)=>({...job,id:i+1,name:i===releaseJobCount()-1?'accept':`fake-${i}`}));
+ assert.equal(audit(run,allReplaced,{sha:'abc',expectedJobs:releaseJobCount()}).violations.filter(v=>v.startsWith('missing Go lane ')).length,15);
+ // Audits of a subset of jobs stay possible without requiring all 15 Go lanes.
+ assert.deepEqual(audit(run,[goJob(1,'test-go-linux (0)',nativeGoGroups('linux'))],{sha:'abc',expectedJobs:1}).violations,[]);
 });
 
 test('each test of the packed release has a step of its own on every system',()=>{
