@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { lstatSync, statSync } from 'node:fs';
-import { isAbsolute, join, resolve, win32 } from 'node:path';
+import { isAbsolute, join, posix, resolve, sep, win32 } from 'node:path';
 import type { Writable } from 'node:stream';
 
 export type Environment = Readonly<Record<string, string | undefined>>;
@@ -38,10 +38,16 @@ function isProgram(path: string): boolean {
 export function windowsPathEntries(path: string): string[] {
   return (path.match(/(?:"[^"]*"|'[^']*')[^;]*|[^;]+/g) ?? []).map(entry => entry.replace(/^["']|["']$/g, '')).filter(Boolean);
 }
+/** Whether a path names the same place from every working directory. On Windows "\tools" is absolute too, but takes its drive from there. */
+export function isFixedPath(path: string, platform = sep === '\\' ? 'win32' : 'posix'): boolean {
+  return platform === 'win32' ? win32.isAbsolute(path) && win32.parse(path).root.length > 1 : posix.isAbsolute(path);
+}
 function executable(command: string, env: Environment, cwd: string): string {
-  const explicit = /[\\/]/.test(command) || win32.isAbsolute(command);
+  const explicit = /[\\/]/.test(command) || win32.parse(command).root !== '';
   // A child without a PATH of its own gets the one of this process.
-  const paths = explicit ? [''] : windowsPathEntries(envValue(env, 'PATH') ?? envValue(process.env, 'PATH') ?? '');
+  const entries = explicit ? [''] : windowsPathEntries(envValue(env, 'PATH') ?? envValue(process.env, 'PATH') ?? '');
+  const paths = explicit ? entries : entries.filter(entry => isFixedPath(entry));
+  const skippedRelative = !explicit && paths.length < entries.length;
   const listed = (envValue(env, 'PATHEXT') ?? '').split(';').map(e => e.trim()).filter(e => /^\.(exe|com|cmd|bat)$/i.test(e));
   const extensions = listed.length ? listed : ['.COM', '.EXE', '.BAT', '.CMD'];
   // npm puts a shell script with the bare name beside each .cmd, and Windows cannot run it.
@@ -52,7 +58,8 @@ function executable(command: string, env: Environment, cwd: string): string {
   }
   // Windows would look for a bare name in the working directory first. No file can have this name, so the start fails with
   // ENOENT. It must not end in .cmd or .bat: Node throws for those.
-  return explicit ? command : join(systemRoot(env), `<${command} is not in PATH>`);
+  const note = skippedRelative ? '; relative PATH entries are not searched' : '';
+  return explicit ? command : join(systemRoot(env), `<${command} is not in PATH${note}>`);
 }
 
 // cmd parses metacharacters twice when invoking a batch/npm shim. Quote for

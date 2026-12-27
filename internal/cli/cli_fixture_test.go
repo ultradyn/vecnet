@@ -349,6 +349,13 @@ func TestMain(m *testing.M) {
 	if hookInstallOS == "windows" {
 		hookInstallOS = "linux" // Most tests write a bare vecnet; those of the rule for Windows choose it.
 	}
+	if shellOS == "windows" {
+		shellOS = "linux" // Most tests expect the quotes of a POSIX shell; those of the rule for Windows choose it.
+	}
+	// The first signal.Notify of a process starts goroutines that stay. A command writes
+	// its output under this guard, also in tests that run in a synctest bubble, and
+	// these goroutines must not belong to a bubble, whichever test runs first.
+	hookGuardSIGPIPE(func() {})
 	code := m.Run()
 	if home != "" { // Not in a copy that a test starts, in a directory of its choice.
 		if err := strayHooks("."); err != nil {

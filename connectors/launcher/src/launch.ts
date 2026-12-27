@@ -1,4 +1,5 @@
 import type { Clock, Log } from '../../hub-client/src/ports.ts';
+import { SessionKept } from './backend.ts';
 import type { Backend, ResolvedProject, SessionHandle, SessionHooks, SessionRef } from './backend.ts';
 import type { LauncherConfig } from './config.ts';
 import type { JobReporter } from './jobs.ts';
@@ -71,6 +72,10 @@ export function pendingDue(job: JobRow, deps: LaunchDeps): boolean {
   if (job.state !== 'ended' && now >= unattachedEnd(job,deps) - LAST_TRIES_MS && now < job.deadlineAt) return true;
   return deps.clock.now() >= pending.nextAt;
 }
+/** The output of a job that ends at its deadline although its session could not be ended. One that is still 'accepted' was never started. */
+export function unknownEnd(job: JobRow): Record<string, unknown> {
+  return {error:job.state === 'accepted' ? 'backend_unhealthy' : 'outcome_unknown',reason:'deadline'};
+}
 /** A round of reattaches, one job after the other. A single one can take minutes. */
 export interface ReattachPass { began: number; running: boolean }
 /** Whether an unattached job is to end now, given the last pass. */
@@ -125,7 +130,7 @@ export function recordRunning(job: JobRow, handle: SessionHandle, deps: LaunchDe
 
 export async function settleLateHandle(job: JobRow, handle: SessionHandle, deps: Pick<LaunchDeps, 'ledger' | 'log'>): Promise<void> {
   try {
-    await handle.settle(job.terminal === 'cancelled' ? 'cancel' : 'lost');
+    await handle.settle(job.terminal === 'cancelled' ? 'cancel' : 'lost').catch(error => { if (!(error instanceof SessionKept)) throw error; });
     clearPending(job.jobId,deps);
   } catch {
     // recordRunning saved the ref and retry schedule atomically. An ended job
@@ -167,7 +172,11 @@ export async function recoverFailedLaunch(job: JobRow, backend: Backend, deps: L
     }
     deps.ledger.tx(() => {
       clearPending(job.jobId,deps);
-      deps.jobs.report(job.jobId,'failed',{error:'backend_error',reason:fence.reason,...(settled ? {settled_orphan:true} : {})});
+      const lane = deps.ledger.kv(`lane:${job.jobId}`);
+      if (lane.get('cancel') !== undefined) {
+        deps.jobs.report(job.jobId,'cancelled',{branch:job.branch,workspace_kept:true});
+        lane.delete('ending'); lane.delete('cancel');
+      } else deps.jobs.report(job.jobId,'failed',{error:'backend_error',reason:fence.reason,...(settled ? {settled_orphan:true} : {})});
       store.delete(job.jobId);
     });
     return 'lost';
@@ -183,7 +192,7 @@ export async function startLaunch(job: JobRow, deps: LaunchDeps, signal?: AbortS
   // callers must never invoke launch a second time, even on an idempotent fake.
   const claimed = deps.ledger.tx(() => {
     const current = deps.ledger.job(job.jobId);
-    if (!current || current.terminal !== null || current.state !== 'accepted') return false;
+    if (!current || current.terminal !== null || current.state !== 'accepted' || deps.ledger.kv(`lane:${job.jobId}`).get('cancel') !== undefined) return false;
     deps.ledger.updateJob(job.jobId,{state:'launching'});
     return true;
   });

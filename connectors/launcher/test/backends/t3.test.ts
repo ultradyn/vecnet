@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import plugin from '../../src/backends/t3/index.ts';
 import type { T3Config } from '../../src/backends/t3/index.ts';
+import { SettleUnfinished } from '../../src/backend.ts';
 import type { LaunchSpec, PluginContext, SessionHooks, TurnEvent, TurnInput, TurnCursor } from '../../src/backend.ts';
 import { redactText } from '../../src/redact.ts';
 import { checkRoute } from '../../src/route-check.ts';
@@ -363,6 +364,16 @@ test('settle interrupts a running thread then organizes settle',async t => {
   const entry=(await f.state()).threads[0];
   assert.equal(entry.thread.activeRunId,null);assert.equal(entry.recentRuns.find(x => x.runId==='run-1')?.status,'interrupted');
   assert.equal(entry.thread.settled,true);assert.equal(h.state().kind,'ended');
+});
+
+test('a settle that T3 did not answer is told from one that it refused',async t => {
+  const f=await fixture(t);const h=await f.live(),exec=f.ctx.exec;
+  f.env.FAKE_T3_FAIL='t3_thread_organize';f.env.FAKE_T3_ERROR='t3-bridge: conflict';
+  await assert.rejects(h.settle('requested'),error => !(error instanceof SettleUnfinished) && (error as Error).message==='t3-bridge conflict');
+  delete f.env.FAKE_T3_FAIL;
+  f.ctx.exec=async (argv,opts) => {const done=await exec(argv,opts);if (argv.includes('t3_thread_organize')) throw new Error('killed at its time limit');return done;};
+  await assert.rejects(h.settle('requested'),SettleUnfinished);assert.equal((await f.state()).threads[0].thread.settled,true);
+  f.ctx.exec=exec;assert.deepEqual(await h.settle('requested'),{branch:'observed-branch',workspaceKept:true});
 });
 
 test('runtime_mode_escalation_denied surfaces as that error code',async t => {

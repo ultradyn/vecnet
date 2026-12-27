@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
@@ -311,10 +312,11 @@ export function spawnClaudeSnapshot(sourceEnv: NodeJS.ProcessEnv): () => Promise
   const env = cliEnvironment(clean);
   const bin = env.VECNET_BIN || 'vecnet';
   return () => new Promise(resolve => {
-    let command;
-    try { command = commandInvocation([bin, 'claude', 'runtime-snapshot'], env); }
-    catch { resolve(undefined); return; }
-    const child = spawn(command.file, command.args, { ...command, windowsHide: true, env, stdio: ['ignore', 'pipe', 'ignore'] });
+    let command, child: ChildProcess;
+    try {
+      command = commandInvocation([bin, 'claude', 'runtime-snapshot'], env);
+      child = spawn(command.file, command.args, { ...command, windowsHide: true, env, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch { resolve(undefined); return; }
     let out = '', settled = false;
     const kill = () => terminateProcess(child);
     const timeout = setTimeout(kill, 4000);
@@ -325,6 +327,7 @@ export function spawnClaudeSnapshot(sourceEnv: NodeJS.ProcessEnv): () => Promise
       resolve(value);
     };
     child.once('error', () => finish(undefined));
+    if (!child.stdout) { kill(); finish(undefined); return; }
     closeAfterExit(child);
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => { if (out.length < 2 * MAX_BYTES) out += chunk; });
     child.once('close', code => {

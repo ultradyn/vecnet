@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import type { Socket } from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
 import { commandInvocation, terminateProcess } from '../../backend.ts';
@@ -19,7 +19,9 @@ interface Pending { resolve(value: unknown): void; reject(error: Error): void; c
 /** ACP v1 stdio: UTF-8 JSON-RPC 2.0, one JSON object per newline. No shell,
  * stdout logging, SDK, transport retry, or process respawn. */
 export class AcpRpc {
-  private readonly child: ChildProcessWithoutNullStreams;
+  private readonly child: ChildProcess;
+  /** True only when spawn produced an OS process id. */
+  readonly started: boolean;
   private readonly ctx: PluginContext;
   private readonly pending = new Map<number, Pending>();
   private readonly incoming = new Set<RpcId>();
@@ -49,10 +51,11 @@ export class AcpRpc {
     this.ctx = ctx;
     const command = commandInvocation(argv, env, cwd);
     this.child = spawn(command.file, command.args, { ...command, windowsHide: true, cwd, env, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
+    this.started = typeof this.child.pid === 'number';
     this.closed = new Promise(resolve => {
       this.child.once('close', code => {
         this.gone = true; this.ended.abort(); this.fail(); // An agent that did not start has no 'exit'.
-        try { this.onExit(code); } catch { /* Journal failure must not lose exit confirmation. */ }
+        if (this.started) try { this.onExit(code); } catch { /* Journal failure must not lose exit confirmation. */ }
         resolve();
       });
     });
@@ -61,6 +64,19 @@ export class AcpRpc {
       this.ended.abort(); this.fail();
       terminateProcess(this.child, 'SIGKILL', true); // What it left in its process group, while the number is still its own.
     });
+    if (!this.started) {
+      // No OS process was created (e.g. EMFILE/ENOENT): nothing to kill or wait for.
+      this.dead = true; this.gone = true; this.ended.abort();
+      this.child.stdin?.on('error', () => {});
+      return;
+    }
+    if (!this.child.stdin || !this.child.stdout || !this.child.stderr) {
+      // A process with a pid lacks a stdio pipe: terminate it and keep waiting for its real close.
+      this.child.stdin?.on('error', () => {});
+      this.child.stderr?.resume();
+      this.fail();
+      return;
+    }
     this.child.stdin.on('error', () => this.seemsToEnd());
     // Agent stderr can contain prompts, tool output and authentication details.
     this.child.stderr.resume();
@@ -68,6 +84,7 @@ export class AcpRpc {
     this.child.stdout.once('end', () => { this.read(this.decoder.end()); this.seemsToEnd(); });
   }
   get alive(): boolean { return !this.dead; }
+  get exited(): boolean { return this.gone && this.started; }
   private kill(signal: NodeJS.Signals): void {
     // The number of a process that has ended can belong to another one.
     const kill = () => { if (!this.ended.signal.aborted) terminateProcess(this.child, signal, true); };
@@ -129,7 +146,7 @@ export class AcpRpc {
     else p.resolve(m.result);
   }
   private write(message: unknown): void {
-    if (!this.alive) throw new Error('acp_connection_lost');
+    if (!this.alive || !this.child.stdin) throw new Error('acp_connection_lost');
     const data = JSON.stringify(message) + '\n';
     if (Buffer.byteLength(data) > MAX_FRAME || this.child.stdin.writableLength > MAX_FRAME * 2) {
       this.fail(); throw new Error('acp_transport_limit');
@@ -168,7 +185,7 @@ export class AcpRpc {
         await Promise.race([this.closed, this.ctx.sleep(3000, deadline.signal).then(() => {
           // A process that the agent left behind can hold the pipes for hours. They no longer keep this process alive, but stay
           // open: only their end shows that it is gone, and until then the job is not settled.
-          for (const pipe of [this.child.stdout, this.child.stderr] as Socket[]) pipe.unref();
+          for (const pipe of [this.child.stdout, this.child.stderr]) (pipe as Partial<Socket> | null | undefined)?.unref?.();
           throw new Error('acp_process_exit_unconfirmed');
         })]);
       } finally { deadline.abort(); }

@@ -103,7 +103,7 @@ func (h *Hub) ArchiveIdlePeers(ctx context.Context, now time.Time) (int, error) 
 					continue
 				}
 			}
-			changed, subs, err := h.setPeerArchivedTx(ctx, tx, c.id, true, "hub", map[string]any{"auto": true, "idle_seconds": int64(now.Sub(c.last) / time.Second)}, now)
+			changed, _, subs, err := h.setPeerArchivedTx(ctx, tx, c.id, true, "hub", map[string]any{"auto": true, "idle_seconds": int64(now.Sub(c.last) / time.Second)}, now)
 			if err != nil {
 				return err
 			}

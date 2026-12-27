@@ -531,13 +531,21 @@ func distribution(binary []byte) (map[string][]byte, error) {
 	return files, nil
 }
 func findExecutable(name, path string) (string, error) {
+	skippedRelative := false
 	for _, dir := range filepath.SplitList(path) {
+		if dir == "" {
+			continue
+		}
 		if !filepath.IsAbs(dir) {
+			skippedRelative = true
 			continue
 		}
 		if p := filepath.Join(dir, name); executable(p) {
 			return p, nil
 		}
+	}
+	if skippedRelative {
+		return "", fmt.Errorf("no %s on the PATH (relative entries of PATH are not searched)", name)
 	}
 	return "", fmt.Errorf("no %s on the PATH", name)
 }
@@ -803,9 +811,9 @@ func quote(s string, argument bool) string {
 	return "\"" + s + "\""
 }
 
-// unstartable names the character for which systemd does not start the program at
-// path, however the unit escapes it, or returns "".
-func unstartable(path string) string {
+// SystemdUnstartable names the character for which systemd does not start the
+// program at path, however the unit escapes it, or returns "".
+func SystemdUnstartable(path string) string {
 	for _, c := range [][2]string{{`"`, `a quote (")`}, {"'", "an apostrophe (')"}, {`\`, `a backslash (\)`}} {
 		if strings.Contains(path, c[0]) {
 			return c[1]
@@ -816,6 +824,8 @@ func unstartable(path string) string {
 	}
 	return ""
 }
+
+func unstartable(path string) string { return SystemdUnstartable(path) }
 
 // makeUnit generates the managed unit. A release may change the text: an installed
 // unit is recognized by its recorded hash. Tests replace it to be such a release.

@@ -1,13 +1,14 @@
 import {availableParallelism} from 'node:os';
 // Scheduling policy only. Discovery, not timing observations, determines coverage.
-export const goLanes = 6;
-export const goGroups = 4;
-export const nativeGoLanes = platform => platform==='linux'?2:goLanes;
+export const goLanes = 5;
+export const goGroups = 5;
+export const nativeGoLanes = () => goLanes;
+export const nativeGoGroups = platform => platform==='linux'?2:goGroups;
 // Only the hosted native Go execution step opts into the wider pool.
 export const nativeGoWorkers = platform => platform==='win32'?6:platform==='linux'?4:2;
 export const goPartitions = goLanes * goGroups;
-// target4 + compile3 + build1 + Go(2+6+6) + Node3 + E2E3 + artifact4 + accept1.
-export const releaseJobCount = () => 4 + 3 + 1 + nativeGoLanes('linux') + 2 * goLanes + 3 + 3 + 4 + 1;
+// target4 + compile3 + build1 + Go(5+5+5) + Node4 + E2E3 + artifact4 + accept1.
+export const releaseJobCount = () => 4 + 3 + 1 + nativeGoLanes('linux') + 2 * nativeGoLanes('win32') + 4 + 3 + 4 + 1;
 // Explicit producer opt-in only; unrelated callers retain the two-job default.
 export function goCompileJobs(value, available=availableParallelism()) {
   if(value===undefined)return '2';
@@ -57,8 +58,9 @@ const exclusiveGoRoots = new Map([
     invitationMatrixRoot,
   ]],
 ]);
-export function planGo(inventory, profile = {}, {lanes=goLanes,platform=process.platform} = {}) {
+export function planGo(inventory, profile = {}, {platform=process.platform,lanes=nativeGoLanes(platform),groups=nativeGoGroups(platform)} = {}) {
   if(!Number.isInteger(lanes)||lanes<1)throw new Error('invalid lane count');
+  if(!Number.isInteger(groups)||groups<1)throw new Error('invalid group count');
   const seen = new Set(), work = [];
   for (const row of inventory) {
     if (!row.pkg || seen.has(row.pkg)) throw new Error('duplicate/invalid package inventory');
@@ -69,8 +71,8 @@ export function planGo(inventory, profile = {}, {lanes=goLanes,platform=process.
     const weight = name => cost(profile.roots?.[row.pkg]?.[name] ?? fallback);
     const measured = profile.packageElapsed?.[row.pkg];
     if (measured !== undefined) cost(measured);
-    // ~70s remaining across four groups gives ~17.5s/group. An 8s threshold
-    // leaves placement headroom; it is policy, not a measured runtime forecast.
+    // Split packages over 8s so long whole-package units do not crowd a group
+    // (2 groups on Linux, 5 on Windows); this is policy, not a runtime forecast.
     const exclusive = name => platform==='win32' && exclusiveGoRoots.get(row.pkg)?.includes(name);
     const rootSum = row.names.reduce((n,name)=>n+weight(name),0);
     const split = row.names.some(exclusive) || row.names.length >= 20 || (row.names.length >= 2 && (measured ?? (platform==='win32'?rootSum:0)) > 8);
@@ -84,8 +86,8 @@ export function planGo(inventory, profile = {}, {lanes=goLanes,platform=process.
   const windows=platform==='win32';
   work.sort((a,b)=>(windows?Number(!!b.exclusive)-Number(!!a.exclusive):0) ||
     b.cost-a.cost || compare(a.row.pkg,b.row.pkg) || compare(a.selected[0]??'',b.selected[0]??''));
-  const bins = Array.from({length:lanes*goGroups},()=>({load:0, tasks:[]}));
-  const laneLoad = lane => Array.from({length:goGroups},(_,group)=>bins[group*lanes+lane].load).reduce((a,b)=>a+b,0);
+  const bins = Array.from({length:lanes*groups},()=>({load:0, tasks:[]}));
+  const laneLoad = lane => Array.from({length:groups},(_,group)=>bins[group*lanes+lane].load).reduce((a,b)=>a+b,0);
   for (const item of work) {
     const startup=item.measured?0:(profile.startup===undefined?0:cost(profile.startup));
     const task={...item.row,selected:[...item.selected],split:item.split,...(item.exclusive?{exclusive:true}:{}),rootCost:item.cost,cost:item.cost+startup};

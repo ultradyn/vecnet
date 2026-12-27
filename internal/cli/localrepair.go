@@ -556,7 +556,7 @@ func (a *app) lastLocalRepair() (localRepairReport, error) {
 // digest stop this copy from scheduling the same repair again.
 func (a *app) reportKeptRuntime(kept *localruntime.KeptError) error {
 	last, _ := a.lastLocalRepair()
-	report := localRepairReport{Temporary: last.Temporary, Deferred: last.Deferred, Unasked: last.Unasked, localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
+	report := localRepairReport{Temporary: last.Temporary, Deferred: last.Deferred, Unasked: a.unaskedStill(last.Unasked), localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
 		Runtime: &localRepairRuntime{Version: kept.Installed.Version, Release: kept.Installed.Release, Unit: kept.Installed.Unit}}
 	if !kept.Active {
 		report.State = "pending"
@@ -678,6 +678,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 	installed := map[string]string{}
 	reported := map[string]bool{} // hook files whose failure names the command that fixes them
 	down := map[string]error{}    // launchers that this pass has restarted in vain
+	noted := map[string]string{}  // first note emitted per launcher in this pass, by art.Path
 	named := map[string]bool{}
 	keep := func(art localArtifact, version string) {
 		if !named[art.Path] {
@@ -749,6 +750,11 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 					worker.localProjectRoot = p.Root
 					worker.stdout, worker.stderr = io.Discard, io.Discard
 					worker.repairNote = func(note string) {
+						if prev, ok := noted[art.Path]; ok {
+							said = joinLocalReasons(said, prev)
+							return
+						}
+						noted[art.Path] = note
 						said = joinLocalReasons(said, note)
 						if a.repairNote != nil {
 							a.repairNote(note)
@@ -1075,6 +1081,7 @@ func (a *app) cmdLocalRepair(args []string) error {
 		if notes := a.hookRollbackNotes(); notes != "" {
 			report.Reason = joinLocalReasons(report.Reason, notes)
 		}
+		report.Unasked = a.unaskedStill(report.Unasked)
 		if a.json {
 			return a.emitValue(report)
 		}

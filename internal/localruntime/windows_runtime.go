@@ -152,9 +152,17 @@ func readWindowsExecutable(path string) ([]byte, error) {
 // be a link: nvm-windows puts one there. The checks refuse links, so they run on
 // what the link leads to, and that is what the task starts.
 func findWindowsExecutable(name, path string) (string, error) {
-	missing := fmt.Errorf("no %s on the PATH", platform.Exe(name))
+	var refused error
+	skippedRelative := false
 	for _, dir := range filepath.SplitList(path) {
-		if !filepath.IsAbs(dir) || unsafeWindowsPath(dir) {
+		if dir == "" {
+			continue
+		}
+		if !filepath.IsAbs(dir) {
+			skippedRelative = true
+			continue
+		}
+		if unsafeWindowsPath(dir) {
 			continue
 		}
 		p := filepath.Join(dir, platform.Exe(name))
@@ -171,9 +179,15 @@ func findWindowsExecutable(name, path string) (string, error) {
 		if e == nil {
 			return real, nil
 		}
-		missing = fmt.Errorf("%s was refused: %w", p, e)
+		refused = fmt.Errorf("%s was refused: %w", p, e)
 	}
-	return "", missing
+	if refused != nil {
+		return "", refused
+	}
+	if skippedRelative {
+		return "", fmt.Errorf("no %s on the PATH (relative entries of PATH are not searched)", platform.Exe(name))
+	}
+	return "", fmt.Errorf("no %s on the PATH", platform.Exe(name))
 }
 
 // Retain the actual native executable and every safe ancestor through its probes
@@ -318,7 +332,7 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 		return Result{}, e
 	}
 	if o.Preview {
-		r := desired.result(!valid || old == nil || *old != desired || pending != nil || string(current) != string(unit) || !state.Exists || state.Definition != definition || state.State != 4 || !state.Enabled)
+		r := desired.result(!valid || old == nil || *old != desired || pending != nil || string(current) != string(unit) || !state.Exists || state.Definition != definition || state.State != 4 || state.Waiting || !state.Enabled)
 		r.BinarySHA256 = sum(binary)
 		return r, nil
 	}
@@ -354,7 +368,7 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	}
 	if o.Automatic {
 		if m := automaticKeeps(o.Version, func(m *manifest) bool { return m.Release == release }, old, pending); m != nil {
-			return Result{}, &KeptError{Installed: m.kept(), Running: o.Version, Active: state.State == 4 && pending == nil}
+			return Result{}, &KeptError{Installed: m.kept(), Running: o.Version, Active: state.State == 4 && !state.Waiting && pending == nil}
 		}
 	}
 	repairAllowed := (old != nil && old.Release == release) || (pending != nil && pending.Release == release)
@@ -367,7 +381,8 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 		}
 	}
 	unchanged := valid && old != nil && *old == desired && pending == nil && string(current) == string(unit) && state.Exists && state.Definition == definition
-	if unchanged && state.State == 4 && state.Enabled {
+	runs := state.State == 4 && !state.Waiting
+	if unchanged && runs && state.Enabled {
 		r := desired.result(false)
 		r.BinarySHA256 = sum(binary)
 		return r, nil
@@ -380,7 +395,7 @@ func ensureWindows(parent context.Context, o Options) (Result, error) {
 	if e = writeManifest(o.Home, pendingName, desired); e != nil {
 		return Result{}, e
 	}
-	restart := !unchanged || state.State != 4
+	restart := !unchanged || !runs
 	if restart && state.Exists && (state.State == 4 || state.State == 2) {
 		state, e = taskCommand(ctx, o, "stop", definition, state.XML)
 		if e != nil {
@@ -519,7 +534,13 @@ func verifyWindowsActivation(ctx context.Context, o Options, d windowsTask) erro
 	// The query operation below performs acknowledgement verification natively.
 	state, e := taskCommand(ctx, o, "verify", d, "")
 	if e != nil {
-		return e
+		// The script does not say why. That delivery has ended shows in the task.
+		if state, _ = inspectTask(ctx, o, d); !state.Waiting {
+			return e
+		}
+	}
+	if state.Waiting {
+		return errors.New("managed delivery ended with an error right after its start; its task goes on and starts it again; setup pending, retry repair")
 	}
 	if !state.Exists || state.State != 4 || state.Definition != d || !state.Enabled {
 		return errors.New("managed delivery is not active after start; setup pending, retry repair")

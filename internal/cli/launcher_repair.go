@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/localruntime"
 	"github.com/XertroV/vecnet/internal/selfupdate"
 )
 
@@ -121,7 +122,10 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 	// the upgrade to a newer version, goes on from there; the final check never does.
 	down := state.Active == "failed" && values["SubState"] == "failed" || state.Active == "activating" && strings.HasPrefix(values["SubState"], "auto-restart")
 	if down && !recoveringActive {
-		return state, fmt.Errorf("the launcher service does not stay up; look at its journal, then run %s", launcherInstallCommand(meta, true))
+		if state.Active == "failed" {
+			return state, fmt.Errorf("the launcher service failed and does not stay up; `journalctl --user -u %s` says why; then run %s", filepath.Base(meta.UnitPath), launcherInstallCommand(meta, true))
+		}
+		return state, fmt.Errorf("the launcher service does not stay up; `journalctl --user -u %s` says why; then run %s", filepath.Base(meta.UnitPath), launcherInstallCommand(meta, true))
 	}
 	if (state.Active != "active" || values["SubState"] != "running") && (state.Active != "inactive" || values["SubState"] != "dead") && !down {
 		return state, errors.New("launcher service state is uncertain; require active/running or inactive/dead")
@@ -137,6 +141,9 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 	return state, nil
 }
 func launcherManagerExec(state launcherManagerState, m launcherManaged) bool {
+	return launcherManagerExecWith(state, m, false)
+}
+func launcherManagerExecWith(state launcherManagerState, m launcherManaged, legacyNodeDollar bool) bool {
 	if runtime.GOOS == "windows" {
 		return launcherWindowsManagerExec(state, m)
 	}
@@ -155,13 +162,28 @@ func launcherManagerExec(state launcherManagerState, m launcherManaged) bool {
 			argv = v
 		}
 	}
-	expected := strings.Join([]string{m.Node, "--disable-warning=ExperimentalWarning", m.Runtime.Entry, "run", "--config", m.ConfigPath}, " ")
-	return path == m.Node && argv == expected
+	// systemd unescapes %, \, and " at load time, but keeps $$ in arguments until
+	// exec_spawn. v0.3.0 also doubled $ in NODE, which systemd keeps in path and argv[0].
+	node := m.Node
+	if legacyNodeDollar {
+		node = strings.ReplaceAll(node, "$", "$$")
+	}
+	entry := strings.ReplaceAll(m.Runtime.Entry, "$", "$$")
+	cfg := strings.ReplaceAll(m.ConfigPath, "$", "$$")
+	expected := strings.Join([]string{node, "--disable-warning=ExperimentalWarning", entry, "run", "--config", cfg}, " ")
+	return path == node && argv == expected
 }
 
 func launcherValidateMetadata(meta launcherManaged, artifactPath string) error {
 	if meta.Schema != 1 || meta.Profile == "" || meta.Version == "" || meta.Path == "" || meta.Node != meta.Runtime.Node || len(meta.Assets) == 0 || len(meta.ProjectRoots) == 0 {
 		return errors.New("incomplete managed launcher metadata; reinstall explicitly")
+	}
+	if runtime.GOOS == "linux" {
+		if bad := localruntime.SystemdUnstartable(meta.Node); bad != "" {
+			withoutNode := meta
+			withoutNode.Node = ""
+			return fmt.Errorf("launcher Node path has %s, and systemd starts no such program; reinstall with a Node at another path using %s --node /absolute/path/to/node", bad, launcherInstallCommand(withoutNode, true))
+		}
 	}
 	for _, path := range []string{meta.ConfigPath, meta.UnitPath, meta.ManifestPath, meta.DataPath, meta.VecnetConfig, meta.Home, meta.Node, meta.PublicBin, meta.Runtime.Snapshot, meta.Runtime.Entry, meta.Runtime.VecnetBin} {
 		if !localRegistryPath(path) || launcherUncertainManagedPath(path) {
@@ -214,6 +236,11 @@ func launcherReadPath(path string, private bool) ([]byte, error) {
 	return launcherReadOwned(root, filepath.Base(path), false)
 }
 func launcherValidateNode(path string) error {
+	if runtime.GOOS == "linux" {
+		if bad := localruntime.SystemdUnstartable(path); bad != "" {
+			return fmt.Errorf("launcher Node path has %s, and systemd starts no such program; reinstall with a Node at another path", bad)
+		}
+	}
 	parent, err := launcherOpenDirWith(filepath.Dir(path), "", false, true)
 	if err != nil {
 		return err
@@ -245,36 +272,41 @@ func launcherValidateNode(path string) error {
 }
 
 func launcherValidateSoftware(meta launcherManaged) error {
+	_, err := launcherValidateSoftwareWith(meta, false)
+	return err
+}
+
+func launcherValidateSoftwareWith(meta launcherManaged, allowV030NodeDollar bool) (legacyNodeDollar bool, err error) {
 	if err := launcherValidateNode(meta.Node); err != nil {
-		return err
+		return false, err
 	}
 	hashes, err := launcherSnapshotInventory(meta.Runtime.Snapshot)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !reflect.DeepEqual(hashes, meta.Assets) {
-		return fmt.Errorf("the launcher files in %s were changed; to give these changes up, remove that directory, then run %s", meta.Runtime.Snapshot, launcherInstallCommand(meta, true))
+		return false, fmt.Errorf("the launcher files in %s were changed; to give these changes up, remove that directory, then run %s", meta.Runtime.Snapshot, launcherInstallCommand(meta, true))
 	}
 	// Bind the snapshot name to its complete framed inventory, not just filenames.
 	root, err := launcherOpenDir(meta.Runtime.Snapshot, meta.Runtime.Snapshot, false)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer root.Close()
 	files := map[string][]byte{}
 	for name := range hashes {
 		raw, e := launcherManagedRead(root, name)
 		if e != nil {
-			return e
+			return false, e
 		}
 		files[name] = raw
 	}
 	_, digest, err := launcherAssetDigest(files)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if filepath.Base(meta.Runtime.Snapshot) != digest {
-		return errors.New("launcher snapshot digest changed")
+		return false, errors.New("launcher snapshot digest changed")
 	}
 	// A default public location is discovery, not a pinned software artifact:
 	// package upgrades may replace/remove it or move between npm and Go roots.
@@ -282,30 +314,55 @@ func launcherValidateSoftware(meta launcherManaged) error {
 	if !(meta.PublicBinDefault && meta.Runtime.VecnetBin == meta.PublicBin) {
 		bin, e := launcherReadPath(meta.Runtime.VecnetBin, false)
 		if e != nil {
-			return e
+			return false, e
 		}
 		if launcherHash(bin) != meta.BinarySHA256 {
-			return errors.New("launcher binary changed; review before repair")
+			return false, errors.New("launcher binary changed; review before repair")
 		}
 		info, e := os.Lstat(meta.Runtime.VecnetBin)
 		if e != nil {
-			return e
+			return false, e
 		}
 		if !launcherExecutableInfo(meta.Runtime.VecnetBin, info) {
-			return errors.New("launcher binary is not executable")
+			return false, errors.New("launcher binary is not executable")
 		}
 		if meta.Runtime.VecnetBin != meta.PublicBin && launcherPrivateBinaryMode(meta.Runtime.VecnetBin, info) != nil {
-			return errors.New("managed private binary requires mode0500")
+			return false, errors.New("managed private binary requires mode0500")
 		}
 	}
-	unit, err := launcherUnit(files["connectors/launcher/systemd/vecnet-launcher-profile.service.in"], meta.Runtime, meta.ConfigPath, meta.VecnetConfig, meta.Home, meta.Path)
+	template := files["connectors/launcher/systemd/vecnet-launcher-profile.service.in"]
+	unit, err := launcherUnit(template, meta.Runtime, meta.ConfigPath, meta.VecnetConfig, meta.Home, meta.Path)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if launcherHash([]byte(unit)) != meta.UnitSHA256 {
-		return fmt.Errorf("the recorded launcher service is not what this version writes for it; run %s", launcherInstallCommand(meta, true))
+	if launcherHash([]byte(unit)) == meta.UnitSHA256 {
+		return false, nil
 	}
-	return nil
+	// v0.3.0 doubled $ in NODE as well as ENTRY and CONFIG. Accept that exact unit
+	// for an already-installed record so repair can upgrade it to the fixed unit.
+	if allowV030NodeDollar && runtime.GOOS != "windows" && strings.Contains(meta.Node, "$") {
+		if legacy, e := launcherUnitWith(template, meta.Runtime, meta.ConfigPath, meta.VecnetConfig, meta.Home, meta.Path, true); e == nil && launcherHash([]byte(legacy)) == meta.UnitSHA256 {
+			return true, nil
+		}
+	}
+	return false, fmt.Errorf("the recorded launcher service is not what this version writes for it; run %s", launcherInstallCommand(meta, true))
+}
+
+func launcherIsV030DollarUnit(meta launcherManaged, unit []byte) bool {
+	if runtime.GOOS == "windows" || !strings.Contains(meta.Node, "$") || launcherHash(unit) != meta.UnitSHA256 {
+		return false
+	}
+	root, err := launcherOpenDir(meta.Runtime.Snapshot, meta.Runtime.Snapshot, false)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	template, err := launcherManagedRead(root, "connectors/launcher/systemd/vecnet-launcher-profile.service.in")
+	if err != nil {
+		return false
+	}
+	legacy, err := launcherUnitWith(template, meta.Runtime, meta.ConfigPath, meta.VecnetConfig, meta.Home, meta.Path, true)
+	return err == nil && bytes.Equal(unit, []byte(legacy))
 }
 
 type launcherRepairTarget struct {
@@ -382,6 +439,10 @@ func launcherDesired(old launcherManaged) (launcherRepairTarget, error) {
 	target.Manifest = launcherManagedJSON(target.Meta.Runtime)
 	target.Meta.ManifestSHA256 = launcherHash(target.Manifest)
 	unit, err := launcherUnit(files["connectors/launcher/systemd/vecnet-launcher-profile.service.in"], target.Meta.Runtime, old.ConfigPath, old.VecnetConfig, old.Home, old.Path)
+	if err == nil {
+		// A later version can need more for the same PATH.
+		err = launcherTaskFits(unit)
+	}
 	if err != nil {
 		return target, err
 	}
@@ -648,11 +709,13 @@ func launcherRuntime(meta launcherManaged, snapshot string) launcherInstall {
 
 // launcherInstallCommand installs the launcher again with what was chosen for it.
 func launcherInstallCommand(meta launcherManaged, start bool) string {
+	said := ""
 	word := func(value, instead string) string {
-		if quoted, ok := shellQuote(value); ok {
-			return quoted
+		quoted, missing := commandWord(value, instead)
+		if shellOS == "windows" {
+			said += missing
 		}
-		return instead
+		return quoted
 	}
 	command := "vecnet --net " + word(meta.Profile, "PROFILE") + " launcher install --write"
 	if start {
@@ -666,6 +729,9 @@ func launcherInstallCommand(meta launcherManaged, start bool) string {
 	}
 	if !meta.PublicBinDefault {
 		command += " --vecnet-bin " + word(meta.PublicBin, "VECNET")
+	}
+	if said != "" {
+		command += " (" + strings.TrimPrefix(said, "; ") + ")"
 	}
 	return command
 }
@@ -986,10 +1052,14 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if !launcherManagerExec(state, target.Meta) {
 			return done, errors.New("service executable differs from verified launcher")
 		}
+		if runtime.GOOS != "windows" && state.Enabled == "enabled" && state.Active != "active" && a.repairNote != nil {
+			a.repairNote(fmt.Sprintf("launcher %s is enabled but not running; to start it, run %s", target.Meta.Profile, launcherInstallCommand(target.Meta, true)))
+		}
 		done.Hash = launcherHash(target.Raw)
 		done.Version = target.Meta.Version
 		return done, nil
 	}
+	var metaLegacyNodeDollar, oldLegacyNodeDollar bool
 	if intent == nil {
 		if launcherHash(unit) != meta.UnitSHA256 || launcherHash(manifest) != meta.ManifestSHA256 {
 			return done, errors.New("launcher unit or manifest changed; preserve custom installation")
@@ -1001,14 +1071,14 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if runtime != meta.Runtime {
 			return done, errors.New("launcher runtime metadata changed")
 		}
-		if err = launcherValidateSoftware(meta); err != nil {
+		if metaLegacyNodeDollar, err = launcherValidateSoftwareWith(meta, true); err != nil {
 			return done, err
 		}
 	} else {
 		if (!bytes.Equal(unit, intent.OldUnit) && !bytes.Equal(unit, intent.NewUnit)) || (!bytes.Equal(manifest, intent.OldManifest) && !bytes.Equal(manifest, intent.NewManifest)) {
 			return done, fmt.Errorf("the launcher unit or manifest changed during a pending repair; review the launcher, then run %s", launcherInstallCommand(installed, intent.WasActive))
 		}
-		if err = launcherValidateSoftware(old); err != nil {
+		if oldLegacyNodeDollar, err = launcherValidateSoftwareWith(old, true); err != nil {
 			return done, err
 		}
 	}
@@ -1025,7 +1095,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	// The restart of an earlier pass has already brought the target.
 	started := false
 	if intent == nil {
-		if !launcherManagerExec(state, meta) {
+		if !launcherManagerExecWith(state, meta, metaLegacyNodeDollar) {
 			return done, errors.New("service executable differs from managed launcher")
 		}
 		if err = launcherStage(target); err != nil {
@@ -1036,7 +1106,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if e != nil {
 			return done, e
 		}
-		if again.Enabled != state.Enabled || (again.Active == "inactive") != (state.Active == "inactive") || !launcherManagerExec(again, meta) {
+		if again.Enabled != state.Enabled || (again.Active == "inactive") != (state.Active == "inactive") || !launcherManagerExecWith(again, meta, metaLegacyNodeDollar) {
 			return done, errors.New("launcher manager state changed during staging")
 		}
 		state = again
@@ -1077,8 +1147,9 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if intent.Enabled != "enabled" && intent.Enabled != "disabled" {
 			return done, errors.New("corrupt original enablement intent")
 		}
+		nextLegacyNodeDollar := superseded && launcherIsV030DollarUnit(next, intent.NewUnit)
 		known := func() error {
-			if !launcherManagerExec(state, old) && !launcherManagerExec(state, next) {
+			if !launcherManagerExecWith(state, old, oldLegacyNodeDollar) && !launcherManagerExecWith(state, next, nextLegacyNodeDollar) {
 				return fmt.Errorf("the launcher service runs another program than the pending repair knows; review the launcher, then run %s", launcherInstallCommand(installed, intent.WasActive))
 			}
 			return nil
@@ -1272,12 +1343,17 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		return done, err
 	}
 	_ = root.Remove(launcherDeferredFile)
-	if a.repairNote != nil && (failed || intent.WasActive && stopped) {
-		why := "was stopped or ended while its upgrade to %s was pending, so it stays stopped"
-		if failed {
-			why = "is stopped, and its upgrade to %s did not start it, because it had failed or was killed at its stop; `journalctl --user -u " + filepath.Base(meta.UnitPath) + "` says why"
+	if a.repairNote != nil {
+		switch {
+		case failed || intent.WasActive && stopped:
+			why := "was stopped or ended while its upgrade to %s was pending, so it stays stopped"
+			if failed {
+				why = "is stopped, and its upgrade to %s did not start it, because it had failed or was killed at its stop; `journalctl --user -u " + filepath.Base(meta.UnitPath) + "` says why"
+			}
+			a.repairNote(fmt.Sprintf("launcher %s "+why+"; to start it, run %s", meta.Profile, target.Meta.Version, launcherInstallCommand(target.Meta, true)))
+		case runtime.GOOS != "windows" && final.Enabled == "enabled" && final.Active != "active":
+			a.repairNote(fmt.Sprintf("launcher %s is enabled but not running; to start it, run %s", meta.Profile, launcherInstallCommand(target.Meta, true)))
 		}
-		a.repairNote(fmt.Sprintf("launcher %s "+why+"; to start it, run %s", meta.Profile, target.Meta.Version, launcherInstallCommand(target.Meta, true)))
 	}
 	launcherPruneBinaries(ctx, target.Meta, old.BinarySHA256)
 	done.Hash = launcherHash(target.Raw)

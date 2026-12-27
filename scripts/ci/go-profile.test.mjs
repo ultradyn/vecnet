@@ -75,7 +75,7 @@ test('overlapping packets keep root state and exclude ambiguous startup samples'
  assert.deepEqual(obs.overhead,[0.5]);
 });
 
-for(const linuxLanes of [6,2])test(`archive binding requires all ${linuxLanes+12} native Go logs`,async t=>{
+for(const [linuxLanes,windowsLanes] of [[6,6],[2,6],[5,5]])test(`archive binding requires all ${linuxLanes+2*windowsLanes} native Go logs`,async t=>{
  const {mkdtemp,writeFile,rm,readFile,rename}=await import('node:fs/promises');
  const {createHash}=await import('node:crypto');
  const {execFileSync}=await import('node:child_process');
@@ -83,16 +83,16 @@ for(const linuxLanes of [6,2])test(`archive binding requires all ${linuxLanes+12
  const {fileURLToPath}=await import('node:url');
  const dir=await mkdtemp(path.join(os.tmpdir(),'go-profile-'));t.after(()=>rm(dir,{recursive:true,force:true}));
  const index=[],jobs=[];
- const current=linuxLanes===2, count=linuxLanes+12, sha='a'.repeat(40);
- for(const platform of ['linux','windows-x64','windows-arm'])for(let lane=0;lane<(platform==='linux'?linuxLanes:6);lane++){
+ const bound=linuxLanes!==6||windowsLanes!==6, count=linuxLanes+2*windowsLanes, sha='a'.repeat(40);
+ for(const platform of ['linux','windows-x64','windows-arm'])for(let lane=0;lane<(platform==='linux'?linuxLanes:windowsLanes);lane++){
   const id=jobs.length+1,name=`test-go-${platform} (${lane})`;
   const log=[{Action:'start',Package:'p'},{Action:'run',Package:'p',Test:'TestObserved'},{Action:'pass',Package:'p',Test:'TestObserved',Elapsed:id},{Action:'pass',Package:'p',Elapsed:id+0.1}].map(event).join('\n');
-  index.push(current?{id,name,bytes:Buffer.byteLength(log),sha256:createHash('sha256').update(log).digest('hex')}:{id,name,conclusion:'success'});
+  index.push(bound?{id,name,bytes:Buffer.byteLength(log),sha256:createHash('sha256').update(log).digest('hex')}:{id,name,conclusion:'success'});
   jobs.push({id,name,head_sha:sha,run_id:123,run_attempt:2,status:'completed',conclusion:'success'});
   await writeFile(path.join(dir,`${id}.log`),log);
  }
  const runMeta={id:123,head_sha:sha,run_attempt:2,status:'completed',conclusion:'success'};
- if(current)await writeFile(path.join(dir,'run.json'),JSON.stringify(runMeta));
+ if(bound)await writeFile(path.join(dir,'run.json'),JSON.stringify(runMeta));
  const save=async()=>{await writeFile(path.join(dir,'index.json'),JSON.stringify(index));await writeFile(path.join(dir,'jobs.json'),JSON.stringify({jobs,total_count:count}));};await save();
  const out=path.join(dir,'out.json'),entry=fileURLToPath(new URL('./go-profile.mjs',import.meta.url));
  const run=()=>execFileSync(process.execPath,[entry,dir,out,'a'.repeat(40),'123','2'],{encoding:'utf8',stdio:'pipe'});
@@ -109,7 +109,7 @@ for(const linuxLanes of [6,2])test(`archive binding requires all ${linuxLanes+12
  const id=index[1].id;index[1].id=index[0].id;await save();assert.throws(run,/native Go logs|binding mismatch/);index[1].id=id;
  const job=jobs[1];jobs[1]={...jobs[0]};await save();assert.throws(run,/native Go logs|binding mismatch/);jobs[1]=job;await save();
  const file=path.join(dir,'1.log');await rename(file,`${file}.missing`);assert.throws(run,/ENOENT/);await rename(`${file}.missing`,file);
- if(current){
+ if(bound){
   assert.equal(result.windows.packageElapsed.p,undefined);
   const inventoryFile=path.join(dir,'inventory.json');
   const inventory={sha,run:123,attempt:2,platforms:Object.fromEntries(['linux','windows-x64','windows-arm'].map(k=>[k,{p:['TestObserved']}]))};

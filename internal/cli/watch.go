@@ -332,23 +332,25 @@ type watcher struct {
 	// always verifies (zero value: on).
 	identityOff bool
 
-	cursor       string        // last event id seen ("" until the hub names one: start at the acked cursor)
-	connected    bool          // a stream was open before: resume with Last-Event-ID, not ?after=
-	retry        time.Duration // the hub's "retry:" value
-	seen         *dedupe
-	pendingAck   string
-	shown        *stateFile
-	identity     *hookIdentity // binds shown to this run's hub and caller
-	replayed     bool
-	deferred     *monitorDeferred
-	name         string
-	profile      Profile
-	move         *envelope.HubNotice
-	moveTimer    *time.Timer
-	moveC        <-chan time.Time
-	moveDue      time.Time
-	restartUntil time.Time     // restart grace: failures until then neither back off nor fall back
-	restartDelay time.Duration // the hub's jittered retry_after_ms hint
+	cursor            string        // last event id seen ("" until the hub names one: start at the acked cursor)
+	connected         bool          // a stream was open before: resume with Last-Event-ID, not ?after=
+	retry             time.Duration // the hub's "retry:" value
+	seen              *dedupe
+	pendingAck        string
+	shown             *stateFile
+	identity          *hookIdentity // binds shown to this run's hub and caller
+	replayed          bool
+	replayBefore      map[string]struct{} // Displayed IDs present before replay() started
+	replaySnapshotted bool                // snapshotReplayDisplayed succeeded for this watch
+	deferred          *monitorDeferred
+	name              string
+	profile           Profile
+	move              *envelope.HubNotice
+	moveTimer         *time.Timer
+	moveC             <-chan time.Time
+	moveDue           time.Time
+	restartUntil      time.Time     // restart grace: failures until then neither back off nor fall back
+	restartDelay      time.Duration // the hub's jittered retry_after_ms hint
 
 	bootstrapDisplay      bool // initial absence only; cleared after the first successful locked preparation
 	displayStarted        bool // a followed hub cannot renew initial bootstrap permission
@@ -369,11 +371,14 @@ type watcher struct {
 	followAttempts        int    // consecutive scheduled follows that found the destination unreachable
 
 	// Reconnect reporting (PROTOCOL §13.1): quiet for brief outages.
-	now       func() time.Time
-	sleep     func(context.Context, time.Duration) bool
-	outage    reconnectStatus
-	hadLive   bool
-	ackOutage bool // a retryable acknowledgement failure still owes pendingAck
+	now           func() time.Time
+	sleep         func(context.Context, time.Duration) bool
+	outage        reconnectStatus
+	hadLive       bool
+	paceJoinUntil time.Time // lines may join the current batch while clock < paceJoinUntil
+	paceUnits     int       // UTF-16 code units written into the current batch
+	paceNextAt    time.Time // earliest time the next batch may begin
+	ackOutage     bool      // a retryable acknowledgement failure still owes pendingAck
 }
 
 // heldPin is a hub key this watch proved but could not save. It stands in for
@@ -470,6 +475,11 @@ var errWatchOutput = errors.New("watch output failed")
 
 // errOnceDone ends `watch --once` after its first printed wake delivery.
 var errOnceDone = errors.New("one-shot watch woken")
+
+// errPaceRetry signals that a line allowed to join an open Monitor batch was
+// delayed past the join window before stdout.Write and must wait outside the
+// state lock for the next batch.
+var errPaceRetry = errors.New("monitor pace join expired")
 
 func (w *watcher) run() error {
 	ctx := w.a.ctx
@@ -874,7 +884,16 @@ func (w *watcher) systemLine(kind, text string) {
 	case w.a.json:
 		_ = w.a.emitValue(ev)
 	case w.forMonitor:
-		fmt.Fprintln(w.a.stdout, monitorLine(ev, nil))
+		line := monitorLine(ev, nil)
+		units := utf16LineUnits(line)
+		joined, err := w.paceWait(units, false)
+		if err != nil {
+			return
+		}
+		before := w.clock()
+		if _, err := fmt.Fprintln(w.a.stdout, line); err == nil {
+			w.paceNote(joined, before, units)
+		}
 	default:
 		fmt.Fprintln(w.a.stdout, inboxLine(ev, nil))
 	}
@@ -1401,9 +1420,53 @@ func (w *watcher) longPoll() error {
 	return nil
 }
 
-// replay prints the unacked backlog even if another consumer showed it.
-// Only the subsequent live stream consults shared display proof.
+// snapshotReplayDisplayed records the delivery IDs already in state.Displayed
+// before replay() starts. Those pre-existing displays are still replayed on
+// watch start (PROTOCOL §13.7), while deliveries newly displayed by a concurrent
+// hook while replay() waits in paceWait are skipped.
+func (w *watcher) snapshotReplayDisplayed() {
+	if w.replaySnapshotted || !w.sharedDisplay() || w.shown == nil || !w.identity.confirmed() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(w.a.ctx, 250*time.Millisecond)
+	defer cancel()
+	unavailable := func(err error) bool { return unwritable(err) || errors.Is(err, os.ErrNotExist) }
+	unlock, err := lockPath(ctx, w.shown.path+".lock")
+	if err == nil {
+		defer unlock()
+	} else if !unavailable(err) {
+		return // busy or cancelled: keep replayBefore nil so pre-watch items are never skipped
+	}
+	raw, err := platform.ReadFile(w.shown.path)
+	if errors.Is(err, os.ErrNotExist) {
+		w.replayBefore = map[string]struct{}{}
+		w.replaySnapshotted = true
+		return
+	}
+	if err != nil {
+		return
+	}
+	var s hookState
+	if validateCodexStateJSON(raw) != nil || json.Unmarshal(raw, &s) != nil {
+		return
+	}
+	if err := s.displayScope(*w.identity); err != nil && !errors.Is(err, errStateOtherHub) {
+		return
+	}
+	before := make(map[string]struct{}, len(s.Displayed))
+	for _, id := range s.Displayed {
+		before[id] = struct{}{}
+	}
+	w.replayBefore = before
+	w.replaySnapshotted = true
+}
+
+// replay prints the unacked backlog, replaying deliveries shown before the
+// watch started (PROTOCOL §13.7) while skipping any newly displayed by a
+// concurrent hook during paced replay waits. Only the subsequent live stream
+// skips all shared display proof.
 func (w *watcher) replay() error {
+	w.snapshotReplayDisplayed()
 	for {
 		if err := w.a.ctx.Err(); err != nil {
 			return err
@@ -1435,6 +1498,7 @@ func (w *watcher) replay() error {
 		}
 	}
 	w.replayed = true
+	w.replayBefore = nil
 	w.connected = false
 	return nil
 }
@@ -1547,12 +1611,15 @@ func (w *watcher) displayShared(deliveryID string, replay bool, display func() e
 	// Told only with a line that is printed: a readable claim or a damaged file
 	// holds the delivery back instead, for a reason of its own.
 	unrecorded := func() error {
+		if err := display(); err != nil {
+			return err
+		}
 		if !w.stateDeniedTold {
 			w.stateDeniedTold = true
 			fmt.Fprintln(w.a.stderr, unbidi(flatten(fmt.Sprintf("vecnet: watch: the delivery state is not writable (%s), so messages are shown without a record and can be shown again; fix the access to %s to end that",
 				strings.TrimPrefix(denied.Error(), errDisplayDeferred.Error()+": "), deniedPath(denied, "the config directory")))))
 		}
-		return display()
+		return nil
 	}
 	if w.shown == nil {
 		return unrecorded()
@@ -1639,6 +1706,9 @@ func (w *watcher) retryDeferred() error {
 					told = append(told, cause)
 				}
 				continue
+			}
+			if errors.Is(err, errMoveDue) {
+				return &relocationError{Code: "display_pending_move", Reason: "monitor delivery pending during hub move; re-run the command"}
 			}
 			return err
 		}
@@ -1768,12 +1838,27 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 			w.pendingAck = ev.Cursor
 		}
 	}
+	var monLine string
+	var monUnits int
+	if w.forMonitor && !w.a.json && (ev.Type == "delivery" || !w.deliveriesOnly) {
+		monLine = monitorLine(ev, w.names)
+		monUnits = utf16LineUnits(monLine)
+	}
 	printed := false
+	var paceJoined bool
 	printEvent := func() error {
 		if w.deferred != nil {
 			// Not at each retry, but once more here: the first attempt may have
 			// met a busy cache.
 			w.a.rememberEvents(w.ch, []envelope.Event{ev})
+		}
+		if w.pacing() {
+			if err := w.a.ctx.Err(); err != nil {
+				return err
+			}
+			if paceJoined && !w.canPaceJoin(w.clock(), monUnits) {
+				return errPaceRetry
+			}
 		}
 		var line []byte
 		switch {
@@ -1784,10 +1869,11 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 			}
 			line = append(raw, '\n')
 		case w.forMonitor:
-			line = []byte(monitorLine(ev, w.names) + "\n")
+			line = []byte(monLine + "\n")
 		default:
 			line = []byte(inboxLine(ev, w.names) + "\n")
 		}
+		before := w.clock()
 		n, err := w.a.stdout.Write(line)
 		if err == nil && n != len(line) {
 			err = io.ErrShortWrite
@@ -1796,6 +1882,7 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 			return fmt.Errorf("%w: %v", errWatchOutput, err)
 		}
 		printed = true
+		w.paceNote(paceJoined, before, monUnits)
 		return nil
 	}
 	if ev.Type == "delivery" {
@@ -1804,21 +1891,49 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 			queueAck() // this watch already successfully handled the delivery
 			return nil
 		}
-		// Before the line, as for a page: a reader can answer it at once, while the
-		// record of the line can take long to save.
-		if !cached && w.deferred == nil {
-			w.a.rememberEvents(w.ch, []envelope.Event{ev})
-		}
-		if w.sharedDisplay() && f.deliveryID != "" {
-			if err := w.displayShared(f.deliveryID, replay, printEvent); err != nil {
-				if errors.Is(err, errDisplayDeferred) && w.deferred == nil {
-					w.deferred = &monitorDeferred{kind: evType, data: data,
-						after: w.cursor, resume: ev.Cursor, hub: normalizeHub(w.c.base)}
-				}
+		cachedNow := cached
+		for {
+			// Pace outside the state lock so a concurrent hook never waits on it.
+			var err error
+			paceJoined, err = w.paceWait(monUnits, true)
+			if err != nil {
 				return err
 			}
-		} else if err := printEvent(); err != nil {
-			return err
+			// Before the line, as for a page: a reader can answer it at once, while the
+			// record of the line can take long to save.
+			if !cachedNow && w.deferred == nil {
+				w.a.rememberEvents(w.ch, []envelope.Event{ev})
+				cachedNow = true
+			}
+			if w.pacing() && paceJoined && !w.canPaceJoin(w.clock(), monUnits) {
+				continue
+			}
+			if w.sharedDisplay() && f.deliveryID != "" {
+				replayDelivery := replay
+				if replayDelivery && w.replayBefore != nil {
+					_, replayDelivery = w.replayBefore[f.deliveryID]
+				}
+				err = w.displayShared(f.deliveryID, replayDelivery, printEvent)
+				if errors.Is(err, errPaceRetry) {
+					continue
+				}
+				if err != nil {
+					if errors.Is(err, errDisplayDeferred) && w.deferred == nil {
+						w.deferred = &monitorDeferred{kind: evType, data: data,
+							after: w.cursor, resume: ev.Cursor, hub: normalizeHub(w.c.base)}
+					}
+					return err
+				}
+			} else {
+				err = printEvent()
+				if errors.Is(err, errPaceRetry) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+			}
+			break
 		}
 		if f.deliveryID != "" {
 			w.seen.add(f.deliveryID)
@@ -1829,12 +1944,206 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 			return errOnceDone
 		}
 	} else if !w.deliveriesOnly {
-		if err := printEvent(); err != nil {
-			return err
+		for {
+			var err error
+			paceJoined, err = w.paceWait(monUnits, true)
+			if err != nil {
+				return err
+			}
+			err = printEvent()
+			if errors.Is(err, errPaceRetry) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			break
 		}
 	}
 	queueAck()
 	return nil
+}
+
+// Claude Code's Monitor joins lines printed within 200 ms into one notification,
+// cuts that at 3,000 UTF-16 code units, and drops notifications past a burst of
+// about 10 refilled at one per 2 s. 2.05 s leaves headroom above 2 s for timer
+// jitter and Windows's ~15.6 ms clock ticks.
+const (
+	monitorBatchUnits = 2900
+	monitorBatchJoin  = 150 * time.Millisecond
+	monitorBatchEvery = 2050 * time.Millisecond
+)
+
+// utf16LineUnits is the UTF-16 code unit length of line plus its trailing
+// newline, matching how Claude Code's Monitor counts notification size.
+func utf16LineUnits(line string) int {
+	units := 1
+	for _, r := range line {
+		units++
+		if r >= 0x10000 {
+			units++
+		}
+	}
+	return units
+}
+
+// pacing reports whether this watch paces stdout lines for Claude Code's Monitor.
+// One-shot waiters (--once) and non-Monitor modes keep immediate output.
+func (w *watcher) pacing() bool {
+	return w.forMonitor && !w.a.json && !w.once
+}
+
+// canPaceJoin reports whether a line of units UTF-16 code units may join the
+// currently open Monitor batch at now. Checking rem <= monitorBatchJoin also
+// rejects joining across a backward clock step.
+func (w *watcher) canPaceJoin(now time.Time, units int) bool {
+	if w.paceJoinUntil.IsZero() || w.paceUnits+units > monitorBatchUnits {
+		return false
+	}
+	rem := w.paceJoinUntil.Sub(now)
+	return rem > 0 && rem <= monitorBatchJoin
+}
+
+// paceWaitDuration returns how long to wait from now until w.paceNextAt,
+// capping waits to two periods if the clock was set backwards.
+func (w *watcher) paceWaitDuration(now time.Time) time.Duration {
+	wait := w.paceNextAt.Sub(now)
+	if wait > 2*monitorBatchEvery {
+		w.paceJoinUntil = time.Time{}
+		wait = 2 * monitorBatchEvery
+		w.paceNextAt = now.Add(wait)
+	}
+	return wait
+}
+
+// paceAborted reports whether context cancellation or (when honorMove is true)
+// a due hub move stops a paced line from going out. Context cancellation takes
+// precedence so a due move is not consumed after Ctrl-C. Callers that cannot
+// propagate errMoveDue (systemLine) pass honorMove=false so the loop owning
+// w.moveC still receives the one-shot timer signal.
+func (w *watcher) paceAborted(honorMove bool) error {
+	if err := w.a.ctx.Err(); err != nil {
+		return err
+	}
+	if honorMove {
+		select {
+		case <-w.moveC:
+			return errMoveDue
+		default:
+		}
+	}
+	return nil
+}
+
+// paceWait waits outside any state lock until printing a line of units UTF-16
+// code units fits within Claude Code's Monitor batching and rate limits. It
+// reports whether the line is joining the open batch (true) or beginning a
+// new batch (false).
+func (w *watcher) paceWait(units int, honorMove bool) (bool, error) {
+	if !w.pacing() {
+		return false, nil
+	}
+	if err := w.paceAborted(honorMove); err != nil {
+		return false, err
+	}
+	if w.paceNextAt.IsZero() {
+		return false, nil
+	}
+	now := w.clock()
+	if w.canPaceJoin(now, units) {
+		return true, nil
+	}
+	wait := w.paceWaitDuration(now)
+	if wait <= 0 {
+		return false, nil
+	}
+	// Ack already-printed batches before blocking; the current event is not
+	// queued yet, so nothing is acknowledged before it is printed.
+	if w.pendingAck != "" && w.c != nil {
+		w.flushAck()
+		if err := w.paceAborted(honorMove); err != nil {
+			return false, err
+		}
+		now = w.clock()
+		wait = w.paceWaitDuration(now)
+		if wait <= 0 {
+			return false, nil
+		}
+	}
+	if w.sleep != nil {
+		if !w.sleep(w.a.ctx, wait) {
+			if err := w.a.ctx.Err(); err != nil {
+				return false, err
+			}
+			return false, context.Canceled
+		}
+		if err := w.paceAborted(honorMove); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	if honorMove {
+		select {
+		case <-w.a.ctx.Done():
+			return false, w.a.ctx.Err()
+		case <-w.moveC:
+			return false, errMoveDue
+		case <-timer.C:
+		}
+	} else {
+		select {
+		case <-w.a.ctx.Done():
+			return false, w.a.ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if err := w.paceAborted(honorMove); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+// paceNote records a Monitor line that was actually written to stdout.
+// before is the clock reading taken immediately before stdout.Write.
+func (w *watcher) paceNote(joined bool, before time.Time, units int) {
+	if !w.pacing() {
+		return
+	}
+	after := w.clock()
+	if !joined {
+		w.paceUnits = units
+		w.paceNextAt = after.Add(monitorBatchEvery)
+		joinUntil := before.Add(monitorBatchJoin)
+		if after.Before(before) || !after.Before(joinUntil) {
+			w.paceJoinUntil = time.Time{}
+		} else {
+			w.paceJoinUntil = joinUntil
+		}
+		return
+	}
+	w.paceUnits += units
+	rem := w.paceJoinUntil.Sub(after)
+	if !w.paceJoinUntil.IsZero() && rem > 0 && rem <= monitorBatchJoin {
+		// Keep the join window anchored to the batch's start while advancing
+		// paceNextAt so a debounce Monitor still sees a full period after this line.
+		if next := after.Add(monitorBatchEvery); next.After(w.paceNextAt) {
+			w.paceNextAt = next
+		}
+		return
+	}
+	// The write ended past the join window, so the Monitor may have emitted a
+	// separate notification for this line: close the batch and add one period.
+	w.paceJoinUntil = time.Time{}
+	next := w.paceNextAt.Add(monitorBatchEvery)
+	if afterNext := after.Add(monitorBatchEvery); afterNext.After(next) {
+		next = afterNext
+	}
+	if maxNext := after.Add(2 * monitorBatchEvery); next.After(maxNext) {
+		next = maxNext
+	}
+	w.paceNextAt = next
 }
 
 // flushAck acks the newest handled cursor (one ack per batch).
