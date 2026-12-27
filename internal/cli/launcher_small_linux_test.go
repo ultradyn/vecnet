@@ -489,12 +489,13 @@ esac
 		}
 	})
 
-	for name, mutate := range map[string]func(string) string{
-		"extra directive":        func(u string) string { return u + "Nice=5\n" },
-		"extra node option":      func(u string) string { return strings.Replace(u, " --disable-warning=", " --inspect --disable-warning=", 1) },
-		"dollar doubled in env":  func(u string) string { return strings.Replace(u, `n$1`, `n$$1`, 2) }, // also hits ENV_PATH
-		"triple dollar in node":  func(u string) string { return strings.Replace(u, `n$$1/node`, `n$$$1/node`, 1) },
-	} {
+	mutations := map[string]func(string) string{
+		"extra directive":       func(u string) string { return u + "Nice=5\n" },
+		"extra node option":     func(u string) string { return strings.Replace(u, " --disable-warning=", " --inspect --disable-warning=", 1) },
+		"dollar doubled in env": func(u string) string { return strings.Replace(u, `n$1`, `n$$1`, 2) }, // also hits ENV_PATH
+		"triple dollar in node": func(u string) string { return strings.Replace(u, `n$$1/node`, `n$$$1/node`, 1) },
+	}
+	for name, mutate := range mutations {
 		t.Run("refuses "+name, func(t *testing.T) {
 			f, a, project, art, _, v030Unit := setup(t)
 			bad := mutate(v030Unit)
@@ -512,8 +513,109 @@ esac
 			if err := os.WriteFile(art.Path, launcherManagedJSON(meta), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
-				t.Fatalf("accepted mutated v0.3.0 unit (%s)", name)
+			art.Hash = launcherHash(launcherTestRead(t, art.Path))
+			_, err := a.repairLauncherArtifactFor(project, art, true)
+			if err == nil || !strings.Contains(err.Error(), "the recorded launcher service is not what this version writes for it") {
+				t.Fatalf("refuses %s: got err=%v, want launcherValidateSoftwareWith refusal", name, err)
+			}
+		})
+	}
+
+	setupSuperseded := func(t *testing.T, mutate func(string) string) (launcherFixture, *app, string, localArtifact, launcherManaged, []byte) {
+		t.Helper()
+		f, a, project, art, _, _ := setup(t)
+		oldRaw := launcherTestRead(t, art.Path)
+		oldManifest := launcherTestRead(t, f.paths.Manifest)
+		oldUnit := launcherTestRead(t, f.paths.Unit)
+		var oldMeta launcherManaged
+		if err := json.Unmarshal(oldRaw, &oldMeta); err != nil {
+			t.Fatal(err)
+		}
+		// Stage a distinct snapshot for the interrupted v0.3.0 upgrade so the
+		// unit on disk runs next.Runtime.Entry, not oldMeta.Runtime.Entry.
+		template := launcherTestRead(t, filepath.Join(oldMeta.Runtime.Snapshot, "connectors/launcher/systemd/vecnet-launcher-profile.service.in"))
+		nextSnap := filepath.Join(oldMeta.DataPath, "snapshots", strings.Repeat("b", 64))
+		tmplPath := filepath.Join(nextSnap, "connectors/launcher/systemd/vecnet-launcher-profile.service.in")
+		if err := os.MkdirAll(filepath.Dir(tmplPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(tmplPath, template, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		nextMeta := oldMeta
+		nextMeta.Version = "0.3.0"
+		nextMeta.BinarySHA256 = strings.Repeat("c", 64)
+		nextMeta.Runtime = launcherRuntime(nextMeta, nextSnap)
+		nextManifest := launcherManagedJSON(nextMeta.Runtime)
+		nextMeta.ManifestSHA256 = launcherHash(nextManifest)
+		v030NewUnit, err := launcherUnitWith(template, nextMeta.Runtime, nextMeta.ConfigPath, nextMeta.VecnetConfig, nextMeta.Home, nextMeta.Path, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newUnit := v030NewUnit
+		if mutate != nil {
+			newUnit = mutate(v030NewUnit)
+			if newUnit == v030NewUnit {
+				t.Fatalf("mutation did not change superseded v0.3.0 unit:\n%s", v030NewUnit)
+			}
+		}
+		nextMeta.UnitSHA256 = launcherHash([]byte(newUnit))
+		nextRaw := launcherManagedJSON(nextMeta)
+		intent := launcherRepairIntent{
+			Schema:      1,
+			OldMetadata: oldRaw,
+			NewMetadata: nextRaw,
+			OldManifest: oldManifest,
+			NewManifest: nextManifest,
+			OldUnit:     oldUnit,
+			NewUnit:     []byte(newUnit),
+			WasActive:   false,
+			Enabled:     "disabled",
+		}
+		intent.Checksum = intent.checksum()
+		if err := os.WriteFile(filepath.Join(filepath.Dir(art.Path), "repair-pending.json"), launcherManagedJSON(intent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate v0.3.0 having published the new unit and manifest before stopping.
+		if err := os.WriteFile(f.paths.Unit, []byte(newUnit), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.paths.Manifest, nextManifest, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return f, a, project, art, nextMeta, []byte(newUnit)
+	}
+
+	t.Run("superseded repair-pending exact v0.3.0 unit is upgraded", func(t *testing.T) {
+		f, a, project, art, nextMeta, newUnit := setupSuperseded(t, nil)
+		if !launcherIsV030DollarUnit(nextMeta, newUnit) {
+			t.Fatal("launcherIsV030DollarUnit rejected exact v0.3.0 unit")
+		}
+		done, err := a.repairLauncherArtifactFor(project, art, true)
+		if err != nil || done.Version != "0.3.1" {
+			t.Fatalf("superseded repair of exact v0.3.0 $ node unit failed: %+v %v", done, err)
+		}
+		if _, err := os.Stat(filepath.Join(filepath.Dir(art.Path), "repair-pending.json")); !os.IsNotExist(err) {
+			t.Fatalf("repair-pending.json remained: %v", err)
+		}
+		upgraded := string(launcherTestRead(t, f.paths.Unit))
+		if strings.Contains(upgraded, `n$$1/node`) || !strings.Contains(upgraded, `ExecStart="`+launcherTestMetaAt(t, art.Path).Node+`"`) {
+			t.Fatalf("upgraded unit still doubled $ in NODE:\n%s", upgraded)
+		}
+		if _, err := a.repairLauncherArtifactFor(project, done, true); err != nil {
+			t.Fatalf("steady-state repair after superseded upgrade failed: %v", err)
+		}
+	})
+
+	for name, mutate := range mutations {
+		t.Run("superseded repair-pending refuses "+name, func(t *testing.T) {
+			_, a, project, art, nextMeta, newUnit := setupSuperseded(t, mutate)
+			if launcherIsV030DollarUnit(nextMeta, newUnit) {
+				t.Fatalf("launcherIsV030DollarUnit accepted mutated unit (%s)", name)
+			}
+			_, err := a.repairLauncherArtifactFor(project, art, true)
+			if err == nil || !strings.Contains(err.Error(), "the launcher service runs another program than the pending repair knows") {
+				t.Fatalf("superseded refuses %s: got err=%v, want pending-program refusal", name, err)
 			}
 		})
 	}
