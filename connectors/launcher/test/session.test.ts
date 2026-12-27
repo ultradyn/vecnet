@@ -1264,7 +1264,7 @@ test('a batch file line-break or size refusal splits batches, puts the fixed way
   const w = await wrapupFails(t, new Error('input_line_break_unsupported', { cause: new CommandRefusedError('line_break', lineBreakDetail) }), own => own());
   assert.deepEqual([w.ends(), w.asked(), w.calls], [[['succeeded', 'Bearer [redacted]']], 1, ['settle:wrapup']]);
 });
-test('an interrupt or settle control refused with CommandRefusedError fails once with plain text in receipt and log without retrying', async t => {
+test('an interrupt control refused with CommandRefusedError fails once with plain text in receipt and log without retrying', async t => {
   const s = await setup(t, { kind: 'turn_running' });
   const detail = 't3-bridge.cmd is a batch file, which cannot take an argument with a line break. Use a native .exe, or node.exe with the path of the script.';
   let interrupts = 0;
@@ -1280,18 +1280,6 @@ test('an interrupt or settle control refused with CommandRefusedError fails once
   assert.equal(interrupts, 1);
   s.clock.advance(120_000); await tick();
   assert.equal(interrupts, 1);
-
-  // Settle control refused with CommandRefusedError also fails once with plain text and no retry loop.
-  let settles = 0;
-  s.handle.settle = async () => { settles++; throw new CommandRefusedError('too_long', detail); };
-  const settleCtrl = threadDelivery(s.job.threadId, 'req', 'done', 'wake');
-  settleCtrl.message.metadata = { 'launch.control': 'settle' };
-  await s.lane.handleMessage(settleCtrl);
-  assert.equal(settles, 1);
-  assert.deepEqual(s.receipts().filter(r => r.delivery_id === settleCtrl.delivery_id), [{ delivery_id: settleCtrl.delivery_id, state: 'failed', note: detail }]);
-  await s.lane.handleMessage(settleCtrl);
-  s.clock.advance(120_000); await tick();
-  assert.equal(settles, 1);
 });
 /** A lane whose first send is lost. `answer` is what the backend says each time the lane asks about it. */
 async function lostSend(t: TestContext) {

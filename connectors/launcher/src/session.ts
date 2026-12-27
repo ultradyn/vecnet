@@ -894,15 +894,15 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   async function deliveryControl(id: string, command: ControlDecision['command'], from: string) {
     const key = `control:${id}`, saved = store.get(key);
-    const runControl = async (cmd: 'interrupt' | 'settle', decision: ControlDecision): Promise<boolean> => {
-      try { await control(cmd, from); return true; }
+    const runInterrupt = async (decision: ControlDecision): Promise<boolean> => {
+      try { await control('interrupt', from); return true; }
       catch (error) {
         if (!(error instanceof CommandRefusedError)) throw error;
         ledger.tx(() => {
           store.set(key, JSON.stringify({ ...decision, state: 'done' }));
           receipt(id, 'failed', error.message);
         });
-        log.warn('session control refused', { jobId, command: cmd, detail: error.message });
+        log.warn('session control refused', { jobId, command: 'interrupt', detail: error.message });
         return false;
       }
     };
@@ -913,9 +913,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       // to the same positively identified turn, never to whichever turn is
       // running after restart. Without that identity prefer at-most-once.
       const state = handle?.state();
-      if (decision.command === 'settle' && !await runControl('settle', decision)) return;
+      if (decision.command === 'settle') await control('settle', from);
       else if (decision.command === 'interrupt' && decision.turnId && decision.turnSeq === job().turns &&
-          state?.kind === 'turn_running' && state.turnId === decision.turnId && !await runControl('interrupt', decision)) return;
+          state?.kind === 'turn_running' && state.turnId === decision.turnId && !await runInterrupt(decision)) return;
       if (jobOver || decision.command === 'settle' && ending) return; // The end of the job answers it.
       ledger.tx(() => { store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed'); });
       return;
@@ -937,7 +937,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       return;
     }
     store.set(key, JSON.stringify(decision));
-    if (!await runControl(command, decision)) return;
+    if (command === 'settle') await control('settle', from);
+    else if (!await runInterrupt(decision)) return;
     if (jobOver || command === 'settle' && ending) return;
     ledger.tx(() => { store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed'); });
   }
