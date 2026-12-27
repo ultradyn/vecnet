@@ -1,4 +1,4 @@
-import { definePlugin, SettleUnfinished } from '../../backend.ts';
+import { CommandRefusedError, definePlugin, SettleUnfinished } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, LaunchSpec, PermissionMode, PluginContext, SessionHandle,
   SessionHooks, SessionRef, SessionState, TurnCursor, TurnInput, SendMode, SendResult, ActivityReport, SettleMode, SettleResult, TurnEvent } from '../../backend.ts';
 import { createHash } from 'node:crypto';
@@ -55,9 +55,17 @@ class T3Session implements SessionHandle {
     if (Buffer.byteLength(message,'utf8') > 60_000) throw new Error('input_too_large');
     const batchId=input.batchId ?? createHash('sha256').update(JSON.stringify(input.items.map(x => x.deliveryId))).digest('hex');
     if (!batchId || input.items.length === 0) throw new Error('invalid_batch');
-    const response=await this.bridge.call<{messageId?: string; runId?: string}>('t3_thread_send',{
-      threadId:this.ref.id,message,mode:mode === 'start' ? 'auto' : mode,clientRequestId:`vl-${batchId}`,
-    });
+    let response: {messageId?: string; runId?: string};
+    try {
+      response=await this.bridge.call<{messageId?: string; runId?: string}>('t3_thread_send',{
+        threadId:this.ref.id,message,mode:mode === 'start' ? 'auto' : mode,clientRequestId:`vl-${batchId}`,
+      });
+    } catch (error) {
+      if (error instanceof CommandRefusedError) {
+        throw new Error(error.reason === 'too_long' ? 'input_too_large' : 'input_line_break_unsupported', { cause: error });
+      }
+      throw error;
+    }
     // Refresh state through read: send's status can describe queued work.
     await this.read();
     return {mode,backendInputId:response.messageId,turnId:response.runId};
@@ -195,9 +203,9 @@ class T3Backend implements Backend {
     const degraded: string[]=[];
     let catalog: Provider[]=[]; let ok=true;
     try { catalog=await this.catalog(signal); if (!catalog.length || catalog.some(x => x.stale || x.source !== 'live')) ok=false; }
-    catch { ok=false; degraded.push('models unavailable'); }
+    catch (error) { ok=false; degraded.push(error instanceof CommandRefusedError ? error.message : 'models unavailable'); }
     try { await this.bridge.call('t3_project_list',{},signal); }
-    catch { ok=false; degraded.push('projects unavailable'); }
+    catch (error) { ok=false; degraded.push(error instanceof CommandRefusedError ? error.message : 'projects unavailable'); }
     // All at once: checkRoute itself lets only a few of them run at a time.
     const routes=await Promise.all(Object.values(this.config.presets).map(async ({route}) => {
       if (!route) return true;

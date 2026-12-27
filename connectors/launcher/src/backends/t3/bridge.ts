@@ -1,3 +1,4 @@
+import { CommandRefusedError } from '../../backend.ts';
 import type { PluginContext } from '../../backend.ts';
 // Every poll sleep goes through PluginContext.sleep, the daemon's Clock.
 export type T3Context = PluginContext;
@@ -45,7 +46,8 @@ export class Bridge {
   async exec<T>(args: string[], signal?: AbortSignal, timeoutMs = 30_000): Promise<T> {
     let result: {code: number; stdout: string; stderr: string};
     try { result = await this.ctx.exec([this.bin, '--as', this.caller, ...args], { timeoutMs, signal }); }
-    catch {
+    catch (error) {
+      if (error instanceof CommandRefusedError) throw error;
       // Child-process exceptions often embed the entire argv, including the
       // prompt. Treat transport errors conservatively without preserving cause.
       throw new BridgeError(-1, 't3-bridge execution_failed');
