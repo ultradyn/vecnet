@@ -446,10 +446,13 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       else track();
       changed();
     }
+    /** Only for a job that is marked as pending: its session is asked for also when a stored cancel ends the job here. */
+    const noAnswer = (jobId: string) => detach(laneFor(jobId)?.unanswered() ?? Promise.resolve(), 'stored cancel', jobId);
     function outcome(r: ReattachOutcome) {
       if (r.outcome === 'live' || r.outcome === 'parked' || r.outcome === 'adopted') attach(r.job.jobId, r.handle, true);
       else if (r.outcome === 'launch_started' && r.result.ok) attach(r.job.jobId, r.result.handle);
       else if (r.outcome === 'unreachable' && (r.refused || r.kept)) detach(laneFor(r.job.jobId)?.refuse(r.refused) ?? Promise.resolve(), 'session refusal', r.job.jobId);
+      else if (r.outcome === 'unreachable') noAnswer(r.job.jobId);
       const job = ledger.job(r.job.jobId);
       if (job?.state === 'ended' && lanes.has(job.jobId)) ended(job.jobId);
     }
@@ -562,7 +565,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       else {
         laneFor(job.jobId); armLastCall(job.jobId);
         // Left to retryPending, unless the backend is ready before its turn below.
-        if (checks.has(job.backend)) markPending(job.jobId, launchDeps);
+        if (checks.has(job.backend)) { markPending(job.jobId, launchDeps); noAnswer(job.jobId); }
       }
     }
     pass.began = clock.now();

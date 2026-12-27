@@ -33,6 +33,8 @@ export interface SessionLane {
   /** The backend has answered, and does not give the session back: an end that is stored goes on, and a later one waits for nothing.
    * With a reason, the session has other permissions than its job, and messages are refused until that changes. */
   refuse(reason?: string): Promise<void>;
+  /** The backend gave no answer for the session. A stored cancel does not wait for one, as a new cancel would not. */
+  unanswered(): Promise<void>;
   handleMessage(d: Delivery): Promise<'relayed' | 'buffered' | 'not_relayed' | 'refused'>;
   control(c: 'interrupt' | 'settle' | 'extend', from: string): Promise<void>;
   cancel(by: string): Promise<void>;
@@ -950,6 +952,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (reason !== undefined) refuseInputs(reason);
       if (closing()) await endNow(); // An end that was stored has nothing to wait for.
     }),
+    unanswered: () => serial(async () => { if (!handle && store.get('cancel')) await endNow(); }),
     handleMessage(d) {
       return serial(async () => {
         const m = d.message;
