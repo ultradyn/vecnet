@@ -3,9 +3,16 @@ package hub_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,16 +47,28 @@ func doMeanwhile(t *testing.T, env *testhub.Env, secret, method, path string, bo
 	if err != nil {
 		t.Fatal(err)
 	}
+	status, code, out, _ := doMeanwhileRaw(t, env, secret, method, path, "application/json", nil, raw, meanwhile)
+	return status, code, out
+}
+
+// doMeanwhileRaw is doMeanwhile for arbitrary content types and extra headers.
+func doMeanwhileRaw(t *testing.T, env *testhub.Env, secret, method, path, ctype string, headers map[string]string, raw []byte, meanwhile func() error) (int, string, string, http.Header) {
+	t.Helper()
 	r, err := http.NewRequest(method, env.URL+path, &lateBody{bytes.NewReader(raw), meanwhile})
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.ContentLength = int64(len(raw))
-	r.Header.Set("Content-Type", "application/json")
+	if ctype != "" {
+		r.Header.Set("Content-Type", ctype)
+	}
 	r.Header.Set("Authorization", "Bearer "+secret)
 	r.Header.Set("Expect", "100-continue")
 	r.Header.Set("Accept", "application/json, text/event-stream") // for /mcp
 	r.Header.Set("MCP-Protocol-Version", mcpserver.ProtoCurrent)
+	for k, v := range headers {
+		r.Header.Set(k, v)
+	}
 	tr := &http.Transport{ExpectContinueTimeout: time.Minute, DisableKeepAlives: true}
 	resp, err := tr.RoundTrip(r)
 	if err != nil {
@@ -64,7 +83,7 @@ func doMeanwhile(t *testing.T, env *testhub.Env, secret, method, path string, bo
 		Error struct{ Code string }
 	}
 	_ = json.Unmarshal(out, &e) // a 204 has no body
-	return resp.StatusCode, e.Error.Code, string(out)
+	return resp.StatusCode, e.Error.Code, string(out), resp.Header
 }
 
 // refusals are the answers to a request whose credential has ended that way.
@@ -300,4 +319,290 @@ func TestToolCallEndsWithItsCredential(t *testing.T) {
 	if s, _ := deliveryState(t, env, dly); s != "queued" {
 		t.Errorf("delivery = %q, want queued", s)
 	}
+}
+
+func tinyPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 8, 8))
+	for y := range 8 {
+		for x := range 8 {
+			img.Set(x, y, color.NRGBA{40, 120, 200, 255})
+		}
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// Admin writes check the operator credential again after reading the body and
+// before acting: an operator secret rotated while the request was open gets 401
+// and changes nothing. Rotating the operator's own principal with a live
+// credential still returns the new secret, and reads stay as they are.
+func TestAdminWritesEndWithTheirCredential(t *testing.T) {
+	env := testhub.Start(t)
+	ctx := context.Background()
+	a, aSec := env.NewPeer("session", "a")
+	b, _ := env.NewPeer("session", "b")
+	sent := mustSend(t, env, aSec, holdReq("thr-admin", b))
+	if _, err := env.Hub.AdminSetAvatar(ctx, a, tinyPNG(t)); err != nil {
+		t.Fatal(err)
+	}
+	var opPrn string
+	if err := env.Hub.DB.QueryRow(`SELECT prn_id FROM peers WHERE peer_id = ?`, env.OperatorPeer).Scan(&opPrn); err != nil {
+		t.Fatal(err)
+	}
+	resp, _ := env.Do(env.OperatorSecret, http.MethodGet, "/v1/admin/prefs", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/admin/prefs = %d", resp.StatusCode)
+	}
+	prefsTag := resp.Header.Get("ETag")
+
+	stateQuery := `SELECT (SELECT count(*) FROM principals) * 100000
+		+ (SELECT count(*) FROM peers) * 10000
+		+ (SELECT count(*) FROM scopes) * 1000
+		+ (SELECT count(*) FROM threads WHERE title = 'late') * 100
+		+ (SELECT count(*) FROM hub_preferences) * 10
+		+ (SELECT count(*) FROM peers WHERE avatar IS NOT NULL)
+		+ (SELECT count(*) FROM audit WHERE action != 'rotate') * 1000000`
+	before := count(t, env, stateQuery)
+
+	sec := env.OperatorSecret
+	rotateOp := func() (err error) {
+		sec, err = env.Hub.RotatePrincipal(ctx, opPrn)
+		return err
+	}
+	cases := []struct {
+		name, method, path, ctype string
+		headers                   map[string]string
+		raw                       []byte
+	}{
+		{"add principal", "POST", "/v1/admin/principals", "application/json", nil, []byte(`{"name":"late-prn"}`)},
+		{"add peer", "POST", "/v1/admin/peers", "application/json", nil, []byte(`{"kind":"session","name":"late-peer"}`)},
+		{"set scopes", "PUT", "/v1/admin/peers/" + a + "/scopes", "application/json", nil, []byte(`{"allow":["` + b + `"]}`)},
+		{"patch thread", "PATCH", "/v1/admin/threads/" + sent.ThreadID, "application/json", nil, []byte(`{"title":"late"}`)},
+		{"patch prefs", "PATCH", "/v1/admin/prefs", "application/json", map[string]string{"If-Match": prefsTag}, []byte(`{"set":{"agents.thread_budget":600}}`)},
+		{"put avatar", "PUT", "/v1/admin/peers/" + b + "/avatar", "image/png", nil, tinyPNG(t)},
+		{"delete avatar", "DELETE", "/v1/admin/peers/" + a + "/avatar", "application/json", nil, []byte(`{}`)},
+		{"rotate operator", "POST", "/v1/admin/principals/" + opPrn + "/rotate", "application/json", nil, []byte(`{}`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			oldSec := sec
+			status, code, body, hdr := doMeanwhileRaw(t, env, oldSec, tc.method, tc.path, tc.ctype, tc.headers, tc.raw, rotateOp)
+			if status != http.StatusUnauthorized || code != "unauthenticated" {
+				t.Errorf("%s %s with rotated operator secret = %d %s, want 401 unauthenticated", tc.method, tc.path, status, body)
+			}
+			if !strings.Contains(hdr.Get("WWW-Authenticate"), "Bearer") {
+				t.Errorf("%s %s WWW-Authenticate = %q, want Bearer", tc.method, tc.path, hdr.Get("WWW-Authenticate"))
+			}
+			if n := count(t, env, stateQuery); n != before {
+				t.Errorf("%s %s mutated state: %d != %d", tc.method, tc.path, n, before)
+				before = n
+			}
+			// The newer credential from rotateOp must still work (even after the
+			// refused self-rotate case).
+			if r, raw := env.Do(sec, http.MethodGet, "/v1/admin/principals", nil); r.StatusCode != http.StatusOK {
+				t.Fatalf("GET /v1/admin/principals with fresh operator secret = %d %s", r.StatusCode, raw)
+			}
+		})
+	}
+
+	// Self-rotation with a still-live operator credential must still return the
+	// new secret and revoke the old one.
+	resp, raw := env.Do(sec, http.MethodPost, "/v1/admin/principals/"+opPrn+"/rotate", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("self-rotate = %d %s, want 200", resp.StatusCode, raw)
+	}
+	var rotated struct {
+		Secret string `json:"secret"`
+	}
+	if err := json.Unmarshal(raw, &rotated); err != nil || rotated.Secret == "" || rotated.Secret == sec {
+		t.Fatalf("self-rotate body = %s, want new secret", raw)
+	}
+	if r, b := env.Do(sec, http.MethodGet, "/v1/admin/principals", nil); r.StatusCode != http.StatusUnauthorized {
+		t.Errorf("old secret after self-rotate = %d %s, want 401", r.StatusCode, b)
+	}
+	if r, b := env.Do(rotated.Secret, http.MethodGet, "/v1/admin/principals", nil); r.StatusCode != http.StatusOK {
+		t.Errorf("new secret after self-rotate = %d %s, want 200", r.StatusCode, b)
+	}
+}
+
+// A busy database during an admin write answers 503 storage_busy, never 401.
+func TestAdminWriteBusyDatabaseIs503(t *testing.T) {
+	t.Run("writer lock", func(t *testing.T) {
+		env := testhub.Start(t)
+		release := env.LockElsewhere(t)
+		defer release()
+		resp, raw := env.Do(env.OperatorSecret, http.MethodPost, "/v1/admin/principals", map[string]string{"name": "busy"})
+		var e struct{ Error struct{ Code string } }
+		_ = json.Unmarshal(raw, &e)
+		if resp.StatusCode != http.StatusServiceUnavailable || e.Error.Code != "storage_busy" {
+			t.Fatalf("busy admin write = %d %s, want 503 storage_busy", resp.StatusCode, raw)
+		}
+	})
+
+	t.Run("exclusive lock during recheck", func(t *testing.T) {
+		env := testhub.Start(t)
+		// Drop the extra writer handle and switch to rollback journal mode with
+		// a short busy timeout so another handle's BEGIN EXCLUSIVE blocks the
+		// pre-handler recheck read itself.
+		env.OneConnection(t)
+		if _, err := env.Hub.DB.DB.Exec(`PRAGMA journal_mode=DELETE`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.Hub.DB.DB.Exec(`PRAGMA busy_timeout=50`); err != nil {
+			t.Fatal(err)
+		}
+		other, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(env.Hub.Cfg.DataDir, "hub.db"))+"?_pragma=busy_timeout(50)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer other.Close()
+		other.SetMaxOpenConns(1)
+		var locked bool
+		defer func() {
+			if locked {
+				_, _ = other.Exec(`ROLLBACK`)
+			}
+		}()
+		status, code, body, _ := doMeanwhileRaw(t, env, env.OperatorSecret, http.MethodPost, "/v1/admin/principals", "application/json", nil, []byte(`{"name":"busy"}`), func() error {
+			if _, err := other.Exec(`BEGIN EXCLUSIVE`); err != nil {
+				return err
+			}
+			locked = true
+			return nil
+		})
+		if status != http.StatusServiceUnavailable || code != "storage_busy" {
+			t.Fatalf("exclusive-locked admin recheck = %d %s, want 503 storage_busy", status, body)
+		}
+	})
+}
+
+// PATCH /v1/peers/me refuses a credential that ended while the request was open
+// with 401 unauthenticated and leaves subscribe_presence unchanged.
+func TestSubscribePresenceEndsWithItsCredential(t *testing.T) {
+	for _, how := range []string{"rotated", "stopped", "archived"} {
+		t.Run(how, func(t *testing.T) {
+			env := testhub.Start(t)
+			p, pSec := env.NewPeer("session", "p")
+			var before string
+			if err := env.Hub.DB.QueryRow(`SELECT subscribe_presence FROM peers WHERE peer_id = ?`, p).Scan(&before); err != nil {
+				t.Fatal(err)
+			}
+			wantVal := "all"
+			if before == "all" {
+				wantVal = "none"
+			}
+			status, code, body, hdr := doMeanwhileRaw(t, env, pSec, http.MethodPatch, "/v1/peers/me", "application/json", nil,
+				[]byte(`{"subscribe_presence":"`+wantVal+`"}`), endings(env, p)[how])
+			if status != http.StatusUnauthorized || code != "unauthenticated" {
+				t.Errorf("PATCH /v1/peers/me (%s) = %d %s, want 401 unauthenticated", how, status, body)
+			}
+			if !strings.Contains(hdr.Get("WWW-Authenticate"), "Bearer") {
+				t.Errorf("WWW-Authenticate = %q, want Bearer", hdr.Get("WWW-Authenticate"))
+			}
+			var after string
+			if err := env.Hub.DB.QueryRow(`SELECT subscribe_presence FROM peers WHERE peer_id = ?`, p).Scan(&after); err != nil {
+				t.Fatal(err)
+			}
+			if after != before {
+				t.Errorf("subscribe_presence changed from %q to %q", before, after)
+			}
+		})
+	}
+
+	t.Run("busy database", func(t *testing.T) {
+		env := testhub.Start(t)
+		_, pSec := env.NewPeer("session", "p")
+		release := env.LockElsewhere(t)
+		defer release()
+		resp, raw := env.Do(pSec, http.MethodPatch, "/v1/peers/me", map[string]string{"subscribe_presence": "all"})
+		var e struct{ Error struct{ Code string } }
+		_ = json.Unmarshal(raw, &e)
+		if resp.StatusCode != http.StatusServiceUnavailable || e.Error.Code != "storage_busy" {
+			t.Fatalf("busy PATCH /v1/peers/me = %d %s, want 503 storage_busy", resp.StatusCode, raw)
+		}
+	})
+}
+
+// PUT /v1/blobs refuses a credential that ended while the body was arriving,
+// stores no row, charges no quota, and leaves no file behind.
+func TestPutBlobEndsWithItsCredential(t *testing.T) {
+	for _, how := range []string{"rotated", "stopped", "archived"} {
+		t.Run(how, func(t *testing.T) {
+			env := testhub.Start(t)
+			p, pSec := env.NewPeer("session", "p")
+			payload := []byte("blob bytes from a credential that ended mid-upload")
+			status, code, body, hdr := doMeanwhileRaw(t, env, pSec, http.MethodPut, "/v1/blobs", "text/plain", nil, payload, endings(env, p)[how])
+			if status != http.StatusUnauthorized || code != "unauthenticated" {
+				t.Errorf("PUT /v1/blobs (%s) = %d %s, want 401 unauthenticated", how, status, body)
+			}
+			if !strings.Contains(hdr.Get("WWW-Authenticate"), "Bearer") {
+				t.Errorf("WWW-Authenticate = %q, want Bearer", hdr.Get("WWW-Authenticate"))
+			}
+			for _, q := range []string{
+				`SELECT count(*) FROM blobs`,
+				`SELECT count(*) FROM blob_uploaders`,
+				`SELECT count(*) FROM blob_quota`,
+			} {
+				if n := count(t, env, q); n != 0 {
+					t.Errorf("%s = %d, want 0", q, n)
+				}
+			}
+			for _, sub := range []string{"sha256", "tmp"} {
+				ents, err := os.ReadDir(filepath.Join(env.Hub.Blobs.Root, sub))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(ents) != 0 {
+					t.Errorf("blobs/%s has %d leftover entries, want 0", sub, len(ents))
+				}
+			}
+		})
+	}
+
+	t.Run("principal rotated", func(t *testing.T) {
+		env := testhub.Start(t)
+		prn, prnSec := env.NewPrincipal("owner")
+		status, code, body, _ := doMeanwhileRaw(t, env, prnSec, http.MethodPut, "/v1/blobs", "text/plain", nil, []byte("hello"), func() error {
+			_, err := env.Hub.Auth.Rotate(context.Background(), "principal", prn)
+			return err
+		})
+		if status != http.StatusUnauthorized || code != "unauthenticated" {
+			t.Errorf("PUT /v1/blobs (principal rotated) = %d %s, want 401 unauthenticated", status, body)
+		}
+		if n := count(t, env, `SELECT count(*) FROM blobs`); n != 0 {
+			t.Errorf("blobs rows = %d, want 0", n)
+		}
+	})
+
+	t.Run("busy database", func(t *testing.T) {
+		env := testhub.Start(t)
+		_, pSec := env.NewPeer("session", "p")
+		release := env.LockElsewhere(t)
+		defer release()
+		req, err := http.NewRequest(http.MethodPut, env.URL+"/v1/blobs", strings.NewReader("busy-blob"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+pSec)
+		req.Header.Set("Content-Type", "text/plain")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		var e struct{ Error struct{ Code string } }
+		_ = json.Unmarshal(raw, &e)
+		if resp.StatusCode != http.StatusServiceUnavailable || e.Error.Code != "storage_busy" {
+			t.Fatalf("busy PUT /v1/blobs = %d %s, want 503 storage_busy", resp.StatusCode, raw)
+		}
+		ents, err := os.ReadDir(filepath.Join(env.Hub.Blobs.Root, "tmp"))
+		if err != nil || len(ents) != 0 {
+			t.Errorf("blobs/tmp = %d entries (%v), want 0", len(ents), err)
+		}
+	})
 }
