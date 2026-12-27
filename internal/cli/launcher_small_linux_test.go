@@ -518,3 +518,94 @@ esac
 		})
 	}
 }
+
+// launcherPruneBinaries reads the profiles directory directly instead of globbing
+// a user path, so glob metacharacters like "[1]" or "[a" do not hide other
+// profiles' pending upgrades; when the directory cannot be read, nothing is deleted.
+func TestLauncherPruneBinariesWithGlobMetacharAndUnreadableDir(t *testing.T) {
+	setup := func(t *testing.T, parentName string) (meta launcherManaged, profilesDir, pendingHash, garbageHash, newestHash string) {
+		t.Helper()
+		base := t.TempDir()
+		unitsDir := filepath.Join(base, "units")
+		profilesDir = filepath.Join(base, parentName, "launcher")
+		profA := filepath.Join(profilesDir, "p-aaaaaaaaaaaaaaaa")
+		profB := filepath.Join(profilesDir, "p-bbbbbbbbbbbbbbbb")
+		dataDir := filepath.Join(base, "data")
+		binDir := filepath.Join(dataDir, "bin")
+		for _, d := range []string{unitsDir, profA, profB, binDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pendingHash = strings.Repeat("a", 64)
+		garbageHash = strings.Repeat("b", 64)
+		newestHash = strings.Repeat("c", 64)
+		oldTime := time.Now().Add(-48 * time.Hour)
+		newerOldTime := time.Now().Add(-36 * time.Hour)
+		for _, item := range []struct {
+			hash string
+			when time.Time
+		}{
+			{pendingHash, oldTime},
+			{garbageHash, oldTime},
+			{newestHash, newerOldTime},
+		} {
+			d := filepath.Join(binDir, item.hash)
+			if err := os.Mkdir(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(d, "vecnet"), []byte("x"), 0o500); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(d, item.when, item.when); err != nil {
+				t.Fatal(err)
+			}
+		}
+		intent := launcherRepairIntent{
+			Schema:  2,
+			NewUnit: []byte("Environment=\"VECNET_BIN=" + filepath.Join(binDir, pendingHash, "vecnet") + "\"\n"),
+		}
+		if err := os.WriteFile(filepath.Join(profA, "repair-pending.json"), launcherManagedJSON(intent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		meta = launcherManaged{
+			ConfigPath: filepath.Join(profB, "config.json"),
+			UnitPath:   filepath.Join(unitsDir, "vecnet-launcher-p-bbbbbbbbbbbbbbbb.service"),
+			DataPath:   dataDir,
+		}
+		return meta, profilesDir, pendingHash, garbageHash, newestHash
+	}
+
+	for _, dirName := range []string{"cfg[1]", "cfg[a"} {
+		t.Run(dirName, func(t *testing.T) {
+			meta, _, pendingHash, garbageHash, newestHash := setup(t, dirName)
+			launcherPruneBinaries(t.Context(), meta, "")
+			if _, err := os.Stat(filepath.Join(meta.DataPath, "bin", pendingHash)); err != nil {
+				t.Fatalf("pending binary was deleted under %s: %v", dirName, err)
+			}
+			if _, err := os.Stat(filepath.Join(meta.DataPath, "bin", newestHash)); err != nil {
+				t.Fatalf("newest unreferenced binary was deleted under %s: %v", dirName, err)
+			}
+			if _, err := os.Stat(filepath.Join(meta.DataPath, "bin", garbageHash)); !os.IsNotExist(err) {
+				t.Fatalf("stale unreferenced binary was not pruned under %s: err=%v", dirName, err)
+			}
+		})
+	}
+
+	t.Run("unreadable profiles dir deletes nothing", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses chmod 0000")
+		}
+		meta, profilesDir, pendingHash, garbageHash, _ := setup(t, "plain")
+		if err := os.Chmod(profilesDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(profilesDir, 0o700) })
+		launcherPruneBinaries(t.Context(), meta, "")
+		for _, h := range []string{pendingHash, garbageHash} {
+			if _, err := os.Stat(filepath.Join(meta.DataPath, "bin", h)); err != nil {
+				t.Fatalf("deleted %s when profiles dir could not be read: %v", h, err)
+			}
+		}
+	})
+}

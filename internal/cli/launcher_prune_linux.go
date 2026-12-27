@@ -44,12 +44,26 @@ func launcherPruneBinaries(ctx context.Context, meta launcherManaged, before str
 			records = append(records, filepath.Join(filepath.Dir(meta.UnitPath), unit.Name()))
 		}
 	}
-	for _, name := range []string{"managed.json", "install.json", "repair-pending.json"} {
-		found, err := filepath.Glob(filepath.Join(filepath.Dir(filepath.Dir(meta.ConfigPath)), "p-*", name))
+	profilesDir := filepath.Dir(filepath.Dir(meta.ConfigPath))
+	profiles, err := os.ReadDir(profilesDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range profiles {
+		if !strings.HasPrefix(entry.Name(), "p-") {
+			continue
+		}
+		dir := filepath.Join(profilesDir, entry.Name())
+		info, err := os.Stat(dir)
 		if err != nil {
 			return
 		}
-		records = append(records, found...)
+		if !info.IsDir() {
+			continue
+		}
+		for _, name := range []string{"managed.json", "install.json", "repair-pending.json"} {
+			records = append(records, filepath.Join(dir, name))
+		}
 	}
 	for _, path := range records {
 		raw, err := os.ReadFile(path)
