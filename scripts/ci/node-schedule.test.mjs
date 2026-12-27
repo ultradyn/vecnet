@@ -21,15 +21,15 @@ test('weighted dynamic files and case shards conserve new files without duplicat
  for(const tasks of plan)assert.equal(new Set(tasks.map(x=>x.file)).size,tasks.length);
  assert.deepEqual(planNode([...files].reverse(),profile),plan);
  assert.throws(()=>planNode(['a','a'],profile),/duplicate/);
- assert.throws(()=>planNode(['a'],{a:{seconds:1,shards:5}}),/invalid/);
+ assert.throws(()=>planNode(['a'],{a:{seconds:1,shards:nodeGroups+1}}),/invalid/);
 });
 
 test('shards with costs of their own are placed by them, not by their mean',()=>{
  const profile={a:{seconds:[10,10,10,40]},b:{seconds:[10,10,10,40]},c:{seconds:20}};
  const plan=planNode(['a','b','c'],profile);
  assert.deepEqual(plan.flat().filter(t=>t.file==='a').map(t=>[t.shard,t.shards,t.seconds]).sort(),[[0,4,10],[1,4,10],[2,4,10],[3,4,40]]);
- assert.deepEqual(plan.map(tasks=>tasks.reduce((n,t)=>n+t.seconds,0)).sort(),[20,20,40,40,40],'the two long shards are in two groups');
- for(const seconds of [[],[1,0],[1,Number.NaN],[1,'2'],[1,1,1,1,1]])assert.throws(()=>planNode(['a'],{a:{seconds}}),/invalid/,JSON.stringify(seconds));
+ assert.deepEqual(plan.map(tasks=>tasks.reduce((n,t)=>n+t.seconds,0)).sort(),[20,20,20,20,40,40],'the two long shards are in two groups');
+ for(const seconds of [[],[1,0],[1,Number.NaN],[1,'2'],Array(nodeGroups+1).fill(1)])assert.throws(()=>planNode(['a'],{a:{seconds}}),/invalid/,JSON.stringify(seconds));
  assert.throws(()=>planNode(['a'],{a:{seconds:[1,1],shards:4}}),/invalid/,'a list says the number of shards itself');
 });
 
@@ -47,10 +47,10 @@ test('discovered inventory splits only the measured large files, each shard in i
  const paseo='connectors/launcher/test/backends/paseo.test.ts';
  const daemon='connectors/launcher/test/daemon.test.ts';
  const split={
-  windows:{[paseo]:4,[windowsFile]:4,[daemon]:4,'connectors/launcher/test/deadline.test.ts':4,'connectors/launcher/test/dispatch.test.ts':2,
+  windows:{[paseo]:4,[windowsFile]:4,[daemon]:6,'connectors/launcher/test/deadline.test.ts':4,'connectors/launcher/test/dispatch.test.ts':2,
    'connectors/launcher/test/acp-workspace.test.ts':4,'connectors/launcher/test/worktrees.test.ts':4},
   // Windows skips the tests of the Codex engine files.
-   linux:{[paseo]:4,[daemon]:4,'connectors/launcher/test/backends/codex-app-server.test.ts':4,'connectors/launcher/test/codex-engine-3.test.ts':2,'connectors/launcher/test/codex-engine-4.test.ts':4,
+   linux:{[paseo]:4,[daemon]:4,'connectors/launcher/test/backends/codex-app-server.test.ts':4,'connectors/launcher/test/codex-engine-3.test.ts':2,'connectors/launcher/test/codex-engine-4.test.ts':6,
     'connectors/launcher/test/codex-engine-system-error.test.ts':4},
  };
  const added='connectors/launcher/test/new-unprofiled-file.test.ts';
