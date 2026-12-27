@@ -1030,11 +1030,16 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		intent.Checksum = intent.checksum()
 		return launcherDurableWrite(root, "repair-pending.json", launcherManagedJSON(intent), 0o600)
 	}
+	sayUnasked := func(version string) {
+		if intent.Unasked != "" && a.repairUnasked != nil {
+			a.repairUnasked(launcherUnasked{artifact.Path, version, intent.RestartAt, fmt.Sprintf("launcher %s was restarted on %s for its upgrade to %s, and it is not known which sessions that ended, because it had not said for %.0f hours how many it has: %s", meta.Profile, intent.RestartAt.Local().Format("2006-01-02 15:04"), version, launcherUnknownLimit.Hours(), intent.Unasked)})
+		}
+	}
 	// restarted notes that the restart that intent began is over. said is set when it
 	// brought the process that runs now.
 	restarted := func(version string, said bool) {
-		if said && intent.Unasked != "" && a.repairUnasked != nil {
-			a.repairUnasked(launcherUnasked{artifact.Path, version, intent.RestartAt, fmt.Sprintf("launcher %s was restarted on %s for its upgrade to %s, and it is not known which sessions that ended, because it had not said for %.0f hours how many it has: %s", meta.Profile, intent.RestartAt.Local().Format("2006-01-02 15:04"), version, launcherUnknownLimit.Hours(), intent.Unasked)})
+		if said {
+			sayUnasked(version)
 		}
 		intent.Restarting, intent.Unasked = false, ""
 	}
@@ -1210,6 +1215,13 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			if err = save(); err != nil {
 				return done, err
 			}
+		} else if intent.Unasked != "" {
+			// A later pass that finds the launcher down cannot tell whether our restart
+			// or a stop by the user ended it; no line is better than a wrong one.
+			intent.Unasked = ""
+			if err = save(); err != nil {
+				return done, err
+			}
 		}
 		started = !superseded && state.Active == "active" && launcherRuns(state.PID, target.Meta)
 		if state.Active == "active" && !started {
@@ -1233,7 +1245,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			if err = reload(&back); err != nil {
 				return done, err
 			}
-			intent = &launcherRepairIntent{OldMetadata: oldRaw, NewMetadata: target.Raw, OldManifest: intent.OldManifest, NewManifest: target.Manifest, OldUnit: intent.OldUnit, NewUnit: target.Unit, WasActive: intent.WasActive, Enabled: intent.Enabled, Restarting: intent.Restarting, Unasked: intent.Unasked}
+			intent = &launcherRepairIntent{OldMetadata: oldRaw, NewMetadata: target.Raw, OldManifest: intent.OldManifest, NewManifest: target.Manifest, OldUnit: intent.OldUnit, NewUnit: target.Unit, WasActive: intent.WasActive, Enabled: intent.Enabled, Restarting: intent.Restarting}
 			if err = save(); err != nil {
 				return done, err
 			}
@@ -1257,7 +1269,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			return done, err
 		}
 		if started = state.Active == "active" && launcherRuns(state.PID, target.Meta); started {
-			restarted(target.Meta.Version, true)
+			restarted("", false)
 			intent.RestartAt = time.Time{}
 		}
 	}
@@ -1286,10 +1298,18 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 					// systemd cancels our restart job when somebody else stops the unit.
 					restarted("", false)
 					err = errors.Join(err, save())
-				} else if now, e := a.launcherManagerInspect(target.Meta, true); e == nil && state.Active == "active" && now.Active == "active" && now.PID == state.PID && (oldStart == "" || procStart(now.PID) == oldStart) {
-					// It still runs, and whoever stops or restarts it later is not this repair.
-					restarted("", false)
-					err = errors.Join(err, save())
+				} else if now, e := a.launcherManagerInspect(target.Meta, true); e == nil {
+					if state.Active == "active" && now.Active == "active" && now.PID == state.PID && (oldStart == "" || procStart(now.PID) == oldStart) {
+						// It still runs, and whoever stops or restarts it later is not this repair.
+						restarted("", false)
+						err = errors.Join(err, save())
+					} else if state.Active == "active" && intent.Unasked != "" {
+						// The restart command failed after ending the old process: report it now,
+						// while keeping Restarting so the next pass starts the launcher again.
+						sayUnasked(target.Meta.Version)
+						intent.Unasked = ""
+						err = errors.Join(err, save())
+					}
 				}
 				return done, err
 			}

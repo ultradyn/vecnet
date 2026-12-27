@@ -821,16 +821,20 @@ func TestLauncherRepairLeavesALauncherThatWasStartedAndStopped(t *testing.T) {
 func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 	const said = "had not said for 24 hours how many it has"
 	for name, tc := range map[string]struct {
-		fails string // what the restart does at first
-		cut   bool   // the repair ended with it, before it could say anything
-		runs  bool   // the new version runs then, without a restart by the next repair
-		want  int
+		fails     string // what the restart does at first
+		cut       bool   // the repair ended with it, before it could say anything
+		stop      string // if non-empty, state the launcher is down in before the next pass
+		runs      bool   // the new version runs then, without a restart by the next repair
+		failLines int    // lines after the failed pass(es)
+		want      int
 	}{
-		"it did not happen":                {"exit 1", false, false, 1},
-		"it did not happen, its user does": {"exit 1", false, true, 0},
-		"it ended the launcher":            {`printf failed > "$state/active"; exit 1`, false, false, 1},
-		"it was cut off before it":         {"exit 1", true, false, 1},
-		"it was cut off after the start":   {"exit 1", true, true, 1},
+		"it did not happen":                      {"exit 1", false, "", false, 0, 1},
+		"it did not happen, its user does":       {"exit 1", false, "", true, 0, 0},
+		"it ended the launcher":                  {`printf failed > "$state/active"; exit 1`, false, "", false, 1, 1},
+		"it was cut off before it":               {"exit 1", true, "", false, 0, 1},
+		"it was cut off after the start":         {"exit 1", true, "", true, 0, 1},
+		"it was cut off before it, then stopped": {"exit 1", true, "inactive", false, 0, 0},
+		"it was cut off before it, then failed":  {"exit 1", true, "failed", false, 0, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			localPolicyBudget(t)
@@ -862,8 +866,8 @@ func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 			pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
 			launcherTestOnRestart(t, state, "refuse", fmt.Sprintf("/bin/cp '%s' \"$state/begun\"; %s", pending, tc.fails))
 			for pass := range 2 {
-				if code, _ := run("--background"); code == 0 || lines() != 0 {
-					t.Fatalf("failed pass %d: exit %d, %d lines", pass, code, lines())
+				if code, _ := run("--background"); code == 0 || lines() != tc.failLines {
+					t.Fatalf("failed pass %d: exit %d, %d lines (want %d)", pass, code, lines(), tc.failLines)
 				}
 				if tc.cut {
 					break
@@ -872,6 +876,11 @@ func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 			os.Remove(filepath.Join(state, "refuse"))
 			if tc.cut {
 				if err := os.Rename(filepath.Join(state, "begun"), pending); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.stop != "" {
+				if err := os.WriteFile(filepath.Join(state, "active"), []byte(tc.stop), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
