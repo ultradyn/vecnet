@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { syncBuiltinESMExports } from 'node:module';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { createRuntimeStatusReporter } from '../src/codex/runtime-status.ts';
@@ -231,21 +232,48 @@ test('runtime POST helper tells a refused reason from other failures', async t =
   }
 });
 
-test('runtimeStatusPost resolves false on real EMFILE or missing pipes', async t => {
+test('runtimeStatusPost resolves false on real EMFILE or missing pipes and leaves no timer', async t => {
   const e = entry(1);
-  for (const mode of ['null-pipes', 'throw'] as const) {
+  for (const mode of ['null-pipes', 'missing-stdout', 'missing-stdin', 'throw'] as const) {
+    const origSet = globalThis.setTimeout, origClear = globalThis.clearTimeout;
+    const live = new Set<ReturnType<typeof setTimeout>>();
+    globalThis.setTimeout = ((...args: unknown[]) => {
+      const id = Reflect.apply(origSet, globalThis, args) as ReturnType<typeof setTimeout>;
+      live.add(id);
+      return id;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+      if (id !== undefined) live.delete(id);
+      return origClear(id);
+    }) as typeof clearTimeout;
     const mocked = t.mock.method(childProcess, 'spawn', () => {
       if (mode === 'throw') throw Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' });
-      const child = Object.assign(new EventEmitter(), { pid: undefined, stdin: undefined, stdout: undefined, stderr: undefined, exitCode: null, signalCode: null });
-      process.nextTick(() => { child.emit('error', Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' })); child.emit('close', -24); });
+      const child = Object.assign(new EventEmitter(), {
+        pid: undefined,
+        stdin: mode === 'missing-stdout' ? new PassThrough() : undefined,
+        stdout: mode === 'missing-stdin' ? new PassThrough() : undefined,
+        stderr: undefined, exitCode: null, signalCode: null,
+      });
+      if (mode === 'null-pipes') {
+        process.nextTick(() => { child.emit('error', Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' })); child.emit('close', -24); });
+      }
       return child;
     });
     syncBuiltinESMExports();
+    let leaked = 0;
     try {
       const ok = await runtimeStatusPost(process.execPath, { HOME: tmpdir(), PATH: process.env.PATH || '' })(
         e.binding, e.engine.runtimeStatus(), new AbortController().signal);
       assert.equal(ok, false, mode);
-    } finally { mocked.mock.restore(); syncBuiltinESMExports(); }
+      leaked = live.size;
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+      globalThis.setTimeout = origSet;
+      globalThis.clearTimeout = origClear;
+      for (const id of live) origClear(id);
+    }
+    assert.equal(leaked, 0, `${mode}: no timer left behind`);
   }
   if (process.platform === 'win32') return;
   const url = new URL('../src/codex/runtime-status.ts', import.meta.url).href;
@@ -265,12 +293,14 @@ test('runtimeStatusPost resolves false on real EMFILE or missing pipes', async t
     try { ok = await runtimeStatusPost(process.execPath, { HOME: tmpdir(), PATH: process.env.PATH || '' })(binding, { state: 'idle', delivery: 'ready' }, new AbortController().signal); }
     catch (e) { err = String(e); }
     for (const fd of fds) closeSync(fd);
+    await new Promise(r => setImmediate(r));
+    const activeTimeouts = process.getActiveResourcesInfo().filter(r => r === 'Timeout').length;
     await new Promise(r => setTimeout(r, 50));
-    process.stdout.write(JSON.stringify({ ok, err, uncaught }));
+    process.stdout.write(JSON.stringify({ ok, err, activeTimeouts, uncaught }));
   `;
   const res = childProcess.spawnSync('bash', ['-c', 'ulimit -n 64 && exec "$@"', '_',
     process.execPath, '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script],
     { encoding: 'utf8', timeout: 15_000 });
   assert.equal(res.status, 0, res.stderr);
-  assert.deepEqual(JSON.parse(res.stdout), { ok: false, err: null, uncaught: [] });
+  assert.deepEqual(JSON.parse(res.stdout), { ok: false, err: null, activeTimeouts: 0, uncaught: [] });
 });

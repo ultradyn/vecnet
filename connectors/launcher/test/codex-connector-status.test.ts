@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess, { spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
+import { PassThrough } from 'node:stream';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { mkdtempSync, readFileSync, existsSync, renameSync, statSync } from 'node:fs';
@@ -105,24 +106,74 @@ test('startup publishes empty readiness before the authority directory exists', 
   } finally { await publisher.close(); }
 });
 
-test('windowsLock resolves undefined instead of throwing when spawn returns missing pipes or throws', async t => {
+test('windowsLock resolves undefined instead of throwing when spawn returns missing pipes or throws and leaves no timer', async t => {
   const root = mkdtempSync(join(tmpdir(), 'vn-cs-win-'));
   t.after(() => removeTree(root));
   const path = join(root, 'bindings.json.status.json.lock');
-  for (const mode of ['null-pipes', 'throw'] as const) {
+  for (const mode of ['null-pipes', 'missing-stdout', 'error-event', 'throw'] as const) {
+    const origSet = globalThis.setTimeout, origClear = globalThis.clearTimeout;
+    const live = new Set<ReturnType<typeof setTimeout>>();
+    globalThis.setTimeout = ((...args: unknown[]) => {
+      const id = Reflect.apply(origSet, globalThis, args) as ReturnType<typeof setTimeout>;
+      live.add(id);
+      return id;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+      if (id !== undefined) live.delete(id);
+      return origClear(id);
+    }) as typeof clearTimeout;
     const mockSpawn = t.mock.method(childProcess, 'spawn', () => {
       if (mode === 'throw') throw Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' });
-      const child = Object.assign(new EventEmitter(), { pid: undefined, stdin: undefined, stdout: undefined, stderr: undefined, exitCode: null, signalCode: null, kill() {} });
-      process.nextTick(() => { child.emit('error', Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' })); child.emit('close', -24); });
+      const child = Object.assign(new EventEmitter(), {
+        pid: undefined,
+        stdin: mode === 'missing-stdout' || mode === 'error-event' ? new PassThrough() : undefined,
+        stdout: mode === 'error-event' ? new PassThrough() : undefined,
+        stderr: undefined, exitCode: null, signalCode: null, kill() {},
+      });
+      if (mode === 'null-pipes' || mode === 'error-event') {
+        process.nextTick(() => {
+          child.emit('error', Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' }));
+          if (mode === 'null-pipes') child.emit('close', -24);
+        });
+      }
       return child;
     });
     syncBuiltinESMExports();
+    let leaked = 0;
     try {
       const lease = await windowsLock(path, { PATH: process.env.PATH, VECNET_BIN: process.execPath }, () => {});
       assert.equal(lease, undefined, mode);
+      leaked = live.size;
     } finally {
       mockSpawn.mock.restore();
       syncBuiltinESMExports();
+      globalThis.setTimeout = origSet;
+      globalThis.clearTimeout = origClear;
+      for (const id of live) origClear(id);
     }
+    assert.equal(leaked, 0, `${mode}: no timer left behind`);
   }
+  if (process.platform === 'win32') return;
+  const script = `
+    import { openSync, closeSync } from 'node:fs';
+    import { windowsLock } from ${JSON.stringify(moduleUrl)};
+    const uncaught = [];
+    process.on('uncaughtException', e => uncaught.push(String(e)));
+    process.on('unhandledRejection', e => uncaught.push(String(e)));
+    const fds = [];
+    try { while (true) fds.push(openSync('/dev/null', 'r')); } catch {}
+    let lease, err = null;
+    try { lease = await windowsLock(${JSON.stringify(path)}, { PATH: process.env.PATH, VECNET_BIN: process.execPath }, () => {}); }
+    catch (e) { err = String(e); }
+    for (const fd of fds) closeSync(fd);
+    await new Promise(r => setImmediate(r));
+    const activeTimeouts = process.getActiveResourcesInfo().filter(r => r === 'Timeout').length;
+    await new Promise(r => setTimeout(r, 50));
+    process.stdout.write(JSON.stringify({ lease: lease === undefined ? 'undefined' : 'defined', err, activeTimeouts, uncaught }));
+  `;
+  const res = childProcess.spawnSync('bash', ['-c', 'ulimit -n 64 && exec "$@"', '_',
+    process.execPath, '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script],
+    { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(JSON.parse(res.stdout), { lease: 'undefined', err: null, activeTimeouts: 0, uncaught: [] });
 });

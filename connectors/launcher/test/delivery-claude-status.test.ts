@@ -197,9 +197,20 @@ test('the status publisher takes no snapshot from the future after the clock was
   now -= 1; await snapshots.recent(); assert.equal(runs, 2); now -= 3_600_000; await snapshots.recent(); assert.equal(runs, 3);
 });
 
-test('spawnClaudeSnapshot resolves undefined on real EMFILE or missing pipes', async t => {
+test('spawnClaudeSnapshot resolves undefined on real EMFILE or missing pipes and leaves no timer', async t => {
   // Cross-platform stand-in: spawn returns a child without stdout (EMFILE shape) or throws.
   for (const mode of ['null-pipes', 'throw'] as const) {
+    const origSet = globalThis.setTimeout, origClear = globalThis.clearTimeout;
+    const live = new Set<ReturnType<typeof setTimeout>>();
+    globalThis.setTimeout = ((...args: unknown[]) => {
+      const id = Reflect.apply(origSet, globalThis, args) as ReturnType<typeof setTimeout>;
+      live.add(id);
+      return id;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+      if (id !== undefined) live.delete(id);
+      return origClear(id);
+    }) as typeof clearTimeout;
     const mocked = t.mock.method(childProcess, 'spawn', () => {
       if (mode === 'throw') throw Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' });
       const child = Object.assign(new EventEmitter(), { pid: undefined, stdin: undefined, stdout: undefined, stderr: undefined, exitCode: null, signalCode: null });
@@ -207,10 +218,19 @@ test('spawnClaudeSnapshot resolves undefined on real EMFILE or missing pipes', a
       return child;
     });
     syncBuiltinESMExports();
+    let leaked = 0;
     try {
       const got = await spawnClaudeSnapshot({ HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: process.execPath })();
       assert.equal(got, undefined, mode);
-    } finally { mocked.mock.restore(); syncBuiltinESMExports(); }
+      leaked = live.size;
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+      globalThis.setTimeout = origSet;
+      globalThis.clearTimeout = origClear;
+      for (const id of live) origClear(id);
+    }
+    assert.equal(leaked, 0, `${mode}: no timer left behind`);
   }
   if (process.platform === 'win32') return;
   // Real FD shortage under ulimit -n 64 in a child process.
@@ -228,12 +248,14 @@ test('spawnClaudeSnapshot resolves undefined on real EMFILE or missing pipes', a
     try { got = await spawnClaudeSnapshot({ HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: process.execPath })(); }
     catch (e) { err = String(e); }
     for (const fd of fds) closeSync(fd);
+    await new Promise(r => setImmediate(r));
+    const activeTimeouts = process.getActiveResourcesInfo().filter(r => r === 'Timeout').length;
     await new Promise(r => setTimeout(r, 50));
-    process.stdout.write(JSON.stringify({ got: got === undefined ? 'undefined' : got, err, uncaught }));
+    process.stdout.write(JSON.stringify({ got: got === undefined ? 'undefined' : got, err, activeTimeouts, uncaught }));
   `;
   const res = childProcess.spawnSync('bash', ['-c', 'ulimit -n 64 && exec "$@"', '_',
     process.execPath, '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script],
     { encoding: 'utf8', timeout: 15_000 });
   assert.equal(res.status, 0, res.stderr);
-  assert.deepEqual(JSON.parse(res.stdout), { got: 'undefined', err: null, uncaught: [] });
+  assert.deepEqual(JSON.parse(res.stdout), { got: 'undefined', err: null, activeTimeouts: 0, uncaught: [] });
 });

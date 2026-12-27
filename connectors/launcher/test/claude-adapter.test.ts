@@ -1985,41 +1985,75 @@ test('the inbox child reports a purged or malformed cursor as rejected, anything
   assert.equal(await run(CURSOR_ERRORS.purged, 2, ''), undefined, 'nor is a read from the acked cursor (no --since)');
 });
 
-test('spawnClaudeInbox resolves undefined on real EMFILE or missing pipes', async () => {
+test('spawnClaudeInbox resolves undefined on real EMFILE or missing pipes and leaves no timer', async () => {
   const coordinates = { profile: 'p', config: BIND_CONFIG, hubEndpoint: 'https://hub.example', caller: 'peer_A', recipient: 'peer_A' };
-  for (const code of ['EMFILE', 'ENOMEM']) {
-    const got = await spawnClaudeInbox({ HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: process.execPath }, fakeClock(1000),
-      (() => refusedStart(code)) as unknown as typeof spawn)(coordinates, undefined);
-    assert.equal(got, undefined, code);
+  const countingClock = () => {
+    let activeTimers = 0;
+    const base = fakeClock(1000);
+    return {
+      active: () => activeTimers,
+      clock: {
+        ...base,
+        timer(ms: number, fn: () => void) {
+          activeTimers++;
+          let live = true;
+          const handle = base.timer(ms, () => { if (live) { live = false; activeTimers--; } fn(); });
+          return { cancel() { if (live) { live = false; activeTimers--; } handle.cancel(); } };
+        },
+      },
+    };
+  };
+  for (const [label, makeChild] of [
+    ['EMFILE', () => refusedStart('EMFILE')],
+    ['ENOMEM', () => refusedStart('ENOMEM')],
+    ['missing-stderr', () => Object.assign(new EventEmitter(), { pid: undefined, stdin: undefined, stdout: new PassThrough(), stderr: undefined, exitCode: null, signalCode: null }) as unknown as ChildProcess],
+    ['missing-stdout', () => Object.assign(new EventEmitter(), { pid: undefined, stdin: undefined, stdout: undefined, stderr: new PassThrough(), exitCode: null, signalCode: null }) as unknown as ChildProcess],
+  ] as const) {
+    const tracked = countingClock();
+    const got = await spawnClaudeInbox({ HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: process.execPath }, tracked.clock,
+      (() => makeChild()) as unknown as typeof spawn)(coordinates, undefined);
+    assert.equal(got, undefined, label);
+    assert.equal(tracked.active(), 0, `${label}: no timer left behind`);
   }
   if (process.platform === 'win32') return;
   const { spawnSync } = await import('node:child_process');
   const adapterUrl = new URL('../src/delivery/claude-adapter.ts', import.meta.url).href;
-  const fixUrl = new URL('../../hub-client/testing/fixtures.ts', import.meta.url).href;
   const script = `
     import { openSync, closeSync } from 'node:fs';
     import { tmpdir } from 'node:os';
     import { spawnClaudeInbox } from ${JSON.stringify(adapterUrl)};
-    import { fakeClock } from ${JSON.stringify(fixUrl)};
     const uncaught = [];
     process.on('uncaughtException', e => uncaught.push(String(e)));
     process.on('unhandledRejection', e => uncaught.push(String(e)));
+    let activeTimers = 0;
+    const clock = {
+      now: () => 1000,
+      timer(ms, fn) {
+        activeTimers++;
+        let live = true;
+        const id = setTimeout(() => { if (live) { live = false; activeTimers--; } fn(); }, ms);
+        return { cancel() { if (live) { live = false; activeTimers--; clearTimeout(id); } } };
+      },
+      sleep: () => Promise.resolve(),
+    };
     const fds = [];
     try { while (true) fds.push(openSync('/dev/null', 'r')); } catch {}
     let got, err = null;
     try {
-      got = await spawnClaudeInbox({ HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: process.execPath }, fakeClock(1000))(
+      got = await spawnClaudeInbox({ HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: process.execPath }, clock)(
         { profile: 'p', config: ${JSON.stringify(BIND_CONFIG)}, hubEndpoint: 'https://hub.example', caller: 'peer_A', recipient: 'peer_A' }, undefined);
     } catch (e) { err = String(e); }
     for (const fd of fds) closeSync(fd);
+    await new Promise(r => setImmediate(r));
+    const activeTimeouts = process.getActiveResourcesInfo().filter(r => r === 'Timeout').length;
     await new Promise(r => setTimeout(r, 50));
-    process.stdout.write(JSON.stringify({ got: got === undefined ? 'undefined' : got, err, uncaught }));
+    process.stdout.write(JSON.stringify({ got: got === undefined ? 'undefined' : got, err, activeTimers, activeTimeouts, uncaught }));
   `;
   const res = spawnSync('bash', ['-c', 'ulimit -n 64 && exec "$@"', '_',
     process.execPath, '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script],
     { encoding: 'utf8', timeout: 15_000 });
   assert.equal(res.status, 0, res.stderr);
-  assert.deepEqual(JSON.parse(res.stdout), { got: 'undefined', err: null, uncaught: [] });
+  assert.deepEqual(JSON.parse(res.stdout), { got: 'undefined', err: null, activeTimers: 0, activeTimeouts: 0, uncaught: [] });
 });
 
 // Task 6 fix round: an operator resolution racing the ack read must never be
