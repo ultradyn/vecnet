@@ -58,12 +58,15 @@ func launcherFindExecutable(raw, searchPath string, pin func(string) (func(), er
 			}
 		}
 	}
+	var refused error
 	for _, candidate := range candidates {
 		p, err := filepath.Abs(candidate)
 		if err != nil {
 			continue
 		}
-		p, err = filepath.EvalSymlinks(p)
+		// Not EvalSymlinks, which on Windows stops at a junction. The checks of pin
+		// refuse links and other computers, so they get the real path.
+		p, err = platform.Canonical(p)
 		if err != nil {
 			continue
 		}
@@ -71,11 +74,18 @@ func launcherFindExecutable(raw, searchPath string, pin func(string) (func(), er
 		if err == nil && launcherExecutableInfo(p, st) {
 			release, e := pin(p)
 			if e != nil {
-				return "", fmt.Errorf("unsafe launcher executable %s: %w", p, e)
+				refused = fmt.Errorf("unsafe launcher executable %s: %w", p, e)
+				if runtime.GOOS == "windows" {
+					continue // as managed delivery looks for its Node
+				}
+				return "", refused
 			}
 			release()
 			return p, nil
 		}
+	}
+	if refused != nil {
+		return "", refused
 	}
 	return "", usageErr("cannot find executable " + filepath.Base(raw) + "; pass an absolute --node or --vecnet-bin path")
 }

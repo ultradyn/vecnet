@@ -196,6 +196,76 @@ func TestLauncherWindowsNativeExecutableLookup(t *testing.T) {
 		t.Fatal("searched ambient PATH/current directory")
 	}
 }
+
+// As for managed delivery: a Node that others can replace does not hide a safe one that
+// comes later on the PATH, and is named when there is no other.
+func TestLauncherWindowsRefusedExecutableOnThePath(t *testing.T) {
+	base, err := platform.Canonical(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, safe := filepath.Join(base, "open"), filepath.Join(base, "safe")
+	for _, dir := range []string{open, safe} {
+		if err := platform.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		file, err := platform.OpenFile(filepath.Join(dir, "node.exe"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.Close()
+	}
+	launcherTestOpenToAll(t, filepath.Join(open, "node.exe"))
+	if found, err := launcherExecutable("node", open+";"+safe); err != nil || found != filepath.Join(safe, "node.exe") {
+		t.Errorf("with a safe one after it: %q %v", found, err)
+	}
+	for _, raw := range []string{"node", filepath.Join(open, "node.exe")} {
+		if found, err := launcherExecutable(raw, open); err == nil || !strings.Contains(err.Error(), "unsafe launcher executable "+filepath.Join(open, "node.exe")) {
+			t.Errorf("%s: %q %v", raw, found, err)
+		}
+	}
+}
+
+// nvm-windows and others put a link on the PATH. The task gets the real path, on which
+// the checks of the executable have run.
+func TestLauncherWindowsExecutableBehindALink(t *testing.T) {
+	for _, kind := range []string{"symlink", "junction"} {
+		t.Run(kind, func(t *testing.T) {
+			base, err := platform.Canonical(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			version, link := filepath.Join(base, "v22.18.0"), filepath.Join(base, "nodejs")
+			if err := platform.MkdirAll(version, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			node := filepath.Join(version, "node.exe")
+			file, err := platform.OpenFile(node, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file.Close()
+			if kind == "symlink" {
+				if err := os.Symlink(version, link); errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
+					t.Skipf("symlink privilege unavailable: %v", err)
+				} else if err != nil {
+					t.Fatal(err)
+				}
+			} else if out, err := exec.Command(filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe"), "/d", "/c", "mklink", "/J", link, version).CombinedOutput(); err != nil {
+				t.Skipf("junction unavailable: %v %s", err, out)
+			}
+			defer os.Remove(link)
+			if _, err := os.Stat(filepath.Join(link, "node.exe")); err != nil {
+				t.Skipf("this system does not follow the link: %v", err)
+			}
+			for _, raw := range []string{"node", filepath.Join(link, "node.exe")} {
+				if found, err := launcherExecutable(raw, link); err != nil || found != node {
+					t.Errorf("%s: %q %v, want %q", raw, found, err, node)
+				}
+			}
+		})
+	}
+}
 func TestLauncherWindowsProfileHomeAndTaskIdentity(t *testing.T) {
 	f := newLauncherFixture(t, "launcher")
 	delete(f.env, "HOME")
