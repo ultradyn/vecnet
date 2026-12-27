@@ -37,7 +37,9 @@ function nestedDeeper(value: unknown, limit: number): boolean {
  * them: each refused one costs this address a token. Without it acks only coalesce.
  */
 export function createIngress(deps: { ledger: Ledger; hub: Pick<HubApi, 'ack'>; log: Log; self: string; clock?: Clock;
-  onDirectory(data: unknown): void }): { handler(e: VecnetEvent): Promise<void>; cursors: CursorStore } {
+  onDirectory(data: unknown): void;
+  /** Wakes the outbox after a direct ledger enqueue (the receipt of a dropped delivery). */
+  kick?: () => void }): { handler(e: VecnetEvent): Promise<void>; cursors: CursorStore } {
   const { ledger, hub, log, clock } = deps;
   let latest: string | null = null, acked: string | null = null;
   let inFlight = false, timer: { cancel(): void } | undefined, lastAckAt = -Infinity;
@@ -66,8 +68,16 @@ export function createIngress(deps: { ledger: Ledger; hub: Pick<HubApi, 'ack'>; 
       if (!isDelivery(e.data)) log.warn('dropping a malformed delivery', { cursor: e.cursor });
       else if (e.data.recipient !== deps.self) log.warn('dropping a delivery for another recipient', { cursor: e.cursor });
       // The ledger could not take it, and the stream would bring it again and again.
-      else if (nestedDeeper(e.data, MAX_NESTING)) log.warn('dropping a delivery that is nested too deep', { cursor: e.cursor });
-      else {
+      else if (nestedDeeper(e.data, MAX_NESTING)) {
+        const id = e.data.delivery_id;
+        ledger.tx(() => {
+          ledger.enqueue('receipt', `vl.rc.${id}.failed`, { delivery_id: id, state: 'failed', note: 'nested too deep' }, 'ingress');
+          ledger.setCursor(e.cursor);
+        });
+        log.warn('dropping a delivery that is nested too deep', { cursor: e.cursor });
+        deps.kick?.(); saved(e.cursor);
+        return;
+      } else {
         const d = e.data;
         ledger.tx(() => {
           // A duplicate delivery_id (redelivery or replay) is dropped here.

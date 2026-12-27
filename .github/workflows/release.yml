@@ -346,10 +346,10 @@ jobs:
   # imposing the slowest producer's tail on both already-ready Windows bundles.
   test-go-linux:
     needs: test-compile-linux
-    strategy:
+    strategy: &go-strategy
       fail-fast: false
       matrix:
-        lane: [0, 1]
+        lane: [0, 1, 2, 3, 4]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps: &native-go-steps
@@ -390,18 +390,24 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs prepare-launcher-node
-      - name: Complete Go roots group 1 of 4
+      - name: Complete Go roots group 1
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs go ${{ matrix.lane }} 0
-      - name: Complete Go roots group 2 of 4
+      - name: Complete Go roots group 2
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs go ${{ matrix.lane }} 1
-      - name: Complete Go roots group 3 of 4
+      - name: Complete Go roots group 3
+        if: runner.os == 'Windows'
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs go ${{ matrix.lane }} 2
-      - name: Complete Go roots group 4 of 4
+      - name: Complete Go roots group 4
+        if: runner.os == 'Windows'
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs go ${{ matrix.lane }} 3
+      - name: Complete Go roots group 5
+        if: runner.os == 'Windows'
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs go ${{ matrix.lane }} 4
       - name: Remove job-owned private launcher Node image
         if: always() && runner.os == 'Windows'
         timeout-minutes: 1
@@ -409,10 +415,7 @@ jobs:
 
   test-go-windows-x64:
     needs: test-compile-windows-x64
-    strategy: &windows-go-strategy
-      fail-fast: false
-      matrix:
-        lane: [0, 1, 2, 3, 4, 5]
+    strategy: *go-strategy
     runs-on: windows-2025
     timeout-minutes: 5
     env:
@@ -421,7 +424,7 @@ jobs:
 
   test-go-windows-arm:
     needs: test-compile-windows-arm
-    strategy: *windows-go-strategy
+    strategy: *go-strategy
     runs-on: windows-11-arm
     timeout-minutes: 5
     env:
@@ -490,16 +493,68 @@ jobs:
         timeout-minutes: 1
         if: runner.os == 'Windows'
         run: node scripts/ci/budget.mjs 53000 pwsh -NoProfile -File scripts/windows/Get-ArtifactEvidence.Tests.ps1
-      - name: node complete group 1 of 5
+      - name: node complete group 1 of 12
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 0
-      - name: node complete group 2 of 5
+      - name: node complete group 2 of 12
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 1
-      - name: node complete group 3 of 5
-        if: runner.os != 'Windows' || runner.arch == 'ARM64'
+      - name: node complete group 3 of 12
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 2
+      - name: node complete group 4 of 12
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 3
+      - name: node complete group 5 of 12
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 4
+      - name: node complete group 6 of 12
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 5
+
+  # Runs three Linux connector groups after build so it enters the queue behind
+  # the Go test wave while taking pressure off test-e2e (ubuntu-24.04).
+  test-node-linux-extra:
+    name: test-node-extra (ubuntu-24.04)
+    needs: [target, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      VECNET_BIN: ${{ github.workspace }}/bin/vecnet
+    steps:
+      - uses: actions/checkout@v5
+        timeout-minutes: 1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            connectors
+            internal
+            scripts
+            docs/protocol
+            npm
+      - uses: actions/setup-node@v6
+        timeout-minutes: 1
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 1
+        with:
+          pattern: native-linux-x64
+          path: dist/targets
+          merge-multiple: true
+      - name: Install matching native artifact for disposable tests
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs
+      - name: node complete group 6 of 12
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 5
+      - name: node complete group 7 of 12
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 6
+      - name: node complete group 8 of 12
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 7
 
   test-node-windows-x64:
     name: test-node (windows-2025)
@@ -579,23 +634,37 @@ jobs:
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs e2e 0 3
 
       # Balance the x64 Node milestone and E2E tail while package validation
-      # overlaps the last three Node groups.
-      - name: node complete group 3 of 5
+      # overlaps the remaining Node groups.
+      - name: node complete group 6 of 12
         if: runner.os == 'Windows' && runner.arch == 'X64'
         timeout-minutes: 1
-        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 2
-      - name: node complete group 4 of 5
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 5
+      - name: node complete group 7 of 12
+        if: runner.os == 'Windows'
         timeout-minutes: 1
-        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 3
-      - name: node complete group 5 of 5
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 6
+      - name: node complete group 8 of 12
+        if: runner.os == 'Windows'
         timeout-minutes: 1
-        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 4
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 7
+      - name: node complete group 9 of 12
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 8
+      - name: node complete group 10 of 12
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 9
+      - name: node complete group 11 of 12
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 10
+      - name: node complete group 12 of 12
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 11
 
-  # Let every ARM Go lane become runnable before package tests claim slots.
+  # Let every Go lane become runnable before Windows package tests claim slots.
   # Windows packages additionally wait for the x64 Node completion milestone.
   test-artifact-windows:
     name: test-artifact (${{ matrix.runner }})
-    needs: [build, test-compile-windows-arm, test-node-windows-x64]
+    needs: [build, test-compile-linux, test-compile-windows-x64, test-compile-windows-arm, test-node-windows-x64]
     strategy:
       fail-fast: false
       matrix:
@@ -649,9 +718,11 @@ jobs:
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node --test scripts/npm/package-launcher.test.mjs
 
+  # Short Linux package tests run right after build while runners are idle
+  # before the Go test wave starts.
   test-artifact-linux:
     name: test-artifact (${{ matrix.runner }})
-    needs: [build, test-compile-windows-arm]
+    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -663,7 +734,7 @@ jobs:
   accept:
     # Always run the audit: skipped/failed dependencies must not become green.
     if: always()
-    needs: [target, test-compile-linux, test-compile-windows-x64, test-compile-windows-arm, build, test-go-linux, test-go-windows-x64, test-go-windows-arm, test-node-linux, test-node-windows-x64, test-node-windows-arm, test-e2e, test-artifact-windows, test-artifact-linux]
+    needs: [target, test-compile-linux, test-compile-windows-x64, test-compile-windows-arm, build, test-go-linux, test-go-windows-x64, test-go-windows-arm, test-node-linux, test-node-linux-extra, test-node-windows-x64, test-node-windows-arm, test-e2e, test-artifact-windows, test-artifact-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

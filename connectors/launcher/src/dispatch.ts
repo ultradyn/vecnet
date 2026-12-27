@@ -14,12 +14,13 @@ import type { ParentBridge } from './parent-bridge.ts';
 import { accountKeyFor, gateLaunch, policyKeyFor } from './policy.ts';
 import type { GateResult } from './policy.ts';
 import { cancelsJob, relayDecision } from './relay.ts';
+import { storedCancel } from './session.ts';
 import type { SessionLane } from './session.ts';
 
 export interface DispatchDeps {
   ledger: Ledger; outbox: Outbox; jobs: JobReporter; dir: Directory; cfg: LauncherConfig; clock: Clock; log: Log;
   host: string; self: string;
-  bridge: Pick<ParentBridge, 'handleApprovalResponse' | 'handleThreadReply'>;
+  bridge: Pick<ParentBridge, 'handleApprovalResponse' | 'handleThreadReply' | 'cancelQueued'>;
   /** Cached capabilities and health per configured backend, for the gate. */
   backends(): Map<string, { caps: BackendCapabilities; health: BackendHealth }>;
   /** The lane of an open job (created on demand); undefined once the job has ended. */
@@ -230,7 +231,9 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     if (m.kind === 'approval_response' && await deps.bridge.handleApprovalResponse(d) === 'consumed') { done(row); return; }
     const job = ledger.jobByThread(m.thread_id);
     if (job) {
-      if (await deps.bridge.handleThreadReply(d) === 'consumed') { done(row); return; }
+      const reply = await deps.bridge.handleThreadReply(d, signal);
+      if (reply === 'stopped') return; // It stays queued for the next start.
+      if (reply === 'consumed') { done(row); return; }
       const lane = job.state === 'ended' ? undefined : deps.lane(job.jobId);
       // The lane runs controls (launch.control) through its durable control path,
       // which also posts the processed/not_relayed receipt and fences a redelivery.
@@ -266,6 +269,9 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       try {
         ledger.tx(() => {
           if (laneHolds(row) || receipted(row)) { done(row); return; }
+          const cancelled = cancels(row);
+          // A cancel that was not stored is not kept: its sender is told, and nothing acts on it later.
+          if (cancelled && (cancelled.state === 'ended' || storedCancel(ledger, cancelled.jobId))) { finish(row, 'processed'); return; }
           receipt(row.deliveryId, 'failed', code);
           ledger.finishIngress(row.deliveryId, 'failed', code);
         });
@@ -283,7 +289,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     async run(signal) {
       const threads = new Set<string>();
       const running = new Set<Promise<void>>();
-      let unread = false;
+      let unread = false, first = true;
       signal.addEventListener('abort', kick, { once: true });
       while (!signal.aborted) {
         kicked = false;
@@ -297,14 +303,15 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
           continue;
         }
         if (unread) log.info('delivery queue read again');
-        unread = false;
+        if (unread || first) outbox.kick(); // This look can have set a delivery aside, with a receipt for its sender.
+        unread = first = false;
         const blocked = new Set<string>();
         for (const row of rows) {
           // One row at a time per thread, in admission order; threads run in parallel.
           if (blocked.has(row.threadId) || threads.has(row.threadId)) {
             blocked.add(row.threadId);
-            // The row ahead can wait for an upload, which a cancel ends.
-            try { const job = cancels(row); if (job && job.state !== 'ended') deps.lane(job.jobId)?.endUpload(); } catch { /* The row itself is still handled in its turn. */ }
+            // The row ahead can wait for an upload, or for the name of a question. A cancel ends both.
+            try { const job = cancels(row); if (job && job.state !== 'ended') { deps.bridge.cancelQueued(job.jobId); deps.lane(job.jobId)?.endUpload(); } } catch { /* The row itself is still handled in its turn. */ }
             continue;
           }
           blocked.add(row.threadId);

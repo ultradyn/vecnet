@@ -6,6 +6,7 @@ import { openLedger } from '../src/ledger.ts';
 import { createIngress } from '../src/ingress.ts';
 import { failReads, failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, STRANGER } from './daemon-harness.ts';
 import type { Harness } from './daemon-harness.ts';
+import type { SendResponse } from '../../hub-client/src/wire.ts';
 
 test('ingress: duplicate delivery admitted once; cursor saved then acked; receipt/presence/approval_expired dropped', async t => {
   const clock = fakeClock(1000), log = memoryLog(), ledger = openLedger(':memory:', clock);
@@ -46,9 +47,9 @@ test('ingress: duplicate delivery admitted once; cursor saved then acked; receip
   assert.equal(ledger.cursor(), 'e1.9');
 });
 
-test('ingress: a delivery that is nested too deep for the ledger is dropped, and the next one is admitted', async t => {
+test('ingress: a delivery that is nested too deep for the ledger is dropped, its sender is told, and the next one is admitted', async t => {
   const clock = fakeClock(), ledger = openLedger(':memory:', clock), log = memoryLog(); t.after(() => ledger.close());
-  const ingress = createIngress({ ledger, log, self: LAUNCHER, clock, onDirectory() {}, hub: { async ack() {} } });
+  let kicks = 0; const ingress = createIngress({ ledger, log, self: LAUNCHER, clock, onDirectory() {}, kick: () => { kicks++; }, hub: { async ack() {} } });
   /** A delivery of so many levels: three are the delivery, its message and the metadata. */
   const nested = (levels: number) => {
     const d = message('thr_nested', REQUESTER, `${levels} levels`);
@@ -64,6 +65,12 @@ test('ingress: a delivery that is nested too deep for the ledger is dropped, and
   }
   assert.deepEqual(ledger.queued(10).map(r => r.deliveryId), fine.map(d => d.delivery_id));
   assert.deepEqual(log.entries.map(e => [e.level, e.msg, e.meta]), ['e1.1', 'e1.2'].map(cursor => ['warn', 'dropping a delivery that is nested too deep', { cursor }]));
+  const told = () => ledger.pendingOutbox(10, clock.now()).map(r => [r.kind, r.key, r.payload]), receipts = deep.map(d => ['receipt', `vl.rc.${d.delivery_id}.failed`, { delivery_id: d.delivery_id, state: 'failed', note: 'nested too deep' }]);
+  assert.deepEqual(told(), receipts); assert.equal(kicks, 2); await ingress.handler(event('delivery', deep[0], 'e1.1')); assert.deepEqual(told(), receipts);
+  // The receipt and the cursor are stored together, or the stream brings the delivery again.
+  const enqueue = ledger.enqueue, last = nested(1000); ledger.enqueue = () => { throw new Error('disk full'); };
+  await assert.rejects(ingress.handler(event('delivery', last, 'e1.5'))); assert.equal(ledger.cursor(), 'e1.1');
+  ledger.enqueue = enqueue; await ingress.handler(event('delivery', last, 'e1.5')); assert.equal(ledger.cursor(), 'e1.5'); assert.equal(told().length, 3);
 });
 
 test('ingress: a refused ack is tried again after 1, 2, 4 seconds and so on, at most a minute apart, with one line for each outage', async t => {
@@ -323,7 +330,9 @@ for (const [what, sender, control, note] of [['a settle', REQUESTER, 'settle', u
     t.after(failReads(/^INSERT INTO ingress\(.* DO UPDATE/, 1)); // The update of the row to `done`.
     const d = message(thread, sender, 'x'); if (control) d.message.metadata['launch.control'] = control;
     await h.push('delivery', d);
-    await until(() => h.log.entries.some(e => e.msg === 'ingress row failed'), 'the failed update');
+    // The row of a settle is finished in the commit that ends the job, which is tried again.
+    await until(() => h.log.entries.some(e => e.msg === (control === 'settle' ? 'session end not finished; retrying' : 'ingress row failed')), 'the failed update');
+    if (control === 'settle') await until(() => { h.clock.advance(1000); return h.statuses(jobId).length === 3; }, 'the end');
     await until(() => h.inspect(l => l.queued(10).length === 0 && l.pendingOutbox(10, Number.MAX_SAFE_INTEGER).length === 0), 'nothing left to post');
     assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed', ...(note ? { note } : {}) }]);
   });
@@ -620,3 +629,20 @@ test('the launch Delivery is turn one\'s input: processed with turn one, listed 
   await until(() => h.receipts().some(r => r.delivery_id === lost.d.delivery_id), 'launch delivery receipt');
   assert.deepEqual(h.receipts().filter(r => r.delivery_id === lost.d.delivery_id), [{ delivery_id: lost.d.delivery_id, state: 'failed', note: 'session_ended' }]);
 });
+
+for (const restart of [false, true]) {
+  test(`an answer that overtakes the hub's answer to the question's own post ${restart ? 'and waits when the launcher restarts is not taken for a new message' : 'reaches the agent as the answer'}`, { timeout: 30_000 }, async t => {
+    // As the hub does: one message for one key.
+    const named = new Map<string, SendResponse>(); let id = '', release = () => {}; const held = new Promise<void>(resolve => { release = resolve; });
+    t.after(() => release()); // Before the harness stops its launcher, which waits for this answer.
+    const h = await harness(t, { answered: async (req, res) => { const first = named.get(req.idempotency_key) ?? res; named.set(req.idempotency_key, first); if (req.metadata?.['launch.question']) { id = first.message_id; await held; } return first; } });
+    const { jobId, thread } = await launched(h), sent = () => h.backend.sessions()[0].sent.length; h.backend.finishTurn(jobId, 'first'); await until(() => h.replies(thread).length === 1, 'the reply');
+    const answer = h.backend.ask(jobId, { requestId: 'q1', blocking: true, questions: [{ id: 'color', text: 'Which?', options: [{ label: 'Red' }, { label: 'Blue' }], allowOther: false, secret: false }] });
+    await until(() => id !== '', 'the question'); const d = message(thread, REQUESTER, 'Blue'); d.message.in_reply_to = id; await h.push('delivery', d); await settle();
+    const mine = () => h.receipts().filter(r => r.delivery_id === d.delivery_id); assert.deepEqual(mine(), []); assert.equal(sent(), 0);
+    if (restart) { await h.restart(); await settle(); assert.deepEqual(mine(), []); assert.equal(sent(), 0); }
+    release(); await until(() => mine().length > 0, 'the receipt'); await settle(); assert.deepEqual(mine().map(r => r.state), ['processed']); assert.equal(sent(), 0);
+    if (!restart) assert.deepEqual(await answer, { answers: { color: 'Blue' }, answeredBy: REQUESTER });
+    else assert.equal(h.replies(thread).filter(r => /Your answer was not applied/.test(r.content.text)).length, 1);
+  });
+}

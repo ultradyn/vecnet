@@ -343,6 +343,18 @@ test('a recent relay resets idle before a failed settlement is retried', async (
   clock.advance(5); await flush(); assert.deepEqual(calls, [10, 35]); idle.stop();
 });
 
+test('a settle that leaves the job open keeps the clock running: a later idle end needs a fresh probe, and the deadline stays', async () => {
+  const clock = fakeClock(), log = memoryLog(), current = input({canPark: false, deadlineAt: 1_000}), calls: unknown[] = []; let probes = 0;
+  const shortCfg = {...cfg, settle_opaque_ms: 10, check_every_ms: 20, deadline_margin_ms: 5};
+  const idle = createIdleClock({clock, cfg: shortCfg, log, async probe() { probes++; return current; }, async park() { assert.fail('park not offered'); },
+    async settle(_job, why) { calls.push([clock.now(), why.reason]); return calls.length < 4; }});
+  idle.track('one'); clock.advance(0); await flush(); clock.advance(10); await flush(); assert.deepEqual(calls, [[10, 'idle']]); const before = probes;
+  current.lastActivityAt = 25; clock.advance(20); await flush(); assert.equal(probes, before + 1); assert.equal(calls.length, 1, 'the session was active since');
+  clock.advance(5); await flush(); assert.deepEqual(calls.slice(1), [[35, 'idle']]); current.sessionKind = 'turn_running';
+  for (let n = 0; n < 200; n++) { clock.advance(5); await flush(); }
+  assert.deepEqual(calls.slice(2), [[995, 'deadline'], [1015, 'deadline']], 'until the job has ended'); assert.equal(log.entries.length, 0); idle.stop();
+});
+
 test('a failed idle settlement retries at the deadline without re-probing or logging the exception', async () => {
   const clock = fakeClock(), log = memoryLog();
   const shortCfg = {...cfg, settle_opaque_ms: 10, check_every_ms: 100, deadline_margin_ms: 5};
@@ -362,4 +374,13 @@ test('a failed idle settlement retries at the deadline without re-probing or log
   assert.equal(probes, 2); assert.equal(log.entries.length, 1);
   assert.equal(log.text().includes('secret settle body'), false);
   clock.advance(200); await flush(); assert.equal(calls.length, 2); idle.stop();
+});
+
+test('a session that no probe can ask is settled at the deadline that the clock got when it began', async () => {
+  const clock = fakeClock(), calls: unknown[] = []; let probes = 0;
+  const idle = createIdleClock({clock, cfg, log: memoryLog(), async probe() { probes++; throw new Error('unreachable'); },
+    async park() { assert.fail('parked'); }, async settle(job, why) { calls.push([clock.now(), job, why]); }});
+  idle.track('one', hour); for (let n = 0; n < 54; n++) { clock.advance(minute); await flush(); }
+  assert.ok(probes > 50); assert.deepEqual(calls, []);
+  clock.advance(minute); await flush(); assert.deepEqual(calls, [[55 * minute, 'one', {reason: 'deadline'}]]); idle.stop();
 });

@@ -99,6 +99,21 @@ export interface ActivityReport {
   lastActivityAt: string;
 }
 
+/** What settle() throws when it was not refused: the backend gave no answer, or could not be asked. The session may be over, so the
+ * launcher keeps the end, sends the session nothing more and tries again. After any other error the session goes on. */
+export class SettleUnfinished extends Error {}
+/** What reattach(), turns() and send() throw when the backend has the session with other permissions than those of its job. send() has
+ * sent nothing then, unless `unconfirmed` is set (an earlier send got no answer and the policy changed before it could be checked). */
+export class SessionRefused extends Error {
+  readonly unconfirmed: boolean;
+  constructor(message: string, options?: { unconfirmed?: boolean }) {
+    super(message);
+    this.unconfirmed = options?.unconfirmed === true;
+  }
+}
+/** What reattach(), activity() and settle() throw when the backend answers that it will not give the session back, now or later: somebody else put it
+ * away, or its record is gone. Nothing is left to wait for or to end. No answer, or one that is not clear, is another error. */
+export class SessionKept extends Error {}
 export type SettleMode = "wrapup" | "requested" | "cancel" | "lost";
 export interface SettleResult {
   branch?: string; headSha?: string; commits?: string[];
@@ -153,6 +168,9 @@ export interface SessionHandle {
   /** Only while a restart left it open whether the agent has its launch prompt:
    * resolves when it has. Input that is sent before would overtake the prompt. */
   promptArrival?(): Promise<void> | undefined;
+  /** Whether the agent has its launch prompt, asked without sending it. False: it has not, and will not get it by itself.
+   * Throws input_unresolved when the backend answers and cannot tell. */
+  promptTaken?(): Promise<boolean>;
 }
 
 export type ReattachResult =

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { planGo, unweightedGoRoots, bounded, runGoGroup, nativeGoWorkers, releaseJobCount, goLanes, nativeGoLanes, goGroups } from './schedule.mjs';
+import { planGo, unweightedGoRoots, bounded, runGoGroup, nativeGoWorkers, releaseJobCount, goLanes, nativeGoLanes, goGroups, nativeGoGroups, goPartitions } from './schedule.mjs';
 const inventory = [
  {pkg:'heavy', names:Array.from({length:48},(_,i)=>`Test${i}`), binary:'heavy'},
  {pkg:'small', names:['Example','FuzzSeed'],binary:'small'},
@@ -10,7 +10,7 @@ test('weighted whole-root schedule conserves discovered additions and indivisibl
  const input=structuredClone(inventory);input[0].names.push('TestNew');
  const profile={packages:{heavy:1},roots:{heavy:{Test0:30,Test1:25}}};
  const plan=planGo(input,profile);
- assert.equal(plan.length,24);
+ assert.equal(plan.length,nativeGoLanes(process.platform)*nativeGoGroups(process.platform));
  const tasks=plan.flat();
  assert.deepEqual(tasks.filter(t=>t.pkg==='heavy').flatMap(t=>t.selected).sort(),input[0].names.sort());
  assert.equal(tasks.filter(t=>t.pkg==='small').length,1);
@@ -61,16 +61,28 @@ test('bounded failures stop queued work, drain active work and propagate failure
  assert.deepEqual(starts,[0,1]);assert.equal(drained,true);
 });
 test('acceptance cardinality includes every native lane and existing release gate',()=>{
- assert.equal(goLanes,6);
- assert.equal(goGroups,4);
- assert.equal(releaseJobCount(),33);
- assert.equal(nativeGoLanes('linux'),2);assert.equal(nativeGoLanes('win32'),6);
+ assert.equal(goLanes,5);
+ assert.equal(goGroups,5);
+ assert.equal(goPartitions,25);
+ assert.equal(releaseJobCount(),35);
+ assert.equal(nativeGoLanes('linux'),5);assert.equal(nativeGoLanes('win32'),5);
+ assert.equal(nativeGoGroups('linux'),2);assert.equal(nativeGoGroups('win32'),5);
  const input=[{pkg:'p',names:Array.from({length:401},(_,i)=>`Test${i}`)}];
  for(const platform of ['linux','win32']){
-  const plan=planGo(input,{}, {lanes:nativeGoLanes(platform)});
-  assert.equal(plan.length,nativeGoLanes(platform)*4);
+  const plan=planGo(input,{}, {platform});
+  assert.equal(plan.length,nativeGoLanes(platform)*nativeGoGroups(platform));
   assert.deepEqual(plan.flat().flatMap(t=>t.selected).sort(),input[0].names.toSorted());
+  // Dropping any single lane or group loses discovered roots.
+  for(let lane=0;lane<nativeGoLanes(platform);lane++){
+   const withoutLane=plan.filter((_,i)=>i%nativeGoLanes(platform)!==lane).flat().flatMap(t=>t.selected);
+   assert.ok(withoutLane.length<input[0].names.length,`${platform} missing lane ${lane} must drop roots`);
+  }
+  for(let group=0;group<nativeGoGroups(platform);group++){
+   const withoutGroup=plan.filter((_,i)=>Math.floor(i/nativeGoLanes(platform))!==group).flat().flatMap(t=>t.selected);
+   assert.ok(withoutGroup.length<input[0].names.length,`${platform} missing group ${group} must drop roots`);
+  }
  }
+ for(const bad of [0,-1,1.5,NaN])assert.throws(()=>planGo(input,{}, {groups:bad}),/group/);
 });
 test('scheduled partitions distribute all no-test packages, not just packages with roots',()=>{
  const empty=Array.from({length:46},(_,i)=>({pkg:`empty${i}`,names:[],binary:null}));
@@ -371,7 +383,7 @@ test('Windows reserves an existing group for the complete invitation refusal mat
   ...Array.from({length:30},(_,i)=>({pkg:`ordinary${i}`,names:['TestOrdinary']}))];
  const profile={roots:{[pkg]:{[matrix]:29.34,[repair]:28}},startup:0.049};
  const bins=planGo(input,profile,{platform:'win32'});
- assert.equal(bins.length,24,'reserve existing groups without adding lanes or steps');
+ assert.equal(bins.length,25,'reserve existing groups without adding lanes or steps');
  const matrixBin=bins.find(g=>g.some(t=>t.pkg===pkg&&t.selected.includes(matrix)));
  assert.equal(matrixBin.length,1,'the long matrix must have no competing or queued ordinary packets');
  assert.deepEqual(matrixBin[0].selected,[matrix]);
@@ -480,7 +492,7 @@ for(const count of [144,240])test(`Windows balances ${count} ordinary packets be
  const profile={roots:{[pkg]:{[reserved[0]]:32,[reserved[1]]:30}},
   packages:Object.fromEntries(input.slice(1).map(row=>[row.pkg,6]))};
  const bins=planGo(input,profile,{platform:'win32'});
- assert.equal(bins.length,24);
+ assert.equal(bins.length,25);
  const elapsed=await Promise.all(bins.map(virtualGroupElapsed));
  const ordinary=bins.map((tasks,i)=>({tasks,elapsed:elapsed[i]})).filter(g=>!g.tasks.some(t=>t.exclusive));
  assert.ok(ordinary.every(g=>g.elapsed<=12),`ordinary load must fit two six-worker waves: ${ordinary.map(g=>g.elapsed)}`);
@@ -562,7 +574,7 @@ test('Windows linked-worktree real-Git root finishes before ordinary admission i
  const keys=(pkg,names)=>(names.length?names:['']).map(name=>`${pkg}/${name}`);
  const expected=input.flatMap(row=>keys(row.pkg,row.names)).sort();
  assert.deepEqual(bins.flat().flatMap(t=>keys(t.pkg,t.selected)).sort(),expected);
- assert.equal(bins.length,24);assert.equal(releaseJobCount(),33);
+ assert.equal(bins.length,25);assert.equal(releaseJobCount(),35);
  for(const platform of ['linux','darwin']){
   const packets=planGo(input,profile,{platform,lanes:nativeGoLanes(platform)}).flat();
   assert.ok(packets.every(t=>!t.exclusive));

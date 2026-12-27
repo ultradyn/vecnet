@@ -24,17 +24,22 @@ export interface ParentBridge {
   /** workspaceRoot may be a function: it is read when each prompt arrives, so a session's worktree recorded after launch applies. */
   hooksFor(job: JobRow, workspaceRoot: string | (() => string), onEvent: (ev: TurnEvent) => void): SessionHooks;
   handleApprovalResponse(d: Delivery): Promise<'consumed' | 'unrelated'>;
-  handleThreadReply(d: Delivery): Promise<'consumed' | 'unrelated'>;
+  /** stopped: the launcher stops before it is known whether d answers a question. */
+  handleThreadReply(d: Delivery, stopping?: AbortSignal): Promise<'consumed' | 'unrelated' | 'stopped'>;
+  /** Its requester has cancelled the job, and the cancel waits behind other deliveries. */
+  cancelQueued(jobId: string): void;
   open(jobId: string): { approvals: number; questions: number };
   abandonAll(jobId: string, reason: 'session_ended' | 'restart'): void;
 }
 const TIMEOUT = 'no answer from requester; use your best judgement and say what you assumed';
 const SECRET = 'secrets cannot be provided through vecnet';
+/** As long as the hub client waits for the answer to one request, counted from the post of the question. */
+const HUB_ANSWER_MS = 30_000;
 const hash = (id: string) => createHash('sha256').update(id).digest('hex').slice(0,24);
 const ASKED_AGAIN = 'The agent asked again in a newer message, after the launcher had lost its connection to the agent.';
 type Alarm = { cancel(): void };
 /** A card on the hub, an approval or a question, for notes under it. */
-interface Card { id: string; jobId: string; to: string; thread: string | null; message: string | null; parent?: string }
+interface Card { id: string; jobId: string; approval: boolean; to: string; thread: string | null; message: string | null; parent?: string }
 interface LiveQuestion { promise: Promise<QuestionAnswer>; finish(answer: QuestionAnswer): void; request: AgentQuestion }
 interface LiveApproval {
   promise: Promise<PermissionDecision>; finish(answer: PermissionDecision): void;
@@ -73,10 +78,11 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   const { ledger, outbox, clock, cfg, dir } = deps;
   const questions = new Map<string, LiveQuestion>();
   const approvals = new Map<string, LiveApproval>();
-  // An operator opener owns this slot until its onSent supplies the thread id.
-  const opening = new Map<string, string>();
+  // Operator cards that wait until the persisted opener (kv opening.<jobId>) settles.
   const waiting = new Map<string, string[]>();
   const kv = ledger.kv('parent-bridge');
+  // Replies that wait until the hub has answered the post of a question.
+  const unsure = new Set<() => void>(), cancelled = new Set<string>(), started = clock.now();
 
   function send(req: SendRequest, tag: string) { outbox.enqueue('send',req.idempotency_key,req,tag); outbox.kick(); }
   function jobMessage(job: JobRow): Pick<SendRequest, 'thread_id' | 'in_reply_to' | 'recipients' | 'priority'> {
@@ -99,18 +105,46 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     // ends a session whose job thread refuses a post as expired. The first
     // message of the thread lives as long as the session.
     const root=approval && row.route==='operator' ? kv.get(`opener.${row.jobId}`) : job?.launchMessageId;
-    return {id:approval ? row.approvalId : row.questionId,jobId:row.jobId,to:approval ? row.addressee : job?.requester ?? '',
+    return {id:approval ? row.approvalId : row.questionId,jobId:row.jobId,approval,to:approval ? row.addressee : job?.requester ?? '',
       thread:approval ? row.threadId : job?.threadId ?? null,message,parent:clock.now()-row.createdAt<20*3600000 ? message ?? root : root};
+  }
+  const outboxKey = (id: string, approval: boolean) => approval ? `vl.ar.${id}` : `vl.${id}`;
+  /** Follows replacements to the newest card that was actually queued in the outbox. */
+  function queuedReplacement(id: string, approval: boolean): string | undefined {
+    let newest: string | undefined;
+    const seen = new Set<string>([id]);
+    for (let next = kv.get(`replaced.${id}`); next && !seen.has(next); next = kv.get(`replaced.${next}`)) {
+      seen.add(next);
+      if (ledger.enqueued(outboxKey(next, approval))) newest = next;
+    }
+    return newest;
+  }
+  function replacedFrom(id: string): string | undefined {
+    return kv.get(`replaces.${id}`) ?? kv.keys('replaced.').find(k => kv.get(k) === id)?.slice('replaced.'.length);
   }
   /** Says under a replaced card that it no longer counts. One still in the outbox gets the note from onSent. */
   function noteReplaced(old: Card) {
-    if (!kv.get(`replaced.${old.id}`) || !old.message || !old.thread) return;
+    if (!queuedReplacement(old.id, old.approval) || !old.message || !old.thread) return;
     // The new card wakes its reader, so this only has to be read with it.
     send({idempotency_key:`vl.nt.replaced.${old.id}`,kind:'message',priority:'hold',thread_id:old.thread,...(old.parent ? {in_reply_to:old.parent} : {}),
       recipients:[old.to],content:{text:`${ASKED_AGAIN} Please answer that one: an answer to this one has no effect.`}},old.jobId);
   }
-  function replace(old: ApprovalRow | QuestionRow, by: string) {
-    const c=card(old);kv.set(`replaced.${c.id}`,by);noteReplaced(c);
+  function recordReplaced(old: ApprovalRow | QuestionRow, by: string) {
+    const id = 'approvalId' in old ? old.approvalId : old.questionId;
+    kv.set(`replaced.${id}`, by);
+    kv.set(`replaces.${by}`, id);
+  }
+  /** After a replacement card is queued, notifies the latest prior queued card (if already sent). */
+  function notifyReplaced(row: ApprovalRow | QuestionRow) {
+    const approval = 'approvalId' in row, id = approval ? row.approvalId : row.questionId;
+    const seen = new Set<string>([id]);
+    for (let prev = replacedFrom(id); prev && !seen.has(prev); prev = replacedFrom(prev)) {
+      seen.add(prev);
+      if (!ledger.enqueued(outboxKey(prev, approval))) continue;
+      const prior = approval ? ledger.approval(prev) : ledger.question(prev);
+      if (prior) noteReplaced(card(prior));
+      return;
+    }
   }
   function authorized(job: JobRow, sender: string) {
     return sender === job.requester || dir.isOperator(sender) || job.input.relay_from?.includes(sender) === true;
@@ -160,11 +194,12 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const row: QuestionRow = {questionId,jobId:job.jobId,messageId:null,blocking:request.blocking,questions:request.questions,
       state:'open',answeredBy:null,createdAt:clock.now(),expiresAt:clock.now()+cfg.questions.blocking_timeout_ms};
     ledger.tx(() => {
-      if (abandoned) replace(abandoned,questionId);
       ledger.putQuestion(row);
+      if (abandoned) recordReplaced(abandoned,questionId);
       // A connection that drops again and again must not wake the requester each time.
       const repeated = n>3 && abandoned && clock.now()-abandoned.createdAt<60_000;
       send({...jobMessage(job),...(repeated ? {priority:'wake_idle'} : {}),kind:'message',idempotency_key:`vl.q.${name}`,...message},job.jobId);
+      if (abandoned) notifyReplaced(row);
     });
     if (request.blocking) alarm = clock.timer(cfg.questions.blocking_timeout_ms,()=>timeoutQuestion(questionId));
     signal.addEventListener('abort',abort,{once:true});
@@ -202,14 +237,28 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     }
     return true;
   }
+  function pendingOpener(jobId: string): string | undefined {
+    const stored = kv.get(`opening.${jobId}`);
+    if (stored) return stored;
+    // Ledgers from before this key may still have an unsent opener waiting in the outbox.
+    for (const row of ledger.pendingOutbox(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER)) {
+      if (row.kind !== 'send' || row.tag !== jobId) continue;
+      const req = row.payload as SendRequest, id = req.approval_request?.approval_id;
+      if (id && req.thread_id === undefined && ledger.approval(id)?.route === 'operator') return id;
+    }
+  }
   function dispatchOperator(id: string) {
     const row = ledger.approval(id), live = approvals.get(id);
     if (!row || row.state !== 'open' || !live) return;
     const thread = ledger.escalationThread(row.jobId);
-    if (!thread && opening.has(row.jobId)) {
-      const queue = waiting.get(row.jobId) ?? []; queue.push(id); waiting.set(row.jobId,queue); return;
+    if (!thread) {
+      const opener = pendingOpener(row.jobId);
+      if (opener) {
+        kv.set(`opening.${row.jobId}`, opener);
+        const queue = waiting.get(row.jobId) ?? []; queue.push(id); waiting.set(row.jobId,queue); return;
+      }
+      kv.set(`opening.${row.jobId}`, id);
     }
-    if (!thread) opening.set(row.jobId,id);
     ledger.updateApproval(id,{threadId:thread});
     const parentId = kv.get(`parent.${id}`);
     send({idempotency_key:`vl.ar.${id}`,kind:'approval_request',priority:'wake',recipients:[row.addressee],
@@ -218,10 +267,12 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
         expires_at:new Date(Math.min(live.job.deadlineAt,clock.now()+7*86400000)).toISOString()}),
       content:{text:live.card.text},metadata:{'launch.permission':row.permission,'launch.job_id':row.jobId,...(parentId ? {'launch.escalated_from':parentId} : {})},
       approval_request:{approval_id:id,question:live.card.question,options:row.options.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:false}},row.jobId);
+    notifyReplaced(row);
   }
   function releaseOperator(jobId: string, id: string) {
-    if (opening.get(jobId) !== id) return;
-    opening.delete(jobId);
+    const owner = kv.get(`opening.${jobId}`);
+    if (owner && owner !== id) return;
+    if (owner === id) kv.delete(`opening.${jobId}`);
     const queue = waiting.get(jobId) ?? []; waiting.delete(jobId);
     for (const next of queue) dispatchOperator(next);
   }
@@ -295,14 +346,24 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       authority:{addressee,operator,relayFrom:job.input.relay_from ?? []},options:req.options,defaultOnExpiry:req.defaultOnExpiry })).digest('hex');
     const requestKey = `request.v2.${job.jobId}.${identity}`;
     const priorId = kv.get(requestKey), prior = priorId ? ledger.approval(priorId) : undefined;
-    const abandoned: ApprovalRow[] = [];
+    let abandoned: ApprovalRow | undefined;
     if (prior) {
-      let row = prior;abandoned.push(row);
-      while (row.escalatedTo) {const next=ledger.approval(row.escalatedTo);if (!next) break;row=next;abandoned.push(row);}
+      let row = prior;
+      while (row.escalatedTo) {const next=ledger.approval(row.escalatedTo);if (!next) break;row=next;}
       const live=approvals.get(row.approvalId);if (live) return live.promise;
       // Nobody answered an abandoned request, so its replay asks again.
       if (row.state!=='abandoned') return Promise.resolve({optionId:row.decision ?? row.defaultOnExpiry,decidedBy:row.decidedBy ?? 'expired'});
+      abandoned = row;
     }
+    // Keep an escalated approval with the operator, where its replacement note goes.
+    const toOperator = route.to === 'operator' || abandoned?.route === 'operator';
+    const target = toOperator ? operator : addressee;
+    if (!target) {
+      deps.log.warn('permission request refused',{jobId:job.jobId,code:'no operator peer'});
+      return Promise.resolve({optionId:req.defaultOnExpiry,decidedBy:'expired'});
+    }
+    const parentId = toOperator && abandoned ? kv.get(`parent.${abandoned.approvalId}`) ?? (prior && prior.approvalId !== abandoned.approvalId ? prior.approvalId : undefined) : undefined;
+    const rowOptions = toOperator ? options.slice(0,permission.options.length) : options;
     const id = newApprovalId(clock.now());
     let resolve!: (answer: PermissionDecision) => void;
     const promise = new Promise<PermissionDecision>(done=>{resolve=done;});
@@ -311,15 +372,20 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     };
     const live: LiveApproval = {job,card:approvalCard(finished,redactShownText(req.summary).text,req.options,req.inputUnread),route,activeId:id,promise,
       finish(answer) {alarms.get(live.activeId)?.cancel();alarms.delete(live.activeId);signal.removeEventListener('abort',abort);resolve(answer);}};
-    const row: ApprovalRow = {approvalId:id,jobId:job.jobId,route:route.to,requestMessageId:null,threadId:route.to==='operator' ? null : job.threadId,
-      addressee,backendRequestId:req.requestId,options,defaultOnExpiry:req.defaultOnExpiry,permission,state:'open',decidedBy:null,decidedVia:null,decision:null,escalatedTo:null,
-      createdAt:clock.now(),expiresAt:clock.now()+(route.to==='operator' ? cfg.approvals.operator_expires_ms : route.parentExpiresMs),decidedAt:null};
+    const row: ApprovalRow = {approvalId:id,jobId:job.jobId,route:toOperator ? 'operator' : route.to,requestMessageId:null,threadId:toOperator ? null : job.threadId,
+      addressee:target,backendRequestId:req.requestId,options:rowOptions,defaultOnExpiry:req.defaultOnExpiry,permission,state:'open',decidedBy:null,decidedVia:null,decision:null,escalatedTo:null,
+      createdAt:clock.now(),expiresAt:clock.now()+(toOperator ? cfg.approvals.operator_expires_ms : route.parentExpiresMs),decidedAt:null};
     ledger.tx(() => {
-      for (const old of abandoned) replace(old,id);
-      ledger.putApproval(row);kv.set(requestKey,id);approvals.set(id,live);alarms.set(id,trackTimer(row,live));
-      if (route.to==='operator') dispatchOperator(id);
-      else send({...jobMessage(job),idempotency_key:`vl.ar.${id}`,kind:'approval_request',content:{text:live.card.text},metadata:{'launch.permission':permission},
-        approval_request:{approval_id:id,question:live.card.question,options:options.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:route.escalateToOperator}},job.jobId);
+      ledger.putApproval(row);kv.set(requestKey,id);
+      if (parentId) {kv.set(`parent.${id}`,parentId);ledger.updateApproval(parentId,{escalatedTo:id});}
+      if (abandoned) recordReplaced(abandoned,id);
+      approvals.set(id,live);alarms.set(id,trackTimer(row,live));
+      if (toOperator) dispatchOperator(id);
+      else {
+        send({...jobMessage(job),idempotency_key:`vl.ar.${id}`,kind:'approval_request',content:{text:live.card.text},metadata:{'launch.permission':permission},
+          approval_request:{approval_id:id,question:live.card.question,options:rowOptions.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:route.escalateToOperator}},job.jobId);
+        if (abandoned) notifyReplaced(row);
+      }
     });
     signal.addEventListener('abort',abort,{once:true});if(signal.aborted) abort();
     return promise;
@@ -334,6 +400,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     if (questionId && ledger.question(questionId)) {
       ledger.updateQuestion(questionId,{messageId:res.message_id});noteReplaced(card(ledger.question(questionId)!));
     }
+    for (const look of [...unsure]) look();
     const id=req.approval_request?.approval_id, approval=id ? ledger.approval(id) : undefined;
     if (id && approval) {
       ledger.tx(() => {
@@ -351,12 +418,38 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   outbox.onRejected((row) => {
     const req = row.payload as SendRequest, id=req.approval_request?.approval_id;
     if (id) {
-      const approval=ledger.approval(id);
-      if (approval) {finishApproval(approval,approval.defaultOnExpiry,'expired','abandoned');releaseOperator(approval.jobId,id);}
+      ledger.tx(() => {
+        const approval=ledger.approval(id);
+        if (approval) {
+          finishApproval(approval,approval.defaultOnExpiry,'expired','abandoned');
+          if (approval.route==='operator') releaseOperator(approval.jobId,id);
+        }
+      });
     }
     const questionId=(req.metadata?.['launch.question'] as {question_id?:string} | undefined)?.question_id;
     if (questionId) timeoutQuestion(questionId);
+    for (const look of [...unsure]) look();
   });
+
+  /** The requester can answer a question before the hub's answer to its post has named it here.
+   * Waits for that answer while d replies to a message that nobody here knows, and no cancel waits behind it. */
+  async function questionNamed(d: Delivery, parent: string, stopping?: AbortSignal): Promise<'stopped' | undefined> {
+    const job=ledger.jobByThread(d.message.thread_id), began=clock.now();
+    if (!job || parent===job.launchMessageId || !authorized(job,d.message.sender)) return;
+    while (!cancelled.has(job.jobId) && !ledger.questionByMessage(parent)) {
+      const postedAt=ledger.questionPostedAt(job.jobId);
+      if (postedAt===undefined || ledger.posted(parent)) return; // In this order: posted() reads the whole outbox.
+      const until=Math.max(started,Math.min(began,postedAt))+HUB_ANSWER_MS; // A launcher that starts posts it again.
+      if (clock.now()>=until) return;
+      await new Promise<void>(resolve => {
+        const look=() => {alarm.cancel();unsure.delete(look);stopping?.removeEventListener('abort',look);resolve();};
+        const alarm=clock.timer(until-clock.now(),look);
+        unsure.add(look);stopping?.addEventListener('abort',look,{once:true});
+        if (stopping?.aborted) look();
+      });
+      if (stopping?.aborted) return 'stopped';
+    }
+  }
 
   function matchesThread(d: Delivery, row: ApprovalRow): boolean {
     // The operator can answer before the hub's reply to the opener names its thread.
@@ -378,7 +471,8 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   function unanswered(row: ApprovalRow | QuestionRow): string | undefined {
     if (row.state==='expired') return 'The request had expired, so the launcher had already denied it.';
     if (row.state!=='abandoned') return;
-    return kv.get(`replaced.${card(row).id}`) ? `${ASKED_AGAIN} Please answer that one.` :
+    const c = card(row);
+    return queuedReplacement(c.id, c.approval) ? `${ASKED_AGAIN} Please answer that one.` :
       'The turn that asked had ended, or the launcher had lost its connection to the agent. If the agent still waits for an answer, you will be asked again.';
   }
   /** For a reply to a card that is closed. The person's own answer may be the one that counted, so only the reply is said to be lost. */
@@ -427,9 +521,10 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       }
       receipt(d);return 'consumed';
     },
-    async handleThreadReply(d) {
+    async handleThreadReply(d,stopping) {
       if (d.message.kind!=='message') return 'unrelated';
       const parent=d.message.in_reply_to;
+      if (parent && await questionNamed(d,parent,stopping)) return 'stopped';
       const row=parent ? ledger.approvalByRequestMessage(parent) : undefined;
       if (row && matchesThread(d,row)) {
         const decision=parseDecision(d.message.metadata);
@@ -485,11 +580,12 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       if (ledger.jobByEscalationThread(d.message.thread_id)) {receipt(d,'not_relayed');return 'consumed';}
       return 'unrelated';
     },
+    cancelQueued(jobId) {cancelled.add(jobId);for (const look of [...unsure]) look();},
     open(jobId) {return {approvals:ledger.openApprovals(jobId).length,questions:ledger.openQuestions(jobId).length};},
     abandonAll(jobId,reason) {
       for (const row of ledger.openApprovals(jobId)) finishApproval(row,row.defaultOnExpiry,'expired','abandoned',null,reason);
       for (const row of ledger.openQuestions(jobId)) finishQuestion(row,questionAnswer(row,TIMEOUT),'abandoned');
-      waiting.delete(jobId);
+      waiting.delete(jobId);cancelled.delete(jobId);
     },
   };
   return bridge;

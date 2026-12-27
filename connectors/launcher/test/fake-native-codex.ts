@@ -140,13 +140,20 @@ export async function startFakeNativeCodex(dir: string) {
     const t = threads.get(params.threadId);
     if (!t) { error(-32602, 'unknown thread'); return; }
     if (method === 'thread/name/set') { t.name = params.name; respond({}); return; }
+    if (method === 'thread/resume' && t.archived) { error(-32600, `session ${t.id} is archived. Run \`codex unarchive ${t.id}\` to unarchive it first.`); return; }
     if (method === 'thread/read' || method === 'thread/resume') {
       if (method === 'thread/resume' && rejectZeroInputResumes && t.turns.length === 0) {
         noRolloutResumeFailures.push(t.id);
         error(-32600, `no rollout found for thread id ${t.id}`); return;
       }
       if (method === 'thread/resume') acceptedResumes.push(t.id);
-      if (method === 'thread/resume' && t.status.type === 'notLoaded') t.status = { type: 'idle' };
+      if (method === 'thread/resume' && t.status.type === 'notLoaded') {
+        // Codex keeps the mode of a sandbox with the thread and takes the rest from its config, which this request can change.
+        // The config of a request for a loaded thread changes nothing.
+        const sandbox = t.effective?.sandbox, wanted = params.config?.sandbox_workspace_write;
+        if (sandbox?.type === 'workspaceWrite') Object.assign(sandbox, { excludeSlashTmp: wanted?.exclude_slash_tmp === true, excludeTmpdirEnvVar: wanted?.exclude_tmpdir_env_var === true });
+        t.status = { type: 'idle' };
+      }
       respond({ ...(method === 'thread/resume' ? effective(t) : {}),
         thread: snapshot(t, method === 'thread/read' ? params.includeTurns === true : params.excludeTurns !== true) }); return;
     }
@@ -180,14 +187,18 @@ export async function startFakeNativeCodex(dir: string) {
     }
     if (method === 'turn/interrupt') {
       const turn = t.turns.find(turn => turn.id === params.turnId);
-      if (turn) turn.status = 'interrupted';
+      if (turn?.status !== 'inProgress') { error(-32600, 'no active turn to interrupt'); return; }
+      turn.status = 'interrupted';
       t.status = { type: 'idle' };
       respond({});
-      if (turn) notice('turn/completed', { threadId: t.id, turn });
+      notice('turn/completed', { threadId: t.id, turn });
       return;
     }
     if (method === 'thread/unsubscribe') { t.status = { type: 'notLoaded' }; respond({ status: 'unsubscribed' }); return; }
-    if (method === 'thread/archive') { t.archived = true; respond({}); return; }
+    if (method === 'thread/archive') {
+      if (t.archived) { error(-32600, `no rollout found for thread id ${t.id}`); return; }
+      t.archived = true; respond({}); return;
+    }
     error(-32601, `unsupported native method: ${method}`);
   }
   const server = createServer(socket => {
@@ -238,6 +249,7 @@ export async function startFakeNativeCodex(dir: string) {
   return {
     home, socketPath, target, requests, serverRequests, replies, paths, threads, noRolloutResumeFailures, acceptedResumes,
     failNext(method: string, failure: Failure) { failures.set(method, [...(failures.get(method) ?? []), failure]); },
+    clearFailures(method: string) { failures.delete(method); },
     setMethodUnavailable(method: string, failure?: { code: number; message: string }) {
       if (failure) unavailable.set(method, failure); else unavailable.delete(method);
     },
@@ -267,6 +279,11 @@ export async function startFakeNativeCodex(dir: string) {
     connections: () => connection,
     peers: () => peers.size,
     disconnect() { for (const p of peers) p.socket.destroy(); },
+    /** Codex starts again: it has no thread loaded, and no turn runs. */
+    startAgain() {
+      for (const t of threads.values()) { for (const turn of t.turns) if (turn.status === 'inProgress') turn.status = 'interrupted'; t.status = { type: 'notLoaded' }; }
+      for (const p of peers) p.socket.destroy();
+    },
     serverRequest(method: string, params: Params, reusedId?: number | string) {
       const id = reusedId ?? ++requestId;
       serverRequests.push({ id, method, params: structuredClone(params) });
