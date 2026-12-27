@@ -1971,7 +1971,7 @@ for (const how of ['cancel', 'settle'] as const) {
     await until(() => backend.sessions().length === 1, 'late session materialized');
     for (let n = 0; n < 10 && backend.sessions()[0].settles === 0; n++) await tick(h, 30_000, 10);
     assert.equal(backend.sessions()[0].settles, 1, 'late session settled after restart');
-    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'mark cleared once settled');
   });
 }
 

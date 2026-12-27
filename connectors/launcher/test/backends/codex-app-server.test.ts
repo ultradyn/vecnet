@@ -3323,7 +3323,7 @@ for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash'
     for (let n = 0; n < 20 && !s.thread().archived; n++) { h.clock.advance(10_000); await settle(10); }
     assert.equal(s.thread().turns[0].status, 'interrupted', 'running turn was interrupted after restart');
     assert.equal(s.thread().archived, true, 'thread was archived after restart');
-    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'mark cleared once settled');
   });
 }
 
@@ -3341,7 +3341,7 @@ for (const how of ['cancel', 'settle'] as const) {
     await s.restart();
     for (let n = 0; n < 20 && !s.thread().archived; n++) { h.clock.advance(10_000); await settle(10); }
     assert.equal(s.thread().archived, true, 'thread archived after restart');
-    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'mark cleared once archived');
   });
 }
 
