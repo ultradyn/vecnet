@@ -404,6 +404,29 @@ func hookDeadBinaryProblems(state hookInstallState, profile, file, repair string
 	return problems
 }
 
+// hookWindowsAbs reports whether bin is an absolute executable path on Windows.
+// Among paths beginning with a backslash, only UNC paths (\\server\share\...)
+// count: a single leading backslash depends on the current drive. A leading "/"
+// stays absolute because Bash reads /c/dir/vecnet.exe as an absolute path.
+func hookWindowsAbs(bin string) bool {
+	if strings.HasPrefix(bin, "/") {
+		return true
+	}
+	if strings.HasPrefix(bin, `\`) {
+		rest, ok := strings.CutPrefix(bin, `\\`)
+		if !ok {
+			return false
+		}
+		server, afterServer, ok := strings.Cut(rest, `\`)
+		if !ok || server == "" || server == "." || server == ".." {
+			return false
+		}
+		share, tail, ok := strings.Cut(afterServer, `\`)
+		return ok && share != "" && share != "." && share != ".." && tail != ""
+	}
+	return len(bin) >= 3 && (bin[0] >= 'A' && bin[0] <= 'Z' || bin[0] >= 'a' && bin[0] <= 'z') && bin[1] == ':' && (bin[2] == '\\' || bin[2] == '/')
+}
+
 // hookBareProgramProblem names the executables of the profile's handlers in file with
 // which Windows can run a program of the project: those that are no absolute path, or
 // no .exe. Only `hook install` replaces them. repair is as above.
@@ -413,14 +436,14 @@ func hookBareProgramProblem(state hookInstallState, profile, file, repair string
 	}
 	var names, others, starts []string
 	for _, bin := range state.binaries {
-		// Bash reads /c/dir/vecnet.exe as an absolute path.
-		absolute := filepath.IsAbs(bin) || strings.HasPrefix(bin, "/") || strings.HasPrefix(bin, `\`)
 		switch {
-		case !absolute:
+		case !hookWindowsAbs(bin):
 			names = append(names, unbidi(flatten(bin)))
 		case !hookExe(bin):
-			if _, err := os.Stat(bin); filepath.IsAbs(bin) && errors.Is(err, os.ErrNotExist) {
-				continue // hookDeadBinaryProblems reports it
+			if filepath.IsAbs(bin) {
+				if _, err := os.Stat(bin); errors.Is(err, os.ErrNotExist) {
+					continue // hookDeadBinaryProblems reports it
+				}
 			}
 			others = append(others, unbidi(flatten(bin)))
 		default:

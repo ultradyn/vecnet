@@ -812,6 +812,11 @@ func TestClaudeHookProblemsNamesBareProgramsOnWindows(t *testing.T) {
 	}
 	mixed := strings.Replace(hookAuditStanza("vecnet", "p", "", hookAuditAll), "--event user-prompt", "--event user-prompt --auto-ack", 1)
 	both := strings.Replace(hookAuditStanza("vecnet", "p", "", hookAuditAll), `"command":"vecnet `, `"command":"tools/vecnet.exe `, 1)
+	batchCmd, err := json.Marshal(hookShellWord(batch) + " hook --profile p --event session-start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nameAndBatch := strings.Replace(hookAuditStanza("vecnet", "p", "", hookAuditAll), `"command":"vecnet hook --profile p --event session-start"`, `"command":`+string(batchCmd), 1)
 	for _, tc := range []struct {
 		name, settings string
 		wants          []string // empty: no warning
@@ -819,6 +824,7 @@ func TestClaudeHookProblemsNamesBareProgramsOnWindows(t *testing.T) {
 		{"name", hookAuditStanza("vecnet", "p", "", hookAuditAll), []string{" start vecnet ", danger, reinstall("", file)}},
 		{"name with its extension and flags", hookAuditStanza("VECNET.exe", "p", " --auto-ack --mcp vecnet-p", hookAuditAll), []string{" start VECNET.exe ", danger, reinstall(" --auto-ack --mcp --settings-only", file)}},
 		{"relative path", hookAuditStanza(`.\vecnet.exe`, "p", "", hookAuditAll), []string{` start .\vecnet.exe `, danger, reinstall("", file)}},
+		{"drive-relative with letter", hookAuditStanza(`C:vecnet.exe`, "p", "", hookAuditAll), []string{` start C:vecnet.exe without an absolute path: `, danger, reinstall("", file)}},
 		{"two spellings", both, []string{" start tools/vecnet.exe, vecnet ", danger, reinstall("", file)}},
 		// A reinstall would leave these handlers, or change their flags.
 		{"another name", hookAuditStanza("vecnet-dev", "p", "", hookAuditAll), []string{" start vecnet-dev ", danger, "absolute path of an .exe in the affected handlers"}},
@@ -830,13 +836,13 @@ func TestClaudeHookProblemsNamesBareProgramsOnWindows(t *testing.T) {
 		{"batch file that is gone", hookAuditStanza(filepath.Join(filepath.Dir(batch), "gone", "vecnet.cmd"), "p", "", hookAuditAll), []string{" cannot run: ", " does not exist. With vecnet installed, ", reinstall("", file)}},
 		{"npm's script", hookAuditStanza(script, "p", "", hookAuditAll), []string{" start " + script + ", which is no .exe: ", node, reinstall("", file)}},
 		{"npm's script for PowerShell", hookAuditStanza(script+".ps1", "p", "", hookAuditAll), []string{" start " + script + ".ps1, which is no .exe: ", node, reinstall("", file)}},
-		{"batch file from the top of a drive", hookAuditStanza(`\npm\VECNET.BAT`, "p", "", hookAuditAll), []string{` start \npm\VECNET.BAT, which is no .exe: `, node, reinstall("", file)}},
+		{"batch file from the top of a drive", hookAuditStanza(`\npm\VECNET.BAT`, "p", "", hookAuditAll), []string{` start \npm\VECNET.BAT without an absolute path: `, danger, reinstall("", file)}},
 		{"batch file of another name", hookAuditStanza(filepath.Join(filepath.Dir(batch), "other.cmd"), "p", "", hookAuditAll), []string{"other.cmd, which is no .exe: ", node, "absolute path of an .exe in the affected handlers"}},
-		{"name and batch file", strings.Replace(hookAuditStanza("vecnet", "p", "", hookAuditAll), `"command":"vecnet `, `"command":"'\\npm\\vecnet.cmd' `, 1), []string{" start vecnet ", danger, `, and start \npm\vecnet.cmd, which is no .exe: `, node, reinstall("", file)}},
+		{"name and batch file", nameAndBatch, []string{" start vecnet ", danger, `, and start ` + batch + `, which is no .exe: `, node, reinstall("", file)}},
 		{"different flags and an MCP server", strings.Replace(mixed, "--event post-tool", "--event post-tool --mcp vecnet-p", 1), []string{danger, "affected handlers, in single quotes, and register the MCP server with it too"}},
 		{"control characters", hookAuditStanza("tools/\x1b[31m\nvecnet\u202e", "p", "", hookAuditAll), []string{danger}},
 		{"absolute path", hookAuditStanza(installed, "p", "", hookAuditAll), nil},
-		{"path from the top of a drive", hookAuditStanza(`\tools\vecnet.exe`, "p", "", hookAuditAll), nil},
+		{"path from the top of a drive", hookAuditStanza(`\tools\vecnet.exe`, "p", "", hookAuditAll), []string{` start \tools\vecnet.exe without an absolute path: `, danger, reinstall("", file)}},
 		{"another profile", hookAuditStanza("vecnet", "q", "", hookAuditAll), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -874,4 +880,48 @@ func TestClaudeHookProblemsNamesBareProgramsOnWindows(t *testing.T) {
 	}
 	hookAuditWant(t, got[0], danger, reinstall("", file))
 	hookAuditWant(t, got[1], danger, reinstall("", user))
+}
+
+// Among paths starting with a backslash, only UNC paths (\\server\share\...)
+// count as absolute on Windows. Drive-relative paths (\tools\vecnet.exe) and
+// incomplete UNC prefixes get the "without an absolute path" warning, while
+// drive-letter paths, full UNC paths and Git Bash "/" paths stay absolute.
+func TestHookBareProgramProblemWindowsPaths(t *testing.T) {
+	setHookInstallOS(t, "windows")
+	for _, tc := range []struct {
+		bin      string
+		wantWarn bool
+	}{
+		{`C:\tools\vecnet.exe`, false},
+		{`c:/tools/vecnet.exe`, false},
+		{`/c/tools/vecnet.exe`, false},
+		{`\\server\share\vecnet.exe`, false},
+		{`\\server\share\dir\vecnet.exe`, false},
+		{`\tools\vecnet.exe`, true},
+		{`\vecnet.exe`, true},
+		{`\`, true},
+		{`\\`, true},
+		{`\\server`, true},
+		{`\\server\`, true},
+		{`\\server\share`, true},
+		{`\\server\share\`, true},
+		{`\\\share\vecnet.exe`, true},
+		{`\\server\\vecnet.exe`, true},
+		{`\\.\tools\vecnet.exe`, true},
+		{`C:vecnet.exe`, true},
+		{`.\vecnet.exe`, true},
+		{`tools\vecnet.exe`, true},
+		{`vecnet`, true},
+	} {
+		t.Run(tc.bin, func(t *testing.T) {
+			got := hookBareProgramProblem(hookInstallState{binaries: []string{tc.bin}}, "p", "settings.json", "`repair`")
+			if !tc.wantWarn {
+				if got != "" {
+					t.Fatalf("bin=%q: got warning %q, want none", tc.bin, got)
+				}
+				return
+			}
+			hookAuditWant(t, got, "start "+tc.bin+" without an absolute path:")
+		})
+	}
 }
