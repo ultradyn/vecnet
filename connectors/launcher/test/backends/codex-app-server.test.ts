@@ -1270,6 +1270,11 @@ test('the worktree of a session that another client archived stays, and the log 
   s.thread().archived = false; const again = await (await f.create()).reattach(h.inspect(l => l.job(first.jobId)!.sessionRef!), f.hooks); assert.equal(again.found, 'live'); assert.deepEqual(await look(), { removed: false, reason: 'session_not_settled' });
   if (again.found === 'live') await again.handle.settle('lost'); assert.deepEqual(await look(), { removed: true }); assert.deepEqual(await look(), { removed: false, reason: 'missing_workspace_metadata' });
 });
+test('a worktree goes once its session is settled, also when Codex did not give that back before', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec(), f.hooks), thread = f.daemon.threads.get(handle.ref.id)!, look = () => backend.cleanupWorkspace!(handle.ref);
+  f.daemon.complete(thread.turns[0].id, [final('one')]); await handle.activity(); thread.archived = true; await assert.rejects(handle.settle('lost'), SessionKept); assert.deepEqual(await look(), { removed: false, reason: 'session_kept' });
+  thread.archived = false; await handle.settle('lost'); assert.deepEqual(await look(), { removed: true });
+});
 /** An idle job whose launcher dies while its wrap-up prompt is on the way to Codex. */
 for (const [had, parked] of [['before Codex has it', false], ['before Codex has it', true], ['behind it', false], ['behind it', true]] as const) for (const then of ['nothing', 'a message', 'a settle'] as const) {
   test(`a launcher that dies ${had} sends the wrap-up prompt to Codex once in all${parked ? ', also to a parked session' : ''}, and then comes ${then}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {

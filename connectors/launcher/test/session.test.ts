@@ -1457,6 +1457,19 @@ test('a wrap-up prompt that its backend noted without starting its turn does not
   const s = await wrapupFails(t, new Error('disk full'), async () => ({ mode: 'start', turnId: 'never' }), { resume: 'none' }); await s.pass(20); await s.lane.settle('wrapup', 'idle_wrapup');
   assert.deepEqual(s.ends(), [['succeeded', 'Bearer [redacted]']]);
 });
+test('no message overtakes a wrap-up prompt that several tries leave unsure', async t => {
+  let unsure = true; const s = await wrapupFails(t, new Error('response_timeout'), async own => { if (unsure) throw new Error('input_unresolved'); return own(); }), d = s.message('go on');
+  await s.lane.handleMessage(d); await s.pass(20); assert.ok(s.asked() > 3); assert.deepEqual([s.sends.length, s.receipts()], [0, []]); unsure = false; await s.pass(31);
+  await s.emit(finished('wrap', 'Committed abc.')); assert.deepEqual(s.sends.map(x => x.input.items[0].deliveryId), ['vl-wrapup-job_one', d.delivery_id]);
+});
+test('a turn that comes within 10 s of a wrap-up prompt whose fate the backend cannot tell gives the summary', async t => {
+  const s = await wrapupLost(t, async () => ({ mode: 'start' })); s.handle.activity = async () => ({ turnRunning: false, openApprovals: 0, queuedInputs: 0, backgroundTasks: { known: 0, observable: true }, lastActivityAt: '' });
+  await s.pass(5); await s.emit(finished('wrap', 'Committed abc.')); assert.deepEqual(s.summary(), [['succeeded', 'Committed abc.']]);
+});
+test('no wrap-up prompt goes out again to a session that has exited for good', async t => {
+  let gone = false; const s = await wrapupLost(t, async () => { throw new Error('unreachable'); }), state = s.handle.state; s.handle.state = () => gone ? { kind: 'ended', reason: 'exited', resumable: false } : state();
+  s.handle.activity = async () => { throw new Error('unreachable'); }; await s.pass(5); gone = true; const tries = s.asked.length; assert.ok(tries > 0); await s.pass(120); assert.equal(s.asked.length, tries);
+});
 test('an idle end that comes while the wrap-up prompt is unsure refuses no message and leaves the prompt to the next try',async t=>{
   let away=true;const s=await wrapupLost(t,async()=>{if(away)throw new Error('unreachable');return {mode:'start',turnId:'wrap'};}),activity=s.handle.activity;
   s.handle.activity=async()=>{if(away)throw new Error('unreachable');return activity();};await s.pass(100);s.handle.activity=activity;await s.idle();
@@ -1495,12 +1508,25 @@ test('the text of a wrap-up turn is no summary any more once a later turn is rec
   const next=createLane(s.ledger.job('job_one')!,s.deps);t.after(()=>next.stop());next.attach(s.handle);await tick();await next.handleMessage(s.message('go on'));await s.emit(finished('more','more done'));
   await next.settle('wrapup','idle_wrapup');assert.deepEqual(s.statuses().map(x=>[x.state,(x.output as Record<string,unknown>).summary]),[['succeeded','Bearer [redacted]']]);
 });
+test('the text of a wrap-up turn is no summary when a message waits for its own turn behind it', async t => {
+  const s = await setup(t, { input: { idle: { wrapup_turn: true } } }); await s.lane.settle('wrapup', 'idle_wrapup'); await s.lane.handleMessage(s.message('go on', 'wake_idle')); await s.emit(finished('wrap', 'Committed abc.'));
+  assert.deepEqual([s.sends.length, s.statuses()], [2, []]); void s.lane.settle('requested', 'settled').catch(() => {}); for (let n = 0; n < 12; n++) { await tick(); s.clock.advance(1000); } await tick();
+  assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).summary]), [['succeeded', 'Bearer [redacted]']]);
+});
 for (const send of ['first', 'second'] as const) for (const fails of [true, false]) test(`a job that ends at its deadline while its wrap-up prompt goes out for the ${send} time stays ended when that ${fails ? 'fails' : 'works'}`, async t => {
   let answer!: () => void; const held = async () => { await new Promise<void>(resolve => { answer = resolve; }); if (fails) throw new Error('no answer'); return { mode: 'start' as const, turnId: 'wrap' }; };
   const again = send === 'second' ? await wrapupLost(t, held) : undefined, s = again ?? await setup(t, { input: { idle: { wrapup_turn: true } } }), lane = again?.next ?? s.lane;
   if (!again) { s.handle.send = held; void lane.settle('wrapup', 'idle_wrapup').catch(() => {}); await tick(); }
   await lane.expire(); answer(); await tick(); for (let n = 0; n < 5; n++) { s.clock.advance(60_000); await tick(); }
-  assert.deepEqual([s.ledger.job('job_one')!.state, s.ledger.counts().open, s.statuses().map(x => [x.state, x.output]), s.calls], ['ended', 0, [['failed', { error: 'outcome_unknown', reason: 'deadline' }]], []]);
+  const job = s.ledger.job('job_one')!; assert.deepEqual([job.state, job.sessionKind, s.ledger.counts().open, s.statuses().map(x => [x.state, x.output]), s.calls], ['ended', 'idle', 0, [['failed', { error: 'outcome_unknown', reason: 'deadline' }]], []]);
+});
+test('a job that ends at its deadline in any moment of its idle end stays ended, and asks for no wrap-up turn behind that', async t => {
+  for (const unread of [false, true]) for (let step = 0; step < 40; step++) {
+    const s = await setup(t, { input: { idle: { wrapup_turn: true } } }), record = s.ledger.recordTurn; if (unread) { s.ledger.recordTurn = () => { throw new Error('disk full'); }; await s.emit(finished('one', 'the result')); s.ledger.recordTurn = record; }
+    let late = 0; const send = s.handle.send; s.handle.send = (input, mode) => { if (s.ledger.job('job_one')!.state === 'ended') late++; return send(input, mode); };
+    const end = s.lane.settle('wrapup', 'idle_wrapup').catch(() => {}); for (let n = 0; n < step; n++) await Promise.resolve(); await s.lane.expire(); await end; await tick();
+    const job = s.ledger.job('job_one')!; assert.deepEqual([job.state, s.ledger.counts().open, s.statuses().length, late], ['ended', 0, 1, 0], `step ${step}, ${unread ? 'with' : 'without'} an unread turn`);
+  }
 });
 test('without idle.wrapup_turn an idle settle settles at once; the deadline never waits for a wrap-up turn',async t=>{
   const s=await setup(t);await s.lane.settle('wrapup','idle_wrapup');assert.equal(s.sends.length,0);assert.deepEqual(s.calls,['settle:wrapup']);
