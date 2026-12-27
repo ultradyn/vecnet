@@ -114,6 +114,7 @@ export class AcpRpc {
       if (Buffer.byteLength(line) > MAX_FRAME) { this.fail(); return; }
       let frame: unknown;
       try { frame = JSON.parse(line); } catch { this.seemsToEnd(); return; }
+      if (object(frame).jsonrpc !== '2.0') { this.seemsToEnd(); return; }
       try { this.message(frame); } catch { this.fail(); return; }
       if (this.dead) return;
     }
