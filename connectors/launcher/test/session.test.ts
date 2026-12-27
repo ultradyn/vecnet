@@ -1404,6 +1404,12 @@ test('a wrap-up turn that new input overtakes is not asked for again, and its te
   await s.emit(finished('more','more done'));await s.lane.settle('wrapup','idle_wrapup');assert.equal(s.sends.length,2);
   assert.deepEqual(s.statuses().map(x=>x.state),['succeeded']);assert.equal((s.statuses()[0].output as Record<string,unknown>).summary,'Bearer [redacted]');
 });
+for (const fails of [true, false]) test(`a job that ends at its deadline while its wrap-up prompt goes out stays ended when that ${fails ? 'fails' : 'works'}`, async t => {
+  let answer!: () => void; const s = await setup(t, { input: { idle: { wrapup_turn: true } } });
+  s.handle.send = async () => { await new Promise<void>(resolve => { answer = resolve; }); if (fails) throw new Error('no answer'); return { mode: 'start', turnId: 'wrap' }; };
+  void s.lane.settle('wrapup', 'idle_wrapup').catch(() => {}); await tick(); await s.lane.expire(); answer(); await tick(); for (let n = 0; n < 5; n++) { s.clock.advance(60_000); await tick(); }
+  assert.deepEqual([s.ledger.job('job_one')!.state, s.ledger.counts().open, s.statuses().map(x => [x.state, x.output]), s.calls], ['ended', 0, [['failed', { error: 'outcome_unknown', reason: 'deadline' }]], []]);
+});
 test('without idle.wrapup_turn an idle settle settles at once; the deadline never waits for a wrap-up turn',async t=>{
   const s=await setup(t);await s.lane.settle('wrapup','idle_wrapup');assert.equal(s.sends.length,0);assert.deepEqual(s.calls,['settle:wrapup']);
   const d=await setup(t,{input:{idle:{wrapup_turn:true}}});await d.lane.settle('wrapup','deadline');assert.equal(d.sends.length,0);assert.deepEqual(d.calls,['settle:wrapup']);

@@ -414,6 +414,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       await handle.send({ items: [{ deliveryId: `vl-wrapup-${jobId}`, messageId: '', from: deps.self, text: WRAPUP_PROMPT, attachments: [] }],
         batchId: hash(`wrapup\n${jobId}`) } as TurnInput, 'start');
     } catch {
+      if (jobOver) return false;
       log.warn('wrap-up turn not sent; settling without it', { jobId });
       ledger.tx(() => { store.set('wrapup', JSON.stringify({ state: 'done', extra } satisfies Wrapup)); store.set('awaitingTurn', '0'); });
       return false;
@@ -480,7 +481,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); };
     if (w?.state === 'sent') { running(); return; }          // the wrap-up turn is still running
     const cut = await endWait(again);
-    if (asks && !w && !store.get('cancel') && await startWrapup(extra)) { running(); return; }
+    const asked = !jobOver && asks && !w && !store.get('cancel') && await startWrapup(extra);
+    if (jobOver) return; // Its deadline came meanwhile, and nothing opens it again.
+    if (asked) { running(); return; }
     if (!e.result) {
       ledger.tx(() => { ledger.updateJob(jobId, { state: 'settling' }); store.set('ending', JSON.stringify(e)); });
       try { e.result = await handle?.settle(mode).catch(error => { if (error instanceof SessionKept) return { workspaceKept: true }; throw error; }); }
