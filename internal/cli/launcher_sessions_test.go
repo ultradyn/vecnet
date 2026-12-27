@@ -1255,3 +1255,94 @@ func TestLauncherDeferralBelongsToAProcess(t *testing.T) {
 		}
 	})
 }
+
+// When a launcher stops or fails during the 40 s speak wait behind an overdue
+// deferral, repair must not start it or emit an unasked restart notice.
+func TestLauncherRepairDoesNotStartLauncherStoppedDuringSpeakWait(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		pending  bool // come up during daemon-reload so wait happens right before restart
+		toActive string
+		toResult string
+		toEnable string
+	}{
+		{"stopped behind reload wait", true, "inactive", "success", "enabled"},
+		{"failed behind reload wait", true, "failed", "timeout", "enabled"},
+		{"disabled and stopped behind reload wait", true, "inactive", "success", "disabled"},
+		{"stopped behind initial wait", false, "inactive", "success", "enabled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, true)
+			write := func(name, val string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(state, name), []byte(val), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("enabled", "enabled")
+			if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.pending {
+				// Leave a pending repair while the launcher is in auto-restart (activating),
+				// then let it come up active during daemon-reload so mayRestart runs right
+				// before restart with waited=false.
+				write("active", "activating")
+				launcherTestOnRestart(t, state, "fail-reload", "")
+				if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+					t.Fatal("fail-reload unexpectedly succeeded")
+				}
+				if err := os.Remove(filepath.Join(state, "fail-reload")); err != nil {
+					t.Fatal(err)
+				}
+				launcherTestOnRestart(t, state, "on-reload", `printf active > "$state/active"`)
+			}
+
+			// Seed an overdue legacy deferral so automatic repair enters drain.wait.
+			oldDefer := launcherDeferred{
+				Schema:   1,
+				At:       time.Now().UTC().Add(-launcherDeferral - time.Minute),
+				Target:   "old",
+				Sessions: -1,
+				Why:      "this version does not say how many",
+				Since:    time.Now().UTC().Add(-launcherUnknownLimit - time.Hour),
+			}
+			if err := os.WriteFile(filepath.Join(filepath.Dir(art.Path), launcherDeferredFile), launcherManagedJSON(oldDefer), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			waited := false
+			launcherTestSpeaks(t, 100*time.Millisecond, func() {
+				waited = true
+				write("active", tc.toActive)
+				write("result", tc.toResult)
+				write("enabled", tc.toEnable)
+				if tc.toResult == "timeout" {
+					write("exec_code", "2")
+					write("exec_status", "9")
+				}
+			})
+
+			var unasked []launcherUnasked
+			a.repairUnasked = func(u launcherUnasked) { unasked = append(unasked, u) }
+
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if err != nil || done.Version != "0.3.0" {
+				t.Fatalf("repair failed: %+v %v", done, err)
+			}
+			if !waited {
+				t.Fatal("test did not enter drain.wait")
+			}
+			if strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+				t.Fatalf("started launcher that stopped during speak wait:\n%s", launcherTestCommands(t, state))
+			}
+			if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != "inactive" {
+				t.Fatalf("launcher left %s, want inactive", got)
+			}
+			if len(unasked) != 0 {
+				t.Fatalf("emitted unasked notice for stopped launcher: %+v", unasked)
+			}
+		})
+	}
+}
