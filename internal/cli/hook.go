@@ -1143,17 +1143,24 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			}
 			// The head is saved even when the count runs out of time: a run that
 			// started over each time would never get past a long backlog.
+			start := time.Now()
 			page, e := read(hookRead{})
+			purged := hookPurged(e)
+			if purged {
+				if oldest, ok := oldestCursor(e); ok && readTime.more(true, time.Since(start)) {
+					page, e = read(hookRead{after: oldest, by: readTime.save})
+				}
+			}
 			if e != nil && !hookPurged(e) {
 				return e
 			}
 			// The backlog is counted here, not shown, so --auto-ack must not
 			// cover it until it has been displayed or acked.
-			s.BacklogClear = displayVerified && e == nil && backlogDisplayed(page, "", s.Displayed)
-			if e == nil {
-				if count, _ := page.unread(s); count > 0 || page.more {
-					output = hookSummary(hint, count, page.more)
-				}
+			s.BacklogClear = displayVerified && !purged && e == nil && backlogDisplayed(page, "", s.Displayed)
+			if e != nil {
+				output = hookSummary(hint, 0, true)
+			} else if count, _ := page.unread(s); count > 0 || page.more {
+				output = hookSummary(hint, count, page.more)
 			}
 			s.PollCursor = head.NextCursor
 			return finish(s)

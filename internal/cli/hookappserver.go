@@ -324,12 +324,20 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			if e != nil {
 				return e
 			}
+			start := time.Now()
 			page, e := read(hookRead{})
+			if hookPurged(e) {
+				if oldest, ok := oldestCursor(e); ok && readTime.more(true, time.Since(start)) {
+					page, e = read(hookRead{after: oldest})
+				}
+			}
 			if e != nil && !hookPurged(e) {
 				return e
 			}
 			s.AppCursor = head.NextCursor
-			if count, _ := page.unread(s); count > 0 || page.more {
+			if e != nil {
+				out.Entries = append(out.Entries, appServerEntry{Key: "vecnet_summary", Value: hookSummary(hint, 0, true)})
+			} else if count, _ := page.unread(s); count > 0 || page.more {
 				out.Entries = append(out.Entries, appServerEntry{Key: "vecnet_summary", Value: hookSummary(hint, count, page.more)})
 			}
 			return a.ctx.Err()

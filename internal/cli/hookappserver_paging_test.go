@@ -244,6 +244,136 @@ func TestHookAppServerKeepsWhatArrived(t *testing.T) {
 	})
 }
 
+// On the first Codex claim, a purged hub ack cursor retries once from
+// details.oldest_cursor when time allows, and otherwise emits the unfinished
+// summary entry while saving head.
+func TestHookAppServerFirstRunPurgedCursor(t *testing.T) {
+	purge := func(w http.ResponseWriter, oldest string) {
+		w.WriteHeader(http.StatusConflict)
+		if oldest == "" {
+			fmt.Fprint(w, `{"error":{"code":"cursor_purged","details":{}}}`)
+			return
+		}
+		fmt.Fprintf(w, `{"error":{"code":"cursor_purged","details":{"oldest_cursor":%q}}}`, oldest)
+	}
+	fixture := func(t *testing.T) *appHookFixture {
+		f := newAppHookFixture(t)
+		for range 5 {
+			f.add(t, "wake", "waiting", "")
+		}
+		f.seed(t, `{"poll_cursor":"e1.0","shown":[]}`)
+		return f
+	}
+	t.Run("recounts from oldest_cursor", func(t *testing.T) {
+		f := fixture(t)
+		f.answerWith(func(n int, w http.ResponseWriter, _ *http.Request) bool {
+			if n == 2 {
+				purge(w, "e1.2")
+			}
+			return n == 2
+		})
+		got, out, _ := f.run(t, "c1", "wake")
+		if len(got.Entries) != 1 || got.Entries[0].Key != "vecnet_summary" || got.Retry || !strings.Contains(got.Entries[0].Value, "\n3 unacked deliveries waiting; run") {
+			t.Fatalf("output=%q", out)
+		}
+		if !slices.Equal(f.asked, []string{"head", "", "e1.2"}) || f.state(t).AppCursor != "e1.5" {
+			t.Fatalf("polls=%q state=%+v", f.asked, f.state(t))
+		}
+	})
+	t.Run("recount finds none waiting", func(t *testing.T) {
+		f := newAppHookFixture(t)
+		f.add(t, "wake", "old", "")
+		f.events = append(f.events, envelope.Event{Cursor: "e1.2", Type: "receipt", Data: []byte(`{}`)})
+		f.seed(t, `{"poll_cursor":"e1.0","shown":[]}`)
+		f.answerWith(func(n int, w http.ResponseWriter, _ *http.Request) bool {
+			if n == 2 {
+				purge(w, "e1.1")
+			}
+			return n == 2
+		})
+		got, out, _ := f.run(t, "c1", "wake")
+		if len(got.Entries) != 0 || len(got.Deliveries) != 0 || got.Retry || !slices.Equal(f.asked, []string{"head", "", "e1.1"}) || f.state(t).AppCursor != "e1.2" {
+			t.Fatalf("output=%q polls=%q state=%+v", out, f.asked, f.state(t))
+		}
+	})
+	t.Run("no oldest_cursor", func(t *testing.T) {
+		f := fixture(t)
+		f.answerWith(func(n int, w http.ResponseWriter, _ *http.Request) bool {
+			if n == 2 {
+				purge(w, "")
+			}
+			return n == 2
+		})
+		got, out, _ := f.run(t, "c1", "wake")
+		if len(got.Entries) != 1 || got.Entries[0].Key != "vecnet_summary" || got.Retry || !strings.Contains(got.Entries[0].Value, "did not finish") || strings.Contains(got.Entries[0].Value, "are waiting") {
+			t.Fatalf("output=%q", out)
+		}
+		if !slices.Equal(f.asked, []string{"head", ""}) || f.state(t).AppCursor != "e1.5" {
+			t.Fatalf("polls=%q state=%+v", f.asked, f.state(t))
+		}
+	})
+	t.Run("second read purged again", func(t *testing.T) {
+		f := fixture(t)
+		f.answerWith(func(n int, w http.ResponseWriter, _ *http.Request) bool {
+			switch n {
+			case 2:
+				purge(w, "e1.1")
+				return true
+			case 3:
+				purge(w, "e1.2")
+				return true
+			}
+			return false
+		})
+		got, out, _ := f.run(t, "c1", "wake")
+		if len(got.Entries) != 1 || got.Entries[0].Key != "vecnet_summary" || got.Retry || !strings.Contains(got.Entries[0].Value, "did not finish") || strings.Contains(got.Entries[0].Value, "are waiting") {
+			t.Fatalf("output=%q", out)
+		}
+		if !slices.Equal(f.asked, []string{"head", "", "e1.1"}) || f.state(t).AppCursor != "e1.5" {
+			t.Fatalf("polls=%q state=%+v", f.asked, f.state(t))
+		}
+	})
+	t.Run("time up after purge", func(t *testing.T) {
+		f := fixture(t)
+		f.answerWith(func(n int, w http.ResponseWriter, _ *http.Request) bool {
+			if n == 1 {
+				time.Sleep(700 * time.Millisecond)
+				return false
+			}
+			if n == 2 {
+				purge(w, "e1.1")
+				return true
+			}
+			return false
+		})
+		got, out := f.runCut(t, 500*time.Millisecond, "c1", "wake")
+		if len(got.Entries) != 1 || got.Entries[0].Key != "vecnet_summary" || got.Retry || !strings.Contains(got.Entries[0].Value, "did not finish") {
+			t.Fatalf("output=%q", out)
+		}
+		if !slices.Equal(f.asked, []string{"head", ""}) || f.state(t).AppCursor != "e1.5" {
+			t.Fatalf("polls=%q state=%+v", f.asked, f.state(t))
+		}
+	})
+	t.Run("second read fails with 503", func(t *testing.T) {
+		f := fixture(t)
+		f.answerWith(func(n int, w http.ResponseWriter, _ *http.Request) bool {
+			switch n {
+			case 2:
+				purge(w, "e1.1")
+				return true
+			case 3:
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return true
+			}
+			return false
+		})
+		got, out, _ := f.run(t, "c1", "wake")
+		if !got.Retry || len(got.Entries) != 0 || f.state(t).AppCursor != "" {
+			t.Fatalf("output=%q state=%+v", out, f.state(t))
+		}
+	})
+}
+
 // farApart is a fixture with two messages that waited for the turn to end, more than
 // a page apart, and a newer wake.
 func farApart(t *testing.T) *appHookFixture {

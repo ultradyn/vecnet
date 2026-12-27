@@ -846,6 +846,179 @@ func TestHookFirstRunFullPageWithoutADelivery(t *testing.T) {
 	}
 }
 
+// When the hub purged the peer's last acked cursor, the first run retries once
+// from details.oldest_cursor if time allows, and falls back to the unfinished
+// summary if it cannot finish the count.
+func TestHookFirstRunPurgedCursor(t *testing.T) {
+	purge := func(w http.ResponseWriter, oldest string) {
+		w.WriteHeader(http.StatusConflict)
+		if oldest == "" {
+			fmt.Fprint(w, `{"error":{"code":"cursor_purged","details":{}}}`)
+			return
+		}
+		fmt.Fprintf(w, `{"error":{"code":"cursor_purged","details":{"oldest_cursor":%q}}}`, oldest)
+	}
+	t.Run("recounts from oldest_cursor", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(5, "waiting")
+		h.answer = func(n int, w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Query().Get("after") == "" {
+				purge(w, "e1.2")
+				return true
+			}
+			return false
+		}
+		env, path := hookFixture(t, h.serve)
+		out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, "\n3 unacked deliveries waiting; run") {
+			t.Fatalf("context=%q", ctx)
+		}
+		if got := h.asked(); !slices.Equal(got, []string{"head", "", "e1.2"}) {
+			t.Fatalf("polls=%q", got)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.5" || s.BacklogClear || len(h.acks) != 0 {
+			t.Fatalf("state=%+v acks=%q", s, h.acks)
+		}
+		// A later --auto-ack run must still not ack the unseen deliveries.
+		h.mu.Lock()
+		h.deliveries(1, "new")
+		h.mu.Unlock()
+		out, _ = runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if !strings.Contains(contextOf(t, out), "delivery=dly_6 ") || len(h.acks) != 0 {
+			t.Fatalf("later run acked unseen backlog: out=%q acks=%q", out, h.acks)
+		}
+	})
+	t.Run("recount finds none waiting", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(2, "old").receipts(3)
+		h.answer = func(_ int, w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Query().Get("after") == "" {
+				purge(w, "e1.2")
+				return true
+			}
+			return false
+		}
+		env, path := hookFixture(t, h.serve)
+		if out, _ := runHook(t, env, "--event", "user-prompt"); out != "" {
+			t.Fatalf("out=%q, want silence when nothing waits after oldest_cursor", out)
+		}
+		if got := h.asked(); !slices.Equal(got, []string{"head", "", "e1.2"}) {
+			t.Fatalf("polls=%q", got)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.5" || s.BacklogClear {
+			t.Fatalf("state=%+v, want BacklogClear false after purge", s)
+		}
+	})
+	t.Run("recount full page is a lower bound", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(hookPageLimit+5, "waiting")
+		h.answer = func(_ int, w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Query().Get("after") == "" {
+				purge(w, "e1.2")
+				return true
+			}
+			return false
+		}
+		env, path := hookFixture(t, h.serve)
+		out, _ := runHook(t, env, "--event", "user-prompt")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, fmt.Sprintf("\nat least %d unacked deliveries waiting; run", hookPageLimit)) {
+			t.Fatalf("context=%q", ctx)
+		}
+		if s := readHookState(t, path); s.PollCursor != fmt.Sprintf("e1.%d", hookPageLimit+5) || s.BacklogClear {
+			t.Fatalf("state=%+v", s)
+		}
+	})
+	t.Run("no oldest_cursor", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(3, "waiting")
+		h.answer = func(n int, w http.ResponseWriter, _ *http.Request) bool {
+			if n == 2 {
+				purge(w, "")
+			}
+			return n == 2
+		}
+		env, path := hookFixture(t, h.serve)
+		out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, "did not finish") || !strings.Contains(ctx, "unacked deliveries may be waiting") {
+			t.Fatalf("context=%q", ctx)
+		}
+		if got := h.asked(); !slices.Equal(got, []string{"head", ""}) {
+			t.Fatalf("polls=%q", got)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.3" || s.BacklogClear || len(h.acks) != 0 {
+			t.Fatalf("state=%+v acks=%q", s, h.acks)
+		}
+	})
+	t.Run("second read purged again", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(3, "waiting")
+		h.answer = func(n int, w http.ResponseWriter, _ *http.Request) bool {
+			if n == 2 {
+				purge(w, "e1.1")
+				return true
+			}
+			if n == 3 {
+				purge(w, "e1.2")
+				return true
+			}
+			return false
+		}
+		env, path := hookFixture(t, h.serve)
+		out, _ := runHook(t, env, "--event", "user-prompt")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, "did not finish") || !strings.Contains(ctx, "unacked deliveries may be waiting") {
+			t.Fatalf("context=%q", ctx)
+		}
+		if got := h.asked(); !slices.Equal(got, []string{"head", "", "e1.1"}) {
+			t.Fatalf("polls=%q", got)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.3" || s.BacklogClear {
+			t.Fatalf("state=%+v", s)
+		}
+	})
+	t.Run("time up after purge", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(3, "waiting")
+		h.answer = func(n int, w http.ResponseWriter, _ *http.Request) bool {
+			if n == 1 {
+				time.Sleep(700 * time.Millisecond)
+				return false
+			}
+			if n == 2 {
+				purge(w, "e1.1")
+				return true
+			}
+			return false
+		}
+		env, path := hookFixture(t, h.serve)
+		endHookPollsAfter(t, 500*time.Millisecond)
+		out, _ := runHook(t, env, "--event", "user-prompt")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, "did not finish") || !strings.Contains(ctx, "unacked deliveries may be waiting") {
+			t.Fatalf("context=%q", ctx)
+		}
+		if got := h.asked(); !slices.Equal(got, []string{"head", ""}) {
+			t.Fatalf("polls=%q, want no second read after read time expired", got)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.3" || s.BacklogClear {
+			t.Fatalf("state=%+v", s)
+		}
+	})
+	t.Run("second read fails with 503", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(3, "waiting")
+		h.answer = func(n int, w http.ResponseWriter, _ *http.Request) bool {
+			switch n {
+			case 2:
+				purge(w, "e1.1")
+				return true
+			case 3:
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return true
+			}
+			return false
+		}
+		env, path := hookFixture(t, h.serve)
+		if out, _ := runHook(t, env, "--event", "user-prompt"); out != "" {
+			t.Fatalf("out=%q, want none on 503", out)
+		}
+		if s := readHookState(t, path); s.PollCursor != "" {
+			t.Fatalf("state=%+v, want cursor unsaved on 503", s)
+		}
+	})
+}
+
 // Only a count that ran out of time may be given up. After any other failure
 // the next run counts again.
 func TestHookFirstRunFailureKeepsNoCursor(t *testing.T) {
