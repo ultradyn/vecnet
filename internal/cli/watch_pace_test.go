@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -19,14 +20,17 @@ import (
 )
 
 // monitorSim models Claude Code's Monitor notification coalescer and rate
-// limiter: lines written within 200 ms of a batch's first line are joined with
-// "\n" into one notification (cut at 3,000 UTF-16 code units), and
-// notifications spend from a burst of 10 refilling at 1 per 2 s.
+// limiter: lines written within 200 ms (counted from the batch's first line,
+// or from its last line when debounce is true) are joined with "\n" into one
+// notification (cut at 3,000 UTF-16 code units), and notifications spend from
+// a burst of 10 refilling at 1 per 2 s.
 type monitorSim struct {
-	mu    sync.Mutex
-	clock func() time.Time
+	mu       sync.Mutex
+	clock    func() time.Time
+	debounce bool
 
 	batchStart time.Time
+	batchLast  time.Time
 	batchLines []string
 	tokens     float64
 	lastRefill time.Time
@@ -41,6 +45,18 @@ func newMonitorSim(clock func() time.Time) *monitorSim {
 	return &monitorSim{clock: clock, tokens: 10, lastRefill: t0}
 }
 
+func newMonitorSimDebounce(clock func() time.Time) *monitorSim {
+	t0 := clock()
+	return &monitorSim{clock: clock, debounce: true, tokens: 10, lastRefill: t0}
+}
+
+func (m *monitorSim) windowRef() time.Time {
+	if m.debounce {
+		return m.batchLast
+	}
+	return m.batchStart
+}
+
 func (m *monitorSim) Write(p []byte) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -49,12 +65,13 @@ func (m *monitorSim) Write(p []byte) (int, error) {
 		if line == "" {
 			continue
 		}
-		if len(m.batchLines) > 0 && now.Sub(m.batchStart) >= 200*time.Millisecond {
-			m.flushLocked(m.batchStart.Add(200 * time.Millisecond))
+		if len(m.batchLines) > 0 && now.Sub(m.windowRef()) >= 200*time.Millisecond {
+			m.flushLocked(m.windowRef().Add(200 * time.Millisecond))
 		}
 		if len(m.batchLines) == 0 {
 			m.batchStart = now
 		}
+		m.batchLast = now
 		m.batchLines = append(m.batchLines, line)
 	}
 	return len(p), nil
@@ -64,7 +81,7 @@ func (m *monitorSim) flush() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if len(m.batchLines) > 0 {
-		m.flushLocked(m.batchStart.Add(200 * time.Millisecond))
+		m.flushLocked(m.windowRef().Add(200 * time.Millisecond))
 	}
 }
 
@@ -751,5 +768,459 @@ func TestUTF16LineUnitsMatchesStdlib(t *testing.T) {
 		if got := utf16LineUnits(s); got != want {
 			t.Errorf("utf16LineUnits(%q) = %d, want %d", s, got, want)
 		}
+	}
+}
+
+type paceDelayWriter struct {
+	inner     io.Writer
+	before    func()
+	after     func()
+}
+
+func (d *paceDelayWriter) Write(p []byte) (int, error) {
+	if d.before != nil {
+		d.before()
+	}
+	n, err := d.inner.Write(p)
+	if d.after != nil {
+		d.after()
+	}
+	return n, err
+}
+
+// When a joining line crosses the 150 ms join window during I/O or a Windows
+// clock tick, it must keep accumulating into the batch and close it rather
+// than resetting pace state while the Monitor's 200 ms window is still open.
+func TestWatchMonitorPaceWriteDelayOverflowCut(t *testing.T) {
+	t.Run("6ms-io-delay-crosses-150ms", func(t *testing.T) {
+		clk := newPaceClock(time.Unix(1000, 0), 0)
+		sim := newMonitorSim(clk.nowReal)
+		dw := &paceDelayWriter{inner: sim, before: func() { clk.advance(6 * time.Millisecond) }}
+		w := &watcher{
+			identityOff: true,
+			a:           &app{ctx: context.Background(), stdout: dw, stderr: io.Discard},
+			forMonitor:  true,
+			seen:        newDedupe(dedupeWindow),
+			names:       map[string]string{},
+			now:         clk.now,
+			sleep:       clk.sleep,
+		}
+		ev1 := hookEvent(1, strings.Repeat("a", 1450))
+		ev2 := hookEvent(2, strings.Repeat("b", 1350))
+		ev3 := hookEvent(3, strings.Repeat("c", 1350))
+		if err := w.handle(ev1.Type, mustMarshalEvent(t, ev1), false); err != nil {
+			t.Fatal(err)
+		}
+		clk.advance(145 * time.Millisecond)
+		if err := w.handle(ev2.Type, mustMarshalEvent(t, ev2), false); err != nil {
+			t.Fatal(err)
+		}
+		clk.advance(10 * time.Millisecond)
+		if err := w.handle(ev3.Type, mustMarshalEvent(t, ev3), false); err != nil {
+			t.Fatal(err)
+		}
+		sim.flush()
+		if sim.cut != 0 || sim.dropped != 0 {
+			t.Fatalf("Monitor cut=%d dropped=%d batches=%d sleeps=%d", sim.cut, sim.dropped, len(sim.delivered), clk.sleepCount())
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		step time.Duration
+	}{
+		{"windows-15.6ms", 15600 * time.Microsecond},
+		{"windows-15.625ms", 15625 * time.Microsecond},
+	} {
+		t.Run(tc.name+"-tick-crosses-150ms-with-1ms-io", func(t *testing.T) {
+			step := tc.step
+			start := time.Unix(0, (int64(1000*time.Second)/int64(step))*int64(step)).UTC()
+			clk := newPaceClock(start, step)
+			sim := newMonitorSim(clk.nowReal)
+			dw := &paceDelayWriter{inner: sim, before: func() { clk.advance(1 * time.Millisecond) }}
+			w := &watcher{
+				identityOff: true,
+				a:           &app{ctx: context.Background(), stdout: dw, stderr: io.Discard},
+				forMonitor:  true,
+				seen:        newDedupe(dedupeWindow),
+				names:       map[string]string{},
+				now:         clk.now,
+				sleep:       clk.sleep,
+			}
+			ev1 := hookEvent(1, strings.Repeat("a", 1450))
+			ev2 := hookEvent(2, strings.Repeat("b", 1350))
+			ev3 := hookEvent(3, strings.Repeat("c", 1350))
+			if err := w.handle(ev1.Type, mustMarshalEvent(t, ev1), false); err != nil {
+				t.Fatal(err)
+			}
+			// Put real time just under 10 ticks so the quantized clock reads 9 ticks (< 150 ms)
+			// before the 1 ms write and 10 ticks (>= 150 ms) after it.
+			clk.advance(10*step - 1500*time.Microsecond)
+			if err := w.handle(ev2.Type, mustMarshalEvent(t, ev2), false); err != nil {
+				t.Fatal(err)
+			}
+			clk.advance(1 * time.Millisecond)
+			if err := w.handle(ev3.Type, mustMarshalEvent(t, ev3), false); err != nil {
+				t.Fatal(err)
+			}
+			sim.flush()
+			if sim.cut != 0 || sim.dropped != 0 {
+				t.Fatalf("%s: Monitor cut=%d dropped=%d batches=%d sleeps=%d", tc.name, sim.cut, sim.dropped, len(sim.delivered), clk.sleepCount())
+			}
+		})
+	}
+
+	t.Run("25ms-pre-write-delay-3-lines", func(t *testing.T) {
+		clk := newPaceClock(time.Unix(1000, 0), 0)
+		sim := newMonitorSim(clk.nowReal)
+		dw := &paceDelayWriter{inner: sim, before: func() { clk.advance(25 * time.Millisecond) }}
+		w := &watcher{
+			identityOff: true,
+			a:           &app{ctx: context.Background(), stdout: dw, stderr: io.Discard},
+			forMonitor:  true,
+			seen:        newDedupe(dedupeWindow),
+			names:       map[string]string{},
+			now:         clk.now,
+			sleep:       clk.sleep,
+		}
+		body := strings.Repeat("a", 1350)
+		ev1 := hookEvent(1, "L1-"+body)
+		if err := w.handle(ev1.Type, mustMarshalEvent(t, ev1), false); err != nil {
+			t.Fatal(err)
+		}
+		clk.advance(135 * time.Millisecond)
+		ev2 := hookEvent(2, "L2-"+body)
+		if err := w.handle(ev2.Type, mustMarshalEvent(t, ev2), false); err != nil {
+			t.Fatal(err)
+		}
+		clk.advance(5 * time.Millisecond)
+		ev3 := hookEvent(3, "L3-"+body)
+		if err := w.handle(ev3.Type, mustMarshalEvent(t, ev3), false); err != nil {
+			t.Fatal(err)
+		}
+		sim.flush()
+		if sim.cut != 0 || sim.dropped != 0 {
+			t.Fatalf("Monitor cut=%d dropped=%d delivered=%d sleeps=%d", sim.cut, sim.dropped, len(sim.delivered), clk.sleepCount())
+		}
+	})
+}
+
+// No arrival pattern or disk I/O delay may slide a batch start forward without
+// sleeping and exhaust the Monitor's notification burst.
+func TestWatchMonitorPaceSlidingWindowAndDiskLatency(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		step time.Duration
+		gap  time.Duration
+	}{
+		{"exact", 0, 148 * time.Millisecond},
+		{"windows-15.625ms", 15625 * time.Microsecond, 154 * time.Millisecond},
+	} {
+		t.Run("sliding-"+tc.name, func(t *testing.T) {
+			clk := newPaceClock(time.Unix(1000, 0), tc.step)
+			sim := newMonitorSim(clk.nowReal)
+			dw := &paceDelayWriter{inner: sim, before: func() { clk.advance(5 * time.Millisecond) }}
+			w := &watcher{
+				identityOff: true,
+				a:           &app{ctx: context.Background(), stdout: dw, stderr: io.Discard},
+				forMonitor:  true,
+				seen:        newDedupe(dedupeWindow),
+				names:       map[string]string{},
+				now:         clk.now,
+				sleep:       clk.sleep,
+			}
+			for i := range 40 {
+				if i > 0 {
+					clk.advance(tc.gap)
+				}
+				ev := hookEvent(i+1, fmt.Sprintf("slide-%02d", i))
+				if err := w.handle(ev.Type, mustMarshalEvent(t, ev), false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sim.flush()
+			if sim.dropped != 0 || sim.cut != 0 {
+				t.Fatalf("sliding window bypassed pacing: dropped=%d cut=%d batches=%d sleeps=%d",
+					sim.dropped, sim.cut, len(sim.delivered), clk.sleepCount())
+			}
+		})
+
+		t.Run("disk-latency-80ms-burst-"+tc.name, func(t *testing.T) {
+			clk := newPaceClock(time.Unix(1000, 0), tc.step)
+			sim := newMonitorSim(clk.nowReal)
+			dw := &paceDelayWriter{
+				inner:  sim,
+				before: func() { clk.advance(35 * time.Millisecond) },
+				after:  func() { clk.advance(45 * time.Millisecond) },
+			}
+			w := &watcher{
+				identityOff: true,
+				a:           &app{ctx: context.Background(), stdout: dw, stderr: io.Discard},
+				forMonitor:  true,
+				seen:        newDedupe(dedupeWindow),
+				names:       map[string]string{},
+				now:         clk.now,
+				sleep:       clk.sleep,
+			}
+			for i := range 40 {
+				ev := hookEvent(i+1, fmt.Sprintf("burst-%02d %s", i, strings.Repeat("x", 120)))
+				if err := w.handle(ev.Type, mustMarshalEvent(t, ev), false); err != nil {
+					t.Fatalf("event %d: %v", i, err)
+				}
+			}
+			sim.flush()
+			if sim.dropped != 0 || sim.cut != 0 {
+				t.Fatalf("disk latency bypassed pacing: dropped=%d cut=%d delivered=%d sleeps=%d",
+					sim.dropped, sim.cut, len(sim.delivered), clk.sleepCount())
+			}
+		})
+	}
+}
+
+// Real wall clock + real stateFile + real flock contention from a concurrent
+// hook holding state.lock across the 150 ms boundary must neither cut a
+// notification nor emit two batches within 2 s.
+func TestWatchMonitorPaceRealWallClockLockContention(t *testing.T) {
+	f := newDisplayFixture(t)
+	sim := newMonitorSim(time.Now)
+	w := &watcher{
+		identityOff: true,
+		a:           &app{ctx: t.Context(), stdout: sim, stderr: io.Discard, getenv: func(k string) string { return f.env[k] }},
+		c:           newClient(f.hub, "vn_peer_test"),
+		name:        "p",
+		forMonitor:  true,
+		shown:       &stateFile{path: f.path},
+		identity:    &hookIdentity{Hub: f.hub, Caller: "peer_test", Cred: hookCredential("vn_peer_test")},
+		seen:        newDedupe(dedupeWindow),
+		names:       map[string]string{},
+	}
+
+	body := strings.Repeat("a", 1350)
+	ev1Start := time.Now()
+	ev1 := hookEvent(1, "RW1-"+body)
+	if err := w.handle(ev1.Type, mustMarshalEvent(t, ev1), false); err != nil {
+		t.Fatal(err)
+	}
+	if rem := 130*time.Millisecond - time.Since(ev1Start); rem > 0 {
+		time.Sleep(rem)
+	}
+	unlock, err := lockPath(t.Context(), f.path+".lock")
+	if err != nil {
+		t.Fatalf("lockPath: %v", err)
+	}
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		unlock()
+	}()
+	ev2 := hookEvent(2, "RW2-"+body)
+	if err := w.handle(ev2.Type, mustMarshalEvent(t, ev2), false); err != nil {
+		t.Fatal(err)
+	}
+	ev3 := hookEvent(3, "RW3-"+body)
+	if err := w.handle(ev3.Type, mustMarshalEvent(t, ev3), false); err != nil {
+		t.Fatal(err)
+	}
+	elapsed := time.Since(ev1Start)
+	sim.flush()
+	if sim.cut != 0 || (len(sim.delivered) > 1 && elapsed < 2*time.Second) {
+		t.Fatalf("real wall-clock lock contention violated pacing: cut=%d delivered=%d elapsed=%v",
+			sim.cut, len(sim.delivered), elapsed)
+	}
+}
+
+// With a clock set backwards, pacing must not falsely join an expired batch
+// and must never wait longer than two periods.
+func TestWatchMonitorPaceClockSetBack(t *testing.T) {
+	clk := newPaceClock(time.Unix(1000, 0), 0)
+	w := &watcher{
+		identityOff: true,
+		a:           &app{ctx: context.Background(), stdout: io.Discard, stderr: io.Discard},
+		forMonitor:  true,
+		seen:        newDedupe(dedupeWindow),
+		names:       map[string]string{},
+		now:         clk.now,
+		sleep:       clk.sleep,
+	}
+	ev1 := hookEvent(1, "before-step-back")
+	if err := w.handle(ev1.Type, mustMarshalEvent(t, ev1), false); err != nil {
+		t.Fatal(err)
+	}
+	// Step clock backwards by 10 s.
+	clk.advance(-10 * time.Second)
+	ev2 := hookEvent(2, "after-step-back")
+	if err := w.handle(ev2.Type, mustMarshalEvent(t, ev2), false); err != nil {
+		t.Fatal(err)
+	}
+	clk.mu.Lock()
+	sleeps := slices.Clone(clk.sleeps)
+	clk.mu.Unlock()
+	if len(sleeps) != 1 {
+		t.Fatalf("expected 1 bounded sleep after clock step back, got %v", sleeps)
+	}
+	if sleeps[0] > 2*monitorBatchEvery {
+		t.Fatalf("wait after clock step back = %v, want <= %v", sleeps[0], 2*monitorBatchEvery)
+	}
+	// After waiting and writing, normal pacing resumes with <= 1 period wait.
+	clk.advance(500 * time.Millisecond)
+	ev3 := hookEvent(3, "resumed")
+	if err := w.handle(ev3.Type, mustMarshalEvent(t, ev3), false); err != nil {
+		t.Fatal(err)
+	}
+	clk.mu.Lock()
+	sleeps = slices.Clone(clk.sleeps)
+	clk.mu.Unlock()
+	if len(sleeps) != 2 || sleeps[1] > monitorBatchEvery {
+		t.Fatalf("sleeps after recovery = %v, want second sleep <= %v", sleeps, monitorBatchEvery)
+	}
+	// Clock stepped backwards during a joining write closes the batch and caps
+	// the following wait to two periods.
+	t.Run("during-joining-write", func(t *testing.T) {
+		clk := newPaceClock(time.Unix(1000, 0), 0)
+		stepBack := false
+		dw := &paceDelayWriter{
+			inner: io.Discard,
+			after: func() {
+				if stepBack {
+					stepBack = false
+					clk.advance(-10 * time.Second)
+				}
+			},
+		}
+		w := &watcher{
+			identityOff: true,
+			a:           &app{ctx: context.Background(), stdout: dw, stderr: io.Discard},
+			forMonitor:  true,
+			seen:        newDedupe(dedupeWindow),
+			names:       map[string]string{},
+			now:         clk.now,
+			sleep:       clk.sleep,
+		}
+		ev1 := hookEvent(1, "first")
+		if err := w.handle(ev1.Type, mustMarshalEvent(t, ev1), false); err != nil {
+			t.Fatal(err)
+		}
+		clk.advance(50 * time.Millisecond)
+		stepBack = true
+		ev2 := hookEvent(2, "joins-then-step-back")
+		if err := w.handle(ev2.Type, mustMarshalEvent(t, ev2), false); err != nil {
+			t.Fatal(err)
+		}
+		ev3 := hookEvent(3, "after-step-back-join")
+		if err := w.handle(ev3.Type, mustMarshalEvent(t, ev3), false); err != nil {
+			t.Fatal(err)
+		}
+		clk.mu.Lock()
+		sleeps := slices.Clone(clk.sleeps)
+		clk.mu.Unlock()
+		if len(sleeps) != 1 || sleeps[0] > 2*monitorBatchEvery {
+			t.Fatalf("sleeps after mid-write clock step back = %v, want 1 sleep <= %v", sleeps, 2*monitorBatchEvery)
+		}
+	})
+}
+
+// Randomized stress test: >= 500 seeds across exact and 15.625 ms Windows
+// clocks, random arrivals, sizes up to 2,900 UTF-16 units, and 0..400 ms
+// write delays, checked against both first-line and last-line (debounce)
+// 200 ms Monitor coalescers.
+func TestWatchMonitorPaceRandomDelaysBothSimModes(t *testing.T) {
+	const seeds = 500
+	const eventsPerSeed = 45
+	for _, clockCase := range []struct {
+		name string
+		step time.Duration
+	}{
+		{"exact", 0},
+		{"windows-15.625ms", 15625 * time.Microsecond},
+	} {
+		t.Run(clockCase.name, func(t *testing.T) {
+			for seed := uint64(1); seed <= seeds; seed++ {
+				rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+				var offset time.Duration
+				if clockCase.step > 0 {
+					offset = time.Duration(rng.Int64N(int64(clockCase.step)))
+				}
+				clk := newPaceClock(time.Unix(1000, 0).Add(offset), clockCase.step)
+				simFirst := newMonitorSim(clk.nowReal)
+				simLast := newMonitorSimDebounce(clk.nowReal)
+				var preDelay, postDelay time.Duration
+				dw := &paceDelayWriter{
+					inner:  io.MultiWriter(simFirst, simLast),
+					before: func() { clk.advance(preDelay) },
+					after:  func() { clk.advance(postDelay) },
+				}
+				w := &watcher{
+					identityOff: true,
+					a:           &app{ctx: context.Background(), stdout: dw, stderr: io.Discard},
+					forMonitor:  true,
+					seen:        newDedupe(dedupeWindow),
+					names:       map[string]string{},
+					now:         clk.now,
+					sleep:       clk.sleep,
+				}
+				regime := rng.IntN(4)
+				for i := range eventsPerSeed {
+					if i > 0 {
+						var gap time.Duration
+						switch regime {
+						case 0: // bursts with occasional pauses
+							if rng.IntN(6) == 0 {
+								gap = time.Duration(rng.IntN(2500)) * time.Millisecond
+							}
+						case 1: // adversarial around 150 ms join window
+							gap = time.Duration(100+rng.IntN(80)) * time.Millisecond
+						case 2: // steady arrivals (200 ms..1500 ms)
+							gap = time.Duration(200+rng.IntN(1300)) * time.Millisecond
+						case 3: // full mix (0..3000 ms)
+							if rng.IntN(3) != 0 {
+								gap = time.Duration(rng.IntN(3000)) * time.Millisecond
+							}
+						}
+						clk.advance(gap)
+					}
+					totalDelay := time.Duration(rng.IntN(401)) * time.Millisecond
+					preDelay = time.Duration(rng.Int64N(int64(totalDelay) + 1))
+					postDelay = totalDelay - preDelay
+
+					// Choose body sizes covering tiny, medium (~1,000-1,450), and
+					// near-limit lines while keeping the full rendered line <= 2,900 units.
+					var pad int
+					switch rng.IntN(4) {
+					case 0:
+						pad = rng.IntN(80)
+					case 1:
+						pad = 800 + rng.IntN(650)
+					case 2:
+						pad = 1300 + rng.IntN(1500)
+					case 3:
+						pad = rng.IntN(2800)
+					}
+					ev := hookEvent(i+1, fmt.Sprintf("s%d-%02d %s", seed, i, strings.Repeat("x", pad)))
+					if utf16LineUnits(monitorLine(ev, nil)) > monitorBatchUnits {
+						// Trim pad so the rendered line stays <= 2,900 units.
+						over := utf16LineUnits(monitorLine(ev, nil)) - monitorBatchUnits
+						ev = hookEvent(i+1, fmt.Sprintf("s%d-%02d %s", seed, i, strings.Repeat("x", max(0, pad-over))))
+					}
+					if err := w.handle(ev.Type, mustMarshalEvent(t, ev), false); err != nil {
+						t.Fatalf("seed %d event %d: %v", seed, i, err)
+					}
+				}
+				simFirst.flush()
+				simLast.flush()
+				if simFirst.cut != 0 || simFirst.dropped != 0 {
+					t.Fatalf("seed %d (first-line sim): cut=%d dropped=%d batches=%d sleeps=%d",
+						seed, simFirst.cut, simFirst.dropped, len(simFirst.delivered), clk.sleepCount())
+				}
+				if simLast.cut != 0 || simLast.dropped != 0 {
+					t.Fatalf("seed %d (last-line sim): cut=%d dropped=%d batches=%d sleeps=%d",
+						seed, simLast.cut, simLast.dropped, len(simLast.delivered), clk.sleepCount())
+				}
+				if got := strings.Count(strings.Join(simFirst.delivered, "\n"), "\n") + 1; got != eventsPerSeed {
+					t.Fatalf("seed %d (first-line sim): delivered %d lines, want %d", seed, got, eventsPerSeed)
+				}
+				if got := strings.Count(strings.Join(simLast.delivered, "\n"), "\n") + 1; got != eventsPerSeed {
+					t.Fatalf("seed %d (last-line sim): delivered %d lines, want %d", seed, got, eventsPerSeed)
+				}
+			}
+		})
 	}
 }
