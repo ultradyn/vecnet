@@ -2657,11 +2657,27 @@ func rejectForeignFlags(cmd string, o opts, allowed map[string]flagKind) error {
 	return usageErr(fmt.Sprintf("%s: unknown flag --%s", cmd, extra[0]))
 }
 
-func addUnknownKindHint(err error, hint string) error {
+// Known hub kind allowlists, kept in one place in the CLI for unknown-kind
+// hints and pinned against internal/hub in kind_errors_test.go.
+var (
+	allowedPeerKinds   = []string{"dot", "grokbot", "launcher", "openclaw", "operator", "pagchat-bot", "session", "source"}
+	allowedInviteKinds = []string{"grokbot", "launcher", "openclaw", "pagchat-bot", "session"}
+	allowedNoticeKinds = []string{"moving", "restart", "maintenance"}
+)
+
+// addUnknownKindHint attaches a hint naming allowed when the hub rejects field
+// with invalid_value and at least one supplied value is not in allowed. It
+// leaves errors about already-allowed kinds (such as peer add --kind operator
+// without the operator principal) without a contradictory list.
+func addUnknownKindHint(err error, field string, given []string, label string, allowed []string) error {
 	var he *hubError
-	if errors.As(err, &he) && he.Code == "invalid_value" && he.Details["field"] == "kind" && he.Hint == "" {
-		he.Hint = hint
+	if !errors.As(err, &he) || he.Code != "invalid_value" || he.Details["field"] != field || he.Hint != "" {
+		return err
 	}
+	if !slices.ContainsFunc(given, func(k string) bool { return !slices.Contains(allowed, k) }) {
+		return err
+	}
+	he.Hint = label + ": " + strings.Join(allowed, ", ")
 	return err
 }
 
@@ -2722,7 +2738,7 @@ func (a *app) cmdPeer(args []string) error {
 		}
 		var out map[string]any
 		if err := a.call(http.MethodPost, "/v1/admin/peers", body, &out); err != nil {
-			return addUnknownKindHint(err, "allowed peer kinds: dot, grokbot, launcher, openclaw, operator, pagchat-bot, session, source")
+			return addUnknownKindHint(err, "kind", []string{o.str("kind")}, "allowed peer kinds", allowedPeerKinds)
 		}
 		if out["enrol_token"] == "" { // a dot: it holds no vecnet secret
 			delete(out, "enrol_token")

@@ -3,6 +3,7 @@ package cli_test
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -140,6 +141,53 @@ func TestUnknownKindErrorsNameAllowedValues(t *testing.T) {
 		for _, want := range []string{"session", "launcher", "grokbot", "openclaw", "pagchat-bot"} {
 			if !strings.Contains(errs, want) {
 				t.Errorf("peer invite stderr = %q, missing %q", errs, want)
+			}
+		}
+
+		// A valid kind rejected for another reason must not be followed by the
+		// allowed-kinds list (for example, operator without the operator principal).
+		code, _, errs = op.run("peer", "add", "--kind", "operator", "--name", "ExtraOp")
+		if code != 2 {
+			t.Fatalf("peer add --kind operator = exit %d %q, want 2", code, errs)
+		}
+		if !strings.Contains(errs, "reserved to the operator principal") {
+			t.Errorf("peer add --kind operator stderr = %q, want reserved error", errs)
+		}
+		if strings.Contains(errs, "allowed peer kinds:") {
+			t.Errorf("peer add --kind operator attached misleading unknown-kind hint: %q", errs)
+		}
+	})
+
+	t.Run("valid kind rejected on field kind gets no allowed-kinds hint", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/hub/identity" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "invalid_value",
+					"message": "kind rejected for another policy reason",
+					"details": map[string]any{"field": "kind"},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		op := profileUser(t, srv.URL, "vn_operator_testsecret")
+		for _, args := range [][]string{
+			{"peer", "add", "--kind", "session", "--name", "n"},
+			{"peer", "invite", "--kind", "session", "--name", "n"},
+			{"notice", "post", "--kind", "maintenance", "--message", "hi"},
+		} {
+			code, _, errs := op.run(args...)
+			if code != 2 {
+				t.Fatalf("%v = exit %d %q, want 2", args, code, errs)
+			}
+			if strings.Contains(errs, "allowed ") {
+				t.Errorf("%v stderr attached allowed-kinds hint for valid kind: %q", args, errs)
 			}
 		}
 	})

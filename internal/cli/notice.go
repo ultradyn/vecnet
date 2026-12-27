@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,8 +65,6 @@ func (a *app) activeNotices(c *client) ([]envelope.HubNotice, error) {
 	}
 	return notices, nil
 }
-
-const allowedNoticeKinds = "moving, restart, maintenance"
 
 func (a *app) cmdNotice(args []string) error {
 	if len(args) == 0 {
@@ -132,7 +131,7 @@ func (a *app) cmdNotice(args []string) error {
 			Notice json.RawMessage `json:"notice"`
 		}
 		if err = c.do(a.ctx, http.MethodPost, "/v1/admin/notices", nil, body, &result); err != nil {
-			return addUnknownKindHint(err, "allowed notice kinds: "+allowedNoticeKinds)
+			return addUnknownKindHint(err, "kind", []string{o.str("kind")}, "allowed notice kinds", allowedNoticeKinds)
 		}
 		notice, err := hubnotice.DecodeNotice(result.Notice, a.receivedHTTP(c))
 		if err != nil {
@@ -161,12 +160,12 @@ func (a *app) cmdNotice(args []string) error {
 	default:
 		ids := o.pos
 		if o.has("kind") {
-			if k := o.str("kind"); k != "moving" && k != "restart" && k != "maintenance" {
+			if k := o.str("kind"); !slices.Contains(allowedNoticeKinds, k) {
 				msg := "notice clear: unknown notice kind"
 				if safe := strings.TrimSpace(displayText(k)); safe != "" {
 					msg += " " + safe
 				}
-				return usageErr(msg + "; allowed: " + allowedNoticeKinds)
+				return usageErr(msg + "; allowed: " + strings.Join(allowedNoticeKinds, ", "))
 			}
 			notices, e := a.activeNotices(c)
 			if e != nil {

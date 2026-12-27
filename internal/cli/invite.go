@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -183,7 +184,7 @@ func (a *app) peerInvite(o opts) error {
 		if kind == "" {
 			kind = "session"
 		}
-		if kind == "operator" || kind == "dot" || kind == "source" {
+		if slices.Contains(allowedPeerKinds, kind) && !slices.Contains(allowedInviteKinds, kind) {
 			return usageErr("peer invite: kind " + kind + " cannot be invited; use `vecnet peer add`")
 		}
 		open := o.str("name") == "" || o.has("open-name")
@@ -202,7 +203,7 @@ func (a *app) peerInvite(o opts) error {
 			body["enrol_ttl_seconds"] = ttl
 		}
 		if err := a.call(http.MethodPost, "/v1/admin/peers", body, &out); err != nil {
-			return addUnknownKindHint(err, "allowed invite kinds: grokbot, launcher, openclaw, pagchat-bot, session")
+			return addUnknownKindHint(err, "kind", []string{kind}, "allowed invite kinds", allowedInviteKinds)
 		}
 	case len(o.pos) == 2:
 		var body any
