@@ -2127,3 +2127,32 @@ test('waitUnread persists awaitingTurn atomically with ending when launch prompt
     assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
   }
 });
+
+test('a cancel overtaking a failed recordEnd preserves launching and accepted flags on ending', async t => {
+  // 1. launching job: settle fails recordEnd -> state is settling with ending.launching=true -> cancel keeps launching=true and marks reattachPending.
+  {
+    const s = await setup(t, { attach: false });
+    const heal = refuseEnd(s, 1);
+    await s.lane.settle('requested', 'settled');
+    assert.equal(s.ledger.job('job_one')!.state, 'settling');
+    assert.equal(JSON.parse(s.ledger.kv('lane:job_one').get('ending')!).launching, true);
+    heal();
+    await s.lane.cancel('req');
+    const job = s.ledger.job('job_one')!;
+    assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'cancelled', true]);
+  }
+  // 2. accepted job marked pending: settle fails recordEnd -> state is settling with ending.accepted=true -> cancel keeps accepted=true and clears reattachPending.
+  {
+    const s = await setup(t, { attach: false });
+    s.ledger.updateJob('job_one', { state: 'accepted', reattachPending: true });
+    s.ledger.kv('reattach').set('job_one', JSON.stringify({ since: 100, nextAt: 30100, noted: false }));
+    const heal = refuseEnd(s, 1);
+    await s.lane.settle('requested', 'settled');
+    assert.equal(s.ledger.job('job_one')!.state, 'settling');
+    assert.equal(JSON.parse(s.ledger.kv('lane:job_one').get('ending')!).accepted, true);
+    heal();
+    await s.lane.cancel('req');
+    const job = s.ledger.job('job_one')!;
+    assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'cancelled', false]);
+  }
+});

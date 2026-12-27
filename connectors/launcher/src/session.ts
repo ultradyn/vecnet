@@ -563,7 +563,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       const stored = store.get('ending') !== undefined;
       // The first end counts. An idle end gives way to a stronger end (cancel, settle, deadline, expired, requester_retired), never to another idle end or process exit.
       const again = ending !== undefined && (ending.result !== undefined || ended !== 'cancel' && (ending.ended !== 'idle_wrapup' || ended === 'idle_wrapup' || ended === 'session_exited'));
-      if (!again) ending = { mode, ended, extra };
+      if (!again) ending = { ...(ending?.launching ? { launching: true } : {}), ...(ending?.accepted ? { accepted: true } : {}), mode, ended, extra };
       holdPrompt();
       if (job().state !== 'ended') adopt();
       if (checkUnread && !ending!.result && await unread(ended)) waitUnread();

@@ -33,7 +33,7 @@ import type { LaunchPermission } from '../../src/backend.ts';
 import type { SessionRef, SettleMode } from '../../src/backend.ts';
 import type { SendRequest } from '../../../hub-client/src/wire.ts';
 import { threadDelivery } from '../fixtures.ts';
-import { harness, launch, launched, message, settle, until, REQUESTER, T0 } from '../daemon-harness.ts';
+import { failWrites, harness, launch, launched, message, settle, until, REQUESTER, T0 } from '../daemon-harness.ts';
 import type { LaunchSpec, PluginContext, SessionHooks, SessionHandle, TurnCursor, TurnInput, PermissionMode, PermissionRequest, AgentQuestion } from '../../src/backend.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { startFakeNativeCodex } from '../fake-native-codex.ts';
@@ -3630,4 +3630,23 @@ test('codex ended job with effective_policy refusal settles owned thread, keepin
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'SessionKept clears pending');
     assert.equal(f.methods('thread/archive').length, archivesBefore, 'SessionKept prevented settleOwned archive call');
   }
+});
+
+test('cancel overtaking a failed recordEnd during codex launch keeps launching flag and marks reattachPending', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s;
+  const hold = f.daemon.holdNextResponse('thread/name/set');
+  const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+  await h.push('delivery', first);
+  await hold.received;
+  const heal = failWrites(h, 'INSERT ON outbox', `NEW.kind = 'send' AND NEW.tag = '${jobId}'`);
+  await askEnd(s, 'settle', { jobId, thread });
+  await until(() => h.inspect(l => l.job(jobId)!.state === 'settling'), 'moved to settling');
+  await settle(30);
+  heal();
+  await askEnd(s, 'cancel', { jobId, thread });
+  await until(() => h.statuses(jobId).some(x => x.state === 'cancelled'), 'cancelled');
+  const after = h.inspect(l => l.job(jobId)!);
+  assert.equal(after.reattachPending, true, 'reattachPending kept while launch is still in flight');
+  hold.release();
+  await until(() => s.thread().archived === true && !h.inspect(l => l.job(jobId)!.reattachPending), 'late handle archived and mark cleared');
 });
