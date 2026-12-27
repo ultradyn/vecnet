@@ -54,7 +54,8 @@ func (p launcherRepairIntent) checksum() string {
 
 type launcherManagerState struct {
 	Active, Enabled, Fragment, Dropins, Exec string
-	PID                                      int // of the running launcher; 0 where the manager does not say
+	PID                                      int  // of the running launcher; 0 where the manager does not say
+	Failed                                   bool // systemd ActiveState is failed (including start-limit states promoted to activating)
 }
 
 // launcherStopLimit is for a call that waits until the launcher has stopped, for
@@ -125,7 +126,15 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 	if err != nil {
 		return launcherManagerState{}, errors.New("uncertain service manager response")
 	}
-	state := launcherManagerState{values["ActiveState"], values["UnitFileState"], values["FragmentPath"], values["DropInPaths"], values["ExecStart"], pid}
+	state := launcherManagerState{
+		Active:   values["ActiveState"],
+		Enabled:  values["UnitFileState"],
+		Fragment: values["FragmentPath"],
+		Dropins:  values["DropInPaths"],
+		Exec:     values["ExecStart"],
+		PID:      pid,
+		Failed:   values["ActiveState"] == "failed",
+	}
 	if values["LoadState"] != "loaded" || state.Fragment != meta.UnitPath || state.Dropins != "" {
 		return state, errors.New("service fragment changed or has drop-ins; review launcher unit")
 	}
@@ -1293,6 +1302,13 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			}
 		}
 		if !started {
+			if runtime.GOOS != "windows" && state.Failed {
+				// Clear systemd's failed state and start-limit latch right before our
+				// restart, after Restarting has been durably recorded above.
+				if _, err = a.launcherManager("reset-failed", filepath.Base(target.Meta.UnitPath)); err != nil {
+					return done, err
+				}
+			}
 			var oldStart string
 			if state.PID != 0 {
 				oldStart = procStart(state.PID)

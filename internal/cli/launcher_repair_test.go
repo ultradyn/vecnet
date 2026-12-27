@@ -96,13 +96,28 @@ case "$2" in
   if [ -f "$state/on-show" ]; then . "$state/on-show"; fi
   ;;
  daemon-reload) if [ -f "$state/on-reload" ]; then . "$state/on-reload"; fi; if [ -f "$state/fail-reload" ]; then exit 1; fi ;;
- restart) if [ -f "$state/fail-restart" ]; then if [ -s "$state/fail-restart" ]; then /bin/cat "$state/fail-restart" >&2; fi; if [ -f "$state/fail-restart-active" ]; then /bin/cat "$state/fail-restart-active" > "$state/active"; else printf failed > "$state/active"; fi; exit 1; fi; printf active > "$state/active"
+ restart) if [ -f "$state/fail-restart" ]; then if [ -s "$state/fail-restart" ]; then /bin/cat "$state/fail-restart" >&2; fi; if [ -f "$state/fail-restart-active" ]; then /bin/cat "$state/fail-restart-active" > "$state/active"; else printf failed > "$state/active"; fi; exit 1; fi
+  if [ "$(/bin/cat "$state/active")" = failed ]; then
+   res=""; if [ -f "$state/result" ]; then res=$(/bin/cat "$state/result"); fi
+   code=0; if [ -f "$state/exec_code" ]; then code=$(/bin/cat "$state/exec_code"); fi
+   st=0; if [ -f "$state/exec_status" ]; then st=$(/bin/cat "$state/exec_status"); fi
+   if [ "$res" = start-limit-hit ] || { [ "$res" = exit-code ] && [ "$code" = 1 ] && [ "$st" != 0 ] && [ "$st" != 3 ]; }; then
+    echo "Job for $3 failed because start of the service was attempted too often." >&2
+    exit 1
+   fi
+  fi
+  printf active > "$state/active"
   if [ -f "$state/on-restart" ]; then . "$state/on-restart"; else
    umask 077; /bin/mkdir -p "${status%%/*}"
    printf '{"schema":1,"pid":%%s,"process_start":"","started_at":1,"written_at":%%s,"sessions":0}\n' "$(/bin/cat "$state/pid")" "$(/bin/date +%%s%%3N)" > "$status"
   fi ;;
- reset-failed) if [ "$(/bin/cat "$state/active")" = failed ]; then printf inactive > "$state/active"; fi
-  if [ -f "$state/fail-reset" ]; then exit 1; fi ;;
+ reset-failed) if [ -f "$state/fail-reset" ]; then exit 1; fi
+  if [ "$(/bin/cat "$state/active")" = failed ]; then
+   printf inactive > "$state/active"
+   printf success > "$state/result"
+   printf 0 > "$state/exec_code"
+   printf 0 > "$state/exec_status"
+  fi ;;
  *) exit 1 ;;
 esac
 `, shellLauncherTestQuote(state), shellLauncherTestQuote(f.paths.Unit), shellLauncherTestQuote(f.paths.Manifest), shellLauncherTestQuote(filepath.Join(f.paths.State, launcherStatusFile)), shellLauncherTestQuote(log))
@@ -1464,6 +1479,14 @@ func TestLauncherRepairStartsALauncherAtTheStartLimit(t *testing.T) {
 			if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != tc.want {
 				t.Fatalf("the launcher is %s, want %s", got, tc.want)
 			}
+			if tc.want == "active" {
+				log := launcherTestCommands(t, state)
+				resetAt := strings.Index(log, "--user reset-failed ")
+				restartAt := strings.Index(log, "--user restart ")
+				if resetAt < 0 || restartAt < 0 || resetAt >= restartAt {
+					t.Fatalf("expected reset-failed before restart:\n%s", log)
+				}
+			}
 		})
 	}
 	t.Run("superseded broken release at start limit", func(t *testing.T) {
@@ -1488,6 +1511,48 @@ func TestLauncherRepairStartsALauncherAtTheStartLimit(t *testing.T) {
 		}
 		if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != "active" {
 			t.Fatalf("later version left launcher %s, want active", got)
+		}
+	})
+	t.Run("reset-failed runs behind stored Restarting intent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, result, code, status string
+		}{
+			{"exit-code", "exit-code", "1", "1"},
+			{"start-limit-hit", "start-limit-hit", "2", "15"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, a, project, art, state := launcherUpgradeFixture(t, true)
+				for name, value := range map[string]string{
+					"active": "failed", "result": tc.result, "exec_code": tc.code, "exec_status": tc.status, "enabled": "enabled", "fail-reset": "",
+				} {
+					if err := os.WriteFile(filepath.Join(state, name), []byte(value), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil || !strings.Contains(err.Error(), "reset-failed") {
+					t.Fatalf("expected reset-failed error, got: %v", err)
+				}
+				if strings.Contains(launcherTestCommands(t, state), "--user restart ") {
+					t.Fatalf("called restart after reset-failed error:\n%s", launcherTestCommands(t, state))
+				}
+				var intent launcherRepairIntent
+				if err := json.Unmarshal(launcherTestRead(t, filepath.Join(filepath.Dir(art.Path), "repair-pending.json")), &intent); err != nil {
+					t.Fatal(err)
+				}
+				if !intent.Restarting {
+					t.Fatalf("Restarting was not stored before reset-failed: %+v", intent)
+				}
+				if err := os.Remove(filepath.Join(state, "fail-reset")); err != nil {
+					t.Fatal(err)
+				}
+				done, err := a.repairLauncherArtifactFor(project, art, true)
+				if err != nil || done.Version != "0.3.0" {
+					t.Fatalf("retry after reset-failed error failed: %+v %v", done, err)
+				}
+				if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != "active" {
+					t.Fatalf("after retry active=%s, want active", got)
+				}
+			})
 		}
 	})
 }
