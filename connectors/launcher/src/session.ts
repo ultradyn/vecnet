@@ -43,7 +43,8 @@ export interface SessionLane {
   park(): Promise<void>; settle(mode: SettleMode, ended: EndReason, extra?: Record<string, unknown>): Promise<void>;
   /** The deadline of a job whose backend did not let it end. Waits for no call to the backend. Throws while the ledger fails. */
   expire(): Promise<void>;
-  activity(): Promise<ActivityReport & { launcherBuffered: number; lastRelayAt: number }>;
+  /** kept: the backend answers that it will not give the session back, so no turn runs and nothing is open, whatever the job says. */
+  activity(): Promise<ActivityReport & { launcherBuffered: number; lastRelayAt: number; kept?: true }>;
   /** A backend event from outside the turn stream (a plugin's hooks.onEvent). */
   notice(ev: TurnEvent): Promise<void>;
   stop(): Promise<void>;
@@ -975,6 +976,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (closing()) { await endNow(); startPump(); return; }
     await reconcile();
   }
+  const noActivity = (): ActivityReport => ({ turnRunning: false, openApprovals: 0, queuedInputs: 0, backgroundTasks: { known: 0, observable: false }, lastActivityAt: new Date(job().lastActivityAt).toISOString() });
   let attached = false;
   const lane: SessionLane = {
     jobId,
@@ -1094,7 +1096,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     park: () => serial(async () => { if (!stopped && job().state !== 'ended' && !begun() && handle?.park) { await handle.park(); if (!jobOver) ledger.updateJob(jobId, { sessionKind: 'parked', parkedAt: clock.now() }); } }),
     settle: (mode, ended, extra) => serial(() => end(mode, ended, extra)),
     expire,
-    activity: () => serial(async () => ({ ...(handle ? await handle.activity() : { turnRunning: false, openApprovals: 0, queuedInputs: 0, backgroundTasks: { known: 0, observable: false }, lastActivityAt: new Date(job().lastActivityAt).toISOString() }), ...(upload ? { turnRunning: true } : {}), launcherBuffered: ledger.inputs(jobId, ['buffered', 'sending']).length, lastRelayAt: Number(store.get('lastRelayAt') ?? initial.lastActivityAt) })),
+    activity: () => serial(async () => ({ ...(await handle?.activity().catch(error => { if (error instanceof SessionKept) return { ...noActivity(), kept: true as const }; throw error; }) ?? noActivity()), ...(upload ? { turnRunning: true } : {}), launcherBuffered: ledger.inputs(jobId, ['buffered', 'sending']).length, lastRelayAt: Number(store.get('lastRelayAt') ?? initial.lastActivityAt) })),
     notice: ev => serial(() => { ledger.tx(() => approvalWait(ev)); }),
     async stop() {
       stopped = true; cancelRetries(); controller?.abort();

@@ -1735,6 +1735,11 @@ for (const reason of ['other permissions', undefined]) for (const [stored, state
     assert.equal(s.statuses().length, 1); assert.deepEqual(s.receipts().map(r => [r.delivery_id, r.state]), [['dly_waits', 'failed']]); assert.match(s.receipts()[0].note!, reason ? /other permissions/ : /^session_ended$/); assert.equal(s.ended(), 1);
   });
 }
+test('a session that the backend does not give back has no turn running and nothing open, and any other error of its activity stays one', async t => {
+  const s = await setup(t); s.handle.activity = async () => { throw new SessionKept('archived'); }; const a = await s.lane.activity();
+  assert.deepEqual([a.kept, a.turnRunning, a.openApprovals, a.queuedInputs, a.backgroundTasks.known, a.launcherBuffered], [true, false, 0, 0, 0, 0]);
+  s.handle.activity = async () => { throw new Error('unreachable'); }; await assert.rejects(s.lane.activity());
+});
 test('without a stored end, a session that the backend will not give back keeps its job and its messages until a settle, which waits for nothing', async t => {
   const s = await setup(t, { attach: false, kind: 'turn_running' }), d = s.message('go on'); s.ledger.updateJob('job_one', { sessionRef: s.handle.ref }); s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
   assert.equal(await s.lane.handleMessage(d), 'buffered'); await s.lane.refuse(); s.clock.advance(120_000); await tick(); assert.deepEqual([s.receipts(), s.statuses()], [[], []]);

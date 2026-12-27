@@ -630,7 +630,7 @@ export default definePlugin<CodexConfig>({
         this.looked = await stopTurn(this.ref.id, active.id) ? undefined : active.id;
       }
       async activity() {
-        await this.refresh(); const active = await activeTurn(this.ref.id);
+        await this.refresh().catch(e => { throw keeps(e, this.o) ? new SessionKept((e as Error).message) : e; }); const active = await activeTurn(this.ref.id);
         this.activeTurn = this.looked = active?.id;
         return { turnRunning: !!active, openApprovals: this.pending.size || (this.current.kind === 'waiting_approval' ? 1 : 0), queuedInputs: 0,
           backgroundTasks: { known: 0, observable: false }, lastActivityAt: this.lastActivity };

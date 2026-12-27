@@ -362,7 +362,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         const current = ledger.job(jobId)!;
         const wrapup = current.input.idle?.wrapup_after;
         return {
-          sessionKind: current.sessionKind ?? 'starting', activity, launcherBuffered: activity.launcherBuffered,
+          sessionKind: activity.kept ? 'parked' : current.sessionKind ?? 'starting', activity, launcherBuffered: activity.launcherBuffered,
           openParent: open.approvals + open.questions, lastActivityAt: current.lastActivityAt, lastRelayAt: activity.lastRelayAt,
           parkedAt: current.parkedAt, deadlineAt: current.deadlineAt, caps: info.get(current.backend)?.caps ?? noCaps,
           canPark: parkable.get(jobId) ?? false,

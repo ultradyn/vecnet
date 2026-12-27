@@ -1224,7 +1224,7 @@ for (const [name, fail] of [['a lost connection', 'drop'], ['another error', { c
     assert.deepEqual([h.statuses(job.jobId)[2]?.state, h.replies(job.thread).map(r => r.content.text)], ['succeeded', ['the result']]);
   });
 }
-for (const [how, lost] of [['settle', false], ['settle', true], ['cancel', false], ['cancel', true], ['idle', false]] as const) {
+for (const [how, lost] of [['settle', false], ['settle', true], ['cancel', false], ['cancel', true], ['idle', false], ['idle', true]] as const) {
   test(`a thread that another client archives while the launcher runs${lost ? ', with its connection lost,' : ''} does not keep the job open behind ${how === 'idle' ? 'an idle end' : `a ${how}`}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
     const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input); f.daemon.complete(s.thread().turns[0].id, [final('initial')]); await until(() => h.replies(job.thread).length === 1, 'the reply');
     s.thread().archived = true; if (lost) f.daemon.disconnect(); await settle(20); const { d, state, ended } = await askEnd(s, how, job); for (let n = 0; n < 15 && h.statuses(job.jobId).length < 3; n++) { h.clock.advance(1000); await settle(5); }

@@ -105,7 +105,7 @@ export class SettleUnfinished extends Error {}
 /** What reattach(), turns() and send() throw when the backend has the session with other permissions than those of its job. send() has
  * sent nothing then. */
 export class SessionRefused extends Error {}
-/** What reattach() and settle() throw when the backend answers that it will not give the session back, now or later: somebody else put it
+/** What reattach(), activity() and settle() throw when the backend answers that it will not give the session back, now or later: somebody else put it
  * away, or its record is gone. Nothing is left to wait for or to end. No answer, or one that is not clear, is another error. */
 export class SessionKept extends Error {}
 export type SettleMode = "wrapup" | "requested" | "cancel" | "lost";
