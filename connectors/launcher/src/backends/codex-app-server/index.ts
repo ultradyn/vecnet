@@ -712,9 +712,16 @@ export default definePlugin<CodexConfig>({
             await archive(this.o);
           }
           catch (e) {
-            // Codex says the same of a thread that somebody else archived and of one that it lost. The answer to a resume tells.
-            if (noRollout(e, this.ref.id)) await rpc().then(r => this.subscribe(r)).catch(why => { if (keeps(why, this.o)) throw sessionKept(e, this.o); });
-            throw e instanceof CodexRpcError && e.code === -1 ? new SettleUnfinished(e.message) : e;
+            // A Codex that starts again forgets a thread that never got an input: nothing is left to archive.
+            if (noRollout(e, this.ref.id)) {
+              if (this.o.initialSent || this.o.initialSending) {
+                // Codex says the same of a thread that somebody else archived and of one that it lost. The answer to a resume tells.
+                await rpc().then(r => this.subscribe(r)).catch(why => { if (keeps(why, this.o)) throw sessionKept(e, this.o); });
+                throw e;
+              }
+            } else {
+              throw e instanceof CodexRpcError && e.code === -1 ? new SettleUnfinished(e.message) : e;
+            }
           }
           this.o.settled = true; this.o.phase = 'settled';
           for (const c of this.pending.values()) c.abort();

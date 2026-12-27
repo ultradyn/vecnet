@@ -3539,3 +3539,95 @@ test('subscribe clears subscribedTo when setting verified false so a failed poli
     e instanceof SessionRefused && /Codex effective sandbox mismatch/.test(e.message));
   assert.equal(f.methods('turn/start').length, startsBefore, 'no turn/start sent after failed policy check');
 });
+
+test('codex zero-turn launch cancelled during thread/name/set + crash archives thread and unlocks workspace when Codex rejects zero-input resume', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s;
+  f.daemon.rejectZeroInputResume(true);
+  const hold = f.daemon.holdNextResponse('thread/name/set');
+  const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+  await h.push('delivery', first);
+  await hold.received;
+  await askEnd(s, 'cancel', { jobId, thread });
+  await until(() => h.statuses(jobId).some(x => x.state === 'cancelled'), 'cancelled during thread/name/set');
+  const th = s.thread();
+  assert.equal(th.turns.length, 0);
+  await s.restart();
+  for (let n = 0; n < 15 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(60_000); await settle(25); }
+  const jobAfter = h.inspect(l => l.job(jobId)!);
+  assert.equal(th.archived, true, '0-turn thread archived via settleOwned fallback');
+  assert.equal(jobAfter.reattachPending, false, 'pending mark cleared');
+  const cleanup = await (await f.create()).cleanupWorkspace!(jobAfter.sessionRef ?? { backend: 'codex-app-server', host: 'test', id: '', extra: { tag: `vl-${jobId}` } });
+  assert.equal(cleanup.removed, true, `workspace cleanup must succeed: ${JSON.stringify(cleanup)}`);
+});
+
+test('codex zero-turn launch cancelled during thread/start clears pending mark when Codex forgets thread before archive', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s;
+  f.daemon.rejectZeroInputResume(true);
+  const hold = f.daemon.holdNextResponse('thread/start');
+  const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+  await h.push('delivery', first);
+  await hold.received;
+  await askEnd(s, 'cancel', { jobId, thread });
+  await until(() => h.statuses(jobId).some(x => x.state === 'cancelled'), 'cancelled during thread/start');
+  const th = s.thread();
+  f.daemon.failNext('thread/archive', { code: -32600, message: `no rollout found for thread id ${th.id}` });
+  hold.release();
+  for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settle(25); }
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'forgotten 0-turn thread treated as settled');
+});
+
+test('codex ended job with effective_policy refusal settles owned thread, keeping careful interrupt path for initialSending and SessionKept first for initialSent', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  // 1. 0-turn ended job whose thread/resume returns an effective_policy mismatch settles via settleOwned directly.
+  {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('thread/name/set');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    await askEnd(s, 'cancel', { jobId, thread });
+    await until(() => h.statuses(jobId).some(x => x.state === 'cancelled'), 'cancelled');
+    const th = s.thread();
+    th.effective!.sandbox = { type: 'readOnly', networkAccess: false };
+    await s.restart();
+    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settle(25); }
+    assert.equal(th.archived, true, '0-turn thread with policy mismatch archived via settleOwned');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
+  }
+  // 2. initialSending ended job with effective_policy mismatch still interrupts the running turn before archiving.
+  {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('turn/start');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    await askEnd(s, 'cancel', { jobId, thread });
+    await until(() => h.statuses(jobId).some(x => x.state === 'cancelled'), 'cancelled');
+    const th = s.thread();
+    assert.equal(th.turns[0].status, 'inProgress');
+    th.effective!.sandbox = { type: 'readOnly', networkAccess: false };
+    await s.restart();
+    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settle(25); }
+    assert.equal(th.turns[0].status, 'interrupted', 'initialSending keeps careful path: running turn interrupted');
+    assert.equal(th.archived, true, 'thread archived after interrupt');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
+  }
+  // 3. initialSent ended job whose thread was archived externally hits SessionKept before settleOwned and clears pending without archiving.
+  {
+    const s = await daemonHarness(t), { f, h } = s;
+    const { jobId } = await launched(h, s.input);
+    const th = s.thread();
+    f.daemon.complete(th.turns[0].id, [final('done')]);
+    await until(() => h.inspect(l => l.job(jobId)!.turns === 1), 'turn 1');
+    h.daemon.crash();
+    th.archived = true;
+    h.inspect(l => {
+      l.updateJob(jobId, { state: 'ended', terminal: 'cancelled', endedAt: h.clock.now(), reattachPending: true });
+      l.kv('reattach').set(jobId, JSON.stringify({ since: h.clock.now(), nextAt: h.clock.now(), noted: false }));
+    });
+    const archivesBefore = f.methods('thread/archive').length;
+    await s.restart();
+    for (let n = 0; n < 5 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settle(25); }
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'SessionKept clears pending');
+    assert.equal(f.methods('thread/archive').length, archivesBefore, 'SessionKept prevented settleOwned archive call');
+  }
+});
