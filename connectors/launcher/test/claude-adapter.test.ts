@@ -1238,6 +1238,37 @@ test('pause stays when starts are backing off even if observeAcks retired the ea
   assert.deepEqual(sent, [3], 'd2 staged while starts.waiting() with earlier=false must still be checked by recoverScope');
 });
 
+test('dly_1 unread-fails and is acked, dly_2 is staged during the wait and acked before its end: nothing is sent', async t => {
+  let ready = false;
+  const sent: number[] = [];
+  const { h, fetchAckWindow } = ackedHub();
+  const { f, wake } = shortage(t, {
+    fetchAckWindow,
+    transport: async frame => {
+      if (!ready) return { notStarted: true, reason: 'config', unread: true };
+      sent.push(Number(frame.messageId.slice(4)));
+      return 0;
+    },
+  });
+  f.adapter.start(); await settle();
+  // Fail d1 into the 60s starts wait (>=60s elapsed so observeAcks runs on the next pass).
+  h.unacked = [1, 2];
+  await wake(1);
+  await seconds(f, 61);
+  // d1 is acked and retired by observeAcks; d2 is staged during the wait with no further wakes.
+  h.unacked = [2];
+  await wake(2);
+  assert.equal(f.kv.claim('dly_' + ulid(1)), undefined, 'd1 retired while starts.waiting()');
+  assert.equal(f.kv.claim('dly_' + ulid(2))?.state, 'reserved', 'd2 staged during the wait');
+  assert.deepEqual(sent, []);
+  // d2 is acked before the wait ends; nothing may be sent once starts recovers.
+  h.unacked = [];
+  ready = true;
+  await seconds(f, 65);
+  assert.deepEqual(sent, [], 'nothing is sent when d2 was acked before the wait ended');
+  assert.equal(f.kv.claim('dly_' + ulid(2)), undefined, 'd2 retired after recoverScope observed its absence');
+});
+
 test('stageScope ack check ignores non-message wake deliveries', async t => {
   const { h, fetchAckWindow } = ackedHub();
   const { f, s } = shortage(t, { fetchAckWindow });
