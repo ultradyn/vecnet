@@ -92,7 +92,12 @@ func (a *app) launcherAwaitUp(meta launcherManaged, config []byte, since time.Ti
 			return err
 		}
 		if state.Active != "active" || pid != 0 && state.PID != pid {
-			return &launcherDownError{fmt.Sprintf("launcher %s does not stay up; %s; a later version replaces it, or run %s", meta.Version, journal, launcherInstallCommand(meta, true))}
+			why := journal
+			if runtime.GOOS == "windows" && state.Active == "activating" {
+				// Its task still runs, so the scheduler does not know the code.
+				why = "it ended with an error, and its task starts it again"
+			}
+			return &launcherDownError{fmt.Sprintf("launcher %s does not stay up; %s; a later version replaces it, or run %s", meta.Version, why, launcherInstallCommand(meta, true))}
 		}
 		pid = state.PID
 		age := time.Since(began)

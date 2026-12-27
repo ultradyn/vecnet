@@ -1652,16 +1652,23 @@ func (a *app) noteLostSend() {
 	if a.lostSend == nil {
 		return
 	}
-	key, ok := shellQuote(a.lostSend.IdempotencyKey)
-	if !ok {
+	if _, ok := shellQuoteFor("", a.lostSend.IdempotencyKey); !ok {
 		return // the hub accepts no such key
 	}
-	selection, missing := a.commandSelection()
+	flags, missing := a.commandSelection()
+	if key, ok := shellQuote(a.lostSend.IdempotencyKey); ok {
+		flags += " --idempotency-key " + key
+	} else {
+		missing += "; pass the original --idempotency-key"
+	}
+	if flags != "" {
+		flags = " with" + flags
+	}
 	attached := ""
 	if len(a.lostSend.Attachments) > 0 {
 		attached = "; with --attach, a 409 idempotency_conflict then means that the first send went through"
 	}
-	fmt.Fprintf(a.stderr, "the send was not answered and may already be committed; to repeat it safely within 24 hours, run the same command with%s --idempotency-key %s%s%s\n", selection, key, missing, attached)
+	fmt.Fprintf(a.stderr, "the send was not answered and may already be committed; to repeat it safely within 24 hours, run the same command%s%s%s\n", flags, missing, attached)
 }
 
 // sendDestination uses only receipt metadata; name discovery must never add
@@ -1993,9 +2000,9 @@ func (a *app) cmdInbox(args []string) error {
 
 // noteNextPage prints the command that reads on after the cursor or id after.
 func (a *app) noteNextPage(label, command, after string) {
-	word, _ := shellQuote(displayText(after)) // flattened text always quotes
+	word, instead := commandWord(displayText(after), "ID")
 	selection, missing := a.commandSelection()
-	fmt.Fprintf(a.stderr, "%s: vecnet%s %s %s%s\n", label, selection, command, word, missing)
+	fmt.Fprintf(a.stderr, "%s: vecnet%s %s %s%s%s\n", label, selection, command, word, instead, missing)
 }
 
 // ack posts cur to /v1/ack. The acked cursor is kept by the hub, per stream
@@ -2535,9 +2542,7 @@ func (a *app) principalRotate(id string, confirm bool) error {
 	// A closed pipe must not end the process before it has said what is lost.
 	hookGuardSIGPIPE(func() { err = a.emitObject(out, "secret") })
 	if err != nil {
-		selection, missing := a.commandSelection()
-		word, _ := shellQuote(id)
-		next := fmt.Sprintf("`vecnet%s principal rotate %s` makes another one%s", selection, word, missing)
+		next := a.rotateAgain(id)
 		if own {
 			next = "without it nobody can administer the hub, and no command makes another operator secret; " +
 				"a backup of the hub's database from before the rotation still takes the old one"
@@ -2552,6 +2557,13 @@ func (a *app) principalRotate(id string, confirm bool) error {
 		fmt.Fprintf(a.stderr, "the operator secret from before no longer works; save the new one in %s, and use it wherever else the old one was, such as the web UI\n", where)
 	}
 	return nil
+}
+
+// rotateAgain says how to replace a secret that is lost.
+func (a *app) rotateAgain(id string) string {
+	selection, missing := a.commandSelection()
+	word, instead := commandWord(id, "PRINCIPAL")
+	return fmt.Sprintf("`vecnet%s principal rotate %s` makes another one%s%s", selection, word, instead, missing)
 }
 
 // postRotate asks the hub for id's new secret. When no answer says whether it was

@@ -26,7 +26,7 @@ func TestLauncherInstallNodeProbeFailures(t *testing.T) {
 	}{
 		{"cancel", "#!/bin/sh\necho v24.0.0\n", "probe canceled", "cancel", false},
 		{"deadline", "#!/bin/sh\nexec /bin/sleep 20\n", "probe caller deadline exceeded", "deadline", false},
-		{"timeout", "#!/bin/sh\nexec /bin/sleep 20\n", "probe timed out", "", false},
+		{"timeout", "#!/bin/sh\nexec /bin/sleep 20\n", "so run the same command again", "", false},
 		{"execution", "invalid executable image", "probe could not execute", "", false},
 		{"exit", "#!/bin/sh\necho PRIVATE_NODE_OUTPUT\necho PRIVATE_NODE_ERROR >&2\nexit 7\n", "probe exited with code 7", "", false},
 		{"preview exit", "#!/bin/sh\necho PRIVATE_NODE_ERROR >&2\nexit 7\n", "probe exited with code 7", "", true},
@@ -35,6 +35,11 @@ func TestLauncherInstallNodeProbeFailures(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, args, managerLog := launcherInstalledFixture(t)
+			if tc.name == "timeout" {
+				limit := launcherNodeLimit
+				t.Cleanup(func() { launcherNodeLimit = limit })
+				launcherNodeLimit = time.Second
+			}
 			node := filepath.Join(t.TempDir(), "node")
 			if err := os.WriteFile(node, []byte(tc.image), 0o700); err != nil {
 				t.Fatal(err)

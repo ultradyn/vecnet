@@ -170,6 +170,10 @@ func (s *server) adminPutAvatar(w http.ResponseWriter, r *http.Request) {
 
 // adminDeleteAvatar is DELETE /v1/admin/peers/{id}/avatar: 204.
 func (s *server) adminDeleteAvatar(w http.ResponseWriter, r *http.Request) {
+	if err := readNoBody(r); err != nil {
+		writeError(w, err)
+		return
+	}
 	if err := s.Hub.AdminClearAvatar(r.Context(), r.PathValue("id")); err != nil {
 		writeError(w, err)
 		return
