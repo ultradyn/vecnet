@@ -786,12 +786,148 @@ test('a question asked again and again within a minute wakes its reader only for
   }
   assert.deepEqual(got,['wake','wake','wake_idle','wake_idle','wake','wake_idle']);
 });
-test('an escalated approval is replayed from the start, and both old cards say so',async t=>{
-  const s=setup(t),controller=new AbortController(),first=s.hooks.onPermissionRequest(permission(),controller.signal),parent=s.prompts()[0];s.deliverSend(parent);
-  await s.bridge.handleApprovalResponse(s.response(parent,'escalate'));const operator=s.prompts()[0];s.deliverSend(operator);controller.abort();await first;
-  const again=s.hooks.onPermissionRequest(permission(),signal());assert.deepEqual(s.prompts().map(r=>r.recipients),[['peer_parent']]);
-  assert.deepEqual(replacedNotes(s).map(r=>[r.recipients,r.thread_id]),[[['peer_parent'],'thr_job'],[['peer_operator'],'thr_operator']]);
-  s.bridge.abandonAll(s.job.jobId,'session_ended');await again;
+for (const how of ['escalate button', 'parent expiry'] as const) for (const drop of ['dropped connection', 'restart'] as const) {
+  test(`an escalated approval abandoned by ${drop} (${how}) stays with the operator with a full new time limit and a truthful note`, async t => {
+    const s = setup(t, how === 'parent expiry' ? { approvals: { on_parent_expiry: 'escalate' } } : {});
+    const controller = new AbortController();
+    const first = s.hooks.onPermissionRequest(permission(), controller.signal), parent = s.prompts()[0];
+    const parentSent = s.deliverSend(parent);
+    if (how === 'escalate button') await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+    else s.clock.advance(s.cfg.approvals.parent_expires_ms);
+    const operator = s.prompts()[0], opSent = s.deliverSend(operator);
+    // Spend almost the whole operator time limit before abandoning.
+    s.clock.advance(s.cfg.approvals.operator_expires_ms - 10_000);
+    if (drop === 'restart') s.bridge.abandonAll(s.job.jobId, 'restart');
+    else controller.abort();
+    assert.equal((await first).optionId, 'deny');
+
+    const replayAt = s.clock.now();
+    const again = s.hooks.onPermissionRequest(permission(), signal());
+    const nextPrompts = s.prompts();
+    assert.equal(nextPrompts.length, 1);
+    const [next] = nextPrompts;
+    assert.deepEqual(next.recipients, ['peer_operator']);
+    assert.equal(next.thread_id, opSent.thread_id);
+    assert.deepEqual(next.approval_request!.options, ['Allow once', 'Deny']);
+    assert.equal(next.approval_request!.escalate_to_operator, false);
+    assert.equal(next.metadata!['launch.escalated_from'], parent.approval_request!.approval_id);
+    assert.equal(Date.parse(next.approval_request!.expires_at), replayAt + s.cfg.approvals.operator_expires_ms);
+    // Only the abandoned operator card gets the replaced note, in the operator thread.
+    assert.deepEqual(replacedNotes(s).map(r => [r.recipients, r.thread_id, r.in_reply_to]), [[['peer_operator'], opSent.thread_id, opSent.message_id]]);
+
+    // Full new time limit: still open just before the new expiry.
+    s.clock.advance(s.cfg.approvals.operator_expires_ms - 1);
+    assert.equal(s.bridge.open(s.job.jobId).approvals, 1);
+
+    // A reply to the original parent card in the job thread says the operator has been asked (not "asked again in a newer message").
+    const parentReply = threadDelivery(parentSent.thread_id, 'peer_parent', 'please check', 'wake');
+    parentReply.message.in_reply_to = parentSent.message_id;
+    const beforeReply = s.sends().length;
+    await s.bridge.handleThreadReply(parentReply);
+    assert.equal(s.sends()[beforeReply].content.text, 'The operator has been asked to answer this request. Your reply was not passed on.');
+
+    // A late answer to the abandoned operator card points to the newer message in the operator thread.
+    await s.bridge.handleApprovalResponse(s.response(operator, 'Allow once', 'peer_operator'));
+    assert.match(lateNotes(s)[0].content.text, /^Your answer was not applied\. .*asked again in a newer message/);
+    assert.equal(lateNotes(s)[0].thread_id, opSent.thread_id);
+
+    // Operator decides the new card.
+    s.deliverSend(next);
+    await s.bridge.handleApprovalResponse(s.response(next, 'Allow once', 'peer_operator'));
+    assert.deepEqual(await again, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+  });
+}
+
+test('a reply to the original parent card after the replayed operator card is decided says it was already answered', async t => {
+  const s = setup(t), c = new AbortController(), first = s.hooks.onPermissionRequest(permission(), c.signal);
+  const parent = s.prompts()[0], parentSent = s.deliverSend(parent);
+  await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+  s.deliverSend(s.prompts()[0]);
+  c.abort(); await first;
+  const again = s.hooks.onPermissionRequest(permission(), signal()), next = s.prompts()[0];
+  s.deliverSend(next);
+  await s.bridge.handleApprovalResponse(s.response(next, 'Allow once', 'peer_operator'));
+  assert.deepEqual(await again, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+  const parentReply = threadDelivery(parentSent.thread_id, 'peer_parent', 'still waiting?', 'wake');
+  parentReply.message.in_reply_to = parentSent.message_id;
+  const before = s.sends().length;
+  await s.bridge.handleThreadReply(parentReply);
+  assert.equal(s.sends()[before].content.text, 'This request was already answered. Your reply was not passed on.');
+});
+
+test('an escalated approval stays with the operator across repeated replays, expires as deny, and supports operator override on either card', async t => {
+  // 1. Repeated abandon/replay + expiry.
+  const s = setup(t, { approvals: { on_parent_expiry: 'escalate' } });
+  const c1 = new AbortController(), p1 = s.hooks.onPermissionRequest(permission(), c1.signal), parent = s.prompts()[0];
+  s.deliverSend(parent);
+  s.clock.advance(s.cfg.approvals.parent_expires_ms);
+  const op1 = s.prompts()[0], op1Sent = s.deliverSend(op1);
+  c1.abort(); await p1;
+
+  const c2 = new AbortController(), p2 = s.hooks.onPermissionRequest(permission(), c2.signal);
+  const op2 = s.prompts()[0], op2Sent = s.deliverSend(op2);
+  c2.abort(); await p2;
+
+  const p3 = s.hooks.onPermissionRequest(permission(), signal()), op3 = s.prompts()[0];
+  assert.deepEqual(op3.recipients, ['peer_operator']);
+  assert.equal(op3.thread_id, op1Sent.thread_id);
+  assert.equal(op3.metadata!['launch.escalated_from'], parent.approval_request!.approval_id);
+  assert.deepEqual(replacedNotes(s).map(r => r.in_reply_to), [op1Sent.message_id, op2Sent.message_id]);
+  s.clock.advance(s.cfg.approvals.operator_expires_ms);
+  assert.deepEqual(await p3, { optionId: 'deny', decidedBy: 'expired' });
+  assert.equal(s.prompts().length, 1); // only op3 was still pending in outbox, no re-escalation
+
+  // 2. Operator override via launch.decision works on both the replayed operator card and the original parent card.
+  for (const target of ['operator', 'parent'] as const) {
+    const o = setup(t), c = new AbortController(), first = o.hooks.onPermissionRequest(permission(), c.signal);
+    const par = o.prompts()[0], parSent = o.deliverSend(par);
+    await o.bridge.handleApprovalResponse(o.response(par, 'escalate'));
+    const esc = o.prompts()[0]; o.deliverSend(esc);
+    c.abort(); await first;
+    const replayed = o.hooks.onPermissionRequest(permission(), signal()), opCard = o.prompts()[0], opCardSent = o.deliverSend(opCard);
+    const msg = target === 'operator' ? opCardSent : parSent;
+    const d = threadDelivery(msg.thread_id, 'peer_operator', '', 'wake');
+    d.message.in_reply_to = msg.message_id; d.message.metadata = { 'launch.decision': 'Allow once' };
+    assert.equal(await o.bridge.handleThreadReply(d), 'consumed');
+    assert.deepEqual(await replayed, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+    const closed = o.sends().find(r => r.metadata?.['launch.approval_closed']);
+    assert.equal(parseApprovalClosed(closed?.metadata)?.approval_id, par.approval_request!.approval_id);
+  }
+});
+
+test('an escalated approval abandoned before its operator opener is sent queues the replay in the same escalation thread', async t => {
+  const s = setup(t), c = new AbortController(), first = s.hooks.onPermissionRequest(permission(), c.signal);
+  const parent = s.prompts()[0]; s.deliverSend(parent);
+  await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+  const op1 = s.prompts()[0];
+  c.abort(); await first;
+  const again = s.hooks.onPermissionRequest(permission(), signal());
+  assert.equal(s.prompts().length, 1); // op2 waits for op1 to establish the escalation thread
+  assert.equal(replacedNotes(s).length, 0);
+  const op1Sent = s.deliverSend(op1, 'thr_esc_new');
+  const [op2] = s.prompts();
+  assert.deepEqual(op2.recipients, ['peer_operator']);
+  assert.equal(op2.thread_id, 'thr_esc_new');
+  assert.equal(op2.in_reply_to, op1Sent.message_id);
+  assert.deepEqual(replacedNotes(s).map(r => [r.recipients, r.thread_id, r.in_reply_to]), [[['peer_operator'], 'thr_esc_new', op1Sent.message_id]]);
+  s.bridge.abandonAll(s.job.jobId, 'session_ended'); await again;
+});
+
+test('a replayed escalated approval still checks request identity strictly on options and authority', async t => {
+  for (const change of ['options', 'operator'] as const) {
+    const s = setup(t), c = new AbortController(), first = s.hooks.onPermissionRequest(permission(), c.signal);
+    const parent = s.prompts()[0]; s.deliverSend(parent);
+    await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+    s.deliverSend(s.prompts()[0]);
+    c.abort(); await first;
+    const nextReq = permission();
+    if (change === 'options') nextReq.options = [{ id: 'allow-always', label: 'Allow always', grants: 'always' }, { id: 'deny', label: 'Deny', grants: 'deny' }];
+    else s.dir.operatorPeerId = () => 'peer_operator_2';
+    const again = s.hooks.onPermissionRequest(nextReq, signal());
+    assert.deepEqual(s.prompts().map(r => r.recipients), [['peer_parent']], `changed ${change} must not inherit prior escalation`);
+    assert.equal(replacedNotes(s).length, 0);
+    s.bridge.abandonAll(s.job.jobId, 'session_ended'); await again;
+  }
 });
 test('a question left open by a dropped connection is asked again with a fresh id, without a timeout note',async t=>{
   const s=setup(t),controller=new AbortController(),first=s.hooks.onQuestion(question(),controller.signal),old=cards(s)[0],reply=s.reply(old,'Green');

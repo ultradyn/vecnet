@@ -302,14 +302,24 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       authority:{addressee,operator,relayFrom:job.input.relay_from ?? []},options:req.options,defaultOnExpiry:req.defaultOnExpiry })).digest('hex');
     const requestKey = `request.v2.${job.jobId}.${identity}`;
     const priorId = kv.get(requestKey), prior = priorId ? ledger.approval(priorId) : undefined;
-    const abandoned: ApprovalRow[] = [];
+    let abandoned: ApprovalRow | undefined;
     if (prior) {
-      let row = prior;abandoned.push(row);
-      while (row.escalatedTo) {const next=ledger.approval(row.escalatedTo);if (!next) break;row=next;abandoned.push(row);}
+      let row = prior;
+      while (row.escalatedTo) {const next=ledger.approval(row.escalatedTo);if (!next) break;row=next;}
       const live=approvals.get(row.approvalId);if (live) return live.promise;
       // Nobody answered an abandoned request, so its replay asks again.
       if (row.state!=='abandoned') return Promise.resolve({optionId:row.decision ?? row.defaultOnExpiry,decidedBy:row.decidedBy ?? 'expired'});
+      abandoned = row;
     }
+    // Keep an escalated approval with the operator, where its replacement note goes.
+    const toOperator = route.to === 'operator' || abandoned?.route === 'operator';
+    const target = toOperator ? operator : addressee;
+    if (!target) {
+      deps.log.warn('permission request refused',{jobId:job.jobId,code:'no operator peer'});
+      return Promise.resolve({optionId:req.defaultOnExpiry,decidedBy:'expired'});
+    }
+    const parentId = toOperator && abandoned ? kv.get(`parent.${abandoned.approvalId}`) ?? (prior && prior.approvalId !== abandoned.approvalId ? prior.approvalId : undefined) : undefined;
+    const rowOptions = toOperator ? options.slice(0,permission.options.length) : options;
     const id = newApprovalId(clock.now());
     let resolve!: (answer: PermissionDecision) => void;
     const promise = new Promise<PermissionDecision>(done=>{resolve=done;});
@@ -318,15 +328,17 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     };
     const live: LiveApproval = {job,card:approvalCard(finished,redactShownText(req.summary).text,req.options,req.inputUnread),route,activeId:id,promise,
       finish(answer) {alarms.get(live.activeId)?.cancel();alarms.delete(live.activeId);signal.removeEventListener('abort',abort);resolve(answer);}};
-    const row: ApprovalRow = {approvalId:id,jobId:job.jobId,route:route.to,requestMessageId:null,threadId:route.to==='operator' ? null : job.threadId,
-      addressee,backendRequestId:req.requestId,options,defaultOnExpiry:req.defaultOnExpiry,permission,state:'open',decidedBy:null,decidedVia:null,decision:null,escalatedTo:null,
-      createdAt:clock.now(),expiresAt:clock.now()+(route.to==='operator' ? cfg.approvals.operator_expires_ms : route.parentExpiresMs),decidedAt:null};
+    const row: ApprovalRow = {approvalId:id,jobId:job.jobId,route:toOperator ? 'operator' : route.to,requestMessageId:null,threadId:toOperator ? null : job.threadId,
+      addressee:target,backendRequestId:req.requestId,options:rowOptions,defaultOnExpiry:req.defaultOnExpiry,permission,state:'open',decidedBy:null,decidedVia:null,decision:null,escalatedTo:null,
+      createdAt:clock.now(),expiresAt:clock.now()+(toOperator ? cfg.approvals.operator_expires_ms : route.parentExpiresMs),decidedAt:null};
     ledger.tx(() => {
-      for (const old of abandoned) replace(old,id);
-      ledger.putApproval(row);kv.set(requestKey,id);approvals.set(id,live);alarms.set(id,trackTimer(row,live));
-      if (route.to==='operator') dispatchOperator(id);
+      if (abandoned) replace(abandoned,id);
+      ledger.putApproval(row);kv.set(requestKey,id);
+      if (parentId) {kv.set(`parent.${id}`,parentId);ledger.updateApproval(parentId,{escalatedTo:id});}
+      approvals.set(id,live);alarms.set(id,trackTimer(row,live));
+      if (toOperator) dispatchOperator(id);
       else send({...jobMessage(job),idempotency_key:`vl.ar.${id}`,kind:'approval_request',content:{text:live.card.text},metadata:{'launch.permission':permission},
-        approval_request:{approval_id:id,question:live.card.question,options:options.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:route.escalateToOperator}},job.jobId);
+        approval_request:{approval_id:id,question:live.card.question,options:rowOptions.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:route.escalateToOperator}},job.jobId);
     });
     signal.addEventListener('abort',abort,{once:true});if(signal.aborted) abort();
     return promise;
