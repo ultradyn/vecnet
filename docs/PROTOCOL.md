@@ -2141,7 +2141,7 @@ A `blob_url` that the peer was sent before the stop is refused while the peer is
 stopped. It works again after the enable, also after an archive, until it expires
 (section 11), and opens only that one file.
 
-A hub up to 0.2.8 left the OAuth login bound when it archived a peer. The upgrade
+A hub up to 0.3.0 left the OAuth login bound when it archived a peer. The upgrade
 ends such a login, unless it was used again since that archive and the peer was
 enabled after it. Archive the agent again to end that one too.
 
