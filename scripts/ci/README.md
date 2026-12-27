@@ -465,6 +465,8 @@ after non-tag preflight (R5 audit4s/posts0s; verification unmeasured) or61s for 
 (40s npm +14s GitHub publication caps plus7s verification/cleanup), and exports an absolute overall deadline.
 All remaining commands cap themselves to that deadline with cleanup reserve;
 npm publication additionally has a40s cap and GitHub Release creation a14s cap.
+The upload of the package to GitHub took 3 to 9 s for the releases until 0.3.1, whose own
+run did not finish it in time. The step stops it after 11 s and leaves a draft.
 The npm helper shares a38s internal deadline across lookup/upload/verification;
 after one successful upload it polls only registry visibility for at most5s,
 within that deadline. Publication is never retried. No retries mask failures.
@@ -533,8 +535,17 @@ Pending publication creates a clearly described **draft** GitHub Release, with
 the tested assets and no claim that npm is available. Existing drafts remain
 drafts even on verified recovery: the controller must verify actual public
 tarball bytes before finalizing them or installing. Pending state against an
-existing public GitHub Release fails for controller review. A green pending
-upload result does not change an earlier failed run or establish public npm
+existing public GitHub Release fails for controller review.
+
+Every GitHub Release starts as a draft with `SHA256SUMS`, gets its package, and
+only then becomes public, when npm is verified. If the upload of the package takes
+too long, the step ends green with a warning: the draft stays, its notes and the
+Actions summary say that the package is missing, and the summary names the command
+that uploads it. Run that command with the tested artifact of the run before the
+steps below. An upload that GitHub refuses, or a release that was already public and
+lost its package this way, fails the step.
+
+A green pending upload result does not change an earlier failed run or establish public npm
 availability; the completed-run budget acceptance status remains required.
 
 Do not rerun the publish command or a tagged workflow while that version is
