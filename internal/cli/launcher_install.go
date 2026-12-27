@@ -50,12 +50,18 @@ func launcherFindExecutable(raw, searchPath string, pin func(string) (func(), er
 		}
 	}
 	candidates := []string{raw}
+	skippedRelative := false
 	if !strings.ContainsAny(raw, `/\`) && filepath.VolumeName(raw) == "" {
 		candidates = nil
 		for _, dir := range filepath.SplitList(searchPath) {
-			if dir != "" {
-				candidates = append(candidates, filepath.Join(dir, raw))
+			if dir == "" {
+				continue
 			}
+			if !filepath.IsAbs(dir) {
+				skippedRelative = true
+				continue
+			}
+			candidates = append(candidates, filepath.Join(dir, raw))
 		}
 	}
 	var refused error
@@ -86,6 +92,9 @@ func launcherFindExecutable(raw, searchPath string, pin func(string) (func(), er
 	}
 	if refused != nil {
 		return "", refused
+	}
+	if skippedRelative {
+		return "", usageErr("cannot find executable " + filepath.Base(raw) + " (relative entries of PATH are not searched); pass an absolute --node or --vecnet-bin path")
 	}
 	return "", usageErr("cannot find executable " + filepath.Base(raw) + "; pass an absolute --node or --vecnet-bin path")
 }

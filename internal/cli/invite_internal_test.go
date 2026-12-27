@@ -295,6 +295,66 @@ func TestPeerInviteCopy(t *testing.T) {
 	}
 }
 
+// copyClipboard / lookPath skips relative PATH entries so a planted binary in the
+// working directory cannot run instead of the installed clipboard tool.
+func TestCopyClipboardSkipsRelativePathEntries(t *testing.T) {
+	ws := t.TempDir()
+	realDir := t.TempDir()
+	binDir := filepath.Join(ws, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tool := "xclip"
+	if runtime.GOOS == "windows" {
+		tool = "clip.exe"
+	}
+	plantedLog := filepath.Join(t.TempDir(), "planted")
+	realLog := filepath.Join(t.TempDir(), "real")
+	for _, d := range []string{ws, binDir} {
+		cliFixtureProgram(t, d, tool, "#!/bin/sh\ncat > '"+plantedLog+"'\n", cliFixtureProgramSpec{Kind: "clipboard", Log: plantedLog})
+	}
+	cliFixtureProgram(t, realDir, tool, "#!/bin/sh\ncat > '"+realLog+"'\n", cliFixtureProgramSpec{Kind: "clipboard", Log: realLog})
+	t.Chdir(ws)
+	sep := string(os.PathListSeparator)
+	relatives := []string{".", "bin"}
+	if runtime.GOOS == "windows" {
+		relatives = append(relatives, `\tools`, `C:tools`)
+	}
+	for _, rel := range relatives {
+		got, err := copyClipboard(t.Context(), func(k string) string {
+			if k == "PATH" {
+				return rel + sep + realDir
+			}
+			return ""
+		}, "hello")
+		if err != nil || got != tool {
+			t.Fatalf("PATH=%q: got %q err=%v", rel+sep+realDir, got, err)
+		}
+		if _, err := os.Stat(plantedLog); !os.IsNotExist(err) {
+			t.Fatalf("PATH=%q: ran planted clipboard binary", rel+sep+realDir)
+		}
+		_, err = copyClipboard(t.Context(), func(k string) string {
+			if k == "PATH" {
+				return rel
+			}
+			return ""
+		}, "hello")
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "relative") {
+			t.Fatalf("PATH=%q: expected error noting relative PATH entries are not searched, got %v", rel, err)
+		}
+	}
+	// Without a relative PATH entry, the error does not mention relative entries.
+	_, err := copyClipboard(t.Context(), func(k string) string {
+		if k == "PATH" {
+			return t.TempDir() + sep
+		}
+		return ""
+	}, "hello")
+	if err == nil || strings.Contains(strings.ToLower(err.Error()), "relative") {
+		t.Fatalf("without relative entry, got %v", err)
+	}
+}
+
 // An open invite: the agent names itself at enrol, once; refusals spend
 // nothing; the profile in the block is fixed by the invite.
 func TestPeerInviteOpenName(t *testing.T) {

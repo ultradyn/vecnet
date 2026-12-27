@@ -531,13 +531,21 @@ func distribution(binary []byte) (map[string][]byte, error) {
 	return files, nil
 }
 func findExecutable(name, path string) (string, error) {
+	skippedRelative := false
 	for _, dir := range filepath.SplitList(path) {
+		if dir == "" {
+			continue
+		}
 		if !filepath.IsAbs(dir) {
+			skippedRelative = true
 			continue
 		}
 		if p := filepath.Join(dir, name); executable(p) {
 			return p, nil
 		}
+	}
+	if skippedRelative {
+		return "", fmt.Errorf("no %s on the PATH (relative entries of PATH are not searched)", name)
 	}
 	return "", fmt.Errorf("no %s on the PATH", name)
 }
