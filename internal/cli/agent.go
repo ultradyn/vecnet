@@ -6,6 +6,7 @@ package cli
 // Send and reply still require an explicit priority; nothing here supplies one.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -158,29 +159,40 @@ func (a *app) agentAdd(o opts) error {
 	}
 	mode := credentialModeLine(spec.SubmitAction, inputs["skip_mcp"] == true)
 	keepHuman := res.HumanOutput != ""
+	lostInvite := keepHuman && spec.SubmitAction == onboarding.ActionInvite
+	lostLink := keepHuman && spec.SubmitAction == onboarding.ActionOAuthLink
 	if !wantsGuidedLink(spec, inputs, res.Status) {
-		return a.showAgent(res, mode, keepHuman)
+		if err := a.showAgent(res, mode, keepHuman); err != nil {
+			return a.agentAddWriteErr(res, lostInvite, lostLink, err)
+		}
+		return nil
 	}
 	if err := a.confirmBearerRevoke(res.PeerID, o.has("confirm-revoke")); err != nil {
 		if showErr := a.showAgent(res, mode, keepHuman); showErr != nil {
-			return showErr
+			return a.agentAddWriteErr(res, lostInvite, lostLink, showErr)
 		}
 		return err
 	}
 	var link map[string]any
 	if err := a.call(http.MethodPost, "/v1/admin/dot-links", map[string]string{"peer_id": res.PeerID}, &link); err != nil {
 		if showErr := a.showAgent(res, mode, keepHuman); showErr != nil {
-			return showErr
+			return a.agentAddWriteErr(res, lostInvite, lostLink, showErr)
 		}
 		return err
 	}
 	if a.json {
-		return a.emitValue(agentView(res, mode, keepHuman, link))
+		if err := a.emitValue(agentView(res, mode, keepHuman, link)); err != nil {
+			return a.agentAddWriteErr(res, lostInvite, true, err)
+		}
+		return nil
 	}
 	if err := a.showAgent(res, mode, keepHuman); err != nil {
-		return err
+		return a.agentAddWriteErr(res, lostInvite, true, err)
 	}
-	return a.emitObject(link, "code", "expires_at")
+	if err := a.emitObject(link, "code", "expires_at"); err != nil {
+		return a.agentAddWriteErr(res, false, true, err)
+	}
+	return nil
 }
 
 func (a *app) agentLink(o opts) error {
@@ -208,7 +220,10 @@ func (a *app) agentStatus(o opts) error {
 		return err
 	}
 	res.HumanOutput = ""
-	return a.showAgent(res, "", false)
+	if err := a.showAgent(res, "", false); err != nil {
+		return fmt.Errorf("agent status (%s) could not be written: %w", res.RequestID, err)
+	}
+	return nil
 }
 
 func (a *app) fetchAgentKinds() ([]onboarding.KindSpec, error) {
@@ -664,6 +679,60 @@ func agentView(res onboarding.SubmitResult, mode string, keepHuman bool, link ma
 	return view
 }
 
+func (a *app) agentAddWriteErr(res onboarding.SubmitResult, lostInvite, lostLink bool, err error) error {
+	var parts []string
+	if res.PeerID != "" {
+		parts = append(parts, res.PeerID)
+	}
+	if res.RequestID != "" {
+		parts = append(parts, "request "+res.RequestID)
+	}
+	if res.RouteID != "" {
+		parts = append(parts, "route "+res.RouteID)
+	}
+	idInfo := ""
+	if len(parts) > 0 {
+		idInfo = " (" + strings.Join(parts, ", ") + ")"
+	}
+	vecnet, missing := "vecnet", ""
+	if profile := a.namedProfile(); profile != "" {
+		if qp, ok := shellQuote(profile); ok {
+			vecnet += " --net " + qp
+		} else {
+			missing = "; pass the original --net selection"
+		}
+	}
+	extra := ""
+	hasCmd := false
+	if qid, ok := shellQuote(res.RequestID); ok && res.RequestID != "" {
+		extra = fmt.Sprintf(" (inspect with `%s agent status %s`)", vecnet, qid)
+		hasCmd = true
+	}
+	if lostInvite && res.PeerID != "" {
+		if qpeer, ok := shellQuote(res.PeerID); ok {
+			extra += fmt.Sprintf("; the one-time invitation was not written, issue a new one with `%s peer invite %s`", vecnet, qpeer)
+			hasCmd = true
+		} else {
+			extra += "; the one-time invitation was not written"
+		}
+	}
+	if lostLink && res.PeerID != "" {
+		if qpeer, ok := shellQuote(res.PeerID); ok {
+			extra += fmt.Sprintf("; the link code was not written, issue a new one with `%s peer link %s`", vecnet, qpeer)
+			hasCmd = true
+		} else {
+			extra += "; the link code was not written"
+		}
+	}
+	if hasCmd && missing != "" {
+		extra += missing
+	}
+	if res.Status == "created" {
+		return fmt.Errorf("the agent was added%s, but the output could not be written: %w; do not add it again%s", idInfo, err, extra)
+	}
+	return fmt.Errorf("the agent already exists%s, but the output could not be written: %w%s", idInfo, err, extra)
+}
+
 func (a *app) showAgent(res onboarding.SubmitResult, mode string, keepHuman bool) error {
 	if !keepHuman {
 		res.HumanOutput = ""
@@ -672,44 +741,49 @@ func (a *app) showAgent(res onboarding.SubmitResult, mode string, keepHuman bool
 		return a.emitValue(agentView(res, mode, keepHuman, nil))
 	}
 	if res.HumanOutput != "" {
-		if _, err := fmt.Fprint(a.stdout, res.HumanOutput); err != nil {
+		if err := a.writeStdout([]byte(res.HumanOutput)); err != nil {
 			return err
 		}
-		a.writeAgentLines(a.stderr, res, mode)
+		_ = a.writeAgentLines(a.stderr, res, mode)
 		return nil
 	}
-	a.writeAgentLines(a.stdout, res, mode)
-	return nil
+	return a.writeAgentLines(a.stdout, res, mode)
 }
 
-func (a *app) writeAgentLines(w io.Writer, res onboarding.SubmitResult, mode string) {
-	fmt.Fprintf(w, "request_id %s\n", res.RequestID)
+func (a *app) writeAgentLines(w io.Writer, res onboarding.SubmitResult, mode string) error {
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "request_id %s\n", res.RequestID)
 	if res.PeerID != "" {
-		fmt.Fprintf(w, "peer_id %s\n", res.PeerID)
+		fmt.Fprintf(&b, "peer_id %s\n", res.PeerID)
 	}
 	if res.PrincipalID != "" {
-		fmt.Fprintf(w, "principal_id %s\n", res.PrincipalID)
+		fmt.Fprintf(&b, "principal_id %s\n", res.PrincipalID)
 	}
 	if res.RouteID != "" {
-		fmt.Fprintf(w, "route_id %s\n", res.RouteID)
+		fmt.Fprintf(&b, "route_id %s\n", res.RouteID)
 	}
 	if res.ConnectorName != "" {
-		fmt.Fprintf(w, "connector_name %s\n", res.ConnectorName)
+		fmt.Fprintf(&b, "connector_name %s\n", res.ConnectorName)
 	}
 	if transport := agentTransport(res); transport != "" {
-		fmt.Fprintf(w, "grokbot_transport %s\n", transport)
+		fmt.Fprintf(&b, "grokbot_transport %s\n", transport)
 	}
 	if res.AuthState != "" {
-		fmt.Fprintf(w, "auth_state %s\n", res.AuthState)
+		fmt.Fprintf(&b, "auth_state %s\n", res.AuthState)
 	}
 	if res.Setup != nil {
-		fmt.Fprintf(w, "setup thread_id %s message_id %s delivery_id %s state %s\n",
+		fmt.Fprintf(&b, "setup thread_id %s message_id %s delivery_id %s state %s\n",
 			res.Setup.ThreadID, res.Setup.MessageID, res.Setup.DeliveryID, res.Setup.State)
 	}
-	fmt.Fprintln(w, outcomeLine(res))
+	fmt.Fprintln(&b, outcomeLine(res))
 	if mode != "" {
-		fmt.Fprintln(w, mode)
+		fmt.Fprintln(&b, mode)
 	}
+	if w == a.stdout {
+		return a.writeStdout(b.Bytes())
+	}
+	_, err := w.Write(b.Bytes())
+	return err
 }
 
 func redactAgentError(err error, secrets ...string) error {

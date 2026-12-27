@@ -482,7 +482,7 @@ func TestRouteAttemptEventsTelemetryFailurePreservesReplay(t *testing.T) {
 					return value
 				}
 				controlsBefore := controlSnapshot()
-				if _, err := env.Hub.DB.Exec(`INSERT INTO route_attempts(route_id,delivery_id,at,outcome,body_bytes,latency_ms) VALUES(?,'e1.1','2020-01-01T00:00:00.000Z','ok',0,0)`, sub.ID); err != nil {
+				if _, err := env.Hub.DB.Exec(`INSERT INTO route_attempts(route_id,delivery_id,at,outcome,error_class,body_bytes,latency_ms) VALUES(?,'e1.1','2020-01-01T00:00:00.000Z','fail','http_5xx',0,0)`, sub.ID); err != nil {
 					t.Fatal(err)
 				}
 				before := t1EventRows(t, env, sub.ID)
