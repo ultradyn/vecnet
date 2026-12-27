@@ -203,7 +203,7 @@ test('every system runs each Node group exactly once',()=>{
   assert.deepEqual(field(head,'needs').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).sort(),['build','target']);
   // It has a checkout of its own, and without the tests in it the job could not run them.
   const folders=block(text,'sparse-checkout').trim().split(/\s+/);
-  for(const folder of ['connectors','npm','scripts'])assert.ok(folders.includes(folder),folder);
+  for(const folder of ['connectors','docs/protocol','internal','npm','scripts'])assert.ok(folders.includes(folder),folder);
   assert.equal(field(extra.find(step=>step.includes('actions/checkout@')),'persist-credentials'),'false');
   for(const step of extra)assert.equal(field(step,'timeout-minutes'),'1',step);
   assert.ok(extra.some(step=>field(step,'pattern')==='native-linux-x64'&&step.includes('actions/download-artifact@')));
