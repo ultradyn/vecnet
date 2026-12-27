@@ -263,9 +263,12 @@ func copyClipboard(ctx context.Context, getenv func(string) string, text string)
 	if runtime.GOOS == "windows" {
 		tools = [][]string{{"clip.exe"}}
 	}
+	searchPath := getenv("PATH")
+	skippedRelative := false
 	for _, t := range tools {
-		bin, err := lookPath(t[0], getenv("PATH"))
+		bin, rel, err := lookPath(t[0], searchPath)
 		if err != nil {
+			skippedRelative = skippedRelative || rel
 			continue
 		}
 		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -290,14 +293,22 @@ func copyClipboard(ctx context.Context, getenv func(string) string, text string)
 		}
 		return t[0], nil
 	}
+	if skippedRelative {
+		return "", errors.New("no clipboard tool found (clip.exe, wl-copy, xclip or pbcopy; relative entries of PATH are not searched)")
+	}
 	return "", errors.New("no clipboard tool found (clip.exe, wl-copy, xclip or pbcopy)")
 }
 
-// lookPath finds name in the PATH list path (the CLI resolves its
-// environment only through getenv).
-func lookPath(name, path string) (string, error) {
+// lookPath finds name in absolute entries of the PATH list path (the CLI
+// resolves its environment only through getenv). skippedRelative reports
+// whether a non-empty relative entry of PATH was skipped before returning.
+func lookPath(name, path string) (found string, skippedRelative bool, err error) {
 	for _, dir := range filepath.SplitList(path) {
 		if dir == "" {
+			continue
+		}
+		if !filepath.IsAbs(dir) {
+			skippedRelative = true
 			continue
 		}
 		names := []string{name}
@@ -307,11 +318,11 @@ func lookPath(name, path string) (string, error) {
 		for _, n := range names {
 			p := filepath.Join(dir, n)
 			if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() && (runtime.GOOS == "windows" || st.Mode()&0111 != 0) {
-				return p, nil
+				return p, skippedRelative, nil
 			}
 		}
 	}
-	return "", exec.ErrNotFound
+	return "", skippedRelative, exec.ErrNotFound
 }
 
 const inviteUsage = "usage: vecnet invite status <peer> | invite revoke <peer>   (also: vecnet peer invite status|revoke <peer>)"

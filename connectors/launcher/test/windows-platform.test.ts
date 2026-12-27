@@ -740,6 +740,10 @@ test('the native Codex lookup never takes a codex.exe through the working direct
   }
   for (const APPDATA of ['', '.', drive, 'roaming', './roaming', ...driveless.map(path => path + '/roaming')]) assert.throws(() => lookupIn(dir, { APPDATA }), { message: 'codex_native_binary_unavailable' }, APPDATA);
   for (const user of ['', '.', drive, ...driveless]) for (const key of ['HOME', 'USERPROFILE']) assert.throws(() => lookupIn(dir, { [key]: user }), { message: 'codex_native_binary_unavailable' }, `${key}=${user}`);
+  for (const bin of ['codex.exe', './codex.exe', 'tools/codex.exe', '.\\tools\\codex.exe', '\\tools\\codex.exe', `${drive}codex.exe`, ...driveless.map(path => path + '/codex.exe')]) {
+    assert.throws(() => lookupIn(dir, { VECNET_CODEX_BIN: bin }), { message: 'codex_native_binary_required' }, `VECNET_CODEX_BIN=${bin}`);
+  }
+  assert.equal(lookupIn(dir, { VECNET_CODEX_BIN: join(dir, 'tools', 'codex.exe') }), join(dir, 'tools', 'codex.exe'));
 });
 test('the native Codex lookup takes an absolute entry of PATH, also a quoted one, and an absolute APPDATA and HOME', t => {
   const dir = sandbox(t), plain = join(dir, 'with space'), semi = join(dir, 'semi;colon'), npm = join(dir, 'roaming', npmCodex), home = join(dir, 'user', 'AppData', 'Roaming', npmCodex);
