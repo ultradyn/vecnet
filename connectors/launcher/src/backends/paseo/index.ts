@@ -20,12 +20,16 @@ class PaseoBackend implements Backend {
   readonly config: PaseoConfig;
   constructor(config: PaseoConfig, ctx: PluginContext) { this.config = config; this.ctx = ctx; this.bridge = new Bridge(config, ctx); }
   save(ref: SessionRef) {
-    this.ctx.store.set(`ref:${ref.extra?.tag}`, JSON.stringify(ref));
-    this.ctx.store.set(`id:${ref.id}`, JSON.stringify(ref));
+    if (typeof ref.extra?.tag === 'string') this.ctx.store.set(`ref:${ref.extra.tag}`, JSON.stringify(ref));
+    if (ref.id) this.ctx.store.set(`id:${ref.id}`, JSON.stringify(ref));
   }
   stored(ref: SessionRef): SessionRef {
     const byTag = typeof ref.extra?.tag === 'string' ? this.ctx.store.get(`ref:${ref.extra.tag}`) : undefined;
-    return JSON.parse(byTag ?? this.ctx.store.get(`id:${ref.id}`) ?? JSON.stringify(ref));
+    const raw = byTag ?? (ref.id ? this.ctx.store.get(`id:${ref.id}`) : undefined);
+    if (!raw) return ref;
+    const saved = JSON.parse(raw) as SessionRef;
+    // Pre-launch provenance is stored with an empty id; never overwrite a discovered id with it.
+    return saved.id ? saved : { ...saved, id: ref.id };
   }
   agentRef(agent: Agent): SessionRef {
     const tag = agent.name.split(' ')[0];
@@ -134,6 +138,7 @@ class PaseoBackend implements Backend {
     ref = this.stored(ref);
     const agent = (await this.bridge.agents(true)).find(a => a.id === ref.id);
     if (!agent || !live(agent)) return { found: 'none' } as const;
+    if (ref.id) this.save(ref);
     return { found: 'live', handle: new PaseoSession(this, ref, hooks, agent.status) } as const;
   }
   async listOwned() { return (await this.bridge.agents()).filter(a => live(a) && a.name.startsWith('vl-')).map(a => this.agentRef(a)); }

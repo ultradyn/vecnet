@@ -801,18 +801,11 @@ for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash'
   test(`paseo launch ended by ${how} during paseo launch, then launcher ${stopKind === 'crash' ? 'crashes' : 'stops'}: restarted launcher settles late agent even after an empty look`, async t => {
     const p = await harness(t);
     const execOrig = p.ctx.exec;
-    let inLaunch!: () => void, releaseLaunch!: () => void, launchDone!: () => void;
+    let inLaunch!: () => void, releaseLaunch!: () => void, b1Dead = false;
+    let launchTitle = '', launchCwd = '';
     const launchEntered = new Promise<void>(r => { inLaunch = r; });
     const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
-    const launchFinished = new Promise<void>(r => { launchDone = r; });
-    p.ctx.exec = async (argv, opts) => {
-      if (argv[0] === 'fake-paseo-bridge' && argv[2] === 'launch') {
-        inLaunch();
-        await launchRelease;
-        try { return await execOrig(argv, opts); } finally { launchDone(); }
-      }
-      return execOrig(argv, opts);
-    };
+    t.after(() => { b1Dead = true; releaseLaunch(); });
     const h = await daemonHarness(t, { cfg: {
       backends: [{ id: 'paseo', module: 'unused', config: {} }],
       projects: { repo: { repo_root: p.repo, base_ref: 'main' } },
@@ -820,8 +813,29 @@ for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash'
     } });
     p.ctx.now = () => new Date(h.clock.now());
     p.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
-    const startWithPaseo = async () => h.restart({ backends: new Map([['paseo', await p.create()]]) });
-    await startWithPaseo();
+    const dead = () => { throw new Error('killed'); };
+    const ctx1: PluginContext = {
+      ...p.ctx,
+      store: {
+        get: k => b1Dead ? dead() : p.saved.get(k),
+        set: (k, v) => { if (b1Dead) dead(); p.saved.set(k, v); },
+        delete: k => { if (b1Dead) dead(); p.saved.delete(k); },
+        keys: (pref = '') => b1Dead ? dead() : [...p.saved.keys()].filter(k => k.startsWith(pref)),
+      },
+      exec: async (argv, opts) => {
+        if (b1Dead) dead();
+        if (argv[0] === 'fake-paseo-bridge' && argv[2] === 'launch') {
+          launchTitle = argv[argv.indexOf('--title') + 1];
+          launchCwd = argv[argv.indexOf('--cwd') + 1];
+          inLaunch();
+          await launchRelease;
+          dead();
+        }
+        return execOrig(argv, opts);
+      },
+    };
+    await p.save();
+    await h.restart({ backends: new Map([['paseo', await plugin.create(p.config, ctx1)]]) });
     const d = launchDelivery(h.clock.now(), { backend: 'paseo', preset: 'sol', permission_mode: 'full-access' });
     const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
     await h.push('delivery', d);
@@ -837,22 +851,80 @@ for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash'
     }, 'paseo job ended during paseo launch');
     assert.equal(h.inspect(l => l.job(jobId)!.sessionRef), null);
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true);
+    // Pre-launch provenance saved with empty id before the kill.
+    assert.equal(JSON.parse(p.saved.get(`ref:vl-${jobId}`)!).id, '');
     if (stopKind === 'stop') await h.daemon.stop();
-    // Restart before paseo launch finishes: first retryPending look finds no agent yet.
-    p.ctx.exec = execOrig;
-    const loadState = async () => JSON.parse(await readFile(join(p.root, 'state.json'), 'utf8')) as { agents: Array<{ id: string; archived: boolean }> };
+    // Kill the first launcher completely: no code of the first half may run after this point.
+    b1Dead = true;
+    h.daemon.crash();
+    releaseLaunch();
+    await settleWait(30);
+    const stateFile = join(p.root, 'state.json');
+    const loadState = async () => JSON.parse(await readFile(stateFile, 'utf8')) as { agents: Array<{ id: string; name: string; cwd: string; status: string; archived: boolean }> };
     await h.restart({ backends: new Map([['paseo', await plugin.create(p.config, p.ctx)]]) });
     h.clock.advance(30_000); await settleWait(60);
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'mark kept after first empty look');
-    // Now Paseo finishes creating the agent.
-    releaseLaunch();
-    await launchFinished;
-    assert.equal((await loadState()).agents.length, 1, 'paseo agent created');
+    // Now the remote Paseo daemon finishes creating the agent (no first-launcher code runs).
+    const st = await loadState();
+    st.agents.push({ id: 'ag-late-1', name: launchTitle, cwd: launchCwd, status: 'running', archived: false });
+    await writeFile(stateFile, JSON.stringify(st));
     for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settleWait(80); }
     assert.equal((await loadState()).agents[0]?.archived, true, 'paseo agent settled after restart');
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
+    assert.equal(JSON.parse(p.saved.get(`ref:vl-${jobId}`)!).id, 'ag-late-1', 'merged ref saved under tag');
+    assert.equal(JSON.parse(p.saved.get('id:ag-late-1')!).id, 'ag-late-1', 'merged ref saved under id');
   });
 }
+
+test('paseo cancel during failing paseo launch with late agent settles the discovered agent without clobbering ref.id', async t => {
+  const p = await harness(t);
+  const execOrig = p.ctx.exec;
+  const stateFile = join(p.root, 'state.json');
+  let inLaunch!: () => void, releaseLaunch!: () => void, lsLooks = 0;
+  let delayedAgent: { id: string; name: string; cwd: string; status: string; archived: boolean } | undefined;
+  const launchEntered = new Promise<void>(r => { inLaunch = r; });
+  const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+  t.after(() => releaseLaunch());
+  const h = await daemonHarness(t, { cfg: {
+    backends: [{ id: 'paseo', module: 'unused', config: {} }],
+    projects: { repo: { repo_root: p.repo, base_ref: 'main' } },
+    policies: { default: { backends: ['paseo'], permission_modes: ['full-access'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+  } });
+  p.ctx.now = () => new Date(h.clock.now());
+  p.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+  p.ctx.exec = async (argv, opts) => {
+    if (argv[0] === 'fake-paseo-bridge' && argv[2] === 'launch') {
+      delayedAgent = { id: 'ag-delayed-1', name: argv[argv.indexOf('--title') + 1], cwd: argv[argv.indexOf('--cwd') + 1], status: 'running', archived: false };
+      inLaunch();
+      await launchRelease;
+      return { code: 1, stdout: JSON.stringify({ ok: false }), stderr: 'launch failed' };
+    }
+    if (argv[0] === 'fake-paseo-bridge' && argv[2] === 'ls' && delayedAgent) {
+      if (++lsLooks >= 2) {
+        const st = JSON.parse(await readFile(stateFile, 'utf8'));
+        st.agents.push(delayedAgent); delayedAgent = undefined;
+        await writeFile(stateFile, JSON.stringify(st));
+      }
+    }
+    return execOrig(argv, opts);
+  };
+  await h.restart({ backends: new Map([['paseo', await p.create()]]) });
+  const d = launchDelivery(h.clock.now(), { backend: 'paseo', preset: 'sol', permission_mode: 'full-access' });
+  const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+  await h.push('delivery', d);
+  await launchEntered;
+  const ctrl = message(thread, REQUESTER, 'cancel');
+  Object.assign(ctrl.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+  await h.push('delivery', ctrl);
+  await until(() => h.statuses(jobId).some(s => s.state === 'cancelled'), 'cancelled during failing paseo launch');
+  releaseLaunch();
+  for (let n = 0; n < 20 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(10_000); await settleWait(40); }
+  const st = JSON.parse(await readFile(stateFile, 'utf8')) as { agents: Array<{ id: string; archived: boolean }> };
+  assert.equal(st.agents[0]?.archived, true, 'late agent discovered by recoverFailedLaunch must be archived');
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
+  assert.equal(JSON.parse(p.saved.get(`ref:vl-${jobId}`)!).id, 'ag-delayed-1', 'merged ref saved under tag');
+  assert.equal(JSON.parse(p.saved.get('id:ag-delayed-1')!).id, 'ag-delayed-1', 'merged ref saved under id');
+});
 
 for (const how of ['cancel', 'settle'] as const) {
   test(`paseo launch ended by ${how} during git worktree add aborts git, never calls paseo launch, and clears pending mark`, async t => {
