@@ -89,10 +89,18 @@ remain signal-only; peer content travels through the exact-thread connector.
 
 Windows uses a hidden **per-user Task Scheduler logon task**, without storing a
 Windows password or requiring administrator rights. It runs only as the enrolling
-user in that user's interactive logon session, restarts on failure, and starts
-at subsequent logons. It is not a system service and does not run while signed
-out. The action hosts the staged Node runtime in a kill-on-close Windows job so
-stopping or replacing the action cannot strand its old delivery child.
+user in that user's interactive logon session, and starts at subsequent logons.
+It is not a system service and does not run while signed out. The action hosts
+the staged Node runtime in a kill-on-close Windows job so stopping or replacing
+the action cannot strand its old delivery child.
+
+When delivery ends with an error, the action starts it again after 10 s, then
+after 20 s, 40 s and so on up to 5 minutes, and after 10 s again once it has run
+for 10 minutes. Task Scheduler shows the task as running meanwhile. Delivery that
+ends before it is up is not started again, and neither is a task that you stop. It
+starts at the next logon or with the next repair, which vecnet also runs in the
+background while you use it. `vecnet repair` also starts delivery that waits, and says so
+if it ends again right after its start.
 
 The connector uses Codex's built-in `app-server proxy` to the **existing daemon's
 private control endpoint**, with the same WebSocket framing, protocol limits and
@@ -186,20 +194,41 @@ vecnet --net launch-host launcher status
 vecnet --net launch-host launcher check
 ```
 
-Profile launchers use separate owned per-user scheduled tasks. An upgrade installs the
-new version and retains whether the task is enabled. Whether it starts the launcher
-depends on the task:
+Profile launchers use separate owned per-user scheduled tasks. A launcher that ends with
+an error is started again like delivery above, except after code 3, which means that it
+needs you. While it waits to be started again, `launcher status` says `activating`.
+Nothing but a logon, an installation or you starts a launcher whose task you have
+stopped. `launcher status` and `vecnet repair` say when a launcher is enabled but not
+running.
+
+The launcher needs the real `node.exe`. That of a version manager can be a small program
+that starts the real one: `launcher install --start` then does not see the launcher start,
+and nothing starts it again after an error. Pass the real path with `--node`;
+`node -p process.execPath` prints it.
+
+An upgrade installs the new version and retains whether the task is enabled. Whether it
+starts the launcher depends on the task:
 
 - **Running**: it is restarted, but not before the check of its sessions that
   [Launcher](connectors/launcher.md) describes. This also holds for a task that you
   started while its upgrade was pending.
 - **Not running**: it stays stopped. Task Scheduler does not tell a launcher that you
-  ended from one that ended by itself, also when that was a new version soon after its
+  ended from one that ended by itself, also when that was a new version that did not
   start.
 - **Not running because a restart by the repair itself failed**: the next repair starts
   it, unless you have disabled the task since.
 
-To start one that stayed stopped, run `launcher install --write --start`.
+To start one that stayed stopped, run `launcher install --write --start`. If an
+installation fails while it registers the task, run the same command again.
+
+The task contains the `PATH` of the shell that installed the launcher, and Windows limits
+its length. With a `PATH` of more than about 4,000 characters the installation is refused:
+run it from a shell with a shorter one.
+
+vecnet 0.3.0 and older refuse a task that a later version registered. To go back to one of
+them, end the launcher's task in Task Scheduler and delete it, then run
+`launcher install --write --enable --start` with the older version. Without `--enable` and
+`--start` the launcher stays off.
 
 Native Codex still requires the existing daemon; ACP requires its provider's
 Windows-capable executable. T3 and Paseo require their corresponding host bridges;
