@@ -78,8 +78,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   const { ledger, outbox, clock, cfg, dir } = deps;
   const questions = new Map<string, LiveQuestion>();
   const approvals = new Map<string, LiveApproval>();
-  // An operator opener owns this slot until its onSent supplies the thread id.
-  const opening = new Map<string, string>();
+  // Operator cards that wait until the persisted opener (kv opening.<jobId>) settles.
   const waiting = new Map<string, string[]>();
   const kv = ledger.kv('parent-bridge');
   // Replies that wait until the hub has answered the post of a question.
@@ -209,14 +208,28 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     }
     return true;
   }
+  function pendingOpener(jobId: string): string | undefined {
+    const stored = kv.get(`opening.${jobId}`);
+    if (stored) return stored;
+    // Ledgers from before this key may still have an unsent opener waiting in the outbox.
+    for (const row of ledger.pendingOutbox(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER)) {
+      if (row.kind !== 'send' || row.tag !== jobId) continue;
+      const req = row.payload as SendRequest, id = req.approval_request?.approval_id;
+      if (id && req.thread_id === undefined && ledger.approval(id)?.route === 'operator') return id;
+    }
+  }
   function dispatchOperator(id: string) {
     const row = ledger.approval(id), live = approvals.get(id);
     if (!row || row.state !== 'open' || !live) return;
     const thread = ledger.escalationThread(row.jobId);
-    if (!thread && opening.has(row.jobId)) {
-      const queue = waiting.get(row.jobId) ?? []; queue.push(id); waiting.set(row.jobId,queue); return;
+    if (!thread) {
+      const opener = pendingOpener(row.jobId);
+      if (opener) {
+        kv.set(`opening.${row.jobId}`, opener);
+        const queue = waiting.get(row.jobId) ?? []; queue.push(id); waiting.set(row.jobId,queue); return;
+      }
+      kv.set(`opening.${row.jobId}`, id);
     }
-    if (!thread) opening.set(row.jobId,id);
     ledger.updateApproval(id,{threadId:thread});
     const parentId = kv.get(`parent.${id}`);
     send({idempotency_key:`vl.ar.${id}`,kind:'approval_request',priority:'wake',recipients:[row.addressee],
@@ -227,8 +240,9 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       approval_request:{approval_id:id,question:live.card.question,options:row.options.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:false}},row.jobId);
   }
   function releaseOperator(jobId: string, id: string) {
-    if (opening.get(jobId) !== id) return;
-    opening.delete(jobId);
+    const owner = kv.get(`opening.${jobId}`);
+    if (owner && owner !== id) return;
+    if (owner === id) kv.delete(`opening.${jobId}`);
     const queue = waiting.get(jobId) ?? []; waiting.delete(jobId);
     for (const next of queue) dispatchOperator(next);
   }
@@ -371,8 +385,13 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   outbox.onRejected((row) => {
     const req = row.payload as SendRequest, id=req.approval_request?.approval_id;
     if (id) {
-      const approval=ledger.approval(id);
-      if (approval) {finishApproval(approval,approval.defaultOnExpiry,'expired','abandoned');releaseOperator(approval.jobId,id);}
+      ledger.tx(() => {
+        const approval=ledger.approval(id);
+        if (approval) {
+          finishApproval(approval,approval.defaultOnExpiry,'expired','abandoned');
+          if (approval.route==='operator') releaseOperator(approval.jobId,id);
+        }
+      });
     }
     const questionId=(req.metadata?.['launch.question'] as {question_id?:string} | undefined)?.question_id;
     if (questionId) timeoutQuestion(questionId);

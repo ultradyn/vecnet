@@ -913,6 +913,61 @@ test('an escalated approval abandoned before its operator opener is sent queues 
   s.bridge.abandonAll(s.job.jobId, 'session_ended'); await again;
 });
 
+for (const mode of ['persisted key', 'legacy outbox scan', 'opener rejected'] as const) {
+  test(`an escalated approval whose opener waits across a restart keeps one escalation thread (${mode})`, async t => {
+    const s = setup(t), c = new AbortController(), first = s.hooks.onPermissionRequest(permission(), c.signal);
+    const parent = s.prompts()[0]; s.deliverSend(parent);
+    await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+    const op1 = s.prompts()[0];
+    const op1Row = s.rows().find(r => r.key === op1.idempotency_key)!;
+    if (mode === 'legacy outbox scan') {
+      // Simulate a ledger written before the opener key existed, with a deferred opener.
+      s.ledger.kv('parent-bridge').delete(`opening.${s.job.jobId}`);
+      s.ledger.deferOutbox(op1Row.id, s.clock.now() + 60_000);
+    }
+    // Restart: Process 1 is gone; a fresh ParentBridge takes over the same ledger before the outbox sends op1.
+    void first;
+    const sent2: Parameters<Outbox['onSent']>[0][] = [];
+    const rejected2: Parameters<Outbox['onRejected']>[0][] = [];
+    const outbox2: Outbox = { enqueue: (...args) => { s.ledger.enqueue(...args); }, kick() {}, async run() {}, onSent(fn) { sent2.push(fn); }, onRejected(fn) { rejected2.push(fn); } };
+    const bridge2 = createParentBridge({ ledger: s.ledger, outbox: outbox2, clock: s.clock, log: s.log, cfg: s.cfg, self: 'peer_launcher', home: '/home/test', dir: s.dir, route: (p, j) => routeApproval(p, j, s.dir, s.cfg, '/home/test') });
+    const hooks2 = bridge2.hooksFor(s.ledger.job(s.job.jobId)!, '/workspace', () => {});
+    bridge2.abandonAll(s.job.jobId, 'restart');
+
+    const again = hooks2.onPermissionRequest(permission(), signal());
+    const pendingAll = () => s.ledger.pendingOutbox(1000, Number.MAX_SAFE_INTEGER).filter(r => r.kind === 'send').map(r => r.payload as SendRequest);
+    const promptsAll = () => pendingAll().filter(r => r.kind === 'approval_request');
+    assert.deepEqual(promptsAll().map(r => r.idempotency_key), [op1.idempotency_key], 'replay must wait behind pending opener, not open a second thread');
+
+    if (mode === 'opener rejected') {
+      s.ledger.markOutbox(op1Row.id, 'failed');
+      for (const fn of rejected2) fn(op1Row, new HubError(422, 'rejected'));
+      const [op2] = promptsAll();
+      assert.ok(op2 && op2.idempotency_key !== op1.idempotency_key, 'waiting replay becomes the new opener');
+      assert.equal(op2.thread_id, undefined);
+      assert.equal(s.ledger.kv('parent-bridge').get(`opening.${s.job.jobId}`), op2.approval_request!.approval_id);
+      const op2Row = s.ledger.pendingOutbox(1000, Number.MAX_SAFE_INTEGER).find(r => r.key === op2.idempotency_key)!;
+      const op2Res = { message_id: `msg_${newUlid(s.clock.now())}`, thread_id: 'thr_esc_after_reject', deliveries: [], spilled: false };
+      s.ledger.markOutbox(op2Row.id, 'sent', op2Res);
+      for (const fn of sent2) fn(op2Row, op2Res);
+      assert.equal(s.ledger.escalationThread(s.job.jobId), 'thr_esc_after_reject');
+      assert.equal(s.ledger.kv('parent-bridge').get(`opening.${s.job.jobId}`), undefined);
+    } else {
+      const op1Res = { message_id: `msg_${newUlid(s.clock.now())}`, thread_id: 'thr_esc_restart', deliveries: [], spilled: false };
+      s.ledger.markOutbox(op1Row.id, 'sent', op1Res);
+      for (const fn of sent2) fn(op1Row, op1Res);
+      assert.equal(s.ledger.escalationThread(s.job.jobId), 'thr_esc_restart');
+      assert.equal(s.ledger.kv('parent-bridge').get(`opening.${s.job.jobId}`), undefined);
+      const [op2] = promptsAll();
+      assert.ok(op2, 'waiting replay is dispatched once opener establishes thread');
+      assert.equal(op2.thread_id, 'thr_esc_restart');
+      assert.equal(op2.in_reply_to, op1Res.message_id);
+      assert.deepEqual(pendingAll().filter(r => r.idempotency_key.startsWith('vl.nt.replaced.')).map(r => [r.thread_id, r.in_reply_to]), [['thr_esc_restart', op1Res.message_id]]);
+    }
+    bridge2.abandonAll(s.job.jobId, 'session_ended'); await again;
+  });
+}
+
 test('a replayed escalated approval still checks request identity strictly on options and authority', async t => {
   for (const change of ['options', 'operator'] as const) {
     const s = setup(t), c = new AbortController(), first = s.hooks.onPermissionRequest(permission(), c.signal);
