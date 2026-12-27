@@ -3069,3 +3069,86 @@ func TestLauncherWindowsFailedRestartWhileActiveKeepsRestarting(t *testing.T) {
 		})
 	}
 }
+
+// On Windows, launcherPruneTempFiles checks file ownership, DACL, and hard links
+// through platform.CheckPath. Verify that stale vecnet temp files are removed on
+// both upgrade and steady-state repairs while recent, unrelated, hard-linked, and
+// non-private files are left alone.
+func TestLauncherWindowsRepairPrunesStaleTempFiles(t *testing.T) {
+	localPolicyVersion(t, "0.2.8")
+	_, a, _, project, art := launcherWindowsRepairFixture(t, false, false)
+	localVersion = "0.3.0"
+
+	managedDir := filepath.Dir(art.Path)
+	historyDir := filepath.Join(managedDir, "repair-history")
+	if err := platform.MkdirAll(historyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	recentTime := time.Now().Add(-30 * time.Minute)
+	writePrivate := func(dir, name string, when time.Time) string {
+		t.Helper()
+		root, err := launcherOpenDir(dir, dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = launcherDurableWrite(root, name, []byte("tmp"), 0o600)
+		root.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, name)
+		if err := os.Chtimes(p, when, when); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	staleManaged := writePrivate(managedDir, ".vecnet-managed-0123456789abcdef01234567", oldTime)
+	staleLegacy := writePrivate(managedDir, ".managed-fedcba9876543210fedcba98", oldTime)
+	staleHist := writePrivate(historyDir, ".vecnet-immutable-0123456789abcdef01234567", oldTime)
+	staleHistLegacy := writePrivate(historyDir, ".immutable-fedcba9876543210fedcba98", oldTime)
+
+	recent := writePrivate(managedDir, ".vecnet-managed-111111111111111111111111", recentTime)
+	userDot := writePrivate(managedDir, ".user-note", oldTime)
+	badHex := writePrivate(managedDir, ".vecnet-managed-short", oldTime)
+
+	hardSrc := writePrivate(managedDir, "hard-target.txt", oldTime)
+	hardLink := filepath.Join(managedDir, ".vecnet-managed-777777777777777777777777")
+	if err := os.Link(hardSrc, hardLink); err != nil {
+		t.Fatalf("os.Link: %v", err)
+	}
+	if err := os.Chtimes(hardLink, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	openFile := writePrivate(managedDir, ".vecnet-managed-888888888888888888888888", oldTime)
+	launcherTestOpenToAll(t, openFile)
+	if err := os.Chtimes(openFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	done, err := a.repairLauncherArtifactFor(project, art, true)
+	if err != nil || done.Version != "0.3.0" {
+		t.Fatalf("upgrade repair failed: %+v %v", done, err)
+	}
+	for _, p := range []string{staleManaged, staleLegacy, staleHist, staleHistLegacy} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Errorf("stale temp not removed on upgrade: %s (%v)", p, err)
+		}
+	}
+	for _, p := range []string{recent, userDot, badHex, hardSrc, hardLink, openFile} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("protected file was removed on Windows: %s (%v)", p, err)
+		}
+	}
+
+	// Steady-state repair (current == target) also prunes stale vecnet temp files.
+	staleSteady := writePrivate(managedDir, ".vecnet-managed-999999999999999999999999", oldTime)
+	if _, err := a.repairLauncherArtifactFor(project, done, true); err != nil {
+		t.Fatalf("steady-state repair failed: %v", err)
+	}
+	if _, err := os.Lstat(staleSteady); !os.IsNotExist(err) {
+		t.Fatalf("stale temp not removed on steady-state repair: %s (%v)", staleSteady, err)
+	}
+}
