@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -142,21 +143,65 @@ func (st *Store) now() time.Time {
 type subscriberKey struct{}
 
 // WithSubscriber ties the writes of an events/subscribe or events/unsubscribe to the
-// credential that asked for it: with this context Upsert, SetCursor, MarkVerifiedAt
-// and Delete write nothing and return auth.ErrUnauthenticated once that credential has
-// ended. The callback decides how long either waits after its authentication, and what
-// ended the credential has paused its subscriptions by then.
+// credential that asked for it: with this context Upsert, SetCursor, MarkVerifiedAt,
+// ClearTruncated, SaveRefreshAdvice and Delete write nothing and return
+// auth.ErrUnauthenticated once that credential has ended. For a principal or
+// operator caller, the subscribe writes also require the subscription's peer to
+// still exist, be enabled and belong to that principal, returning the same error
+// as Hub.StreamOwners; Delete leaves that check off so a principal can still
+// remove subscriptions for a stopped or moved peer.
 func WithSubscriber(ctx context.Context, c auth.Caller) context.Context {
 	return context.WithValue(ctx, subscriberKey{}, c)
 }
 
 // subscriberStands is the check of WithSubscriber, in the transaction that writes.
-func (st *Store) subscriberStands(ctx context.Context, tx *sql.Tx) error {
+func (st *Store) subscriberStands(ctx context.Context, tx *sql.Tx, peerID string) error {
 	c, ok := ctx.Value(subscriberKey{}).(auth.Caller)
 	if !ok {
 		return nil
 	}
-	return st.hub.Auth.Recheck(ctx, tx, c)
+	if err := st.hub.Auth.Recheck(ctx, tx, c); err != nil {
+		return err
+	}
+	if peerID == "" || (c.Kind != "principal" && c.Kind != "operator") {
+		return nil
+	}
+	var prn string
+	var disabled int
+	err := tx.QueryRowContext(ctx, `SELECT prn_id, disabled FROM peers WHERE peer_id = ?`, peerID).Scan(&prn, &disabled)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && prn != c.PrincipalID) {
+		e := hub.E(http.StatusForbidden, "not_your_peer", "peer names a peer the credential does not own")
+		e.Details["peer"] = peerID
+		return e
+	}
+	if err != nil {
+		return fmt.Errorf("events: recheck peer: %w", err)
+	}
+	if disabled != 0 {
+		return hub.ErrPeerDisabled
+	}
+	return nil
+}
+
+func (st *Store) subscriberStandsForSub(ctx context.Context, tx *sql.Tx, subID string) error {
+	c, ok := ctx.Value(subscriberKey{}).(auth.Caller)
+	if !ok {
+		return nil
+	}
+	var peerID string
+	if c.Kind == "principal" || c.Kind == "operator" {
+		err := tx.QueryRowContext(ctx, `SELECT peer_id FROM event_subscriptions WHERE sub_id = ?`, subID).Scan(&peerID)
+		if errors.Is(err, sql.ErrNoRows) {
+			if err := st.hub.Auth.Recheck(ctx, tx, c); err != nil {
+				return err
+			}
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("events: subscription peer: %w", err)
+		}
+	}
+	return st.subscriberStands(ctx, tx, peerID)
 }
 
 // canonicalArgs is the stored and compared form of arguments: encoding/json
@@ -232,11 +277,23 @@ func (st *Store) Upsert(ctx context.Context, s Subscription, secret string, ttl 
 	}
 	nowS, expiresS := envelope.FormatTime(now), envelope.FormatTime(expires)
 
-	var id string
+	var got Subscription
 	var created bool
 	err = st.DB.Tx(ctx, func(tx *sql.Tx) error {
-		id, created = "", false
-		if err := st.subscriberStands(ctx, tx); err != nil {
+		var id string
+		created = false
+		// Read back here: after the commit an operator can remove the row.
+		save := func(next time.Time, interval time.Duration) error {
+			if err := saveRefreshSchedule(ctx, tx, id, interval, next); err != nil {
+				return err
+			}
+			var err error
+			if got, err = scanSub(tx.QueryRowContext(ctx, `SELECT `+subColumns+` FROM event_subscriptions WHERE sub_id = ?`, id)); err != nil {
+				return fmt.Errorf("events: read back subscription: %w", err)
+			}
+			return nil
+		}
+		if err := st.subscriberStands(ctx, tx, s.PeerID); err != nil {
 			return err
 		}
 		interval := RefreshInterval
@@ -286,7 +343,7 @@ func (st *Store) Upsert(ctx context.Context, s Subscription, secret string, ttl 
 			if err != nil {
 				return fmt.Errorf("events: create subscription: %w", err)
 			}
-			return saveRefreshSchedule(ctx, tx, id, interval, RefreshDeadline(now, expires, interval))
+			return save(RefreshDeadline(now, expires, interval), interval)
 		}
 		old, err := hub.UnsealWith(st.Key, oldSealed)
 		if err != nil {
@@ -313,13 +370,12 @@ func (st *Store) Upsert(ctx context.Context, s Subscription, secret string, ttl 
 		if err := clearBackoff(ctx, tx, id); err != nil {
 			return err
 		}
-		return saveRefreshSchedule(ctx, tx, id, interval, RefreshDeadline(now, expires, interval))
+		return save(RefreshDeadline(now, expires, interval), interval)
 	})
 	if err != nil {
 		return Subscription{}, false, err
 	}
-	got, err := st.Get(ctx, id)
-	return got, created, err
+	return got, created, nil
 }
 
 // clearBackoff makes every unsettled outbox row of sub due now.
@@ -339,7 +395,7 @@ func (st *Store) Delete(ctx context.Context, principalKind, principalID, url, na
 		return err
 	}
 	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
-		if err := st.subscriberStands(ctx, tx); err != nil {
+		if err := st.subscriberStands(ctx, tx, ""); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -486,15 +542,22 @@ func (st *Store) MarkVerified(ctx context.Context, id string) error {
 }
 
 // MarkVerifiedAt retains the original verification time when reusing a cached pass.
+// ErrNotFound when id has no row.
 func (st *Store) MarkVerifiedAt(ctx context.Context, id string, verified time.Time) error {
 	now := envelope.FormatTime(st.now())
 	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
-		if err := st.subscriberStands(ctx, tx); err != nil {
+		if err := st.subscriberStandsForSub(ctx, tx, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE event_subscriptions SET verified_at = ?, updated_at = ? WHERE sub_id = ?`, envelope.FormatTime(verified), now, id); err != nil {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE event_subscriptions SET verified_at = ?, updated_at = ? WHERE sub_id = ?`, envelope.FormatTime(verified), now, id)
+		if err != nil {
 			return fmt.Errorf("events: mark verified: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return fmt.Errorf("events: mark verified: %w", err)
+		} else if n == 0 {
+			return ErrNotFound
 		}
 		return nil
 	})
@@ -516,7 +579,7 @@ func (st *Store) MarkVerifiedAt(ctx context.Context, id string, verified time.Ti
 // cursor is replaced, undelivered rows stay queued.
 func (st *Store) SetCursor(ctx context.Context, id string, cur eventlog.Cursor, clientHas bool) error {
 	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
-		if err := st.subscriberStands(ctx, tx); err != nil {
+		if err := st.subscriberStandsForSub(ctx, tx, id); err != nil {
 			return err
 		}
 		if err := checkReplayAvailable(ctx, tx, id); err != nil {
@@ -544,10 +607,16 @@ func (st *Store) SetCursor(ctx context.Context, id string, cur eventlog.Cursor, 
 			 WHERE sub_id=? AND (seq>? OR seq<=? OR parked=1) AND terminal='exhausted' AND body!=''`, id, cur.Seq, floor); err != nil {
 			return fmt.Errorf("events: rearm outbox: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx,
+		res, err := tx.ExecContext(ctx,
 			`UPDATE event_subscriptions SET cursor_epoch = ?, cursor_seq = ?, truncated = 0, updated_at = ? WHERE sub_id = ?`,
-			cur.Epoch, cur.Seq, envelope.FormatTime(st.now()), id); err != nil {
+			cur.Epoch, cur.Seq, envelope.FormatTime(st.now()), id)
+		if err != nil {
 			return fmt.Errorf("events: set cursor: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return fmt.Errorf("events: set cursor: %w", err)
+		} else if n == 0 {
+			return ErrNotFound
 		}
 		return nil
 	})
@@ -593,11 +662,23 @@ func checkReplayAvailable(ctx context.Context, q interface {
 }
 
 // ClearTruncated marks the truncated flag reported to the client.
+// ErrNotFound when id has no row.
 func (st *Store) ClearTruncated(ctx context.Context, id string) error {
-	if _, err := st.DB.ExecContext(ctx, `UPDATE event_subscriptions SET truncated = 0 WHERE sub_id = ?`, id); err != nil {
-		return fmt.Errorf("events: clear truncated: %w", err)
-	}
-	return nil
+	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if err := st.subscriberStandsForSub(ctx, tx, id); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE event_subscriptions SET truncated = 0 WHERE sub_id = ?`, id)
+		if err != nil {
+			return fmt.Errorf("events: clear truncated: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return fmt.Errorf("events: clear truncated: %w", err)
+		} else if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 }
 
 // Pause is the operator's stop for one subscription: nothing more is sent,
@@ -1140,6 +1221,9 @@ func (st *Store) SetRefreshBefore(ctx context.Context, id string, deadline time.
 func (st *Store) SaveRefreshAdvice(ctx context.Context, id string) (time.Time, error) {
 	var deadline time.Time
 	err := st.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if err := st.subscriberStandsForSub(ctx, tx, id); err != nil {
+			return err
+		}
 		interval, err := st.refreshInterval(ctx, tx)
 		if err != nil {
 			return err

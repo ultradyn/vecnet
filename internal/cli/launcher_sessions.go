@@ -296,16 +296,42 @@ func launcherWriteDrain(root *launcherRoot, pid int) error {
 }
 
 // launcherEndsSessions tells the user of an explicit repair what the restart of a
-// launcher ends, and asks once for each launcher, or again when it became more.
+// launcher ends, and asks once for each launcher, or again when a later look is
+// worse than what was agreed.
 func (a *app) launcherEndsSessions(yes bool) func(meta launcherManaged, says launcherSays) error {
-	agreed, refused := map[string]int{}, map[string]error{} // by configuration file: two can name one profile
+	type agreement struct {
+		known        int  // highest known count agreed without caveat; -1 when none
+		knownNoDrain int  // highest known count agreed when drain could not be written; -1 when none
+		knownStale   int  // highest known count agreed from a stale count ("at least N"); -1 when none
+		unknown      bool // agreed to an unknown count
+	}
+	agreed, refused := map[string]agreement{}, map[string]error{} // by configuration file: two can name one profile
+	var in *bufio.Reader
 	return func(meta launcherManaged, says launcherSays) error {
 		profile, launcher := meta.Profile, meta.ConfigPath
 		sessions := says.sessions
 		if refused[launcher] != nil {
 			return refused[launcher]
 		}
-		if before, ok := agreed[launcher]; ok && sessions <= before {
+		if sessions == 0 && says.why == "" && says.age == 0 {
+			return nil
+		}
+		ag, ok := agreed[launcher]
+		if !ok {
+			ag = agreement{known: -1, knownNoDrain: -1, knownStale: -1}
+		}
+		var covered bool
+		switch {
+		case sessions < 0:
+			covered = ag.unknown
+		case says.age > 0:
+			covered = sessions <= ag.knownStale
+		case says.why != "":
+			covered = sessions <= ag.knownNoDrain
+		default:
+			covered = sessions <= max(ag.known, ag.knownNoDrain, ag.knownStale)
+		}
+		if covered {
 			return nil
 		}
 		count := launcherSessionCount(max(sessions, 0))
@@ -322,11 +348,14 @@ func (a *app) launcherEndsSessions(yes bool) func(meta launcherManaged, says lau
 		case sessions > 0:
 			a.warn("the upgrade restarts launcher %s, which ends %s", profile, count)
 		}
-		if sessions != 0 && !yes {
+		if !yes {
 			switch terminal := !a.json && isTerminal(a.stdin) && isTerminal(a.stdout); {
 			case terminal:
+				if in == nil {
+					in = bufio.NewReader(a.stdin)
+				}
 				fmt.Fprint(a.stderr, "restart it now? [y/N] ")
-				line, err := a.awaitInput(func() (string, error) { return bufio.NewReader(a.stdin).ReadString('\n') })
+				line, err := a.awaitInput(func() (string, error) { return in.ReadString('\n') })
 				if err != nil && !errors.Is(err, io.EOF) {
 					return err
 				}
@@ -338,7 +367,17 @@ func (a *app) launcherEndsSessions(yes bool) func(meta launcherManaged, says lau
 			}
 		}
 		if refused[launcher] == nil {
-			agreed[launcher] = sessions
+			switch {
+			case sessions < 0:
+				ag.unknown = true
+			case says.age > 0:
+				ag.knownStale = max(ag.knownStale, sessions)
+			case says.why != "":
+				ag.knownNoDrain = max(ag.knownNoDrain, sessions)
+			default:
+				ag.known = max(ag.known, sessions)
+			}
+			agreed[launcher] = ag
 		}
 		return refused[launcher]
 	}

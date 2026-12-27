@@ -9,7 +9,7 @@ import { rm } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { cliEnvironment, closeAfterExit, commandInvocation, endInput, envValue, terminateProcess, userHome, windowsPathEntries } from '../src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation, endInput, envValue, isFixedPath, terminateProcess, userHome, windowsPathEntries } from '../src/platform.ts';
 
 function directory(t: { after(fn: () => void | Promise<void>): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'vecnet-platform-'));
@@ -106,8 +106,41 @@ test('on Windows a bare name that PATH does not have starts nothing from the wor
   env.PATH = `;;${env.PATH};`; // An empty entry does not mean the working directory either.
   for (const name of ['script', 'absent', 'absent.EXE', 'absent.CMD', 'planted', 'planted.BAT', 'nowhere']) {
     const command = run(name, 'x'); assert.ok(isAbsolute(command.file) && command.file.includes(name), command.file); assert.deepEqual(command.args, ['x']);
+    assert.ok(!command.file.includes('relative'), command.file);
     const { error } = spawnSync(command.file, command.args, { ...command, cwd: dir, env });
     assert.equal((error as NodeJS.ErrnoException | undefined)?.code, 'ENOENT', name);
+  }
+});
+test('on Windows a bare name skips relative and drive-relative entries of PATH', t => {
+  const win = process.platform === 'win32';
+  const { dir, env } = windowsLookup(t, 'git.EXE', 'bin/git.EXE', 'node_modules/.bin/git.CMD', 'real/git.EXE', 'tools/git.EXE');
+  const drive = win ? dir.slice(0, 2) : 'C:';
+  const driveless = win ? [dir.slice(2), dir.slice(2).replaceAll('\\', '/'), '/tools'] : [];
+  const relativeEntries = ['.', './', 'bin', '"bin"', 'node_modules\\.bin', 'node_modules/.bin', '\\tools', `${drive}tools`, ...driveless];
+  for (const rel of relativeEntries) {
+    // Skips the relative workspace entry and finds the real program later on PATH.
+    const found = commandInvocation(['git', 'status'], { ...env, PATH: `${rel};${join(dir, 'real')}` }, dir);
+    assert.deepEqual(found, { file: join(dir, 'real', 'git.EXE'), args: ['status'] }, rel);
+    // When only relative entries match, fails with ENOENT and explains that relative PATH entries are not searched.
+    const missing = commandInvocation(['git', 'status'], { ...env, PATH: rel }, dir);
+    assert.ok(isAbsolute(missing.file) && missing.file.includes('git') && /relative/i.test(missing.file), `${rel}: ${missing.file}`);
+    const { error } = spawnSync(missing.file, missing.args, { ...missing, cwd: dir, env });
+    assert.equal((error as NodeJS.ErrnoException | undefined)?.code, 'ENOENT', rel);
+  }
+  // An explicit command path still resolves against cwd as before.
+  assert.equal(commandInvocation(['./bin/git', 'status'], env, dir).file, join(dir, 'bin', 'git.EXE'));
+  assert.equal(commandInvocation(['bin/git.EXE', 'status'], env, dir).file, join(dir, 'bin', 'git.EXE'));
+});
+test('isFixedPath accepts only paths independent of the working directory', () => {
+  for (const p of ['C:\\tools', 'C:/tools', '\\\\srv\\share\\bin', '//srv/share/bin', '\\\\?\\C:\\tools']) {
+    assert.equal(isFixedPath(p, 'win32'), true, p);
+  }
+  for (const p of ['', '.', './', 'bin', 'node_modules\\.bin', '\\tools', '/tools', 'C:tools', 'C:']) {
+    assert.equal(isFixedPath(p, 'win32'), false, p);
+  }
+  assert.equal(isFixedPath('/usr/bin', 'posix'), true);
+  for (const p of ['', '.', './', 'bin', 'node_modules/.bin', '\\tools', 'C:tools']) {
+    assert.equal(isFixedPath(p, 'posix'), false, p);
   }
 });
 test('the entries of a Windows PATH may be quoted, whole or at one end, and hold a semicolon in quotes', () => {

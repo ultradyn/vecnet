@@ -1844,3 +1844,76 @@ func TestWindowsDefinitionEditedWhileWaitingIsKept(t *testing.T) {
 		t.Errorf("the edit is gone: %q %v", b, e)
 	}
 }
+
+// findWindowsExecutable skips relative and drive-relative PATH entries and only
+// notes that they are not searched when no executable was found and none was refused.
+func TestWindowsFindExecutableRelativePathHint(t *testing.T) {
+	ws := t.TempDir()
+	binDir := filepath.Join(ws, "bin")
+	toolsDir := filepath.Join(ws, "tools")
+	for _, d := range []string{binDir, toolsDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, d := range []string{ws, binDir, toolsDir} {
+		if err := os.WriteFile(filepath.Join(d, "node.exe"), []byte("MZfake"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(ws)
+	vol := filepath.VolumeName(ws)
+	noVol := strings.TrimPrefix(ws, vol)
+	relatives := []string{
+		".",
+		"bin",
+		`\tools`,
+		`/tools`,
+		`C:tools`,
+		`C:`,
+		vol + "bin",
+		vol + "tools",
+		noVol,
+		strings.ReplaceAll(noVol, `\`, "/"),
+	}
+	for _, rel := range relatives {
+		found, err := findWindowsExecutable("node", rel)
+		if err == nil || !strings.Contains(err.Error(), "relative entries of PATH are not searched") {
+			t.Errorf("PATH=%q: found=%q err=%v (want relative PATH hint)", rel, found, err)
+		}
+	}
+	emptyAbs := t.TempDir()
+	if found, err := findWindowsExecutable("node", ";;"+emptyAbs+";"); err == nil || err.Error() != "no node.exe on the PATH" {
+		t.Errorf("absolute-only PATH: found=%q err=%v (want exact plain missing-node error)", found, err)
+	}
+	// A refused absolute candidate takes precedence over the relative-PATH hint.
+	refusedDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(refusedDir, "node.exe"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{".;" + refusedDir, refusedDir + ";."} {
+		found, err := findWindowsExecutable("node", path)
+		if err == nil || !strings.Contains(err.Error(), "was refused") || strings.Contains(err.Error(), "relative entries of PATH") {
+			t.Errorf("PATH=%q: found=%q err=%v (want refused error without relative hint)", path, found, err)
+		}
+	}
+	// A relative entry before a valid absolute directory does not block finding it.
+	realDir := filepath.Join(t.TempDir(), "real")
+	if err := platform.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realNode := filepath.Join(realDir, "node.exe")
+	f, err := platform.OpenFile(realNode, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	wantReal, err := platform.Canonical(realNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := findWindowsExecutable("node", ".;bin;"+realDir)
+	if err != nil || !strings.EqualFold(found, wantReal) {
+		t.Errorf("relative before valid abs: found=%q err=%v want %q", found, err, wantReal)
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/connectors"
+	"github.com/XertroV/vecnet/internal/localruntime"
 	"github.com/XertroV/vecnet/internal/platform"
 )
 
@@ -50,12 +51,18 @@ func launcherFindExecutable(raw, searchPath string, pin func(string) (func(), er
 		}
 	}
 	candidates := []string{raw}
+	skippedRelative := false
 	if !strings.ContainsAny(raw, `/\`) && filepath.VolumeName(raw) == "" {
 		candidates = nil
 		for _, dir := range filepath.SplitList(searchPath) {
-			if dir != "" {
-				candidates = append(candidates, filepath.Join(dir, raw))
+			if dir == "" {
+				continue
 			}
+			if !filepath.IsAbs(dir) {
+				skippedRelative = true
+				continue
+			}
+			candidates = append(candidates, filepath.Join(dir, raw))
 		}
 	}
 	var refused error
@@ -86,6 +93,9 @@ func launcherFindExecutable(raw, searchPath string, pin func(string) (func(), er
 	}
 	if refused != nil {
 		return "", refused
+	}
+	if skippedRelative {
+		return "", usageErr("cannot find executable " + filepath.Base(raw) + " (relative entries of PATH are not searched); pass an absolute --node or --vecnet-bin path")
 	}
 	return "", usageErr("cannot find executable " + filepath.Base(raw) + "; pass an absolute --node or --vecnet-bin path")
 }
@@ -500,13 +510,17 @@ func launcherSystemdQuote(s string, argument bool) (string, error) {
 }
 
 func launcherUnit(template []byte, m launcherInstall, config, vecnetConfig, home, path string) (string, error) {
+	return launcherUnitWith(template, m, config, vecnetConfig, home, path, false)
+}
+
+func launcherUnitWith(template []byte, m launcherInstall, config, vecnetConfig, home, path string, doubleNodeDollar bool) (string, error) {
 	if runtime.GOOS == "windows" {
 		return launcherWindowsUnit(m, config, vecnetConfig, home, path)
 	}
 	unit := string(template)
 	replacements := []string{}
 	for key, value := range map[string]string{"NODE": m.Node, "ENTRY": m.Entry, "CONFIG": config, "ENV_VECNET_BIN": "VECNET_BIN=" + m.VecnetBin, "ENV_VECNET_CONFIG": "VECNET_CONFIG=" + vecnetConfig, "ENV_HOME": "HOME=" + home, "ENV_PATH": "PATH=" + path} {
-		q, err := launcherSystemdQuote(value, key == "ENTRY" || key == "CONFIG")
+		q, err := launcherSystemdQuote(value, key == "ENTRY" || key == "CONFIG" || doubleNodeDollar && key == "NODE")
 		if err != nil {
 			return "", err
 		}
@@ -592,6 +606,11 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	node, err = launcherFindExecutable(node, searchPath, launcherPinNode)
 	if err != nil {
 		return err
+	}
+	if runtime.GOOS == "linux" {
+		if bad := localruntime.SystemdUnstartable(node); bad != "" {
+			return usageErr(fmt.Sprintf("launcher Node path has %s, and systemd starts no such program; pass --node /absolute/path/to/node without it", bad))
+		}
 	}
 	bin := o.str("vecnet-bin")
 	if bin == "" {
