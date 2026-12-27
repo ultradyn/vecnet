@@ -64,7 +64,7 @@ test('acceptance cardinality includes every native lane and existing release gat
  assert.equal(goLanes,5);
  assert.equal(goGroups,5);
  assert.equal(goPartitions,25);
- assert.equal(releaseJobCount(),34);
+ assert.equal(releaseJobCount(),35);
  assert.equal(nativeGoLanes('linux'),5);assert.equal(nativeGoLanes('win32'),5);
  assert.equal(nativeGoGroups('linux'),2);assert.equal(nativeGoGroups('win32'),5);
  const input=[{pkg:'p',names:Array.from({length:401},(_,i)=>`Test${i}`)}];
@@ -574,7 +574,7 @@ test('Windows linked-worktree real-Git root finishes before ordinary admission i
  const keys=(pkg,names)=>(names.length?names:['']).map(name=>`${pkg}/${name}`);
  const expected=input.flatMap(row=>keys(row.pkg,row.names)).sort();
  assert.deepEqual(bins.flat().flatMap(t=>keys(t.pkg,t.selected)).sort(),expected);
- assert.equal(bins.length,25);assert.equal(releaseJobCount(),34);
+ assert.equal(bins.length,25);assert.equal(releaseJobCount(),35);
  for(const platform of ['linux','darwin']){
   const packets=planGo(input,profile,{platform,lanes:nativeGoLanes(platform)}).flat();
   assert.ok(packets.every(t=>!t.exclusive));

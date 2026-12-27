@@ -1360,7 +1360,8 @@ for (const how of ['settle', 'cancel', 'idle'] as const) for (const lost of ['th
     const { d, state, ended } = await askEnd(s, how, job);
     await (answer ? answer.received : until(() => s.thread().archived === true, 'the archive')); assert.equal(f.owned(`vl-${job.jobId}`).archiving, true);
     if (lost !== 'the connection drops') {
-      // A post that the restart cut off would go out again with its key.
+      // A post that the restart cut off would go out again with its key. The receipt of the cancel may not even be queued yet.
+      if (how === 'cancel' && !answer) await until(() => s.receipts(d!.delivery_id).length > 0, 'the receipt');
       await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the posts noted as sent'); await s.restart();
     }
     const over = () => h.statuses(job.jobId).filter(x => ['succeeded', 'failed', 'cancelled'].includes(x.state));
