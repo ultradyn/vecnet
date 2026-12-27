@@ -488,3 +488,94 @@ for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash'
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
   });
 }
+
+for (const how of ['cancel', 'settle'] as const) {
+  test(`t3 launch ended by ${how} before t3_thread_launch aborts cleanly, never calls t3_thread_launch, and clears pending mark`, async t => {
+    const f = await fixture(t);
+    await f.update(s => { s.threads = []; });
+    const execOrig = f.ctx.exec;
+    let inT3Launch = false, inModels!: () => void, modelsAborted = false;
+    const modelsEntered = new Promise<void>(r => { inModels = r; });
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 't3', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+      policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    f.ctx.exec = async (argv, opts) => {
+      if (inT3Launch && argv.includes('models')) {
+        inT3Launch = false;
+        inModels();
+        return new Promise((_res, rej) => {
+          if (opts.signal?.aborted) { modelsAborted = true; rej(new Error('aborted')); return; }
+          opts.signal?.addEventListener('abort', () => { modelsAborted = true; rej(new Error('aborted')); }, { once: true });
+        });
+      }
+      return execOrig(argv, opts);
+    };
+    const b = await f.backend();
+    const origLaunch = b.launch.bind(b);
+    b.launch = (spec, hooks, signal) => { inT3Launch = true; return origLaunch(spec, hooks, signal); };
+    await h.restart({ backends: new Map([['t3', b]]) });
+    const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    await modelsEntered;
+    const ctrl = message(thread, REQUESTER, how);
+    if (how === 'settle') ctrl.message.metadata = { 'launch.control': 'settle' };
+    else Object.assign(ctrl.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    await h.push('delivery', ctrl);
+    const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
+    await until(() => h.statuses(jobId).some(s => s.state === wanted), 't3 job ended during models');
+    await until(() => modelsAborted, 'models aborted by launch signal');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'pending mark cleared once backend confirms no session');
+    await settle(60);
+    assert.equal((await f.calls()).filter(c => c[3] === 't3_thread_launch').length, 0, 'no t3_thread_launch behind recorded end');
+    assert.equal((await f.state()).threads.length, 0);
+  });
+
+  test(`t3 launch ended by ${how} while t3_thread_launch is in flight does not abort the bridge, waits for threadId, and settles the thread`, async t => {
+    const f = await fixture(t);
+    await f.update(s => { s.threads = []; });
+    const execOrig = f.ctx.exec;
+    let inLaunch!: () => void, releaseLaunch!: () => void, launchSawSignal = false, readSawSignal = false;
+    const launchEntered = new Promise<void>(r => { inLaunch = r; });
+    const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+    f.ctx.exec = async (argv, opts) => {
+      if (argv.includes('t3_thread_launch')) {
+        if (opts.signal) launchSawSignal = true;
+        inLaunch();
+        await launchRelease;
+      }
+      if (argv.includes('t3_thread_read') && opts.signal) readSawSignal = true;
+      return execOrig(argv, opts);
+    };
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 't3', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+      policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+    const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    await launchEntered;
+    const ctrl = message(thread, REQUESTER, how);
+    if (how === 'settle') ctrl.message.metadata = { 'launch.control': 'settle' };
+    else Object.assign(ctrl.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    await h.push('delivery', ctrl);
+    const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
+    await until(() => {
+      if (how === 'settle' && !h.statuses(jobId).some(s => s.state === wanted)) h.clock.advance(5000);
+      return h.statuses(jobId).some(s => s.state === wanted);
+    }, 't3 job ended during t3_thread_launch');
+    releaseLaunch();
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'late handle settled and mark cleared');
+    assert.equal(launchSawSignal, false, 't3_thread_launch must not receive abort signal');
+    assert.equal(readSawSignal, false, 't3_thread_read after launch must not receive abort signal');
+    assert.equal((await f.state()).threads[0].thread.settled, true, 't3 thread settled with returned threadId');
+  });
+}

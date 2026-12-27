@@ -16,6 +16,7 @@ import { redactText } from '../src/redact.ts';
 import { APPROVAL_WAIT } from '../src/session.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
 import { acpTestDir, acpTestParent } from './fixtures/acp-test-root.ts';
+import { harness as daemonHarness, launch as launchDelivery, message, settle, until, REQUESTER } from './daemon-harness.ts';
 
 const fixtureHandles = new WeakMap<TestContext, Set<SessionHandle>>();
 const fixturePath = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
@@ -509,4 +510,72 @@ for (const [scenario, thrown, code] of [
   const h = await f.launch(); await eventsUntil(h, finished);
   assert.deepEqual((await f.calls()).find(c => c.id === 1001 && c.result)?.result, { outcome: { outcome: 'cancelled' } });
   assert.deepEqual(lines, [['acp permission request refused', { code, method: 'session/request_permission' }]]);
+});
+
+for (const how of ['cancel', 'settle'] as const) for (const stage of ['allocate', 'initialize'] as const) {
+  test(`acp launch ended by ${how} during ${stage} aborts cleanly, sends no session/prompt, and clears pending mark`, async t => {
+    const f = await fixture(t, stage === 'initialize' ? 'init-hold' : 'normal');
+    const repo = join(f.dir, 'repo'); await mkdir(repo);
+    let inAlloc!: () => void, allocAborted = false;
+    const allocEntered = new Promise<void>(r => { inAlloc = r; });
+    f.ctx.exec = async (argv, opts) => {
+      if (argv.includes('rev-parse')) return { code: 0, stdout: 'deadbeef\n', stderr: '' };
+      if (argv.includes('worktree')) {
+        if (stage === 'allocate') {
+          inAlloc();
+          return new Promise((_res, rej) => {
+            if (opts.signal?.aborted) { allocAborted = true; rej(new Error('aborted')); return; }
+            opts.signal?.addEventListener('abort', () => { allocAborted = true; rej(new Error('aborted')); }, { once: true });
+          });
+        }
+        await mkdir(argv.at(-2)!, { recursive: true });
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 'acp', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: repo, base_ref: 'base' } },
+      policies: { default: { backends: ['acp'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    const b = await plugin.create(f.config, f.ctx);
+    await h.restart({ backends: new Map([['acp', b]]) });
+    const d = launchDelivery(h.clock.now(), { backend: 'acp', preset: 'fake' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    if (stage === 'allocate') await allocEntered;
+    else {
+      for (let i = 0; i < 100; i++) {
+        try { if ((await f.calls()).some(c => c.method === 'initialize')) break; } catch { /* wire log not created yet */ }
+        await settle(20);
+      }
+      assert.ok((await f.calls()).some(c => c.method === 'initialize'), 'agent reached initialize');
+    }
+    const ctrl = message(thread, REQUESTER, how);
+    if (how === 'settle') ctrl.message.metadata = { 'launch.control': 'settle' };
+    else Object.assign(ctrl.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    await h.push('delivery', ctrl);
+    const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
+    await until(() => h.statuses(jobId).some(s => s.state === wanted), `acp job ended during ${stage}`);
+    if (stage === 'allocate') await until(() => allocAborted, 'allocate aborted by launch signal');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'pending mark cleared once exit/no-process confirmed');
+    await settle(60);
+    let calls: Array<Record<string, any>> = [];
+    try { calls = await f.calls(); } catch { /* wire log absent when spawn never happened */ }
+    assert.equal(calls.filter(c => c.method === 'session/prompt').length, 0, 'no session/prompt behind recorded end');
+  });
+}
+
+test('acp launch checks abort directly before sending session/prompt', async t => {
+  const f = await fixture(t, 'normal');
+  const ac = new AbortController();
+  let seenId = false;
+  const origSet = f.ctx.store.set;
+  f.ctx.store.set = (k, v) => {
+    origSet(k, v);
+    if (!seenId && k.startsWith('session:') && JSON.parse(v).id) { seenId = true; ac.abort(); }
+  };
+  await assert.rejects(f.backend.launch(f.spec(), f.hooks, ac.signal));
+  assert.equal((await f.calls()).filter(c => c.method === 'session/prompt').length, 0, 'no session/prompt after abort');
 });

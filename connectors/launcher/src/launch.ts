@@ -1,5 +1,5 @@
 import type { Clock, Log } from '../../hub-client/src/ports.ts';
-import { SessionKept } from './backend.ts';
+import { LaunchAborted, SessionKept } from './backend.ts';
 import type { Backend, ResolvedProject, SessionHandle, SessionHooks, SessionRef } from './backend.ts';
 import type { LauncherConfig } from './config.ts';
 import type { JobReporter } from './jobs.ts';
@@ -19,8 +19,8 @@ export interface LaunchDeps {
   resumes?: (backend: string) => boolean;
   /** Whether no check of this backend has ended since the start. Until then only a session that it finds counts. */
   unanswered?: (backend: string) => boolean;
-  /** Marks a launch in flight in this process so retryPending does not race it or clear its mark early. */
-  beginLaunch?: (jobId: string) => { done(): void };
+  /** Marks a launch in flight in this process so ended() can abort it and retryPending does not race it or clear its mark early. */
+  beginLaunch?: (jobId: string) => { signal: AbortSignal; done(): void };
   /** Whether a launch for this job is currently running in this process. */
   launching?: (jobId: string) => boolean;
 }
@@ -229,15 +229,21 @@ export async function startLaunch(job: JobRow, deps: LaunchDeps, signal?: AbortS
     }
     let handle: SessionHandle;
     let branch: string | undefined;
+    const effectiveSignal = signal && tracked ? AbortSignal.any([signal, tracked.signal]) : signal ?? tracked?.signal;
     try {
       const spec = buildLaunchSpec(job,deps.projects(job),await backend.capabilities(),
         Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string,string] => entry[1] !== undefined)));
       branch = spec.branch;
+      if (effectiveSignal?.aborted) throw new LaunchAborted('launch aborted');
       // Keep the requested branch across a kill before recording a ref, including
       // plugins that cannot report the branch until their next backend read.
       deps.ledger.updateJob(job.jobId,{branch:branch || null});
-      handle = await backend.launch(spec,deps.hooks(job),signal);
+      handle = await backend.launch(spec,deps.hooks(job),effectiveSignal);
     } catch (err) {
+      if (err instanceof LaunchAborted && deps.ledger.job(job.jobId)?.state === 'ended') {
+        clearPending(job.jobId,deps);
+        return {ok:false,error:'outcome_unknown'};
+      }
       const reason = redactText(err instanceof Error ? err.message : 'backend launch failed').text.slice(0,512);
       deps.log.warn('launch failed',{jobId:job.jobId,backend:job.backend});
       deps.ledger.kv('launch-failure').set(job.jobId,JSON.stringify({reason,branch} satisfies FailureFence));

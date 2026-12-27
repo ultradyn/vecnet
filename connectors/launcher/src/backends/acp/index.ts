@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { access, constants } from 'node:fs/promises';
 import { isAbsolute, basename } from 'node:path';
-import { definePlugin, MAX_TURN_INPUT_BYTES, PermissionRefused } from '../../backend.ts';
+import { definePlugin, LaunchAborted, MAX_TURN_INPUT_BYTES, PermissionRefused } from '../../backend.ts';
 import type { ActivityReport, Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks,
   SessionRef, SessionState, TurnCursor, TurnEvent, TurnInput, SendMode, SendResult, SettleMode, SettleResult } from '../../backend.ts';
 import { AcpRpc, object } from './rpc.ts';
@@ -120,14 +120,14 @@ class AcpBackend implements Backend {
     return work;
   }
   private async start(spec: AcpLaunchSpec, hooks: SessionHooks, signal?: AbortSignal): Promise<SessionHandle> {
-    if (signal?.aborted) throw new Error('acp_launch_aborted');
+    if (signal?.aborted) throw new LaunchAborted('acp_launch_aborted');
     const owned: Owned = { tag: spec.tag, jobId: spec.jobId, preset: spec.preset, host: this.ctx.host, owner: this.owner, phase: 'intent', fingerprint: hash(spec) };
     this.save(owned); // Crash fence is durable BEFORE allocation, spawn or session/new.
     let rpc: AcpRpc | undefined, processStarted = false;
     try {
       owned.workspace = await allocate(spec, this.root, this.ctx, signal, ws => { owned.workspace = ws; this.save(owned); }); this.save(owned);
       const preset = this.config.presets[spec.preset];
-      if (signal?.aborted) throw new Error('acp_launch_aborted');
+      if (signal?.aborted) throw new LaunchAborted('acp_launch_aborted');
       rpc = new AcpRpc(preset.argv, owned.workspace.path, agentEnv({ ...process.env, ...spec.env }), this.ctx);
       if (!rpc.started) throw new Error('acp_spawn_failed');
       processStarted = true;
@@ -144,6 +144,8 @@ class AcpBackend implements Backend {
       const modes = object(session.modes);
       if (!Array.isArray(modes.availableModes) || !modes.availableModes.some(m => object(m).id === preset.mode_id)) throw new Error('acp_ask_mode_unavailable');
       await rpc.call('session/set_mode', { sessionId: owned.id, modeId: preset.mode_id }, timeout, signal);
+      // Nothing awaits between this check and session/prompt.
+      if (signal?.aborted) throw new LaunchAborted('acp_launch_aborted');
       h.ready(); owned.phase = 'live'; this.save(owned);
       h.initial(spec.prompt); // session/prompt returns at TURN END, not acceptance.
       return h;
@@ -163,6 +165,7 @@ class AcpBackend implements Backend {
           }
         }
       }
+      if (signal?.aborted && (owned.noProcessConfirmed || owned.exitConfirmed)) throw new LaunchAborted('acp_launch_aborted');
       throw new Error(!processStarted ? 'acp_launch_failed: agent process did not start; workspace retained'
         : 'acp_launch_failed: workspace retained; launch fence forbids respawn');
     }

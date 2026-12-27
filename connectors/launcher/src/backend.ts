@@ -114,6 +114,8 @@ export class SessionRefused extends Error {
 /** What reattach(), activity() and settle() throw when the backend answers that it will not give the session back, now or later: somebody else put it
  * away, or its record is gone. Nothing is left to wait for or to end. No answer, or one that is not clear, is another error. */
 export class SessionKept extends Error {}
+/** What launch() throws when its AbortSignal ended the launch before any session-creating request went out (or after confirming the local child process exited). There is for certain no session left running. */
+export class LaunchAborted extends Error {}
 export type SettleMode = "wrapup" | "requested" | "cancel" | "lost";
 export interface SettleResult {
   branch?: string; headSha?: string; commits?: string[];

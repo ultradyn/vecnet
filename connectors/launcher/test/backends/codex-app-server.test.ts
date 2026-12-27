@@ -3344,3 +3344,82 @@ for (const how of ['cancel', 'settle'] as const) {
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
   });
 }
+
+for (const how of ['cancel', 'settle'] as const) {
+  test(`codex launch ended by ${how} during git worktree add aborts git, sends no thread/start or turn/start, and clears pending mark`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s;
+    const execOrig = f.ctx.exec;
+    let inGit!: () => void, gitAborted = false;
+    const gitEntered = new Promise<void>(r => { inGit = r; });
+    f.ctx.exec = async (argv, opts) => {
+      if (argv.includes('worktree')) {
+        inGit();
+        return new Promise((_res, rej) => {
+          if (opts.signal?.aborted) { gitAborted = true; rej(new Error('aborted')); return; }
+          opts.signal?.addEventListener('abort', () => { gitAborted = true; rej(new Error('aborted')); }, { once: true });
+        });
+      }
+      return execOrig(argv, opts);
+    };
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await gitEntered;
+    const end = await askEnd(s, how, { jobId, thread });
+    await until(() => h.statuses(jobId).some(x => x.state === end.state), 'ended during git worktree add');
+    await until(() => gitAborted, 'git aborted by launch signal');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'pending mark cleared once backend confirms no session');
+    await settle(40);
+    assert.equal(f.methods('thread/start').length, 0, 'no thread/start behind recorded end');
+    assert.equal(f.methods('turn/start').length, 0, 'no turn/start behind recorded end');
+  });
+
+  test(`codex launch ended by ${how} during thread/start waits for thread/start, sends no turn/start, and archives the empty thread`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('thread/start');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    const end = await askEnd(s, how, { jobId, thread });
+    await until(() => h.statuses(jobId).some(x => x.state === end.state), 'ended during thread/start');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'marked pending while thread/start is still out');
+    hold.release();
+    await until(() => s.thread().archived === true, 'empty thread archived');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'mark cleared after archive');
+    assert.equal(f.methods('turn/start').length, 0, 'no turn/start behind recorded end');
+    assert.equal(s.thread().turns.length, 0, 'no turn started on thread');
+  });
+}
+
+test('an accepted job launched by retryPending after a slow backend check also aborts turn/start on cancel during thread/start', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s;
+  let holdCaps = false, inCaps!: () => void;
+  const capsEntered = new Promise<void>(r => { inCaps = r; });
+  const b1 = await f.create(), origCaps1 = b1.capabilities.bind(b1);
+  b1.capabilities = async () => { if (!holdCaps) return origCaps1(); inCaps(); return new Promise(() => {}); };
+  await h.restart({ backends: new Map([['codex-app-server', b1]]) });
+  holdCaps = true;
+  const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+  await h.push('delivery', first);
+  await capsEntered;
+  assert.equal(h.inspect(l => l.job(jobId)!.state), 'accepted');
+  // Restart with a slow initial check (>10s) so the accepted job is left to retryPending while the dispatcher is live.
+  let releaseCheck!: () => void;
+  const checkHeld = new Promise<void>(r => { releaseCheck = r; });
+  const b2 = await f.create(), origCaps2 = b2.capabilities.bind(b2);
+  let firstCheck = true;
+  b2.capabilities = async () => { if (firstCheck) { firstCheck = false; await checkHeld; } return origCaps2(); };
+  const restarting = h.restart({ backends: new Map([['codex-app-server', b2]]) });
+  await settle(20);
+  h.clock.advance(10_000);
+  await restarting;
+  // Now let the check finish -> retryPending calls startLaunch(job, launchDeps) concurrently with the dispatcher.
+  const hold = f.daemon.holdNextResponse('thread/start');
+  releaseCheck();
+  await hold.received;
+  const end = await askEnd(s, 'cancel', { jobId, thread });
+  await until(() => h.statuses(jobId).some(x => x.state === end.state), 'cancelled while retryPending launched');
+  hold.release();
+  await until(() => s.thread().archived === true, 'empty thread archived');
+  await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'mark cleared');
+  assert.equal(f.methods('turn/start').length, 0, 'no turn/start behind recorded cancel');
+});

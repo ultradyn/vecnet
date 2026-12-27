@@ -289,7 +289,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const lanes = new Map<string, SessionLane>(), uploads = createUploadGate();
     const parkable = new Map<string, boolean>();
     const attached = new Set<string>();
-    const activeLaunches = new Set<string>();
+    const launches = new Map<string, AbortController>();
     const background = new Set<Promise<unknown>>();
     function detach<T>(p: Promise<T>, what: string, jobId?: string): void {
       const tracked = p.then(() => {}, () => { if (!dead) log.warn(`${what} failed`, jobId ? { jobId } : undefined); });
@@ -322,8 +322,12 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     };
     const launchDeps: LaunchDeps = {
       ledger, jobs, backends, clock, log, host: cfg.host, cfg, projects, beforeRecordRef: o.beforeRecordRef, kick: () => outbox.kick(), unanswered: id => unanswered.has(id), resumes: id => !endsWithLauncher(id), mayLaunch,
-      beginLaunch: jobId => { activeLaunches.add(jobId); return { done: () => activeLaunches.delete(jobId) }; },
-      launching: jobId => activeLaunches.has(jobId),
+      beginLaunch: jobId => {
+        const ac = new AbortController();
+        launches.set(jobId, ac);
+        return { signal: ac.signal, done: () => { if (launches.get(jobId) === ac) launches.delete(jobId); } };
+      },
+      launching: jobId => launches.has(jobId),
       // The session's own workspace, read per prompt from the ledger: the
       // worktree is recorded only after launch returns. Until then no path is
       // claimed to be inside it (a placeholder that contains nothing real).
@@ -404,6 +408,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       wait();
     }
     function ended(jobId: string) {
+      launches.get(jobId)?.abort();
       lastCalls.get(jobId)?.cancel(); lastCalls.delete(jobId);
       const lane = lanes.get(jobId);
       lanes.delete(jobId); attached.delete(jobId); parkable.delete(jobId); started.delete(jobId);
@@ -424,7 +429,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
           ended(id);
           // Its agent may still run, and the next look can be ten minutes away.
           // While startLaunch is still running in this process it settles or marks the handle itself.
-          try { if (ledger.job(id)?.reattachPending && !activeLaunches.has(id)) { due.add(job.backend); look(); } } catch { /* That look finds it too. */ }
+          try { if (ledger.job(id)?.reattachPending && !launches.has(id)) { due.add(job.backend); look(); } } catch { /* That look finds it too. */ }
         },
       });
       lanes.set(jobId, lane);

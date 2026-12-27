@@ -1,4 +1,4 @@
-import { definePlugin, SettleUnfinished } from '../../backend.ts';
+import { definePlugin, LaunchAborted, SettleUnfinished } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, LaunchSpec, PermissionMode, PluginContext, SessionHandle,
   SessionHooks, SessionRef, SessionState, TurnCursor, TurnInput, SendMode, SendResult, ActivityReport, SettleMode, SettleResult, TurnEvent } from '../../backend.ts';
 import { createHash } from 'node:crypto';
@@ -213,28 +213,38 @@ class T3Backend implements Backend {
     return this.bridge.call('t3_thread_read',{threadId:id,view:'messages',afterPosition:0,limit:50},signal);
   }
   async launch(spec: LaunchSpec, hooks: SessionHooks, signal?: AbortSignal): Promise<SessionHandle> {
+    if (signal?.aborted) throw new LaunchAborted('t3_launch_aborted');
     if (!spec.title.startsWith(spec.tag) || !spec.tag.startsWith('vl-')) throw new Error('invalid_tag');
     const preset=this.config.presets[spec.preset];
     if (!preset) throw new Error('preset');
     if (spec.permissionMode === 'read-only') throw new Error('permission_mode');
-    const modes=this.modes(preset,await this.catalog(signal));
-    if (!modes.length) throw new Error('preset');
-    if (!modes.includes(spec.permissionMode)) throw new Error('permission_mode');
-    if (Buffer.byteLength(spec.prompt,'utf8') > 60_000) throw new Error('input_too_large');
+    let modes: PermissionMode[];
     let projectId=this.config.projects?.[spec.project.alias]?.project_id;
-    if (!projectId) {
-      const projects=await this.bridge.exec<Project[]>(['projects','--json'],signal);
-      projectId=projects.find(x => x.cwd && resolve(x.cwd) === resolve(spec.project.repoRoot))?.id;
+    try {
+      modes=this.modes(preset,await this.catalog(signal));
+      if (!modes.length) throw new Error('preset');
+      if (!modes.includes(spec.permissionMode)) throw new Error('permission_mode');
+      if (Buffer.byteLength(spec.prompt,'utf8') > 60_000) throw new Error('input_too_large');
+      if (!projectId) {
+        const projects=await this.bridge.exec<Project[]>(['projects','--json'],signal);
+        projectId=projects.find(x => x.cwd && resolve(x.cwd) === resolve(spec.project.repoRoot))?.id;
+      }
+    } catch (error) {
+      if (signal?.aborted) throw new LaunchAborted('t3_launch_aborted');
+      throw error;
     }
     if (!projectId) throw new Error('project_not_found');
+    // Nothing awaits between this check and t3_thread_launch. Once sent, do not
+    // cut off the bridge process: its answer is what names the thread to settle.
+    if (signal?.aborted) throw new LaunchAborted('t3_launch_aborted');
     this.ctx.store.set(`resolved-project:${spec.project.alias}`,projectId);
     this.resolvedProjects.add(projectId);
     const launched=await this.bridge.call<{threadId: string}>('t3_thread_launch',{
       projectId,title:spec.title,message:spec.prompt,runtimeMode:runtimeMode(spec.permissionMode),
       modelSelection:{instanceId:preset.instance,model:preset.model,options:preset.options},
       workspaceStrategy:{type:'worktree',baseRef:spec.project.baseRef,branch:spec.branch,startFromOrigin:false},
-    },signal);
-    const snapshot=await this.read(launched.threadId,signal);
+    });
+    const snapshot=await this.read(launched.threadId);
     return new T3Session(refOf(snapshot.thread,this.ctx.host,spec.tag),snapshot,this.bridge,this.ctx,this.config,hooks);
   }
   async reattach(ref: SessionRef, hooks: SessionHooks) {

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, realpath, rm, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve, isAbsolute, relative } from 'node:path';
-import { cleanupGit, definePlugin, hasMount, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, removeWorktree, SessionKept, SessionRefused, SettleUnfinished, unsavedInTemporary, unsavedWork, userHome } from '../../backend.ts';
+import { cleanupGit, definePlugin, hasMount, LaunchAborted, MAX_TURN_INPUT_BYTES, OWNED_LAUNCH_REFUSAL, removeWorktree, SessionKept, SessionRefused, SettleUnfinished, unsavedInTemporary, unsavedWork, userHome } from '../../backend.ts';
 import type { Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks, SessionRef, SessionState, TurnInput, SendMode, TurnCursor, TurnEvent, PermissionMode, PermissionDraft, WorkspaceMode } from '../../backend.ts';
 import { openCodexRpc, readInTurn, CodexRpcError } from './rpc.ts';
 import type { CodexRpc } from './rpc.ts';
@@ -750,7 +750,9 @@ export default definePlugin<CodexConfig>({
           if (!found || found.settled) throw new Error('Codex launch outcome unknown');
           return attach(found, hooks);
         }
+        if (signal?.aborted) throw new LaunchAborted('Codex launch aborted');
         await rpc(); // Do not create a workspace when no background daemon is available.
+        if (signal?.aborted) throw new LaunchAborted('Codex launch aborted');
         const workspaceMode = spec.workspaceMode ?? 'worktree';
         if (!['worktree', 'project-root', 'temp'].includes(workspaceMode) || ((workspaceMode === 'temp') !== (spec.project.scratch === true))) throw new Error('Invalid workspace choice');
         const repo = await realpath(spec.project.repoRoot);
@@ -761,15 +763,23 @@ export default definePlugin<CodexConfig>({
         const workspace = workspaceMode === 'project-root' ? repo : join(parent, spec.jobId);
         const o: Owned = { tag: spec.tag, workspace, repo, branch: spec.branch, preset: spec.preset, mode: spec.permissionMode, prompt: spec.prompt, title: spec.title, workspaceMode, phase: 'allocated', threadSource: 'vecnet-launcher:' + randomUUID() };
         save(o); // Intent also preserves workspace provenance if Git exits ambiguously.
-        if (workspaceMode === 'worktree') await git(['-C', repo, 'worktree', 'add', '-b', spec.branch, '--', workspace, spec.project.baseRef], signal);
-        else if (workspaceMode === 'temp') {
-          await mkdir(workspace, { mode: 0o700 });
-          await git(['init', '-b', spec.branch, workspace], signal);
-          await git(['-C', workspace, '-c', 'user.name=vecnet launcher', '-c', 'user.email=launcher@localhost', 'commit', '--allow-empty', '-m', 'Initialize temporary launcher workspace'], signal);
-        } else { o.branch = await git(['-C', repo, 'branch', '--show-current']); save(o); }
-        o.phase = 'start-dispatched'; o.startAt = ctx.now().getTime(); save(o);
+        try {
+          if (workspaceMode === 'worktree') await git(['-C', repo, 'worktree', 'add', '-b', spec.branch, '--', workspace, spec.project.baseRef], signal);
+          else if (workspaceMode === 'temp') {
+            await mkdir(workspace, { mode: 0o700 });
+            await git(['init', '-b', spec.branch, workspace], signal);
+            await git(['-C', workspace, '-c', 'user.name=vecnet launcher', '-c', 'user.email=launcher@localhost', 'commit', '--allow-empty', '-m', 'Initialize temporary launcher workspace'], signal);
+          } else { o.branch = await git(['-C', repo, 'branch', '--show-current'], signal); save(o); }
+        } catch (e) {
+          if (signal?.aborted) throw new LaunchAborted('Codex launch aborted');
+          throw e;
+        }
         let result: Obj, r: CodexRpc;
-        try { r = await rpc(); unanswered.add(o.tag); result = await r.call<Obj>('thread/start', { cwd: workspace, threadSource: o.threadSource, ...policy, ...(preset.model ? { model: preset.model } : {}),
+        r = await rpc();
+        // Nothing awaits between this check and thread/start.
+        if (signal?.aborted) throw new LaunchAborted('Codex launch aborted');
+        o.phase = 'start-dispatched'; o.startAt = ctx.now().getTime(); save(o);
+        try { unanswered.add(o.tag); result = await r.call<Obj>('thread/start', { cwd: workspace, threadSource: o.threadSource, ...policy, ...(preset.model ? { model: preset.model } : {}),
           config: { ...(preset.effort ? { model_reasoning_effort: preset.effort } : {}), ...workspaceWrite },
           ephemeral: false, runtimeWorkspaceRoots: [workspace] }, 15000); }
         catch (e) { if (e instanceof CodexRpcError && !e.ambiguous) { unanswered.delete(o.tag); o.phase = 'allocated'; save(o); } throw e; }
@@ -782,8 +792,8 @@ export default definePlugin<CodexConfig>({
         const h = new NativeSession(o, hooks); handles.set(o.id!, h);
         try { save(o); } catch { /* The next note has the id too, and without that note no prompt goes out. */ }
         h.update(await h.subscribe(r, result));
-        await call('thread/name/set', { threadId: o.id, name: spec.title });
-        try { await h.startInitial(); }
+        if (!signal?.aborted) await call('thread/name/set', { threadId: o.id, name: spec.title });
+        try { await h.startInitial(signal); }
         // Codex may have the prompt: turns() finds out, as after a restart.
         catch (e) { if (!(e instanceof CodexRpcError && e.ambiguous && o.initialSending)) throw e; }
         return h;

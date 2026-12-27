@@ -1949,7 +1949,7 @@ for (const how of ['cancel', 'settle'] as const) {
     backend.launch = async (...args) => {
       inLaunch();
       await launchRelease;
-      return launchOrig(...args);
+      return launchOrig(args[0], args[1]);
     };
     const h = await harness(t, { backend });
     const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
