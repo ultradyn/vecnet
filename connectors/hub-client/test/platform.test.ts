@@ -25,6 +25,9 @@ test('HOME/USERPROFILE match the native platform and Windows env lookup is case 
   assert.equal(userHome({ HOME: 'relative' }, 'win32'), undefined);
   assert.equal(userHome({}, 'linux'), undefined);
   assert.equal(envValue({ Path: 'test' }, 'PATH', 'win32'), 'test');
+  assert.equal(envValue({ Path: 'test', path: undefined }, 'PATH', 'win32'), 'test');
+  assert.equal(envValue({ PATH: undefined, Path: 'test' }, 'PATH', 'win32'), 'test');
+  assert.equal(envValue({ Path: 'first', pAtH: 'second', path: undefined }, 'PATH', 'win32'), 'second');
   assert.equal(envValue({ Path: 'test' }, 'PATH', 'linux'), undefined);
 });
 test('CLI environment retains Windows loader/user paths but never auth or session variables', () => {
@@ -88,14 +91,32 @@ test('on Windows a batch shim child inherits PATH without relative or drive-rela
   writeFileSync(join(bin, 'tool.cmd'), shims.npm.join('\r\n'));
   writeFileSync(join(wsBin, 'node.cmd'), '@echo planted bin\r\n');
   const nodeDir = dirname(process.execPath), drive = dir.slice(0, 2);
-  for (const [label, extra] of [
-    ['relative bin', { PATH: `bin;${bin};${nodeDir}` }],
-    ['quoted bin', { PATH: `"bin";${bin};${nodeDir}` }],
-    ['dot and drive-rel', { PATH: `.;${drive}bin;\\tools;${bin};${nodeDir}` }],
-    ['mixed-case Path', { Path: `bin;${bin};${nodeDir}` }],
-    ['duplicate PATH and Path', { PATH: `${bin};${nodeDir}`, Path: `bin;${bin};${nodeDir}` }],
+  const savedPath = process.env.PATH;
+  t.after(() => { if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath; });
+  for (const [label, extra, expectedPath, argv] of [
+    ['relative bin', { PATH: `bin;${bin};${nodeDir}` }, `${bin};${nodeDir}`, ['tool']],
+    ['quoted bin', { PATH: `"bin";${bin};${nodeDir}` }, `${bin};${nodeDir}`, ['tool']],
+    ['dot and drive-rel', { PATH: `.;${drive}bin;\\tools;${bin};${nodeDir}` }, `${bin};${nodeDir}`, ['tool']],
+    ['mixed-case Path', { Path: `bin;${bin};${nodeDir}` }, `${bin};${nodeDir}`, ['tool']],
+    ['duplicate PATH and Path', { PATH: `${bin};${nodeDir}`, Path: `bin;${bin};${nodeDir}` }, `${bin};${nodeDir}`, ['tool']],
+    ['single quotes hiding bin', { PATH: `'${drive}\\ok;bin;${drive}\\x';${bin};${nodeDir}` }, `${drive}\\ok;${drive}\\x;${bin};${nodeDir}`, ['tool']],
+    ['defined Path with undefined path', { Path: `bin;${bin};${nodeDir}`, path: undefined }, `${bin};${nodeDir}`, [join(bin, 'tool.cmd')]],
   ] as const) {
     const env = { SystemRoot: process.env.SystemRoot, PATHEXT: '.COM;.EXE;.BAT;.CMD', ...extra };
+    const command = commandInvocation(argv, env, ws);
+    const result = spawnSync(command.file, command.args, { env, ...command, cwd: ws, encoding: 'utf8', windowsHide: true });
+    assert.equal(result.status, 0, `${label}: ${result.stdout} ${result.stderr}`);
+    const out = JSON.parse(result.stdout) as { exe: string; path: string; keys: string[] };
+    assert.equal(out.exe, process.execPath.toLowerCase(), label);
+    assert.equal(out.path, expectedPath, label);
+    assert.equal(out.keys.length, 1, label);
+  }
+  // Missing or undefined PATH falls back to process.env.PATH in libuv, so dirty process PATH must be cleaned too.
+  process.env.PATH = `bin;${bin};${nodeDir}`;
+  for (const [label, env] of [
+    ['missing PATH with dirty process PATH', { SystemRoot: process.env.SystemRoot, PATHEXT: '.COM;.EXE;.BAT;.CMD' }],
+    ['undefined PATH with dirty process PATH', { SystemRoot: process.env.SystemRoot, PATHEXT: '.COM;.EXE;.BAT;.CMD', PATH: undefined }],
+  ] as const) {
     const command = commandInvocation(['tool'], env, ws);
     const result = spawnSync(command.file, command.args, { env, ...command, cwd: ws, encoding: 'utf8', windowsHide: true });
     assert.equal(result.status, 0, `${label}: ${result.stdout} ${result.stderr}`);
@@ -104,6 +125,13 @@ test('on Windows a batch shim child inherits PATH without relative or drive-rela
     assert.equal(out.path, `${bin};${nodeDir}`, label);
     assert.equal(out.keys.length, 1, label);
   }
+  // When no fixed entry remains, PATH is empty and the shim fails instead of running the planted node.
+  const emptyEnv = { SystemRoot: process.env.SystemRoot, PATHEXT: '.COM;.EXE;.BAT;.CMD', PATH: 'bin;.' };
+  const emptyCmd = commandInvocation([join(bin, 'tool.cmd')], emptyEnv, ws);
+  assert.equal(emptyCmd.env?.PATH, '');
+  const emptyRes = spawnSync(emptyCmd.file, emptyCmd.args, { env: emptyEnv, ...emptyCmd, cwd: ws, encoding: 'utf8', windowsHide: true });
+  assert.notEqual(emptyRes.status, 0, 'shim with empty PATH must fail');
+  assert.ok(!emptyRes.stdout.includes('planted'), emptyRes.stdout);
 });
 /** Looks commands up as on Windows, among empty files with these names. */
 function windowsLookup(t: Parameters<typeof directory>[0], ...names: string[]) {
@@ -127,10 +155,17 @@ test('on Windows cmd.exe is told to skip the working directory before it reads t
 test('on Windows commandInvocation strips non-fixed PATH entries only for batch shims and leaves at most one PATH key', t => {
   const { dir, env } = windowsLookup(t, 'first/tool.CMD', 'first/native.EXE', 'semi;colon/keep');
   const first = join(dir, 'first'), second = join(dir, 'second'), semi = join(dir, 'semi;colon');
-  // Fixed-only PATH, native .exe, and empty/absent PATH leave env untouched (omitted on the result).
+  const ok = join(dir, 'ok'), x = join(dir, 'x'), node = join(dir, 'node'), a = join(dir, 'a');
+  const savedPath = process.env.PATH;
+  t.after(() => { if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath; });
+  process.env.PATH = `${first};${second}`;
+
+  // Fixed-only PATH, native .exe, and absent/undefined PATH with a clean process PATH leave env untouched.
   assert.equal('env' in commandInvocation(['tool', 'x'], env, dir), false);
+  assert.equal('env' in commandInvocation(['tool', 'x'], { ...env, PATH: `"${semi}";${first}` }, dir), false);
   assert.equal('env' in commandInvocation(['native', 'x'], { ...env, PATH: `.;bin;${first}` }, dir), false);
   assert.equal('env' in commandInvocation(['./first/tool.CMD', 'x'], { SystemRoot: dir }, dir), false);
+  assert.equal('env' in commandInvocation(['./first/tool.CMD', 'x'], { SystemRoot: dir, PATH: undefined }, dir), false);
 
   // Relative, drive-relative, and empty-quoted entries are stripped from the shim child's PATH, preserving fixed entries (including semicolons).
   for (const dirty of ['.', './', 'bin', '"bin"', '\\tools', 'C:tools', '""']) {
@@ -143,16 +178,42 @@ test('on Windows commandInvocation strips non-fixed PATH entries only for batch 
       assert.deepEqual(Object.keys(inv.env).filter(k => k.toUpperCase() === 'PATH'), ['PATH']);
     }
   }
-  // Mixed-case Path and duplicate PATH/Path keys leave exactly one PATH key with only fixed entries.
-  const mixed = commandInvocation(['tool', 'x'], { SystemRoot: dir, PATHEXT: env.PATHEXT, Path: `.;${first};bin;${second}` }, dir);
-  assert.ok(mixed.env);
-  assert.equal(mixed.env.PATH, `${first};${second}`);
-  assert.deepEqual(Object.keys(mixed.env).filter(k => k.toUpperCase() === 'PATH'), ['PATH']);
 
-  const dup = commandInvocation(['tool', 'x'], { SystemRoot: dir, PATHEXT: env.PATHEXT, PATH: first, Path: `.;${second}` }, dir);
-  assert.ok(dup.env);
-  assert.equal(dup.env.PATH, first);
-  assert.deepEqual(Object.keys(dup.env).filter(k => k.toUpperCase() === 'PATH'), ['PATH']);
+  // Table of cmd.exe PATH quoting, empty entries, spellings, and process.env fallback.
+  const base = { SystemRoot: dir, PATHEXT: env.PATHEXT, KEEP: 'yes' };
+  const cases: ReadonlyArray<[string, Record<string, string | undefined>, string | undefined, string?]> = [
+    ['single-quoted segment with relative entry', { PATH: `'${ok};bin;${x}'` }, `${ok};${x}`],
+    ['embedded double quotes holding semicolon', { PATH: `${a}"b;bin";${node}` }, `"${a}b;bin";${node}`],
+    ['unclosed double quote before relative entry', { PATH: `"${ok};bin;${node}` }, `${ok};${node}`],
+    ['unclosed trailing double quote before relative entry', { PATH: `"${ok}";${a}"b;bin;${node}` }, `${ok};${a}b;${node}`],
+    ['quoted semicolon entry together with bin', { PATH: `"${semi}";bin` }, `"${semi}"`],
+    ['single-quoted entry without semicolon', { PATH: `'${ok}';${node}` }, `${ok};${node}`],
+    ['leading semicolon', { PATH: `;${node}` }, node],
+    ['doubled semicolon', { PATH: `${ok};;${node}` }, `${ok};${node}`],
+    ['trailing semicolon', { PATH: `${node};` }, node],
+    ['only non-fixed and empty entries', { PATH: 'bin;.;;""' }, ''],
+    ['defined Path with undefined path', { Path: `bin;${node}`, path: undefined }, node],
+    ['two defined spellings (clean text)', { PATH: first, Path: first }, first],
+    ['two defined spellings with trailing undefined', { Path: first, pAtH: `bin;${node}`, path: undefined }, node],
+    ['mixed-case Path with relative entries', { Path: `.;${first};bin;${second}` }, `${first};${second}`],
+    ['duplicate PATH and Path (PATH wins)', { PATH: first, Path: `.;${second}` }, first],
+    ['no PATH with dirty process PATH', {}, `${ok};${node}`, `bin;${ok};${node}`],
+    ['undefined PATH with dirty process PATH', { PATH: undefined }, `${ok};${node}`, `bin;${ok};${node}`],
+    ['no PATH with clean process PATH', {}, undefined, `${ok};${node}`],
+    ['undefined PATH with clean process PATH', { PATH: undefined }, undefined, `${ok};${node}`],
+  ];
+  for (const [label, extra, expected, procPath] of cases) {
+    process.env.PATH = procPath ?? `${first};${second}`;
+    const inv = commandInvocation(['./first/tool.CMD', 'x'], { ...base, ...extra }, dir);
+    if (expected === undefined) {
+      assert.equal('env' in inv, false, label);
+    } else {
+      assert.ok(inv.env, `${label}: expected cleaned env`);
+      assert.equal(inv.env.PATH, expected, label);
+      assert.equal(inv.env.KEEP, 'yes', label);
+      assert.deepEqual(Object.keys(inv.env).filter(k => k.toUpperCase() === 'PATH'), ['PATH'], label);
+    }
+  }
 });
 test('on Windows a bare name that PATH does not have starts nothing from the working directory, and fails like a missing program', t => {
   // Windows itself looks for a bare name in the working directory first, and so does cmd.exe.

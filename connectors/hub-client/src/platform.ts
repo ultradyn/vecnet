@@ -6,7 +6,9 @@ import type { Writable } from 'node:stream';
 
 export type Environment = Readonly<Record<string, string | undefined>>;
 export function envValue(env: Environment, name: string, platform = process.platform): string | undefined {
-  return platform === 'win32' ? env[name] ?? Object.entries(env).reverse().find(([key]) => key.toUpperCase() === name.toUpperCase())?.[1] : env[name];
+  return platform === 'win32'
+    ? env[name] ?? Object.entries(env).reverse().find(([key, value]) => value !== undefined && key.toUpperCase() === name.toUpperCase())?.[1]
+    : env[name];
 }
 
 /** Match the CLI: explicit HOME, then USERPROFILE on Windows. Never
@@ -32,31 +34,56 @@ function isProgram(path: string): boolean {
     catch (error) { return (error as NodeJS.ErrnoException).code === 'EACCES' && lstatSync(path).isSymbolicLink(); }
   } catch { return false; }
 }
-const windowsPathToken = /(?:"[^"]*"|'[^']*')[^;]*|[^;]+/g;
 /** The directories in a Windows PATH, as Node and libuv find them: an entry that begins with a quote may hold a semicolon,
  * and one quote goes from each end. Unlike there, a quote that nothing closes ends with its entry, and the empty entries,
  * which would mean the working directory, are left out. */
 export function windowsPathEntries(path: string): string[] {
-  return (path.match(windowsPathToken) ?? []).map(entry => entry.replace(/^["']|["']$/g, '')).filter(Boolean);
+  return (path.match(/(?:"[^"]*"|'[^']*')[^;]*|[^;]+/g) ?? []).map(entry => entry.replace(/^["']|["']$/g, '')).filter(Boolean);
 }
 /** Whether a path names the same place from every working directory. On Windows "\tools" is absolute too, but takes its drive from there. */
 export function isFixedPath(path: string, platform = sep === '\\' ? 'win32' : 'posix'): boolean {
   return platform === 'win32' ? win32.isAbsolute(path) && win32.parse(path).root.length > 1 : posix.isAbsolute(path);
 }
-/** A copy of `env` with non-fixed PATH entries removed for a Windows batch shim child, leaving at most one PATH key.
- * Returns undefined when the environment can pass through unchanged, byte for byte. */
+/** Cleans a Windows PATH for cmd.exe: semicolons split entries unless between two double quotes,
+ * unclosed double quotes are ignored, double quotes and outer single quotes are removed, and only
+ * fixed non-empty entries remain (re-quoted if they contain a semicolon). */
+function cleanShimPath(raw: string): string {
+  const entries: string[] = [];
+  let entry = '', quoted = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '"') {
+      if (quoted) quoted = false;
+      else if (raw.indexOf('"', i + 1) !== -1) quoted = true;
+    } else if (ch === ';' && !quoted) {
+      entries.push(entry);
+      entry = '';
+    } else {
+      entry += ch;
+    }
+  }
+  entries.push(entry);
+  return entries
+    .map(part => part.replace(/^'|'$/g, ''))
+    .filter(part => part && isFixedPath(part))
+    .map(part => part.includes(';') ? `"${part}"` : part)
+    .join(';');
+}
+/** A copy of `env` with non-fixed and empty PATH entries removed for a Windows batch shim child,
+ * leaving at most one PATH key. Returns undefined when the environment can pass through unchanged. */
 function shimEnvironment(env: Environment): Record<string, string | undefined> | undefined {
   const pathKeys = Object.keys(env).filter(key => key.toUpperCase() === 'PATH' && env[key] !== undefined);
-  if (pathKeys.length === 0) return undefined;
-  const raw = envValue(env, 'PATH', 'win32') ?? '';
-  const rawTokens = raw.match(windowsPathToken) ?? [];
-  const fixed = windowsPathEntries(raw).filter(entry => isFixedPath(entry));
-  if (pathKeys.length === 1 && fixed.length === rawTokens.length) return undefined;
+  const inherited = pathKeys.length === 0;
+  // Without a defined PATH in env, libuv gives the child this process's PATH unchanged.
+  const raw = envValue(inherited ? process.env : env, 'PATH', 'win32');
+  if (raw === undefined) return undefined;
+  const next = cleanShimPath(raw);
+  if (next === raw && (inherited || pathKeys.length === 1)) return undefined;
   const cleaned: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(env)) {
     if (key.toUpperCase() !== 'PATH') cleaned[key] = value;
   }
-  cleaned.PATH = fixed.map(entry => entry.includes(';') ? `"${entry}"` : entry).join(';');
+  cleaned.PATH = next;
   return cleaned;
 }
 function executable(command: string, env: Environment, cwd: string): string {
