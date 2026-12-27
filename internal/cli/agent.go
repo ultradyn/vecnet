@@ -749,7 +749,10 @@ func unknownAgentKind(cmd, kind string, specs []onboarding.KindSpec) error {
 		seen[safe] = true
 		allowed = append(allowed, safe)
 	}
-	msg := cmd + ": unknown kind " + displayText(kind)
+	msg := cmd + ": unknown kind"
+	if safe := strings.TrimSpace(displayText(kind)); safe != "" {
+		msg += " " + safe
+	}
 	if len(allowed) > 0 {
 		msg += "; allowed: " + strings.Join(allowed, ", ")
 	}

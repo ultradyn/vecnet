@@ -551,6 +551,39 @@ func TestExpiredThreadUnreadableExpiryFallsBackCleanly(t *testing.T) {
 		}
 	})
 
+	t.Run("a stored expires_at that the hub cannot read is not explained a second time", func(t *testing.T) {
+		env := testhub.Start(t)
+		_, aSec := env.NewPeer("session", "Alice")
+		b, bSec := env.NewPeer("session", "Bob")
+		alice := profileUser(t, env.URL, aSec)
+		bob := profileUser(t, env.URL, bSec)
+
+		// RFC 3339, but without the milliseconds that the hub writes and requires.
+		const stored = "2099-01-01T00:00:00Z"
+		sent := alice.send(b, "expiry without milliseconds", "--wake")
+		if _, err := env.Hub.DB.Exec(`UPDATE messages SET body = json_set(body, '$.loop.expires_at', ?) WHERE msg_id = ?`, stored, sent.MessageID); err != nil {
+			t.Fatal(err)
+		}
+
+		code, _, errs := bob.run("reply", sent.MessageID, "--thread", sent.ThreadID, "hi", "--wake")
+		if code != 2 || strings.Contains(errs, stored) || strings.Count(errs, "new thread") != 1 {
+			t.Errorf("reply = exit %d %q, want 2 and the closed-thread advice once, without %s", code, errs, stored)
+		}
+
+		replies := relayOK(t, bob, []string{
+			relayInit("2025-11-25"),
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+			relayCall(2, "vecnet_reply", map[string]any{
+				"message_id": sent.MessageID, "text": "hi", "priority": "wake", "idempotency_key": "no-ms-mcp-reply",
+			}),
+		})
+		relayIDs(t, replies, 1, 2)
+		if got := string(replies[1].Result); strings.Contains(got, "closed at "+stored) || strings.Count(got, "new thread") != 2 {
+			// Once in content[0].text and once in structuredContent.error.message.
+			t.Errorf("MCP reply = %s, want the closed-thread advice once in text and structuredContent", got)
+		}
+	})
+
 	t.Run("older hub with unreadable expires_at falls back without interpolating it", func(t *testing.T) {
 		const (
 			thrID = "thr_01ARZ3NDEKTSV4RRFFQ69G5FAV"

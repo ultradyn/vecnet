@@ -69,6 +69,20 @@ func TestUnknownKindErrorsNameAllowedValues(t *testing.T) {
 		}
 	})
 
+	t.Run("a blank kind leaves no gap in the message", func(t *testing.T) {
+		h := newAgentHub(t, func() []onboarding.KindSpec { return onboarding.Specs() })
+		u := agentOperator(t, h.srv.URL)
+		for _, args := range [][]string{
+			{"agent", "kinds", "--kind", "   "},
+			{"agent", "kinds", "--kind", "\n"},
+			{"agent", "add", "--kind", "   ", "--name", "n"},
+		} {
+			if code, _, errs := u.run(args...); code != 1 || !strings.Contains(errs, ": unknown kind; allowed: session") {
+				t.Errorf("%q = exit %d %q, want 1 and no gap before the allowed kinds", args, code, errs)
+			}
+		}
+	})
+
 	t.Run("agent kinds empty list omits empty allowed suffix", func(t *testing.T) {
 		h := newAgentHub(t, func() []onboarding.KindSpec { return nil })
 		u := agentOperator(t, h.srv.URL)

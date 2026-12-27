@@ -1515,12 +1515,10 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 }
 
 // expiredThreadHint returns closed-thread advice and the sanitized expiry
-// timestamp (if present and parseable) from details.
+// timestamp from details, if it is one that the hub itself can read.
 func expiredThreadHint(details map[string]any, nextStep string) (hint, when string) {
 	if exp, ok := details["expires_at"].(string); ok {
 		if _, err := envelope.ParseTime(exp); err == nil {
-			when = strings.TrimSpace(displayText(exp))
-		} else if _, err := time.Parse(time.RFC3339Nano, exp); err == nil {
 			when = strings.TrimSpace(displayText(exp))
 		}
 	}
