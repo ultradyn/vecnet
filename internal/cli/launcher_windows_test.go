@@ -1321,11 +1321,10 @@ const dir=dirname(fileURLToPath(import.meta.url)),first=!existsSync(join(dir,'ru
 	task := scheduler.definition(def)
 	task.Name = "vecnet-test-" + launcherTempName("")
 	task.Arguments = launcherHostArguments + launcherEncodePowerShell(launcherTestQuickHost(t, def))
-	began, limit := time.Now(), 18*time.Second
+	began := time.Now()
 	last := began.Add(30 * time.Second)
 	if end, ok := t.Deadline(); ok && end.Add(-10*time.Second).Before(last) { // which the cleanup needs
 		last = end.Add(-10 * time.Second)
-		limit = min(limit, last.Sub(began)-6*time.Second)
 	}
 	ctx, cancel := context.WithDeadline(t.Context(), last)
 	defer cancel()
@@ -1361,6 +1360,8 @@ const dir=dirname(fileURLToPath(import.meta.url)),first=!existsSync(join(dir,'ru
 		t.Fatalf("registered as %+v", state)
 	}
 	state = call("restart", state)
+	// Registering a task alone has taken over 9 s. 6 s are kept for the question below.
+	started, limit := time.Now(), min(18*time.Second, time.Until(last)-6*time.Second)
 	var second uint32
 	for {
 		raw, _ := os.ReadFile(filepath.Join(dir, "runs.txt"))
@@ -1369,7 +1370,7 @@ const dir=dirname(fileURLToPath(import.meta.url)),first=!existsSync(join(dir,'ru
 			fmt.Sscan(lines[1], &second)
 			break
 		}
-		if time.Since(began) < limit && sleepCtx(ctx, 100*time.Millisecond) {
+		if time.Since(started) < limit && sleepCtx(ctx, 100*time.Millisecond) {
 			continue
 		}
 		asked := time.Now()
@@ -1723,8 +1724,12 @@ func TestLauncherWindowsInstallOfALauncherThatEnds(t *testing.T) {
 	}
 	// What the advice says has to work while the task goes on.
 	manager.restartErr, manager.state.Active, manager.state.Waiting = nil, true, true
-	if code, _, errs := f.run(t, args...); code != 0 {
+	code, _, errs := f.run(t, args...)
+	if code != 0 {
 		t.Fatal(errs)
+	}
+	if !strings.Contains(errs, "is still running what it was started with") {
+		t.Errorf("nothing says that the task still starts the old definition: %s", errs)
 	}
 	if code, _, errs := f.run(t, "check"); code != 0 {
 		t.Fatal(errs)
