@@ -75,28 +75,41 @@ become cheaper, or had stalled once, and their old hints kept space free that th
 slower tests needed. Attempt 2 of the last run was not used for the refresh.
 Replaying its costs lowers the modeled longest lane from 111s to 92s on x64 and
 from 109s to 92s on ARM64; the worst group stays near 33s and 30s.
-The newest refresh is for both platforms, from the first two complete runs after
+The refresh after that was for both platforms, from the first two complete runs after
 the Windows tests moved to the work disk, attempt 1 of each: 51740756785
-(`00db9bd6`) and 51741311268 (`98d6668c`). It keeps the larger of hint and
-measurement for each root, and no hint falls. Each run was replayed with hints
+(`00db9bd6`) and 51741311268 (`98d6668c`). It kept the larger of hint and
+measurement for each root, and no hint fell. Each run was replayed with hints
 refreshed from the other one, so that no run judged its own times. The modeled
-longest Windows lanes fall from 58s and 54s to 54s and 45s on x64, and from 49s and
+longest Windows lanes fell from 58s and 54s to 54s and 45s on x64, and from 49s and
 54s to 48s and 47s on ARM64. Replacing all Windows hints by the new times did worse
-than keeping the larger in all four cases, probably because times of single runs
+than keeping the larger from only two runs, because times of single runs
 vary: a tenth of the roots over half a second took at least 44% longer in the
 second run than in the first.
-The hints of 67 newer tests, those of hooks and claims on a slow line, come from a
+The hints of 67 newer tests, those of hooks and claims on a slow line, came from a
 development machine and not from CI: the slowest of three passes, for Windows under
-Wine. These tests consist mostly of fixed waits. The next refresh may raise them.
+Wine. These tests consist mostly of fixed waits.
+The newest refresh replaces both platforms' hints from five complete work-disk runs,
+attempt 1 of each: 52159579456 (`df09485b`), 52160742165 (`bf1255ea`), 52161336309
+(`ae833d66`), 52167651883 (`cf7b1ee6`) and 52168421608 (`cf7b1ee6`). Each root that
+ran takes the second largest of its complete PASS times (Windows: x64 and ARM64
+together, up to ten passes; Linux: up to five passes), floored at 0.01s; absent
+roots and all other fields stay unchanged. This adds 52 Windows and 64 Linux roots,
+raises 432 and 1,086, and intentionally lowers 2,655 Windows and 1,355 Linux hints
+whose stale system-disk maxima (roughly three times too high and unevenly so) skewed
+lane totals. Together with lane-first Windows placement (`windowsGroupTargetSeconds`
+= 20s in `schedule.mjs`), held-out replay (four runs planning the fifth) lowers the
+longest Windows x64 lane from 79, 79, 71, 74, 100s to 62, 59, 58, 59, 68s and ARM64
+from 81, 84, 82, 80, 67s to 57, 62, 55, 60, 56s, with the longest single Windows
+group unchanged at 36s (48.5s at 1.35x, below the 51.5s step owner).
 The file retains source/run/attempt, log SHA256 and metadata receipts. Placement
 estimates do not establish native throughput or waive the strict acceptance gates.
 
 Lane 0 group 1 of each platform prints how many discovered roots have no hint,
-and raises a workflow warning, not a failure, from 5%. To refresh, import a
-complete recent run into a separate file as below, then keep the larger of the
-old and new value for each root. Lower a hint only when several runs on both
-platforms stay far below it, as above. Never replace `go-timings.json` with the raw
-output: that drops the retained maxima and `rootHintAdjustments`.
+and raises a workflow warning, not a failure, from 5%. To refresh, import complete
+recent runs and either keep the larger hint per root or, when refreshing from at
+least five runs on the current runner disk, take the second largest complete PASS
+per root as above. Never replace `go-timings.json` with a single raw run: that drops
+retained metadata and `rootHintAdjustments` and amplifies single-run variance.
 
 Replay with `node scripts/ci/go-profile.mjs DIRECTORY OUTPUT SOURCE_SHA RUN_ID
 ATTEMPT [INVENTORY_JSON]`. Without inventory the importer emits root costs only,
@@ -179,7 +192,9 @@ isolation, root filter and deadlines. The repair root still runs all four
 original cases together, alone in its existing group slot: R16 recorded a
 27.95s repair PASS, then the ordinary tail ran out of the 53s group budget.
 Windows placement evaluates the serial prefix plus a six-worker packet
-makespan, with a soft 37s target and lane-total balancing. This is not a limit
+makespan, balancing whole lane totals first while each group stays within a
+soft 20s target (`windowsGroupTargetSeconds`) so lanes finish together without
+pushing any step near the 51.5s Windows owner. This is not a limit
 or a forecast. All-15 launcher-fixture caller serialization was rejected in
 replay because its stressed bins exceed the owner. Untested contention and
 native queue/acceptance remain open; Linux placement is unchanged. The R21
@@ -196,8 +211,8 @@ policy, not assuming the cold Release bin will pass or meet the budget.
 
 Each platform's consumers wait only for its matching producer, not the
 slowest of all three compile jobs. YAML step/strategy anchors share identical
-commands, not coverage exceptions. There are 35 executed jobs including acceptance
-(34 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
+commands, not coverage exceptions. There are 46 executed jobs including acceptance
+(45 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
 in 351s, with a 60s Linux Node artifact download and a failing ARM Go group.
 The critical path was ARM Go lane 4, then acceptance; Linux Go started up to
 49s after its producer and also finished late. Replaying the same R12 PASS
@@ -208,10 +223,10 @@ lands around 352s. Linux 4/6 and Windows 8 lanes did not support a sub-300s
 run in the queue model, and alternative packet caps offered little ARM gain.
 Job count, packet caps, isolation and all deadlines are unchanged. These
 models are not a native pass or evidence that the clipboard failure is fixed.
-Source producers retain full discovery. Native Go, package and acceptance
-consumers restore source from their producer artifacts; Node/E2E retain sparse
-checkouts. Non-tag assembly checkout is shallow; pushed version tags retain
-full ancestry. Actual native
+Source producers retain full discovery. Native Go, package, acceptance and
+Windows Node/E2E consumers restore source from their producer artifacts; Linux
+Node/E2E retain sparse checkouts. Non-tag assembly checkout is shallow; pushed
+version tags retain full ancestry. Actual native
 completion under 300s and every step under 60s remain mandatory and unproven.
 New roots/examples/fuzz seeds and small/no-test packages remain conserved.
 Disposable testhub/preference stores copy a closed fully migrated image into
@@ -241,9 +256,16 @@ lanes took 60s to 95s in run 51737857787, with this change, and 90s to 150s in
 run 51734304442, before it. Two things are no longer covered outside the package
 tests: a launcher or runtime below C:\Users, and in the Node and e2e jobs a
 temporary path with a short 8.3 name.
-Most Windows timing hints still come from the system disk and are about three
-times too high. Placement mostly compares hints with each other, so this matters
-little. Do not reset them from a few runs: see the last refresh above.
+Windows timing hints were refreshed from five work-disk runs using the second
+largest complete PASS across x64 and ARM64 (up to ten passes per root, floored
+at 0.01s) and paired with lane-first Windows placement (`windowsGroupTargetSeconds`
+= 20s): stale system-disk maxima were roughly three times too high and unevenly
+so, which left trial 2's longest x64 Go lane at 156s while the others finished
+in 71 to 101s. Changing the planner without refreshing the hints makes lane
+balance worse. In held-out replay (four runs planning the fifth), both together
+lower the longest x64 lane from 79, 79, 71, 74, 100s to 62, 59, 58, 59, 68s and
+ARM64 from 81, 84, 82, 80, 67s to 57, 62, 55, 60, 56s, keeping the longest
+single group unchanged at 36s.
 
 Node file discovery remains exhaustive. Measured file costs place whole files
 across twelve groups with a positive fallback for unknown files. A hosted Linux or
@@ -260,10 +282,10 @@ registration fails closed for review, not silently losing coverage. Each child
 reports registered/selected counts and file elapsed time; all errors drain the
 other worker and propagate. E2E files retain original whole-file grouping.
 
-The web UI tests (`internal/ui/jstest/`) run as one step of the Linux Node job.
-The Windows Node jobs share its step list but skip that step: the UI is plain
-JavaScript and the same on every platform. It needs no job of its own, so the
-job count is unchanged.
+The web UI tests (`internal/ui/jstest/`) run in their own Linux job
+(`test-node-ui (ubuntu-24.04)`) with no upstream dependency, using the idle
+runners beside `target` and `test-compile-*`. The UI is plain JavaScript and
+the same on every platform, so Windows does not repeat it.
 
 Four independent target builds produce exact-source/version/toolchain/hash
 receipts and all eight CLI/hub binaries. Node/E2E reuse those fresh matching
@@ -574,13 +596,29 @@ workers; the current hosted ordinary pool is documented above. Producer compilat
 and all time/coverage/source gates are unchanged. Full native acceptance is
 required; these focused comparisons do not establish the overall300s budget.
 
-Node/E2E checkouts retain complete connectors, internal, scripts, docs/protocol
-and npm directories plus root files. Discovery still sees all connector test
-files, backend fixtures, embedded protocol schemas and cross-platform scripts;
-unrelated documentation screenshots are omitted from these consumers. Target
-producers retain cmd, internal, connectors, scripts/ci, scripts/npm and npm,
-including the Go package that embeds connector assets. Test producers retain bench, cmd,
-internal, connectors, docs/protocol, scripts/ci and scripts/npm. Every Go package
+Linux connector and E2E checkouts retain `connectors`, `docs/protocol`,
+`internal/envelope`, `npm` and `scripts` plus root files. `test-node-linux`
+checks out `.github/workflows`, `connectors`, `internal/testfixture`, `npm` and
+`scripts` (running the pinned Go toolchain and `Test compiled Go execution
+conservation`, moved out of `test-compile-linux` so Linux Go lanes start
+earlier); `test-node-ui` retains `connectors`, `docs/protocol`, `internal` and
+`scripts` because its contract tests read fixtures across `internal/`
+subpackages. Windows `test-node` (`test-node-windows-x64` and
+`test-node-windows-arm`), `test-node-windows-extra` and Windows `test-e2e` skip
+`actions/checkout` (saving 8–10s on x64 and 14–18s on ARM64) and restore the
+`node` scope (`.github/workflows`, `connectors`, `docs/protocol`,
+`internal/envelope`, `npm` and `scripts`, plus root and ancestor files) from
+`dist/node-source/<platform>` inside their matching `native-win32-*` artifact,
+preserving `git config --global core.autocrlf false` and revision/SHA-256
+verification. Discovery still sees all connector test files, backend fixtures,
+embedded protocol schemas and cross-platform scripts; unrelated Go packages and
+documentation screenshots are omitted from connector consumers. Target producers
+retain `.github/workflows`, `cmd`, `internal`, `connectors`, `docs/protocol`,
+`scripts` and `npm` (mirrored in `go-cache.yml`) so Windows `target` jobs stage
+the `node` source archive beside `dist/targets` without remote fetches, while
+`build` downloads `native-*` into `dist`, assembles only `dist/targets` and
+never ships `dist/node-source`. Test producers retain `bench`, `cmd`, `internal`,
+`connectors`, `docs/protocol`, `scripts/ci` and `scripts/npm`. Every Go package
 and embedded asset remains present, and the source archive still selects from
 the complete committed Git tree. Root files and cone ancestors are retained.
 At R26 these producer checkouts contain 20–27 MB of the 155 MB tree; full
@@ -588,49 +626,88 @@ checkout included 86 MB of documentation and 42 MB of scratch files. This
 reduces transferred input, without establishing a native runtime guarantee.
 
 
-R16 source staging replaces each native Go consumer checkout with a
-producer-created archive of the same sparse source trees, ancestor files and
-root files. The archive uses the immutable source revision and preserves Git
-blob bytes, including hidden root fixtures. The same-run test artifact carries
-a standalone Node bootstrap and a receipt binding the archive's revision and
-SHA-256; restore rejects mismatches before native tar extraction. Git remains
-installed for tests which create their own repositories and worktrees. The
-source checkout's `.git` directory is not required by the native Go tests.
+R16 source staging replaces each native Go consumer checkout (and now Windows
+Node/E2E checkouts) with a producer-created archive of the same sparse source
+trees, ancestor files and root files. The archive uses the immutable source
+revision and preserves Git blob bytes, including hidden root fixtures. The
+same-run artifact carries a standalone Node bootstrap and a receipt binding the
+archive's revision and SHA-256; restore rejects mismatches before native tar
+extraction. Git remains installed for tests which create their own repositories
+and worktrees. The source checkout's `.git` directory is not required by the
+native Go or Windows Node/E2E tests.
 
 Windows Go consumers use the runner's existing Node for this plain JavaScript
 source restore, then `native-node.mjs` selects a cached canonical Node 24 and
 verifies its actual version, native architecture and platform before publishing
-PATH. This avoids npm/yarn version discovery in jobs that only require Node.
-A missing or mismatched cache fails explicitly. Earlier unloaded measurements
-were 8–9s for selection versus 6–7s for setup-node; R23's critical setup-node
-steps took 29s and 22s. The change targets that startup variance and does not
-establish a median speedup or a successful overall budget.
+PATH. `test-node-ui`, `test-node-linux-extra`, `test-node-windows-extra` and
+`test-e2e` (like `accept` and Windows package tests) use the same selector,
+while `test-node-linux`, `test-node-windows-x64` and `test-node-windows-arm`
+keep `actions/setup-node` (before download and source restore on Windows) for
+their npm guard tests. This avoids npm/yarn version discovery in jobs that only
+require Node. A missing or mismatched cache fails explicitly. Earlier unloaded
+measurements were 8–9s for selection versus 6–7s for setup-node; R23's critical
+setup-node steps took 29s and 22s. The change targets that startup variance and
+does not establish a median speedup or a successful overall budget.
 
-On Linux, Node groups 0 to 4 run in `test-node-linux` with the helper guards
-and web UI tests, groups 5 to 7 run in `test-node-linux-extra` (which waits on
-`target` and `build` so it queues behind the Go test wave), and groups 8 to 11
-follow the four E2E groups. On Windows x64, groups 0 to 4 run with the guards
-and groups 5 to 11 follow E2E. On Windows ARM64, groups 0 to 5 run with the
-guards and groups 6 to 11 follow E2E. There were four groups until 2026-12-26,
-when a slow Linux runner took 50 of the 53 seconds for one, five until
-2026-12-27, when one ran out of time (run 52041830589), and six until
-2026-12-28, when a slow Windows x64 runner cut off group 3 of 6 at 51.5s
-(run 52146757493) and a slow Linux `test-e2e` job stretched run 52146024279 to
-278s. R26's previous x64 layout put all
-four Node groups after E2E, producing a 209s job and the final test completion
-at +314s. Returning groups 0 and 1 to the Node job moves 52s in that fixed
-duration comparison; package eligibility also moves later and runner queues
-still require native measurement. All groups,
-platforms, shards and assertions remain admitted once, and `audit.mjs` enforces
-every required Node/E2E job name and completed group step alongside the Go
-lanes. Actual native completion below 300 seconds and individual steps below
-60 seconds are still required.
+On Linux, `test-node-linux` (helper guards, offline Codex busy tests and the
+compiled Go execution conservation tests moved from `test-compile-linux`),
+`test-node-ui` (web UI tests) and five two-group `test-node-linux-extra` jobs
+(groups 0 to 9) run with no upstream dependency, using runners that otherwise
+sit idle beside `target` and `test-compile-*`. Only
+`connectors/launcher/test/windows-platform.test.ts` invokes `vecnet` during
+Linux connector unit tests; `node-schedule.mjs` pins it on Linux to the groups
+of `test-e2e (ubuntu-24.04)` (groups 10 and 11), which still installs the fresh
+`native-linux-x64` binary. On Windows x64, groups 0 and 1 run in
+`test-node (windows-2025)` with the guards, groups 2 to 7 run in three
+two-group `test-node-windows-extra` jobs, and groups 8 to 11 follow E2E. On
+Windows ARM64, groups 0 to 3 run in `test-node (windows-11-arm)` with the
+guards, groups 4 to 7 run in two two-group `test-node-windows-extra` jobs, and
+groups 8 to 11 follow E2E. There were four groups until 2026-12-26, when a slow
+Linux runner took 50 of the 53 seconds for one, five until 2026-12-27, when one
+ran out of time (run 52041830589), and six until 2026-12-28, when a slow
+Windows x64 runner cut off group 3 of 6 at 51.5s (run 52146757493) and a slow
+Linux `test-e2e` job stretched run 52146024279 to 278s. Moving to twelve groups
+left `test-e2e (windows-2025)`, `test-e2e (windows-11-arm)` and
+`test-node (windows-11-arm)` long enough that preflight audit started at
+250–252s (runs 52159579456 at 252s, 52160742165 at 251s and 52161336309 at
+250s), past the 239s cutoff needed by the 61s tag publication reserve. Moving
+non-binary Linux jobs to Wave 1 leaves only six `target`-dependent jobs beside
+the Go wave (`build`, `test-e2e` on three runners, and the two Windows
+`test-node` jobs) once the short Wave-1 Linux jobs drain (with brief overlap
+when compiles finish early), allowing 14 of the 15 Go lanes to run concurrently
+on 20 runners instead of 13. All groups, platforms, shards and assertions
+remain admitted once, and `audit.mjs` enforces every required Node/E2E job name
+and completed group step alongside the Go lanes.
 
-The three Node platform jobs keep identical steps but expose completion
-milestones for package admission. Windows package gates wait for build, all
-three Go test producers and x64 Node completion, so every Go lane is eligible
-before Windows package gates claim runner slots. Linux package gates wait only
-for build, letting the two short Linux package jobs run in the idle window
-before the Go test wave instead of racing with it. Actual GitHub allocation,
-full native correctness and the strict overall budget remain required; the
+Two hosted trials of the initial 45-job layout (`cf7b1ee6`) showed large
+job-to-job variance (up to ~50% between runs): trial 1 (run 52167651883) began
+its preflight audit at 215s, whereas trial 2 (run 52168421608) began at 234s
+(with `test-go-windows-x64 (4)` running 156s against 71–101s on the other x64
+lanes), which on a version tag would be refused after the 4–5s global npm pin.
+The 46-job layout adds five targeted changes on top of that split: lane-first
+Windows Go balancing with refreshed five-run hints; source archive restore in
+Windows Node/E2E jobs; moving Go execution conservation out of
+`test-compile-linux` into `test-node (ubuntu-24.04)`; deferring
+`test-artifact-linux` until both `build` and `test-go-linux` complete so the
+two 24s Linux package jobs do not claim runners ahead of long Windows jobs; and
+replacing `test-node-windows-x64` as the post-Go gate with a lightweight Ubuntu
+gate job `test-go-queued` (`name: go-queued`, avoiding `audit.mjs`'s
+`test-go-*` lane prefix, needs all three `test-compile-*` jobs, no checkout).
+Both `test-artifact-windows` (`needs: [build, test-go-queued]`) and
+`test-node-windows-extra` (`needs: [target, build, test-go-queued]`) wait for
+that gate so all 15 Go lanes enter GitHub's queue before the seven post-Go
+Windows jobs even on cold-compile runs (eliminating the cold-compile tie where
+a fast `test-node (windows-2025)` finished before a 105s compile).
+
+Two hosted trials of the 46-job layout (`1022ace8`) began their preflight audit
+at 194s (run 52176812217) and 217s (run 52177382943).
+
+In random-speed queue simulations calibrated to the first two trials (4,000
+runs), tag runs refused at 20 runners / 19 runners / 20 runners with a cold Go
+cache / normal runs over 300s with a cold Go cache fall from 48% / 66% / 97% /
+11.5% on the 45-job layout to 11% / 27% / 79% / 1.2% with all five changes.
+With a cold Go cache most tag runs are still refused (nothing is published then
+and the run can be repeated); push a version tag only after the `go-cache.yml`
+run for its commit has finished. Actual GitHub allocation, full native
+correctness, and overall <300s / per-step <60s acceptance remain required; the
 dependency graph does not guarantee a queue order.
