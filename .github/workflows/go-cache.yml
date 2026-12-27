@@ -78,11 +78,12 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: |
+            .github/workflows
             cmd
             internal
             connectors
-            scripts/ci
-            scripts/npm
+            docs/protocol
+            scripts
             npm
       - name: Look for an entry with this exact key
         id: go-cache
