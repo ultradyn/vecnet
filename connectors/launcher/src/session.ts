@@ -976,7 +976,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   function waitUnread() {
     endBroken = undefined; cancelAttempts = 0;
     if (ending) store.set('ending', JSON.stringify(ending));
-    tryAgain(handle ? 1000 : launchWaitUntil !== undefined ? Math.max(1, launchWaitUntil - clock.now()) : 30_000);
+    tryAgain(handle ? 1000 : launchWaitUntil !== undefined ? Math.max(1, Math.min(LAUNCH_SETTLE_WAIT_MS, launchWaitUntil - clock.now())) : 30_000);
   }
   function tryAgain(ms: number) {
     if (!stopped) cancelRetry ??= clock.timer(ms, () => { cancelRetry = undefined; void serial(endNow).catch(() => {}); });
