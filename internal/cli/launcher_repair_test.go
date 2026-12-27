@@ -2845,4 +2845,3 @@ func TestLauncherRepairRefusesChangedUnitOrManifestWithCommand(t *testing.T) {
 		}
 	}
 }
-

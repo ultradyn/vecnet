@@ -830,16 +830,16 @@ func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 		failLines    int    // lines after the failed pass(es)
 		want         int
 	}{
-		"it did not happen":                                  {"exit 1", false, "", false, false, false, 0, 1},
-		"it did not happen, its user does":                   {"exit 1", false, "", true, false, false, 0, 0},
-		"it ended the launcher":                              {`printf failed > "$state/active"; exit 1`, false, "", false, false, false, 1, 1},
-		"it ended the launcher, later version":               {`printf failed > "$state/active"; exit 1`, false, "", false, false, true, 1, 0},
-		"it ended the launcher, came up during reload":       {`printf failed > "$state/active"; exit 1`, false, "", false, true, false, 1, 1},
-		"it was cut off before it":                           {"exit 1", true, "", false, false, false, 0, 1},
-		"it was cut off after the start":                     {"exit 1", true, "", true, false, false, 0, 1},
-		"it was cut off before it, then stopped":             {"exit 1", true, "inactive", false, false, false, 0, 0},
-		"it was cut off before it, then failed":              {"exit 1", true, "failed", false, false, false, 0, 0},
-		"it was cut off before it, then stopped, later":      {"exit 1", true, "inactive", false, false, true, 0, 0},
+		"it did not happen":                                   {"exit 1", false, "", false, false, false, 0, 1},
+		"it did not happen, its user does":                    {"exit 1", false, "", true, false, false, 0, 0},
+		"it ended the launcher":                               {`printf failed > "$state/active"; exit 1`, false, "", false, false, false, 1, 1},
+		"it ended the launcher, later version":                {`printf failed > "$state/active"; exit 1`, false, "", false, false, true, 1, 0},
+		"it ended the launcher, came up during reload":        {`printf failed > "$state/active"; exit 1`, false, "", false, true, false, 1, 1},
+		"it was cut off before it":                            {"exit 1", true, "", false, false, false, 0, 1},
+		"it was cut off after the start":                      {"exit 1", true, "", true, false, false, 0, 1},
+		"it was cut off before it, then stopped":              {"exit 1", true, "inactive", false, false, false, 0, 0},
+		"it was cut off before it, then failed":               {"exit 1", true, "failed", false, false, false, 0, 0},
+		"it was cut off before it, then stopped, later":       {"exit 1", true, "inactive", false, false, true, 0, 0},
 		"it was cut off before it, failed, came up on reload": {"exit 1", true, "failed", false, true, false, 0, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
