@@ -659,10 +659,11 @@ func TestWatchMonitorLostConnectionDuringPaceWait(t *testing.T) {
 	defer srv.Close()
 
 	clk := newPaceClock(time.Unix(1000, 0), 0)
+	sim := newMonitorSim(clk.nowReal)
 	out := new(hookWatchOutput)
 	w := &watcher{
 		identityOff: true,
-		a:           &app{ctx: context.Background(), stdout: out, stderr: io.Discard},
+		a:           &app{ctx: context.Background(), stdout: io.MultiWriter(out, sim), stderr: io.Discard},
 		c:           newClient(srv.URL, "test"),
 		forMonitor:  true,
 		replayed:    true,
@@ -674,8 +675,10 @@ func TestWatchMonitorLostConnectionDuringPaceWait(t *testing.T) {
 	if err := w.run(); !errors.Is(err, errPeerDisabled) {
 		t.Fatalf("run = %v, want errPeerDisabled", err)
 	}
-	if clk.sleepCount() == 0 {
-		t.Fatal("expected pace wait between two 2000-char frames")
+	sim.flush()
+	if sim.cut != 0 || sim.dropped != 0 {
+		t.Fatalf("monitor lost or cut frames around reconnect: cut=%d dropped=%d batches=%d sleeps=%d",
+			sim.cut, sim.dropped, len(sim.delivered), clk.sleepCount())
 	}
 	for _, want := range []string{"drop-1", "drop-2", "after-reconnect"} {
 		if strings.Count(out.String(), want) != 1 {
