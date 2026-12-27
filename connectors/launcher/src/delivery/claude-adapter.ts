@@ -905,8 +905,12 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       return;
     }
     if (!page || !Array.isArray(page.events)) throw new Error('candidates_unavailable');
-    const unacked = paused.has(row.binding_key) ? await unackedOf(row, page.events.slice(0, STAGE_BATCH).map(obj)
-      .filter(({ type, priority, deliveryId }) => type === 'delivery' && priority === 'wake' && DELIVERY.test(deliveryId ?? '') && !index.ids.has(deliveryId))
+    // Same condition as recoverScope(): skip the ack check while nothing can be
+    // started, and only ask about kind "message" wakes that staging will consider.
+    const checkAcks = paused.has(row.binding_key) && !starts.waiting();
+    const unacked = checkAcks ? await unackedOf(row, page.events.slice(0, STAGE_BATCH).map(obj)
+      .filter(({ type, kind, priority, deliveryId }) =>
+        type === 'delivery' && kind === 'message' && priority === 'wake' && DELIVERY.test(deliveryId ?? '') && !index.ids.has(deliveryId))
       .map(event => event.deliveryId)) : undefined;
     const existing = index.ids;
     // The delay of an earlier claim can end during that read. The pass that its end
@@ -970,11 +974,12 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     }
     progress.cursor = cursor;
     kv.set(scopeKey, JSON.stringify(progress));
-    // Not while an earlier claim waits: that one is checked again before it goes out.
-    if (!earlier && page.events.length < STAGE_BATCH && cursor === (page.events.at(-1)?.cursor ?? cursor)) paused.delete(row.binding_key);
+    // Not while nothing can be started or an earlier claim waits: those are
+    // checked again by recoverScope() before anything goes out.
+    if (checkAcks && !earlier && !starts.waiting() && page.events.length < STAGE_BATCH && cursor === (page.events.at(-1)?.cursor ?? cursor)) paused.delete(row.binding_key);
     // Fully staged work is attempted even when later staging stalled: the
     // stall stops the window, it does not strand already-reserved claims.
-    if (!earlier) for (const { claim, raw } of staged) await attempt(row, claim, raw);
+    if (!earlier && !starts.waiting()) for (const { claim, raw } of staged) await attempt(row, claim, raw);
     if (stalled) throw new Error('stalled_unknown_event');
   }
 

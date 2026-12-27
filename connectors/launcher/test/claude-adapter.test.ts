@@ -1164,6 +1164,117 @@ test('a send that could not check its binding is sent later, but not for a messa
   assert.equal(claim(2)!.disposition, 'attempted'); assert.notEqual(claim(1)?.disposition, 'attempted'); assert.equal(count(f, 'claude_delivery_disposition'), 1);
 });
 
+test('stageScope skips the ack check while starts are backing off, keeps staging in order, and keeps the pause until recoverScope checks', async t => {
+  let ready = false;
+  const sent: number[] = [];
+  const { h, fetchAckWindow } = ackedHub();
+  const { f, s, wake } = shortage(t, {
+    fetchAckWindow,
+    transport: async frame => {
+      if (!ready) return { notStarted: true, reason: 'config', unread: true };
+      sent.push(Number(frame.messageId.slice(4)));
+      return 0;
+    },
+  });
+  f.adapter.start(); await settle();
+  // Fail d5 four times so paused is set and starts backoff reaches 8 s.
+  h.unacked = [5, 3, 4, 2];
+  await wake(5);
+  await seconds(f, 7); // failures at 0s (1s), 1s (2s), 3s (4s), 7s (8s backoff -> waiting until 15s)
+  // During the 8s backoff, d5 and d4 are acked and the ack endpoint fails.
+  h.unacked = [3, 2];
+  h.fails = true;
+  const readsBefore = h.reads;
+  // New wakes with falling delivery IDs arrive across multiple passes while starts.waiting() is true.
+  await wake(3);
+  await wake(4);
+  await wake(2);
+  assert.equal(h.reads, readsBefore, 'stageScope must not query ack window while starts.waiting()');
+  assert.deepEqual(givenUp(f), [], 'pause must not be given up while starts.waiting()');
+  assert.deepEqual(
+    [5, 3, 4, 2].map(n => f.kv.claim('dly_' + ulid(n))?.state),
+    ['reserved', 'reserved', 'reserved', 'reserved'],
+    'new wakes are still staged while starts.waiting()',
+  );
+  // Transport and ack endpoint recover before the 8s backoff ends.
+  ready = true; h.fails = false;
+  await seconds(f, 9);
+  assert.deepEqual(sent, [3, 2], 'acked wakes stay unsent; unacked ones go out in arrival order');
+  assert.deepEqual(givenUp(f), []);
+  assert.equal(f.kv.claim('dly_' + ulid(5)), undefined);
+  assert.equal(f.kv.claim('dly_' + ulid(4)), undefined);
+});
+
+test('pause stays when starts are backing off even if observeAcks retired the earlier waiting claim', async t => {
+  let ready = false;
+  const sent: number[] = [];
+  const { h, fetchAckWindow } = ackedHub();
+  const { f, wake } = shortage(t, {
+    fetchAckWindow,
+    transport: async frame => {
+      if (!ready) return { notStarted: true, reason: 'config', unread: true };
+      sent.push(Number(frame.messageId.slice(4)));
+      return 0;
+    },
+  });
+  f.adapter.start(); await settle();
+  // Fail d1 6 times (delays 1+2+4+8+15+30 = 60s) so starts enters a 60s wait right after 60s.
+  h.unacked = [1, 2, 3];
+  await wake(1);
+  await seconds(f, 61);
+  // Now starts.waiting() is true (60s wait) and >=60s elapsed since first observeAcks.
+  // Ack d1 so observeAcks retires d1 on the next pass, leaving earlier=false while starts.waiting() is still true.
+  h.unacked = [2, 3];
+  await wake(2);
+  assert.equal(f.kv.claim('dly_' + ulid(1)), undefined, 'observeAcks retired d1 while starts.waiting()');
+  assert.equal(f.kv.claim('dly_' + ulid(2))?.state, 'reserved', 'd2 staged while starts.waiting()');
+  assert.deepEqual(sent, []);
+  // d2 is acked during the remaining starts backoff; d3 arrives too.
+  h.unacked = [3];
+  await wake(3);
+  assert.deepEqual(sent, []);
+  ready = true;
+  await seconds(f, 65);
+  assert.deepEqual(sent, [3], 'd2 staged while starts.waiting() with earlier=false must still be checked by recoverScope');
+});
+
+test('stageScope ack check ignores non-message wake deliveries', async t => {
+  const { h, fetchAckWindow } = ackedHub();
+  const { f, s } = shortage(t, { fetchAckWindow });
+  f.adapter.start(); await settle();
+  // Enter a pause via an unread snapshot.
+  f.setSnapshot([unreadRow()]);
+  await seconds(f, 11);
+  // Hub holds >5 pages (1100 events) of older unacked deliveries, NOT including the non-message wake below.
+  h.unacked = Array.from({ length: 1100 }, (_, i) => 200 + i);
+  const readsBefore = h.reads;
+  // Page has only non-message deliveries with priority 'wake' (e.g. approval_request, job_status).
+  s.events.push(
+    deliveryEvent('e1.1', 1, { kind: 'approval_request', priority: 'wake' }),
+    deliveryEvent('e1.2', 2, { kind: 'job_status', priority: 'wake' }),
+  );
+  f.setSnapshot([admittedRow()]);
+  await seconds(f, 11);
+  assert.equal(h.reads, readsBefore, 'non-message wake deliveries must trigger zero ack window reads');
+  assert.deepEqual(givenUp(f), [], 'non-message wake deliveries must never cause too_long giveUp');
+  assert.deepEqual(s.sent, []);
+
+  // Now mix an already-acked non-message wake with an unacked message wake on page 1 of the ack window.
+  f.setSnapshot([unreadRow()]);
+  await seconds(f, 11);
+  h.unacked = [3, ...Array.from({ length: 1100 }, (_, i) => 200 + i)];
+  const reads2 = h.reads;
+  s.events.push(
+    deliveryEvent('e1.3', 3, { kind: 'message', priority: 'wake' }),
+    deliveryEvent('e1.4', 4, { kind: 'approval_request', priority: 'wake' }),
+  );
+  f.setSnapshot([admittedRow()]);
+  for (let i = 0; i < 20 && !s.sent.length; i++) await seconds(f, 1);
+  assert.equal(h.reads - reads2, 1, 'stops after finding the message wake on page 1 without scanning for the non-message delivery');
+  assert.deepEqual(givenUp(f), []);
+  assert.deepEqual(s.sent, [3]);
+});
+
 test('a binding that cannot be read does not stop another one', async t => {
   const { f, wake, s } = shortage(t); f.adapter.start(); await settle();
   f.setSnapshot([admittedRow(), { ...unreadRow(), binding_key: 'cd'.repeat(32) }]); await seconds(f, 30);
