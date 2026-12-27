@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/localruntime"
 )
 
 // launcherUpgradeFixture is a launcher of 0.2.8 that 0.3.0 may upgrade by itself.
@@ -586,6 +588,77 @@ func TestLauncherUnaskedRestartIsNamedOnce(t *testing.T) {
 	again.At = now.Add(time.Second)
 	if got := a.unaskedStill([]launcherUnasked{one, two, one, two, again}); !slices.Equal(got, []launcherUnasked{one, two, again}) {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// repair --status (text and --json) and reportKeptRuntime drop expired and
+// superseded unasked-restart notices even when no new repair has run since.
+func TestLauncherRepairStatusFiltersExpiredUnasked(t *testing.T) {
+	home := t.TempDir()
+	env := map[string]string{"HOME": home, "USERPROFILE": home, "VECNET_LOCAL_MAINTENANCE": "0"}
+	a := &app{ctx: context.Background(), getenv: func(k string) string { return env[k] }, stdout: io.Discard, stderr: io.Discard}
+	// Register a project whose launcher is already at version 0.3.2 so an unasked
+	// restart notice for 0.3.1 is superseded.
+	proj := t.TempDir()
+	a.localProjectRoot = proj
+	supersededPath := filepath.Join(home, "superseded", "managed.json")
+	if err := os.MkdirAll(filepath.Dir(supersededPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(supersededPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.registerLocalArtifact(supersededPath, "launcher-profile", "0.3.2", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	expired := launcherUnasked{Launcher: filepath.Join(home, "old", "managed.json"), Version: "0.3.0", At: now.Add(-10 * 24 * time.Hour), Reason: "expired unasked notice"}
+	superseded := launcherUnasked{Launcher: supersededPath, Version: "0.3.1", At: now.Add(-time.Hour), Reason: "superseded unasked notice"}
+	active := launcherUnasked{Launcher: filepath.Join(home, "live", "managed.json"), Version: "0.3.1", At: now.Add(-2 * time.Hour), Reason: "active unasked notice"}
+	seed := localRepairReport{
+		localSetupResult: localSetupResult{State: "ready"},
+		Version:          localSoftwareVersion(),
+		AttemptedAt:      now,
+		Unasked:          []launcherUnasked{expired, superseded, active, active},
+	}
+	if err := a.writeLocalState("repair-status.json", mustLocalJSON(seed)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Text --status must filter without needing a new repair run.
+	var out, errs bytes.Buffer
+	if code := RunContext(t.Context(), []string{"repair", "--status"}, strings.NewReader(""), &out, &errs, func(k string) string { return env[k] }); code != 0 {
+		t.Fatalf("--status exit %d: %s", code, &errs)
+	}
+	if strings.Contains(out.String(), expired.Reason) || strings.Contains(out.String(), superseded.Reason) || strings.Count(out.String(), active.Reason) != 1 {
+		t.Fatalf("text --status did not filter Unasked:\n%s", &out)
+	}
+
+	// JSON --status must also filter Unasked.
+	out.Reset()
+	errs.Reset()
+	if code := RunContext(t.Context(), []string{"repair", "--status", "--json"}, strings.NewReader(""), &out, &errs, func(k string) string { return env[k] }); code != 0 {
+		t.Fatalf("--status --json exit %d: %s", code, &errs)
+	}
+	var got localRepairReport
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("decode --status --json: %v\n%s", err, &out)
+	}
+	if len(got.Unasked) != 1 || got.Unasked[0].Reason != active.Reason {
+		t.Fatalf("json --status Unasked = %+v, want only %q", got.Unasked, active.Reason)
+	}
+
+	// reportKeptRuntime must also filter last.Unasked instead of copying expired entries verbatim.
+	kept := &localruntime.KeptError{Installed: localruntime.Result{Version: "9.9.9"}, Active: true}
+	if err := a.reportKeptRuntime(kept); err != nil {
+		t.Fatalf("reportKeptRuntime: %v", err)
+	}
+	after, err := a.lastLocalRepair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Unasked) != 1 || after.Unasked[0].Reason != active.Reason {
+		t.Fatalf("reportKeptRuntime Unasked = %+v, want only %q", after.Unasked, active.Reason)
 	}
 }
 

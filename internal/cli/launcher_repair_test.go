@@ -2116,3 +2116,110 @@ func TestLauncherRepairWaitsOnceForAllProjects(t *testing.T) {
 		t.Fatalf("%d restarts, %d pending projects", n, waiting)
 	}
 }
+
+// An enabled launcher that is not running keeps its start command in
+// repair --status across later background repairs until it runs again; a
+// disabled launcher is not mentioned; a failed unit says so and names journalctl.
+func TestLauncherRepairKeepsStoppedLauncherNoteAcrossBackgroundPasses(t *testing.T) {
+	localPolicyBudget(t)
+	f, _, _, _, state := launcherUpgradeFixture(t, true)
+	write := func(name, val string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(state, name), []byte(val), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, errs bytes.Buffer
+		code := RunContext(t.Context(), args, strings.NewReader(""), &out, &errs, func(k string) string { return f.env[k] })
+		return code, out.String(), errs.String()
+	}
+	write("enabled", "enabled")
+	write("active", "failed")
+
+	// First pass upgrades the failed enabled launcher, resets failed -> inactive, and records the note.
+	if code, _, errs := run("repair", "--background"); code != 0 {
+		t.Fatalf("first repair exit %d: %s", code, errs)
+	}
+	code, status1, errs := run("repair", "--status")
+	if code != 0 || !strings.Contains(status1, "launcher install --write --start") || !strings.Contains(status1, "journalctl --user -u "+filepath.Base(f.paths.Unit)) {
+		t.Fatalf("after first repair (exit %d, err=%s):\n%s", code, errs, status1)
+	}
+	if n := strings.Count(status1, "launcher install --write --start"); n != 1 {
+		t.Fatalf("expected 1 start command line after upgrade, got %d:\n%s", n, status1)
+	}
+
+	// Next periodic background repair (current == target, inactive & enabled) must keep the start command.
+	if code, _, errs := run("repair", "--background"); code != 0 {
+		t.Fatalf("second repair exit %d: %s", code, errs)
+	}
+	code, status2, errs := run("repair", "--status")
+	if code != 0 || !strings.Contains(status2, "is enabled but not running") || !strings.Contains(status2, "launcher install --write --start") {
+		t.Fatalf("after second repair (exit %d, err=%s):\n%s", code, errs, status2)
+	}
+	if n := strings.Count(status2, "launcher install --write --start"); n != 1 {
+		t.Fatalf("expected 1 start command line on steady-state repair, got %d:\n%s", n, status2)
+	}
+
+	// Once the launcher runs, the next background repair drops the note.
+	write("active", "active")
+	if code, _, errs := run("repair", "--background"); code != 0 {
+		t.Fatalf("running repair exit %d: %s", code, errs)
+	}
+	code, status3, _ := run("repair", "--status")
+	if code != 0 || strings.Contains(status3, "launcher install --write --start") || strings.Contains(status3, "not running") {
+		t.Fatalf("while running, note stayed (exit %d):\n%s", code, status3)
+	}
+
+	// A disabled stopped launcher is not mentioned.
+	write("enabled", "disabled")
+	write("active", "inactive")
+	if code, _, errs := run("repair", "--background"); code != 0 {
+		t.Fatalf("disabled repair exit %d: %s", code, errs)
+	}
+	code, status4, _ := run("repair", "--status")
+	if code != 0 || strings.Contains(status4, "launcher install --write --start") || strings.Contains(status4, "not running") {
+		t.Fatalf("disabled launcher was mentioned (exit %d):\n%s", code, status4)
+	}
+
+	// A failed unit at current version says so and names journalctl, once.
+	write("enabled", "enabled")
+	write("active", "failed")
+	_, _, _ = run("repair", "--background")
+	code, status5, _ := run("repair", "--status")
+	if code != 0 || !strings.Contains(status5, "failed") || !strings.Contains(status5, "journalctl --user -u "+filepath.Base(f.paths.Unit)) || !strings.Contains(status5, "launcher install --write --start") {
+		t.Fatalf("failed unit at current version (exit %d):\n%s", code, status5)
+	}
+	if n := strings.Count(status5, "launcher install --write --start"); n != 1 {
+		t.Fatalf("expected 1 start command line for failed unit, got %d:\n%s", n, status5)
+	}
+
+	// Upgrade of an enabled launcher stopped before vs during pending upgrade emits one line, never two.
+	for wasActive, want := range map[bool]string{true: "stays stopped", false: "is enabled but not running"} {
+		t.Run(fmt.Sprintf("one_line_wasActive=%t", wasActive), func(t *testing.T) {
+			_, a2, proj2, art2, st2 := launcherUpgradeFixture(t, wasActive)
+			if err := os.WriteFile(filepath.Join(st2, "enabled"), []byte("enabled"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var notes []string
+			a2.repairNote = func(note string) { notes = append(notes, note) }
+			if wasActive {
+				launcherTestOnRestart(t, st2, "fail-reload", "")
+				if _, err := a2.repairLauncherArtifactFor(proj2, art2, true); err == nil {
+					t.Fatal("expected fail-reload")
+				}
+				os.Remove(filepath.Join(st2, "fail-reload"))
+				if err := os.WriteFile(filepath.Join(st2, "active"), []byte("inactive"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := a2.repairLauncherArtifactFor(proj2, art2, true); err != nil {
+				t.Fatal(err)
+			}
+			if len(notes) != 1 || !strings.Contains(notes[0], want) || !strings.Contains(notes[0], "launcher install --write --start") {
+				t.Fatalf("notes=%q want 1 containing %q", notes, want)
+			}
+		})
+	}
+}

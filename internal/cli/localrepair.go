@@ -556,7 +556,7 @@ func (a *app) lastLocalRepair() (localRepairReport, error) {
 // digest stop this copy from scheduling the same repair again.
 func (a *app) reportKeptRuntime(kept *localruntime.KeptError) error {
 	last, _ := a.lastLocalRepair()
-	report := localRepairReport{Temporary: last.Temporary, Deferred: last.Deferred, Unasked: last.Unasked, localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
+	report := localRepairReport{Temporary: last.Temporary, Deferred: last.Deferred, Unasked: a.unaskedStill(last.Unasked), localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
 		Runtime: &localRepairRuntime{Version: kept.Installed.Version, Release: kept.Installed.Release, Unit: kept.Installed.Unit}}
 	if !kept.Active {
 		report.State = "pending"
@@ -1075,6 +1075,7 @@ func (a *app) cmdLocalRepair(args []string) error {
 		if notes := a.hookRollbackNotes(); notes != "" {
 			report.Reason = joinLocalReasons(report.Reason, notes)
 		}
+		report.Unasked = a.unaskedStill(report.Unasked)
 		if a.json {
 			return a.emitValue(report)
 		}

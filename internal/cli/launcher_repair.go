@@ -121,7 +121,10 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 	// the upgrade to a newer version, goes on from there; the final check never does.
 	down := state.Active == "failed" && values["SubState"] == "failed" || state.Active == "activating" && strings.HasPrefix(values["SubState"], "auto-restart")
 	if down && !recoveringActive {
-		return state, fmt.Errorf("the launcher service does not stay up; look at its journal, then run %s", launcherInstallCommand(meta, true))
+		if state.Active == "failed" {
+			return state, fmt.Errorf("the launcher service failed and does not stay up; `journalctl --user -u %s` says why; then run %s", filepath.Base(meta.UnitPath), launcherInstallCommand(meta, true))
+		}
+		return state, fmt.Errorf("the launcher service does not stay up; `journalctl --user -u %s` says why; then run %s", filepath.Base(meta.UnitPath), launcherInstallCommand(meta, true))
 	}
 	if (state.Active != "active" || values["SubState"] != "running") && (state.Active != "inactive" || values["SubState"] != "dead") && !down {
 		return state, errors.New("launcher service state is uncertain; require active/running or inactive/dead")
@@ -995,6 +998,9 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		if !launcherManagerExec(state, target.Meta) {
 			return done, errors.New("service executable differs from verified launcher")
 		}
+		if runtime.GOOS != "windows" && state.Enabled == "enabled" && state.Active != "active" && a.repairNote != nil {
+			a.repairNote(fmt.Sprintf("launcher %s is enabled but not running; to start it, run %s", target.Meta.Profile, launcherInstallCommand(target.Meta, true)))
+		}
 		done.Hash = launcherHash(target.Raw)
 		done.Version = target.Meta.Version
 		return done, nil
@@ -1281,12 +1287,17 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 		return done, err
 	}
 	_ = root.Remove(launcherDeferredFile)
-	if a.repairNote != nil && (failed || intent.WasActive && stopped) {
-		why := "was stopped or ended while its upgrade to %s was pending, so it stays stopped"
-		if failed {
-			why = "is stopped, and its upgrade to %s did not start it, because it had failed or was killed at its stop; `journalctl --user -u " + filepath.Base(meta.UnitPath) + "` says why"
+	if a.repairNote != nil {
+		switch {
+		case failed || intent.WasActive && stopped:
+			why := "was stopped or ended while its upgrade to %s was pending, so it stays stopped"
+			if failed {
+				why = "is stopped, and its upgrade to %s did not start it, because it had failed or was killed at its stop; `journalctl --user -u " + filepath.Base(meta.UnitPath) + "` says why"
+			}
+			a.repairNote(fmt.Sprintf("launcher %s "+why+"; to start it, run %s", meta.Profile, target.Meta.Version, launcherInstallCommand(target.Meta, true)))
+		case runtime.GOOS != "windows" && final.Enabled == "enabled" && final.Active != "active":
+			a.repairNote(fmt.Sprintf("launcher %s is enabled but not running; to start it, run %s", meta.Profile, launcherInstallCommand(target.Meta, true)))
 		}
-		a.repairNote(fmt.Sprintf("launcher %s "+why+"; to start it, run %s", meta.Profile, target.Meta.Version, launcherInstallCommand(target.Meta, true)))
 	}
 	launcherPruneBinaries(ctx, target.Meta, old.BinarySHA256)
 	done.Hash = launcherHash(target.Raw)
