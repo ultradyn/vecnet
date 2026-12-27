@@ -1232,19 +1232,34 @@ for (const [how, lost] of [['settle', false], ['settle', true], ['cancel', false
     assert.equal(h.inspect(l => l.counts().open), 0); assert.notEqual(f.owned(`vl-${job.jobId}`).settled, true, 'the launcher did not archive it');
   });
 }
+/** Holds back the time limits of requests to Codex, and no other timer: the client of the hub has its own. Returns what lets them run out. */
+function holdTimeLimits(t: TestContext) {
+  const real = globalThis.setTimeout, held: Array<() => void> = []; const back = () => { globalThis.setTimeout = real; }; t.after(back);
+  globalThis.setTimeout = ((fn: () => void, ms?: number, ...rest: unknown[]) => { if (ms === 15_000) held.push(fn); return real(fn, ms, ...rest as []); }) as typeof setTimeout;
+  return () => { back(); for (const fn of held) fn(); };
+}
 for (const lost of ['Codex takes it and gives no answer', 'Codex takes it and the connection drops', 'the connection drops before Codex has it'] as const) {
   test(`a wrap-up prompt whose answer is lost still gives the summary once: ${lost}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
     const s = await daemonHarness(t), { f, h } = s, job = await launched(h, { ...s.input, idle: { wrapup_turn: true, wrapup_after: '25m' } }), { turns } = s.thread(), mute = lost === 'Codex takes it and gives no answer', starts = () => f.methods('turn/start').length;
     f.daemon.complete(turns[0].id, [final('the result')]); await until(() => h.replies(job.thread).length === 1, 'the reply'); await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the posts noted as sent');
     if (mute) f.daemon.holdNextResponse('turn/start'); else f.daemon.failNext('turn/start', lost === 'Codex takes it and the connection drops' ? 'accept-drop' : 'drop'); const before = starts();
-    for (let n = 0; n < 24; n++) { h.clock.advance(60_000); await settle(5); } if (mute) t.mock.timers.enable({ apis: ['setTimeout'] }); // The time limit of a request is a real one.
-    for (let n = 0; n < 4000 && starts() === before; n++) { if (n % 200 === 0) h.clock.advance(60_000); await new Promise(setImmediate); } assert.equal(starts(), before + 1); for (let n = 0; n < 50; n++) await new Promise(setImmediate);
-    if (mute) { t.mock.timers.tick(15_000); t.mock.timers.reset(); } for (let n = 0; n < 20; n++) { h.clock.advance(1000); await settle(5); }
+    for (let n = 0; n < 24; n++) { h.clock.advance(60_000); await settle(5); } const runOut = mute ? holdTimeLimits(t) : undefined;
+    for (let n = 0; n < 10 && starts() === before; n++) { h.clock.advance(60_000); await settle(20); } assert.equal(starts(), before + 1); await settle(20); runOut?.(); for (let n = 0; n < 20; n++) { h.clock.advance(1000); await settle(5); }
     assert.deepEqual([turns.length, turns[1].status, starts() - before, h.statuses(job.jobId).length], [2, 'inProgress', lost === 'the connection drops before Codex has it' ? 2 : 1, 2]); f.daemon.complete(turns[1].id, [final('the summary')]);
     for (let n = 0; n < 60 && h.statuses(job.jobId).length < 3; n++) { h.clock.advance(1000); await settle(5); }
     assert.deepEqual([h.statuses(job.jobId).slice(2).map(x => [x.state, (x.output as { ended?: string }).ended, (x.output as { summary?: string }).summary]), h.replies(job.thread).map(r => r.content.text)], [[['succeeded', 'idle_wrapup', 'the summary']], ['the result', 'the summary']]);
   });
 }
+test('a job whose thread another client archives in a turn ends by its idle clock too when the connection was lost before the end of that turn', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input), thread = s.thread(); assert.equal(h.inspect(l => l.job(job.jobId)!.sessionKind), 'turn_running');
+  f.daemon.disconnect(); thread.archived = true; thread.turns[0].status = 'interrupted'; thread.status = { type: 'notLoaded' }; await settle(20); const { state, ended } = await askEnd(s, 'idle', job);
+  for (let n = 0; n < 60 && h.statuses(job.jobId).length < 3; n++) { h.clock.advance(1000); await settle(5); } assert.deepEqual(h.statuses(job.jobId).slice(2).map(x => [x.state, (x.output as { ended?: string }).ended]), [[state, ended]]);
+});
+test('the activity of a session says that Codex does not give it back only when that answer is final', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), { id } = handle.ref, ask = () => { f.daemon.disconnect(); return settle(20).then(() => handle.activity()); };
+  for (const other of ['drop', { code: -32603, message: 'broken' }, { code: -32600, message: 'session native-99 is archived. Run it.' }] as const) { f.daemon.failNext('thread/resume', other); await assert.rejects(ask(), e => !(e instanceof SessionKept)); }
+  f.daemon.threads.get(id)!.archived = true; await assert.rejects(ask(), SessionKept); f.daemon.threads.get(id)!.archived = false; assert.equal((await ask()).turnRunning, true);
+});
 /** An idle job whose launcher dies while its wrap-up prompt is on the way to Codex. */
 for (const [had, parked] of [['before Codex has it', false], ['before Codex has it', true], ['behind it', false], ['behind it', true]] as const) for (const then of ['nothing', 'a message', 'a settle'] as const) {
   test(`a launcher that dies ${had} sends the wrap-up prompt to Codex once in all${parked ? ', also to a parked session' : ''}, and then comes ${then}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
