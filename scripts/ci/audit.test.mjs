@@ -194,7 +194,9 @@ test('the web UI tests run in their own Wave-1 Linux job and nowhere else',()=>{
  const folders=block(ui,'sparse-checkout').trim().split(/\s+/);
  for(const folder of ['connectors','docs/protocol','internal','scripts'])assert.ok(folders.includes(folder),folder);
  assert.equal(field(steps.find(step=>step.includes('actions/checkout@')),'persist-credentials'),'false');
- assert.ok(steps.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs'));
+ const nativeNode=steps.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs');
+ const uiIndex=steps.findIndex(step=>step.includes('internal/ui/jstest'));
+ assert.ok(nativeNode>=0&&nativeNode<uiIndex,'test-node-ui must select native Node before running web UI tests');
  for(const step of steps)assert.equal(field(step,'timeout-minutes'),'1',step);
  assert.equal(workflowText('release.yml').split('internal/ui/jstest').length,2);
 });
@@ -234,10 +236,12 @@ test('every system runs each Node group exactly once',()=>{
   for(const folder of ['.github/workflows','connectors','internal/testfixture','npm','scripts'])assert.ok(folders.includes(folder),folder);
   assert.ok(!folders.includes('internal'),'Linux guards do not need the full internal tree');
   assert.equal(field(linNode.find(step=>step.includes('actions/checkout@')),'persist-credentials'),'false');
+  const setupNode=linNode.findIndex(step=>step.includes('uses: actions/setup-node@v6')&&field(step,'node-version')==="'24'");
   const dlGo=linNode.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/toolchain.mjs download');
   const extGo=linNode.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/toolchain.mjs extract');
+  const firstTest=linNode.findIndex(step=>field(step,'run')?.includes('node --test'));
   const cons=linNode.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node --test scripts/ci/suite.test.mjs scripts/ci/go-bundle.test.mjs scripts/ci/source-archive.test.mjs');
-  assert.ok(dlGo>=0&&extGo>dlGo&&cons>extGo,'test-node-linux must install pinned Go before compiled Go conservation tests');
+  assert.ok(setupNode>=0&&dlGo>setupNode&&extGo>dlGo&&firstTest>extGo&&cons>extGo,'test-node-linux must set up Node 24 and pinned Go before tests and compiled Go conservation');
   assert.equal(field(linNode[cons],'name'),'Test compiled Go execution conservation');
   assert.equal(field(linNode[cons],'if'),undefined);
   assert.equal(field(linNode[cons],'continue-on-error'),undefined);
@@ -256,24 +260,30 @@ test('every system runs each Node group exactly once',()=>{
   for(const folder of ['connectors','docs/protocol','internal/envelope','npm','scripts'])assert.ok(folders.includes(folder),folder);
   assert.ok(!folders.includes('internal'),'connector jobs only need internal/envelope');
   assert.equal(field(linExtra.find(step=>step.includes('actions/checkout@')),'persist-credentials'),'false');
-  assert.ok(linExtra.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs'));
+  const nativeNode=linExtra.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs');
+  const firstSuite=linExtra.findIndex(step=>field(step,'run')?.includes('scripts/ci/suite.mjs'));
+  assert.ok(nativeNode>=0&&nativeNode<firstSuite,'test-node-linux-extra must select native Node before suite.mjs');
   for(const step of linExtra)assert.equal(field(step,'timeout-minutes'),'1',step);
  }
  for(const [job,runner,steps] of [['test-node-windows-x64','windows-2025','&node-windows-steps'],['test-node-windows-arm','windows-11-arm','*node-windows-steps']]){
   const text=jobs.get(job),head=text.slice(0,text.indexOf('\n    steps:'));
   assert.equal(field(head,'name'),`test-node (${runner})`,job);
   assert.equal(field(head,'runs-on'),runner,job);assert.equal(field(text,'steps'),steps,job);assert.equal(field(head,'if'),undefined,job);
+  assert.equal(field(head,'VECNET_BIN'),'${{ github.workspace }}/bin/vecnet.exe',job);
   assert.ok(parseNeeds(head).includes('target'),job);
  }
  {
   assert.ok(!winNode.some(step=>step.includes('actions/checkout@')),'Windows test-node restores committed source instead of checking out');
   const autocrlf=winNode.findIndex(step=>field(step,'run')==='git config --global core.autocrlf false');
-  const setupNode=winNode.findIndex(step=>step.includes('uses: actions/setup-node@v6'));
+  const setupNode=winNode.findIndex(step=>step.includes('uses: actions/setup-node@v6')&&field(step,'node-version')==="'24'");
   const download=winNode.findIndex(step=>step.includes('actions/download-artifact@')&&field(step,'name')===winNativeName&&field(step,'path')==='dist');
   const restore=winNode.findIndex(step=>field(step,'run')===winSourceRestore);
   const temp=winNode.findIndex(step=>field(step,'run')==='node scripts/ci/windows-temp.mjs');
+  const ownerOnly=winNode.findIndex(step=>field(step,'run')==='node scripts/ci/native.mjs --owner-only');
+  const nativeInstall=winNode.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs');
+  const firstTest=winNode.findIndex(step=>field(step,'run')?.includes('node --test'));
   assert.ok(autocrlf>=0,'Windows test-node must preserve LF bytes');
-  assert.ok(setupNode>=0&&download>setupNode&&restore>download&&temp>restore,'Windows test-node must set up Node first, then download and restore source before scripts');
+  assert.ok(setupNode>=0&&download>setupNode&&restore>download&&temp>restore&&ownerOnly>temp&&nativeInstall>ownerOnly&&firstTest>nativeInstall,'Windows test-node must set up Node first, then download, restore source, stage temp/owner/binary before tests');
   for(const step of winNode)assert.equal(field(step,'timeout-minutes'),'1',step);
  }
  const winExtraRows=[];
@@ -284,15 +294,21 @@ test('every system runs each Node group exactly once',()=>{
   assert.equal(field(head,'timeout-minutes'),'5');
   assert.equal(field(head,'fail-fast'),'false');
   assert.equal(field(head,'if'),undefined);
+  assert.equal(field(head,'VECNET_BIN'),'${{ github.workspace }}/bin/vecnet.exe');
   assert.deepEqual(parseNeeds(head),['build','target','test-go-queued']);
   for(const m of head.matchAll(/- \{runner: ([\w.-]+), part: (\d+), first: (\d+)\}/g))winExtraRows.push({runner:m[1],part:Number(m[2]),first:Number(m[3])});
   assert.equal(winExtraRows.length,5);
   assert.ok(!winExtra.some(step=>step.includes('actions/checkout@')),'Windows extra jobs restore committed source instead of checking out');
+  const autocrlf=winExtra.findIndex(step=>field(step,'run')==='git config --global core.autocrlf false');
   const download=winExtra.findIndex(step=>step.includes('actions/download-artifact@')&&field(step,'name')===winNativeName&&field(step,'path')==='dist');
   const restore=winExtra.findIndex(step=>field(step,'run')===winSourceRestore);
+  const temp=winExtra.findIndex(step=>field(step,'run')==='node scripts/ci/windows-temp.mjs');
+  const ownerOnly=winExtra.findIndex(step=>field(step,'run')==='node scripts/ci/native.mjs --owner-only');
   const nativeNode=winExtra.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs');
   const nativeInstall=winExtra.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs');
-  assert.ok(download>=0&&restore>download&&nativeNode>restore&&nativeInstall>nativeNode,'Windows extra must download and restore source before native setup');
+  const firstSuite=winExtra.findIndex(step=>field(step,'run')?.includes('scripts/ci/suite.mjs'));
+  assert.ok(autocrlf>=0,'Windows extra must preserve LF bytes');
+  assert.ok(download>=0&&restore>download&&temp>restore&&ownerOnly>temp&&nativeNode>ownerOnly&&nativeInstall>nativeNode&&firstSuite>nativeInstall,'Windows extra must download, restore source, stage temp/owner, select native Node and install native binary before suite.mjs');
   for(const step of winExtra)assert.equal(field(step,'timeout-minutes'),'1',step);
  }
  assert.equal(field(jobs.get('test-e2e'),'runner'),'[ubuntu-24.04, windows-2025, windows-11-arm]');
@@ -300,8 +316,11 @@ test('every system runs each Node group exactly once',()=>{
   // Without a name GitHub calls the jobs "test-e2e (<runner>)", which is what the audit looks for.
   const text=jobs.get('test-e2e'),head=text.slice(0,text.indexOf('\n    steps:'));
   assert.equal(field(head,'name'),undefined);assert.equal(field(head,'if'),undefined);
+  assert.equal(field(head,'VECNET_BIN'),"${{ github.workspace }}/bin/vecnet${{ startsWith(matrix.runner, 'windows') && '.exe' || '' }}");
   assert.ok(parseNeeds(head).includes('target'));
+  const autocrlf=e2e.findIndex(step=>field(step,'run')==='git config --global core.autocrlf false'&&field(step,'if')==="runner.os == 'Windows'");
   const checkout=e2e.find(step=>step.includes('actions/checkout@'));
+  assert.ok(autocrlf>=0,'Windows test-e2e must preserve LF bytes');
   assert.ok(checkout,'Linux test-e2e keeps its sparse checkout');
   assert.equal(field(checkout,'if'),"runner.os != 'Windows'");
   assert.equal(field(checkout,'persist-credentials'),'false');
@@ -310,8 +329,12 @@ test('every system runs each Node group exactly once',()=>{
   assert.ok(!folders.includes('internal'),'e2e jobs only need internal/envelope');
   const download=e2e.findIndex(step=>step.includes('actions/download-artifact@')&&field(step,'path')==='dist');
   const restore=e2e.findIndex(step=>field(step,'run')===winSourceRestore&&field(step,'if')==="runner.os == 'Windows'");
+  const temp=e2e.findIndex(step=>field(step,'run')==='node scripts/ci/windows-temp.mjs'&&field(step,'if')==="runner.os == 'Windows'");
+  const ownerOnly=e2e.findIndex(step=>field(step,'run')==='node scripts/ci/native.mjs --owner-only'&&field(step,'if')==="runner.os == 'Windows'");
   const nativeNode=e2e.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs');
-  assert.ok(download>=0&&restore>download&&nativeNode>restore,'Windows test-e2e must restore source from native artifact before native setup');
+  const nativeInstall=e2e.findIndex(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs');
+  const firstSuite=e2e.findIndex(step=>field(step,'run')?.includes('scripts/ci/suite.mjs'));
+  assert.ok(download>=0&&restore>download&&temp>restore&&ownerOnly>temp&&nativeNode>ownerOnly&&nativeInstall>nativeNode&&firstSuite>nativeInstall,'test-e2e must restore source, stage Windows temp/owner, select native Node and install native binary before suite.mjs');
  }
  assert.deepEqual(e2e.map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs e2e 0 (\d+)$/)?.[1],field(step,'if')]).filter(([,group])=>group!==undefined),[0,1,2,3].map(g=>[`e2e complete group ${g+1} of 4`,String(g),undefined]));
  for(const step of [...linNode,...linUi,...linExtra,...winNode,...winExtra,...e2e])assert.equal(field(step,'continue-on-error'),undefined);

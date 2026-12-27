@@ -253,6 +253,7 @@ test('suite dynamically discovers every file and executes all shard roots exactl
  const directory=path.join(cwd,'connectors/launcher/test/backends');await mkdir(directory,{recursive:true});
  await writeFile(path.join(directory,'paseo.test.ts'),`import test from 'node:test';for(let i=0;i<17;i++)test('case '+i,()=>console.log('CONSERVE '+i));`);
  await writeFile(path.join(directory,'new.test.ts'),`import test from 'node:test';test('new discovered file',()=>console.log('NEW_FILE'));`);
+ await writeFile(path.join(cwd,'connectors/launcher/test/windows-platform.test.ts'),`import test from 'node:test';test('windows platform probe',()=>console.log('WIN_PLATFORM_FILE'));`);
  const suite=fileURLToPath(new URL('./suite.mjs',import.meta.url));
  const env={...process.env};delete env.NODE_TEST_CONTEXT;
  const outputs=[];
@@ -260,5 +261,12 @@ test('suite dynamically discovers every file and executes all shard roots exactl
  const all=outputs.join('\n');
  assert.deepEqual([...all.matchAll(/# CONSERVE (\d+)/g)].map(m=>Number(m[1])).sort((a,b)=>a-b),Array.from({length:17},(_,i)=>i));
  assert.equal([...all.matchAll(/# NEW_FILE/g)].length,1);
+ assert.equal([...all.matchAll(/# WIN_PLATFORM_FILE/g)].length,1);
+ if(process.platform!=='win32'){
+  const e2eGroups=new Set(nodeJobGroups['test-e2e (ubuntu-24.04)']);
+  const ranGroups=outputs.flatMap((output,group)=>output.includes('# WIN_PLATFORM_FILE')?[group]:[]);
+  assert.equal(ranGroups.length,1);
+  assert.ok(e2eGroups.has(ranGroups[0]),`expected windows-platform.test.ts in Linux e2e groups [${[...e2eGroups]}], ran in group ${ranGroups[0]}`);
+ }
  assert.equal([...all.matchAll(/ci-node-shard registered=17 selected=/g)].length,process.platform==='win32'?9:4);
 });
