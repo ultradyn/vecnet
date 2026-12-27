@@ -6,7 +6,7 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {nodeGroups,nodeWorkers,planNode} from './node-schedule.mjs';
+import {nodeGroups,nodeJobGroups,nodeWorkers,planNode} from './node-schedule.mjs';
 
 test('weighted dynamic files and case shards conserve new files without duplicating a file per group',()=>{
  const files=['a','b','c','new'];
@@ -36,6 +36,15 @@ test('shards with costs of their own are placed by them, not by their mean',()=>
 test('a hosted Linux or Windows group runs three files at once, every other place two',()=>{
  assert.deepEqual(['linux','win32','darwin'].map(p=>nodeWorkers(p,{GITHUB_ACTIONS:'true'})),[3,3,2]);
  assert.equal(nodeWorkers('linux',{}),2);
+});
+
+test('nodeJobGroups partitions every connector group exactly once on every platform',()=>{
+ for(const runner of ['ubuntu-24.04','windows-2025','windows-11-arm']){
+  const entries=Object.entries(nodeJobGroups).filter(([name])=>name.endsWith(`(${runner})`));
+  assert.ok(entries.length>=2,runner);
+  const groups=entries.flatMap(([,list])=>list);
+  assert.deepEqual([...groups].sort((a,b)=>a-b),Array.from({length:nodeGroups},(_,i)=>i),runner);
+ }
 });
 test('discovered inventory splits only the measured large files, each shard in its own group',()=>{
  const cwd=fileURLToPath(new URL('../../',import.meta.url));
@@ -76,7 +85,7 @@ test('discovered inventory splits only the measured large files, each shard in i
    const count=split[platform][file]??1;
    const tasks=byFile.get(file)??[];
    assert.equal(tasks.length,count,`${platform}: ${file} task count`);
-   assert.deepEqual(tasks.map(task=>task.shard).sort(),Array.from({length:count},(_,i)=>i),`${platform}: ${file} shard identities`);
+   assert.deepEqual(tasks.map(task=>task.shard).sort((a,b)=>a-b),Array.from({length:count},(_,i)=>i),`${platform}: ${file} shard identities`);
    assert.ok(tasks.every(task=>task.shards===count),`${platform}: ${file} shard total`);
   }
   assert.equal(byFile.get(added)[0].seconds,5,`${platform}: unknown-file fallback`);

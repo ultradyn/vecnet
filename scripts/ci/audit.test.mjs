@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { audit, acceptanceReserve, attemptStart, completeJobs, parseAttempt, runDeadline } from './audit.mjs';
-import { nodeGroups } from './node-schedule.mjs';
+import { nodeGroups, nodeJobGroups } from './node-schedule.mjs';
 import { nativeGoGroups, nativeGoLanes, releaseJobCount } from './schedule.mjs';
 const at = seconds => new Date(Date.UTC(2026,0,1)+seconds*1000).toISOString();
 // A first attempt: GitHub reports run_started_at equal to created_at.
@@ -194,11 +194,16 @@ test('every system runs each Node group exactly once',()=>{
  assert.equal(field(jobs.get('test-e2e'),'runner'),'[ubuntu-24.04, windows-2025, windows-11-arm]');
  assert.deepEqual(e2e.map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs e2e 0 (\d+)$/)?.[1],field(step,'if')]).filter(([,group])=>group!==undefined),[0,1,2,3].map(g=>[`e2e complete group ${g+1} of 4`,String(g),undefined]));
  for(const step of [...shared,...e2e])assert.equal(field(step,'continue-on-error'),undefined);
- for(const [os,arch] of [['Linux','X64'],['Windows','X64'],['Windows','ARM64']]){
-  const ran=[...shared,...e2e].filter(step=>condition(field(step,'if')??'true',{runner:{os,arch}}))
-   .map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs node 0 (\d)$/)?.[1]]).filter(([,group])=>group!==undefined);
-  assert.deepEqual(ran.map(([,group])=>Number(group)).sort(),Array.from({length:nodeGroups},(_,i)=>i),`${os} ${arch}`);
-  for(const [name,group] of ran)assert.equal(name,`node complete group ${Number(group)+1} of ${nodeGroups}`);
+ for(const [os,arch,runner] of [['Linux','X64','ubuntu-24.04'],['Windows','X64','windows-2025'],['Windows','ARM64','windows-11-arm']]){
+  const extract=list=>list.filter(step=>condition(field(step,'if')??'true',{runner:{os,arch}}))
+   .map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs node 0 (\d+)$/)?.[1]]).filter(([,group])=>group!==undefined);
+  const byJob=[[`test-node (${runner})`,extract(shared)],[`test-e2e (${runner})`,extract(e2e)]];
+  for(const [jobName,ran] of byJob){
+   assert.deepEqual(ran.map(([,group])=>Number(group)).sort((a,b)=>a-b),nodeJobGroups[jobName],jobName);
+   for(const [name,group] of ran)assert.equal(name,`node complete group ${Number(group)+1} of ${nodeGroups}`);
+  }
+  const allGroups=byJob.flatMap(([,ran])=>ran.map(([,group])=>Number(group)));
+  assert.deepEqual(allGroups.sort((a,b)=>a-b),Array.from({length:nodeGroups},(_,i)=>i),`${os} ${arch}`);
  }
 });
 
@@ -262,10 +267,19 @@ test('audit rejects a missing Go lane or a missing or skipped Go group step',()=
    ...skipped.map(g=>({name:`Complete Go roots group ${g}`,conclusion:'skipped',started_at:at(20),completed_at:at(20)})),
   ],
  });
+ const nodeJob=(id,name,groups,skipped=[])=>({
+  id,name,run_attempt:1,status:'completed',conclusion:'success',completed_at:at(120),
+  steps:[
+   {name:'Install matching native artifact for disposable tests',conclusion:'success',started_at:at(10),completed_at:at(12)},
+   ...groups.map((g,i)=>({name:`node complete group ${g+1} of ${nodeGroups}`,conclusion:'success',started_at:at(20+i*5),completed_at:at(24+i*5)})),
+   ...skipped.map(g=>({name:`node complete group ${g+1} of ${nodeGroups}`,conclusion:'skipped',started_at:at(20),completed_at:at(20)})),
+  ],
+ });
  const all=[];
  let id=1;
  for(let i=0;i<nativeGoLanes('linux');i++)all.push(goJob(id++,`test-go-linux (${i})`,nativeGoGroups('linux'),[3,4,5]));
  for(const p of ['windows-x64','windows-arm'])for(let i=0;i<nativeGoLanes('win32');i++)all.push(goJob(id++,`test-go-${p} (${i})`,nativeGoGroups('win32')));
+ for(const [name,groups] of Object.entries(nodeJobGroups))all.push(nodeJob(id++,name,groups));
  while(all.length<releaseJobCount()-1)all.push({...job,id:id++,name:`other-${id}`});
  const full=[...all,{...job,id:id++,name:'accept',completed_at:at(130)}];
  assert.equal(full.length,releaseJobCount());
@@ -314,6 +328,59 @@ test('audit rejects a missing Go lane or a missing or skipped Go group step',()=
  assert.equal(audit(run,allReplaced,{sha:'abc',expectedJobs:releaseJobCount()}).violations.filter(v=>v.startsWith('missing Go lane ')).length,15);
  // Audits of a subset of jobs stay possible without requiring all 15 Go lanes.
  assert.deepEqual(audit(run,[goJob(1,'test-go-linux (0)',nativeGoGroups('linux'))],{sha:'abc',expectedJobs:1}).violations,[]);
+});
+
+test('audit rejects a missing Node job or a missing or skipped Node group step',()=>{
+ const goJob=(id,name,groups)=>({
+  id,name,run_attempt:1,status:'completed',conclusion:'success',completed_at:at(120),
+  steps:Array.from({length:groups},(_,i)=>({name:`Complete Go roots group ${i+1}`,conclusion:'success',started_at:at(20+i*10),completed_at:at(28+i*10)})),
+ });
+ const nodeJob=(id,name,groups)=>({
+  id,name,run_attempt:1,status:'completed',conclusion:'success',completed_at:at(120),
+  steps:groups.map((g,i)=>({name:`node complete group ${g+1} of ${nodeGroups}`,conclusion:'success',started_at:at(20+i*5),completed_at:at(24+i*5)})),
+ });
+ const all=[];
+ let id=1;
+ for(let i=0;i<nativeGoLanes('linux');i++)all.push(goJob(id++,`test-go-linux (${i})`,nativeGoGroups('linux')));
+ for(const p of ['windows-x64','windows-arm'])for(let i=0;i<nativeGoLanes('win32');i++)all.push(goJob(id++,`test-go-${p} (${i})`,nativeGoGroups('win32')));
+ for(const [name,groups] of Object.entries(nodeJobGroups))all.push(nodeJob(id++,name,groups));
+ while(all.length<releaseJobCount()-1)all.push({...job,id:id++,name:`other-${id}`});
+ const full=[...all,{...job,id:id++,name:'accept',completed_at:at(130)}];
+ assert.deepEqual(audit(run,full,{sha:'abc',expectedJobs:releaseJobCount()}).violations,[]);
+ // Dropping any Node/E2E job fails closed even if an unrelated job preserves the total count.
+ for(const dropped of Object.keys(nodeJobGroups)){
+  const short=full.filter(j=>j.name!==dropped);
+  assert.ok(audit(run,short,{sha:'abc',expectedJobs:releaseJobCount()}).violations.some(v=>v.includes('missing/unexpected jobs')),dropped);
+  const replaced=[...short,{...job,id:999,name:'extra-job'}];
+  assert.ok(audit(run,replaced,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes(`missing Node job ${dropped}`),dropped);
+ }
+ // Skipping or omitting any required Node group step fails closed.
+ for(const [name,groups] of Object.entries(nodeJobGroups)){
+  const groupNum=groups[0]+1,stepName=`node complete group ${groupNum} of ${nodeGroups}`;
+  const skipped=full.map(j=>j.name===name?{...j,steps:j.steps.map(s=>s.name===stepName?{...s,conclusion:'skipped'}:s)}:j);
+  assert.ok(audit(run,skipped,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes(`${name}: missing completed Node group ${groupNum} of ${nodeGroups}`),`${name} skipped`);
+  const omitted=full.map(j=>j.name===name?{...j,steps:j.steps.filter(s=>s.name!==stepName)}:j);
+  assert.ok(audit(run,omitted,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes(`${name}: missing completed Node group ${groupNum} of ${nodeGroups}`),`${name} omitted`);
+ }
+ // Legacy group-total step names are refused.
+ const firstJob=Object.keys(nodeJobGroups)[0],wrongTotal=nodeGroups===6?5:6;
+ const legacy=full.map(j=>j.name===firstJob?{...j,steps:nodeJobGroups[firstJob].map((g,i)=>({name:`node complete group ${g+1} of ${wrongTotal}`,conclusion:'success',started_at:at(20+i*5),completed_at:at(24+i*5)}))}:j);
+ assert.ok(audit(run,legacy,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes(`${firstJob}: missing completed Node group ${nodeJobGroups[firstJob][0]+1} of ${nodeGroups}`));
+ // An extra or duplicate Node/E2E job masking a dropped unrelated job fails closed.
+ const extraNode=[...all.slice(0,-1),nodeJob(998,'test-node-unknown (ubuntu-24.04)',[0]),full.at(-1)];
+ assert.ok(audit(run,extraNode,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes('unexpected Node job test-node-unknown (ubuntu-24.04)'));
+ const duplicateNode=[...all.slice(0,-1),nodeJob(998,firstJob,nodeJobGroups[firstJob]),full.at(-1)];
+ assert.ok(audit(run,duplicateNode,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes(`duplicate Node job ${firstJob}`));
+ // Preflight also enforces every required Node/E2E job.
+ const liveAccept={id:999,name:'accept',run_attempt:1,status:'in_progress',steps:[]};
+ const preflightRun={...run,status:'in_progress',conclusion:null};
+ const preflightOpts={sha:'abc',preflight:true,reserve:8,currentJob:999,expectedJobs:releaseJobCount()-1,now:at(150)};
+ assert.deepEqual(audit(preflightRun,[...all,liveAccept],preflightOpts).violations,[]);
+ const missingPreflight=[...all.filter(j=>j.name!==firstJob),{...job,id:998,name:'unrelated'},liveAccept];
+ assert.ok(audit(preflightRun,missingPreflight,preflightOpts).violations.includes(`missing Node job ${firstJob}`));
+ // Subset audits still check the steps of any included Node job without requiring the other jobs.
+ assert.deepEqual(audit(run,[nodeJob(1,firstJob,nodeJobGroups[firstJob])],{sha:'abc',expectedJobs:1}).violations,[]);
+ assert.ok(audit(run,[nodeJob(1,firstJob,nodeJobGroups[firstJob].slice(1))],{sha:'abc',expectedJobs:1}).violations.includes(`${firstJob}: missing completed Node group ${nodeJobGroups[firstJob][0]+1} of ${nodeGroups}`));
 });
 
 test('each test of the packed release has a step of its own on every system',()=>{

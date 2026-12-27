@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { appendFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { nodeGroups, nodeJobGroups } from './node-schedule.mjs';
 import { nativeGoGroups, nativeGoLanes, releaseJobCount } from './schedule.mjs';
 // R5 acceptance audit took4s and post checkout rounded to0s; artifact
 // verification was skipped (failed preflight), so8s is headroom, not a
@@ -62,8 +63,15 @@ export function audit(run,jobs,{sha,now=new Date().toISOString(),preflight=false
     if(!job.steps?.some(s=>s.conclusion==='success'&&s.name===stepName))violations.push(`${job.name}: missing completed Go group ${g}`);
    }
   }
+  const requiredNode=Object.hasOwn(nodeJobGroups,job.name??'')?nodeJobGroups[job.name]:undefined;
+  if(requiredNode){
+   for(const g of requiredNode){
+    const stepName=`node complete group ${g+1} of ${nodeGroups}`;
+    if(!job.steps?.some(s=>s.conclusion==='success'&&s.name===stepName))violations.push(`${job.name}: missing completed Node group ${g+1} of ${nodeGroups}`);
+   }
+  }
  }
- // A whole Release audit requires the exact Go lane set even if none start with test-go-.
+ // A whole Release audit requires the exact Go lane and Node/E2E job sets.
  if(requireGoLanes){
   const expectedGo=new Set();
   for(const [name,platform] of [['linux','linux'],['windows-x64','win32'],['windows-arm','win32']]){
@@ -78,6 +86,16 @@ export function audit(run,jobs,{sha,now=new Date().toISOString(),preflight=false
   }
   for(const expected of expectedGo){
    if(!seenGo.has(expected))violations.push(`missing Go lane ${expected}`);
+  }
+  const seenNode=new Set();
+  for(const job of included){
+   if(!/^test-(?:node|e2e)\b/.test(job.name??''))continue;
+   if(!Object.hasOwn(nodeJobGroups,job.name))violations.push(`unexpected Node job ${job.name}`);
+   else if(seenNode.has(job.name))violations.push(`duplicate Node job ${job.name}`);
+   else seenNode.add(job.name);
+  }
+  for(const expected of Object.keys(nodeJobGroups)){
+   if(!seenNode.has(expected))violations.push(`missing Node job ${expected}`);
   }
  }
  return {pass:!violations.length,elapsed,violations};
