@@ -6,7 +6,7 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {nodeGroups,nodeJobGroups,nodeWorkers,planNode} from './node-schedule.mjs';
+import {linuxBinaryFiles,nodeGroups,nodeJobGroups,nodeWorkers,planNode} from './node-schedule.mjs';
 
 test('weighted dynamic files and case shards conserve new files without duplicating a file per group',()=>{
  const files=['a','b','c','new'];
@@ -41,14 +41,43 @@ test('a hosted Linux or Windows group runs three files at once, every other plac
 
 test('nodeJobGroups partitions every connector group exactly once on every platform',()=>{
  assert.equal(nodeGroups,12);
- assert.ok(Object.hasOwn(nodeJobGroups,'test-node-extra (ubuntu-24.04)'));
+ for(const name of [
+  'test-node (ubuntu-24.04)','test-node-ui (ubuntu-24.04)',
+  'test-node-extra-1 (ubuntu-24.04)','test-node-extra-2 (ubuntu-24.04)','test-node-extra-3 (ubuntu-24.04)','test-node-extra-4 (ubuntu-24.04)','test-node-extra-5 (ubuntu-24.04)',
+  'test-node-extra-1 (windows-2025)','test-node-extra-2 (windows-2025)','test-node-extra-3 (windows-2025)',
+  'test-node-extra-1 (windows-11-arm)','test-node-extra-2 (windows-11-arm)',
+ ])assert.ok(Object.hasOwn(nodeJobGroups,name),name);
+ assert.deepEqual(nodeJobGroups['test-node (ubuntu-24.04)'],[]);
+ assert.deepEqual(nodeJobGroups['test-node-ui (ubuntu-24.04)'],[]);
+ assert.deepEqual(nodeJobGroups['test-e2e (ubuntu-24.04)'],[10,11]);
+ assert.deepEqual(nodeJobGroups['test-node (windows-2025)'],[0,1]);
+ assert.deepEqual(nodeJobGroups['test-node (windows-11-arm)'],[0,1,2,3]);
  for(const runner of ['ubuntu-24.04','windows-2025','windows-11-arm']){
   const entries=Object.entries(nodeJobGroups).filter(([name])=>name.endsWith(`(${runner})`));
-  assert.ok(entries.length>=2,runner);
+  assert.ok(entries.length>=4,runner);
   const groups=entries.flatMap(([,list])=>list);
   assert.deepEqual([...groups].sort((a,b)=>a-b),Array.from({length:nodeGroups},(_,i)=>i),runner);
  }
 });
+test('Linux binary-using connector files stay in binary-equipped e2e groups and fail closed if oversharded',()=>{
+ const binaryFile=linuxBinaryFiles[0];
+ assert.ok(binaryFile);
+ const fillers=Array.from({length:nodeGroups},(_,i)=>`c${i}.test.ts`);
+ const profile={[binaryFile]:{seconds:5},...Object.fromEntries(fillers.map(f=>[f,{seconds:20}]))};
+ const linuxPlan=planNode([binaryFile,...fillers],profile,{platform:'linux'});
+ const e2eGroups=new Set(nodeJobGroups['test-e2e (ubuntu-24.04)']);
+ const placed=linuxPlan.flatMap((tasks,g)=>tasks.filter(t=>t.file===binaryFile).map(()=>g));
+ assert.equal(placed.length,1);
+ assert.ok(e2eGroups.has(placed[0]),`expected ${binaryFile} in [${[...e2eGroups]}], got group ${placed[0]}`);
+ assert.deepEqual(planNode([...fillers,binaryFile].reverse(),profile,{platform:'linux'}),linuxPlan);
+ // Windows installs vecnet.exe in every Node and E2E job, so all groups remain eligible.
+ const winProfile={[binaryFile]:{seconds:[10,10,10,10]},...Object.fromEntries(fillers.map(f=>[f,{seconds:20}]))};
+ const winPlan=planNode([binaryFile,...fillers],winProfile,{platform:'windows'});
+ assert.equal(winPlan.flat().filter(t=>t.file===binaryFile).length,4);
+ // Oversharding a Linux binary file beyond the binary-equipped groups fails closed.
+ assert.throws(()=>planNode([binaryFile],{[binaryFile]:{seconds:20,shards:e2eGroups.size+1}},{platform:'linux'}),/eligible group/);
+});
+
 test('discovered inventory splits only the measured large files, each shard in its own group',()=>{
  const cwd=fileURLToPath(new URL('../../',import.meta.url));
  const profiles=JSON.parse(readFileSync(new URL('./node-timings.json',import.meta.url),'utf8')).profiles;
@@ -70,8 +99,24 @@ test('discovered inventory splits only the measured large files, each shard in i
  for(const file of Object.values(split).flatMap(Object.keys))assert.ok(discovered.has(file),`${file} must be discovered`);
  assert.ok(!discovered.has(added),'the simulated new file must not exist');
  for(const platform of ['windows','linux']){
-  const plan=planNode([...files,added],profiles[platform]);
+  const plan=planNode([...files,added],profiles[platform],{platform});
   assert.equal(plan.length,nodeGroups);
+  // Every connector group stays under 50 s at 1.7x measured times with 3 workers.
+  const workers=nodeWorkers(platform==='windows'?'win32':'linux',{GITHUB_ACTIONS:'true'});
+  const measured=planNode(files,profiles[platform],{platform});
+  for(const [group,tasks] of measured.entries()){
+   const loads=Array(workers).fill(0);
+   for(const task of tasks)loads[loads.indexOf(Math.min(...loads))]+=task.seconds*1.7;
+   assert.ok(Math.max(...loads)<50,`${platform} group ${group} 1.7x makespan ${Math.max(...loads).toFixed(1)}s must be <50s`);
+  }
+  if(platform==='linux'){
+   const e2eGroups=new Set(nodeJobGroups['test-e2e (ubuntu-24.04)']);
+   for(const [group,tasks] of plan.entries()){
+    for(const task of tasks){
+     if(linuxBinaryFiles.includes(normalize(task.file)))assert.ok(e2eGroups.has(group),`linux ${task.file} landed in group ${group}`);
+    }
+   }
+  }
   const byFile=new Map();
   for(const [group,tasks] of plan.entries()){
    const allocated=new Set();
@@ -208,6 +253,7 @@ test('suite dynamically discovers every file and executes all shard roots exactl
  const directory=path.join(cwd,'connectors/launcher/test/backends');await mkdir(directory,{recursive:true});
  await writeFile(path.join(directory,'paseo.test.ts'),`import test from 'node:test';for(let i=0;i<17;i++)test('case '+i,()=>console.log('CONSERVE '+i));`);
  await writeFile(path.join(directory,'new.test.ts'),`import test from 'node:test';test('new discovered file',()=>console.log('NEW_FILE'));`);
+ await writeFile(path.join(cwd,'connectors/launcher/test/windows-platform.test.ts'),`import test from 'node:test';test('windows platform probe',()=>console.log('WIN_PLATFORM_FILE'));`);
  const suite=fileURLToPath(new URL('./suite.mjs',import.meta.url));
  const env={...process.env};delete env.NODE_TEST_CONTEXT;
  const outputs=[];
@@ -215,5 +261,12 @@ test('suite dynamically discovers every file and executes all shard roots exactl
  const all=outputs.join('\n');
  assert.deepEqual([...all.matchAll(/# CONSERVE (\d+)/g)].map(m=>Number(m[1])).sort((a,b)=>a-b),Array.from({length:17},(_,i)=>i));
  assert.equal([...all.matchAll(/# NEW_FILE/g)].length,1);
+ assert.equal([...all.matchAll(/# WIN_PLATFORM_FILE/g)].length,1);
+ if(process.platform!=='win32'){
+  const e2eGroups=new Set(nodeJobGroups['test-e2e (ubuntu-24.04)']);
+  const ranGroups=outputs.flatMap((output,group)=>output.includes('# WIN_PLATFORM_FILE')?[group]:[]);
+  assert.equal(ranGroups.length,1);
+  assert.ok(e2eGroups.has(ranGroups[0]),`expected windows-platform.test.ts in Linux e2e groups [${[...e2eGroups]}], ran in group ${ranGroups[0]}`);
+ }
  assert.equal([...all.matchAll(/ci-node-shard registered=17 selected=/g)].length,process.platform==='win32'?9:4);
 });

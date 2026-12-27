@@ -579,3 +579,36 @@ func TestHookPiPausedLineIsRecognised(t *testing.T) {
 		})
 	}
 }
+
+func TestHookPiMarksCutRespacedAndSpilled(t *testing.T) {
+	sha := strings.Repeat("d", 64)
+	events := []envelope.Event{
+		hookEvent(1, "col1\tcol2"),
+		hookEvent(2, strings.Repeat("y", 350)),
+		hookSpillEvent(3, "pi preview", sha, 9000),
+	}
+	env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		hookPage(w, events, "e1.3")
+	})
+	seedSession(t, path, boundTo(piSess))
+	out, errs := runPiHook(t, env, piStdin("user-prompt", piSess, "tui", 0), "--profile", "p")
+	if errs != "" {
+		t.Fatalf("stderr=%q", errs)
+	}
+	ctx := piContextOf(t, out)
+	for _, want := range []string{
+		` respaced=true text="col1 col2"`,
+		` cut=true text="`,
+		" cut=true spill=" + sha + ` text="pi preview"`,
+		"vecnet --net p thread <thread> --json",
+		"blob get <sha> --out FILE",
+	} {
+		if !strings.Contains(ctx, want) {
+			t.Fatalf("pi context missing %q:\n%s", want, ctx)
+		}
+	}
+	_, after, ok := strings.Cut(ctx, "</vecnet-inbox>")
+	if !ok || strings.Count(after, "\n") != 1 {
+		t.Fatalf("want exactly one shared footer line behind </vecnet-inbox>: %q", after)
+	}
+}

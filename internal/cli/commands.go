@@ -1523,7 +1523,7 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 	}
 	raw, resp, err := a.postSend(c, req)
 	if err != nil {
-		return err
+		return expiredThreadError(req, err)
 	}
 	a.rememberMessages(ch, map[string]string{resp.MessageID: resp.ThreadID})
 	sendWriteErr := func(writeErr error) error {
@@ -1564,6 +1564,65 @@ func (a *app) send(req envelope.SendRequest, text string, o opts) error {
 	}
 	a.sendWarnings(raw)
 	return nil
+}
+
+// expiredThreadHint returns closed-thread advice and the sanitized expiry
+// timestamp from details, if it is one that the hub itself can read.
+func expiredThreadHint(details map[string]any, nextStep string) (hint, when string) {
+	if exp, ok := details["expires_at"].(string); ok {
+		if _, err := envelope.ParseTime(exp); err == nil {
+			when = strings.TrimSpace(displayText(exp))
+		}
+	}
+	if when != "" {
+		return "this thread closed at " + when + "; " + nextStep, when
+	}
+	return "this thread is closed; " + nextStep, ""
+}
+
+// expiredThreadAlreadyExplained reports whether the hub's own message already
+// tells the caller that the thread closed, when it ended, and to start a new
+// thread, so a newer hub's answer is not repeated verbatim.
+func expiredThreadAlreadyExplained(msg, when string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "closed") &&
+		strings.Contains(lower, "new thread") &&
+		(when == "" || strings.Contains(msg, when))
+}
+
+// expiredThreadClosed reports whether an "expired" hub error indicates a closed
+// parent thread rather than the caller's own past expires_at. The hub sets
+// details["in_reply_to"] on parent-expiry rejections and omits it when the
+// caller's expires_at has passed.
+func expiredThreadClosed(reqExpiresAt string, details map[string]any) bool {
+	if reqExpiresAt == "" {
+		return true
+	}
+	id, ok := details["in_reply_to"].(string)
+	return ok && strings.TrimSpace(id) != ""
+}
+
+// expiredThreadError adds closed-thread advice on reply and threaded send by
+// the hub's "expired" code so older hubs give the same next step.
+func expiredThreadError(req envelope.SendRequest, err error) error {
+	if (req.ThreadID == nil || *req.ThreadID == "") && (req.InReplyTo == nil || *req.InReplyTo == "") {
+		return err
+	}
+	var he *hubError
+	if errors.As(err, &he) && he.Code == "expired" && he.Hint == "" {
+		if !expiredThreadClosed(req.ExpiresAt, he.Details) {
+			return err
+		}
+		next := "start a new thread with `vecnet send <recipient> ...` (without --thread)"
+		if req.InReplyTo != nil && *req.InReplyTo != "" {
+			next = "start a new thread with `vecnet send <recipient> ...` (without --thread or --reply-to)"
+		}
+		hint, when := expiredThreadHint(he.Details, next)
+		if !expiredThreadAlreadyExplained(he.Message, when) {
+			he.Hint = hint
+		}
+	}
+	return err
 }
 
 // sendReceipt is what the CLI prints of the hub's answer to a send.
@@ -2182,7 +2241,13 @@ func (a *app) cmdThread(args []string) error {
 	}
 	a.rememberMessages(ch, pairs)
 	if a.json {
-		return a.emitJSON(raw)
+		if err := a.emitJSON(raw); err != nil {
+			return err
+		}
+		if body.NextAfter != nil {
+			a.noteNextPage("more", "thread "+o.pos[0]+" --json --after", *body.NextAfter)
+		}
+		return nil
 	}
 	for _, m := range body.Messages {
 		from := m.Sender
@@ -2463,9 +2528,10 @@ func (a *app) cmdPrincipal(args []string) error {
 			return usageErr(usage)
 		}
 		id := o.pos[0]
-		body := map[string]any{"max_peers": max, "creates_per_hour": rate, "kinds": o.list("kinds")}
+		kinds := o.list("kinds")
+		body := map[string]any{"max_peers": max, "creates_per_hour": rate, "kinds": kinds}
 		if err := a.call(http.MethodPut, "/v1/admin/principals/"+pathEscape(id)+"/limits", body, nil); err != nil {
-			return err
+			return addUnknownKindHint(err, "kinds", kinds, "allowed provisionable peer kinds", allowedProvisionablePeerKinds)
 		}
 		// Read after the update so the warning reflects the operator's current policy.
 		if max > 0 {
@@ -2651,13 +2717,71 @@ func scopeSummary(lists map[string][]string, may string) string {
 	return fmt.Sprintf("allow %d deny %d: %s %s", allow, deny, may, whom)
 }
 
+// rejectForeignFlags refuses any parsed flag not in allowed, naming the
+// subcommand in the same form as cmdPrincipal.
+func rejectForeignFlags(cmd string, o opts, allowed map[string]flagKind) error {
+	var extra []string
+	for name := range o.vals {
+		if _, ok := allowed[name]; !ok {
+			extra = append(extra, name)
+		}
+	}
+	if len(extra) == 0 {
+		return nil
+	}
+	sort.Strings(extra)
+	return usageErr(fmt.Sprintf("%s: unknown flag --%s", cmd, extra[0]))
+}
+
+// Known hub kind allowlists, kept in one place in the CLI for unknown-kind
+// hints and pinned against internal/hub in kind_errors_test.go.
+var (
+	allowedPeerKinds              = []string{"dot", "grokbot", "launcher", "openclaw", "operator", "pagchat-bot", "session", "source"}
+	allowedInviteKinds            = []string{"grokbot", "launcher", "openclaw", "pagchat-bot", "session"}
+	allowedProvisionablePeerKinds = []string{"grokbot", "launcher", "openclaw", "pagchat-bot"}
+	allowedSourceKinds            = []string{"github"}
+	allowedNoticeKinds            = []string{"moving", "restart", "maintenance"}
+)
+
+// addUnknownKindHint attaches a hint naming allowed when the hub rejects field
+// with invalid_value and at least one supplied value is not in allowed. It
+// leaves errors about already-allowed kinds (such as peer add --kind operator
+// without the operator principal) without a contradictory list.
+func addUnknownKindHint(err error, field string, given []string, label string, allowed []string) error {
+	var he *hubError
+	if !errors.As(err, &he) || he.Code != "invalid_value" || he.Details["field"] != field || he.Hint != "" {
+		return err
+	}
+	if !slices.ContainsFunc(given, func(k string) bool { return !slices.Contains(allowed, k) }) {
+		return err
+	}
+	he.Hint = label + ": " + strings.Join(allowed, ", ")
+	return err
+}
+
 func (a *app) cmdPeer(args []string) error {
-	o, err := parseFlags("peer", args, map[string]flagKind{
-		"kind": strFlag, "name": strFlag, "principal": strFlag,
-		"allow": multiFlag, "deny": multiFlag,
-		"sends-per-min": strFlag, "threads-per-hour": strFlag, "clear": boolFlag,
-		"ttl": strFlag, "profile": strFlag, "open-name": boolFlag, "copy": boolFlag,
-	})
+	specs := map[string]map[string]flagKind{
+		"add":       {"kind": strFlag, "name": strFlag, "principal": strFlag},
+		"invite":    {"kind": strFlag, "name": strFlag, "open-name": boolFlag, "principal": strFlag, "ttl": strFlag, "profile": strFlag, "copy": boolFlag},
+		"move":      {"principal": strFlag},
+		"link":      {},
+		"avatar":    {"clear": boolFlag},
+		"rotate":    {},
+		"scope":     {"allow": multiFlag, "deny": multiFlag, "clear": boolFlag},
+		"limits":    {"sends-per-min": strFlag, "threads-per-hour": strFlag},
+		"rename":    {},
+		"disable":   {},
+		"enable":    {},
+		"archive":   {},
+		"unarchive": {},
+	}
+	allFlags := map[string]flagKind{}
+	for _, spec := range specs {
+		for name, kind := range spec {
+			allFlags[name] = kind
+		}
+	}
+	o, err := parseFlags("peer", args, allFlags)
 	if err != nil {
 		return err
 	}
@@ -2677,6 +2801,11 @@ func (a *app) cmdPeer(args []string) error {
 			return usageErr("peer: --" + name + " sets no limits here and nothing was done; use `vecnet peer limits <peer>` for an existing peer")
 		}
 	}
+	if spec, ok := specs[sub]; ok {
+		if err := rejectForeignFlags("peer "+sub, o, spec); err != nil {
+			return err
+		}
+	}
 	switch {
 	case sub == "invite":
 		return a.peerInvite(o)
@@ -2687,7 +2816,7 @@ func (a *app) cmdPeer(args []string) error {
 		}
 		var out map[string]any
 		if err := a.call(http.MethodPost, "/v1/admin/peers", body, &out); err != nil {
-			return err
+			return addUnknownKindHint(err, "kind", []string{o.str("kind")}, "allowed peer kinds", allowedPeerKinds)
 		}
 		if out["enrol_token"] == "" { // a dot: it holds no vecnet secret
 			delete(out, "enrol_token")
@@ -2767,9 +2896,30 @@ func (a *app) cmdRoute(args []string) error {
 	if len(args) > 0 && args[0] == "stats" {
 		return a.cmdRouteStats(args[1:])
 	}
-	o, err := parseFlags("route", args, map[string]flagKind{"owner": strFlag, "url": strFlag, "kind": strFlag, "grokbot-transport": strFlag, "key-file": strFlag})
+	specs := map[string]map[string]flagKind{
+		"add":    {"owner": strFlag, "url": strFlag, "kind": strFlag, "grokbot-transport": strFlag, "key-file": strFlag},
+		"list":   {},
+		"rotate": {"key-file": strFlag},
+		"update": {"url": strFlag, "key-file": strFlag, "grokbot-transport": strFlag},
+		"remove": {},
+		"verify": {},
+	}
+	allFlags := map[string]flagKind{}
+	for _, spec := range specs {
+		for name, kind := range spec {
+			allFlags[name] = kind
+		}
+	}
+	o, err := parseFlags("route", args, allFlags)
 	if err != nil {
 		return err
+	}
+	if len(o.pos) > 0 {
+		if spec, ok := specs[o.pos[0]]; ok {
+			if err := rejectForeignFlags("route "+o.pos[0], o, spec); err != nil {
+				return err
+			}
+		}
 	}
 	switch {
 	case len(o.pos) == 1 && o.pos[0] == "add" && o.str("owner") != "" && o.str("url") != "":
@@ -2824,7 +2974,7 @@ func (a *app) cmdRoute(args []string) error {
 			return err
 		}
 		return a.ok("rotated " + o.pos[1])
-	case len(o.pos) == 2 && o.pos[0] == "update" && (o.str("url") != "" || o.str("key-file") != "" || o.has("grokbot-transport")) && !o.has("owner") && !o.has("kind"):
+	case len(o.pos) == 2 && o.pos[0] == "update" && (o.str("url") != "" || o.str("key-file") != "" || o.has("grokbot-transport")):
 		// PATCH /v1/admin/routes/{id}: change a route in place. An http
 		// route's new URL needs route verify before it pushes again.
 		body := map[string]string{}

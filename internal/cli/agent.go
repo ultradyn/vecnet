@@ -82,7 +82,7 @@ func (a *app) agentKinds(o opts) error {
 	if kind := o.str("kind"); kind != "" {
 		spec, ok := findAgentKind(specs, kind)
 		if !ok {
-			return usageErr("agent kinds: unknown kind " + kind)
+			return unknownAgentKind("agent kinds", kind, specs)
 		}
 		if a.json {
 			return a.emitValue(spec)
@@ -117,11 +117,14 @@ func (a *app) agentAdd(o opts) error {
 	}
 	spec, ok := findAgentKind(specs, o.str("kind"))
 	if !ok {
-		return usageErr("agent add: unknown kind " + o.str("kind"))
+		return unknownAgentKind("agent add", o.str("kind"), specs)
 	}
 	inputs, key, routine, err := a.agentInputs(o, spec)
 	if err != nil {
 		return err
+	}
+	if o.has("confirm-revoke") && !wantsGuidedLink(spec, inputs, "created") {
+		return usageErr("agent add: --confirm-revoke applies only when requesting a link")
 	}
 	id := o.str("request-id")
 	if id == "" {
@@ -741,7 +744,11 @@ func (a *app) showAgent(res onboarding.SubmitResult, mode string, keepHuman bool
 		return a.emitValue(agentView(res, mode, keepHuman, nil))
 	}
 	if res.HumanOutput != "" {
-		if err := a.writeStdout([]byte(res.HumanOutput)); err != nil {
+		text := res.HumanOutput
+		if !strings.HasSuffix(text, "\n") {
+			text += "\n"
+		}
+		if err := a.writeStdout([]byte(text)); err != nil {
 			return err
 		}
 		_ = a.writeAgentLines(a.stderr, res, mode)
@@ -833,6 +840,29 @@ func findAgentKind(specs []onboarding.KindSpec, kind string) (onboarding.KindSpe
 		}
 	}
 	return onboarding.KindSpec{}, false
+}
+
+// unknownAgentKind formats an unknown-kind error on one safe terminal line,
+// naming the hub's allowed kinds after sanitizing them.
+func unknownAgentKind(cmd, kind string, specs []onboarding.KindSpec) error {
+	allowed := make([]string, 0, len(specs))
+	seen := map[string]bool{}
+	for _, spec := range specs {
+		safe := strings.TrimSpace(displayText(spec.Kind))
+		if safe == "" || seen[safe] {
+			continue
+		}
+		seen[safe] = true
+		allowed = append(allowed, safe)
+	}
+	msg := cmd + ": unknown kind"
+	if safe := strings.TrimSpace(displayText(kind)); safe != "" {
+		msg += " " + safe
+	}
+	if len(allowed) > 0 {
+		msg += "; allowed: " + strings.Join(allowed, ", ")
+	}
+	return usageErr(msg)
 }
 
 func rejectAgentFlags(o opts, allowed ...string) error {

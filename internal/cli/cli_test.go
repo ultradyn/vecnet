@@ -1490,6 +1490,54 @@ func TestThreadMoreHintNamesTheProfile(t *testing.T) {
 	}
 }
 
+// With --json, `vecnet thread` keeps stdout as the exact JSON page and still
+// prints the next-page command (preserving --json) on stderr when more follow.
+func TestThreadJSONMoreHintOnStderr(t *testing.T) {
+	env := testhub.Start(t)
+	_, aSec := env.NewPeer("session", "A")
+	bID, _ := env.NewPeer("session", "B")
+	a := profileUser(t, env.URL, aSec)
+	first := a.send(bID, "first", "--hold")
+	a.send("--thread", first.ThreadID, "second\n  indented", "--hold")
+	code, out, errs := a.run("thread", first.ThreadID, "--limit", "1", "--json")
+	if want := "more: vecnet --net 'p' thread " + first.ThreadID + " --json --after '" + first.MessageID + "'\n"; code != 0 || errs != want {
+		t.Fatalf("exit %d, stderr %q, want %q", code, errs, want)
+	}
+	var page1 struct {
+		Messages []struct {
+			MessageID string `json:"message_id"`
+			Content   struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+		NextAfter *string `json:"next_after"`
+	}
+	if err := json.Unmarshal([]byte(out), &page1); err != nil {
+		t.Fatalf("page 1 stdout is not valid JSON: %v\n%s", err, out)
+	}
+	if len(page1.Messages) != 1 || page1.Messages[0].Content.Text != "first" || page1.NextAfter == nil || *page1.NextAfter != first.MessageID {
+		t.Fatalf("page 1=%+v", page1)
+	}
+	code2, out2, errs2 := a.run(shellSplit(t, strings.TrimSpace(strings.TrimPrefix(errs, "more: vecnet ")))...)
+	if code2 != 0 || errs2 != "" {
+		t.Fatalf("page 2 exit=%d stderr=%q, want 0 and empty stderr", code2, errs2)
+	}
+	var page2 struct {
+		Messages []struct {
+			Content struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+		NextAfter *string `json:"next_after"`
+	}
+	if err := json.Unmarshal([]byte(out2), &page2); err != nil {
+		t.Fatalf("page 2 stdout is not valid JSON: %v\n%s", err, out2)
+	}
+	if len(page2.Messages) != 1 || page2.Messages[0].Content.Text != "second\n  indented" || page2.NextAfter != nil {
+		t.Fatalf("page 2=%+v, want unflattened second message and nil next_after", page2)
+	}
+}
+
 // TestThreadShowsSendTimeName: `vecnet thread` renders the sender as
 // name(peer_id) from each Message's sender_info, so a rename after the send
 // does not relabel old messages and no directory lookup is made.
