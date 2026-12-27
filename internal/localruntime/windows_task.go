@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/XertroV/vecnet/internal/platform"
 	"golang.org/x/sys/windows"
 )
 
@@ -37,6 +38,10 @@ type taskState struct {
 	XML        string      `json:"xml"`
 	Definition windowsTask `json:"definition"`
 	Conflicts  []string    `json:"conflicts"`
+	EnginePID  uint32      `json:"engine_pid"` // of the script of a running task
+	// Waiting is set for a running task whose delivery ended with an error and has not
+	// been started again yet.
+	Waiting bool `json:"-"`
 }
 
 func windowsSID() (string, error) {
@@ -138,6 +143,89 @@ func encodePowerShell(script string) string {
 	return base64.StdEncoding.EncodeToString(b)
 }
 
+// deliveryWaits reports that the script of the running task is between two runs of
+// delivery: the last acknowledgement is from this script, for the release of the task,
+// and the process that wrote it has gone. A start that is under way may still have the
+// file of an earlier one, and what cannot be read is not known to wait.
+//
+// The next run counts only once it has written its own acknowledgement. A repair in that
+// moment restarts delivery that has just failed, which costs nothing but the start.
+func deliveryWaits(home string, state taskState) bool {
+	if !state.Exists || state.State != 4 || state.EnginePID == 0 {
+		return false
+	}
+	engine, e := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, state.EnginePID)
+	if e != nil {
+		return false
+	}
+	defer windows.CloseHandle(engine)
+	began, e := processBegan(engine)
+	if e != nil {
+		return false
+	}
+	path := filepath.Join(root(home), "delivery-active.json")
+	if platform.CheckPath(path, false, false) != nil {
+		return false
+	}
+	f, e := platform.Open(path)
+	if e != nil {
+		return false
+	}
+	defer f.Close()
+	info, e := f.Stat()
+	if e != nil || info.ModTime().Before(began) {
+		return false
+	}
+	raw, e := readLimited(f, 64<<10)
+	var ack struct {
+		Schema  int    `json:"schema"`
+		PID     uint32 `json:"pid"`
+		Release string `json:"release"`
+		Node    string `json:"node"`
+	}
+	if e != nil || decodePrivateJSON(raw, &ack) != nil || ack.Schema != 1 || !strings.EqualFold(ack.Release, state.Definition.Directory) {
+		return false
+	}
+	return NodeEnded(ack.PID, ack.Node, info.ModTime())
+}
+
+// NodeEnded reports whether the Node that acknowledged its start at that time has gone:
+// nothing runs under its process id, or a later process with another program does. Its
+// parent does not count, because the node.exe of a version manager starts the real one
+// as its child. Neither does the program alone, because an installer can rename the file
+// of a Node that runs. A process that cannot be looked at counts as this Node.
+func NodeEnded(pid uint32, node string, acknowledged time.Time) bool {
+	h, e := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
+	if e != nil {
+		return pid != 0 && errors.Is(e, windows.ERROR_INVALID_PARAMETER)
+	}
+	defer windows.CloseHandle(h)
+	if status, e := windows.WaitForSingleObject(h, 0); e == nil && status == windows.WAIT_OBJECT_0 {
+		return true
+	}
+	began, e := processBegan(h)
+	if e != nil || !began.After(acknowledged) {
+		return false
+	}
+	image, e := ProcessImage(h)
+	return e == nil && !strings.EqualFold(image, node)
+}
+func processBegan(process windows.Handle) (time.Time, error) {
+	var began, exit, kernel, user windows.Filetime
+	e := windows.GetProcessTimes(process, &began, &exit, &kernel, &user)
+	return time.Unix(0, began.Nanoseconds()), e
+}
+
+// ProcessImage is the path of the program that the process runs.
+func ProcessImage(process windows.Handle) (string, error) {
+	path := make([]uint16, 32768)
+	n := uint32(len(path))
+	if e := windows.QueryFullProcessImageName(process, 0, &path[0], &n); e != nil {
+		return "", e
+	}
+	return windows.UTF16ToString(path[:n]), nil
+}
+
 // PowerShellStart begins a script for Windows PowerShell that uses commands of these
 // modules, and of no others. By itself PowerShell searches all module directories for
 // the first command that is not built in, which took 15 to 38 s on machines with many
@@ -192,6 +280,7 @@ func taskCommand(ctx context.Context, o Options, op string, definition windowsTa
 	if state.Exists && !state.Safe {
 		return state, fmt.Errorf("custom, foreign-owned or unsafe managed delivery task %s; refusing replacement. Look at it in Task Scheduler; once it is deleted, `vecnet repair` installs the managed task", definition.Name)
 	}
+	state.Waiting = deliveryWaits(o.Home, state)
 	return state, nil
 }
 func taskXMLHash(xml string) string {
@@ -396,6 +485,7 @@ elseif($i.op -ne 'inspect') {
  }
  if($t){$t=$f.GetTask($d.name)}
 }
-if(!$t){@{exists=$false;safe=$true;enabled=$false;state=0;xml='';definition=$null;conflicts=$conflicts} | ConvertTo-Json -Compress -Depth 6}
-else {$projection=ProjectTask $t;@{exists=$true;safe=((SafeTask $t) -and $null -ne $projection);enabled=[bool]$t.Enabled;state=[int]$t.State;xml=[string]$t.Xml;definition=$projection;conflicts=$conflicts} | ConvertTo-Json -Compress -Depth 6}
+$engine=0;if($t -and $t.State -eq 4){try{$runs=@($s.GetRunningTasks(1) | Where-Object {$_.Path -eq ('\'+$d.name)});if($runs.Count -eq 1){$engine=[int]$runs[0].EnginePID}}catch{}}
+if(!$t){@{exists=$false;safe=$true;enabled=$false;state=0;xml='';definition=$null;conflicts=$conflicts;engine_pid=0} | ConvertTo-Json -Compress -Depth 6}
+else {$projection=ProjectTask $t;@{exists=$true;safe=((SafeTask $t) -and $null -ne $projection);enabled=[bool]$t.Enabled;state=[int]$t.State;xml=[string]$t.Xml;definition=$projection;conflicts=$conflicts;engine_pid=$engine} | ConvertTo-Json -Compress -Depth 6}
 `

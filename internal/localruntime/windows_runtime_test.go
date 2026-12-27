@@ -31,6 +31,7 @@ type windowsTestHost struct {
 	calls    []string
 	fail     string
 	conflict bool
+	started  func(windowsTask) // what the task does when it starts
 }
 
 func decodeTaskInput(args []string) (struct {
@@ -90,6 +91,9 @@ func (h *windowsTestHost) run(ctx context.Context, name string, args ...string) 
 		h.task = taskState{Exists: true, Safe: true, Enabled: true, State: 3, XML: "owned-test-xml", Definition: in.Definition}
 	case "start":
 		h.task.State = 4
+		if h.started != nil {
+			h.started(in.Definition)
+		}
 	case "stop":
 		h.task.State = 3
 	case "enable":
@@ -323,6 +327,156 @@ func TestWindowsRepairBacksUpAndRestarts(t *testing.T) {
 	}
 	if _, e = Read(o.Home); e != nil {
 		t.Fatal(e)
+	}
+}
+
+// windowsTestProcess starts a program that runs until end. Its process id is given to no
+// other process during the test.
+func windowsTestProcess(t *testing.T) (pid uint32, end func()) {
+	t.Helper()
+	sys, e := systemDirectory()
+	if e != nil {
+		t.Fatal(e)
+	}
+	c := exec.Command(filepath.Join(sys, "cmd.exe"), "/d", "/q")
+	platform.Background(c)
+	in, e := c.StdinPipe()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = c.Start(); e != nil {
+		t.Fatal(e)
+	}
+	end = sync.OnceFunc(func() { in.Close(); _ = c.Wait() })
+	t.Cleanup(end)
+	h, e := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(c.Process.Pid))
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { windows.CloseHandle(h) })
+	return uint32(c.Process.Pid), end
+}
+
+// windowsTestAck writes the acknowledgement of a start by this process.
+func windowsTestAck(t *testing.T, home, release string, pid uint32) {
+	t.Helper()
+	self, e := os.Executable()
+	if e != nil {
+		t.Fatal(e)
+	}
+	raw, e := json.Marshal(map[string]any{"schema": 1, "pid": pid, "release": release, "node": self})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(root(home), "delivery-active.json"), raw, 0600); e != nil {
+		t.Fatal(e)
+	}
+}
+
+// The process of an acknowledgement has gone only when that is certain.
+func TestWindowsNodeEnded(t *testing.T) {
+	self, e := os.Executable()
+	if e != nil {
+		t.Fatal(e)
+	}
+	ended, end := windowsTestProcess(t)
+	end()
+	other, _ := windowsTestProcess(t)
+	soon, earlier := time.Now().Add(time.Second), time.Now().Add(-time.Hour)
+	for name, tc := range map[string]struct {
+		pid   uint32
+		at    time.Time
+		ended bool
+	}{
+		"a Node that runs":                     {uint32(os.Getpid()), soon, false},
+		"one that runs, with a renamed file":   {other, soon, false},
+		"one that has ended":                   {ended, soon, true},
+		"no such process":                      {0x7ffffffc, soon, true},
+		"another program that got the id":      {other, earlier, true},
+		"no process id in the acknowledgement": {0, soon, false},
+	} {
+		if got := NodeEnded(tc.pid, self, tc.at); got != tc.ended {
+			t.Errorf("%s: ended %t", name, got)
+		}
+	}
+}
+
+// The script of the task goes on while delivery is down, so the state of the task alone
+// says that delivery runs. Every repair has to start it, and to say when it ends again.
+func TestWindowsRepairOfDeliveryThatKeepsEnding(t *testing.T) {
+	ended, end := windowsTestProcess(t)
+	end()
+	o, h := windowsFixture(t)
+	h.task.EnginePID = uint32(os.Getpid())
+	h.started = func(d windowsTask) {
+		h.task.EnginePID = uint32(os.Getpid())
+		windowsTestAck(t, o.Home, d.Directory, uint32(os.Getpid()))
+	}
+	ensureWindowsTest(t, o)
+	quiet := func() {
+		t.Helper()
+		h.calls = nil
+		if r, e := Preview(t.Context(), o); e != nil || r.Changed {
+			t.Errorf("the preview for delivery that runs: %+v %v", r, e)
+		}
+		if ensureWindowsTest(t, o).Changed || strings.Contains(strings.Join(h.calls, ","), "st") {
+			t.Errorf("a repair of delivery that runs: calls %v", h.calls)
+		}
+	}
+	quiet()
+	works := h.started
+	h.started = func(d windowsTask) { windowsTestAck(t, o.Home, d.Directory, ended) }
+	h.started(h.task.Definition)
+	if r, e := Preview(t.Context(), o); e != nil || !r.Changed {
+		t.Errorf("the preview: %+v %v", r, e)
+	}
+	older := o
+	older.Version, older.Automatic = "v0", true
+	var kept *KeptError
+	if _, e := Ensure(t.Context(), older); !errors.As(e, &kept) || kept.Active {
+		t.Errorf("an automatic repair by another version: %v, active: %t", e, kept != nil && kept.Active)
+	}
+	// The scheduler script also refuses when delivery ends before it has looked.
+	for _, h.fail = range []string{"", "verify"} {
+		h.calls = nil
+		if _, e := Ensure(t.Context(), o); e == nil || !strings.Contains(e.Error(), "ended with an error right after its start; its task goes on") {
+			t.Errorf("a repair: %v", e)
+		}
+		if calls := strings.Join(h.calls, ","); !strings.Contains(calls, "stop,") || !strings.Contains(calls, "start,") {
+			t.Errorf("a repair did not start delivery: %s", calls)
+		}
+	}
+	h.started, h.fail = works, ""
+	if !ensureWindowsTest(t, o).Changed {
+		t.Error("delivery was not started once it works again")
+	}
+	quiet()
+}
+
+// A start that is under way must not be interrupted, and neither delivery about which
+// nothing is known.
+func TestWindowsRepairLeavesAStartingTaskAlone(t *testing.T) {
+	o, h := windowsFixture(t)
+	r := ensureWindowsTest(t, o)
+	ended, end := windowsTestProcess(t)
+	end()
+	ack := filepath.Join(root(o.Home), "delivery-active.json")
+	for name, prepare := range map[string]func(){
+		"no acknowledgement": func() { _ = os.Remove(ack) },
+		"of an earlier logon": func() {
+			windowsTestAck(t, o.Home, r.Release, ended)
+			_ = os.Chtimes(ack, time.Time{}, time.Now().Add(-240*time.Hour))
+		},
+		"of another release":  func() { windowsTestAck(t, o.Home, filepath.Join(root(o.Home), "other"), ended) },
+		"not a whole file":    func() { _ = os.WriteFile(ack, []byte(`{"schema":1,`), 0600) },
+		"no id of the script": func() { windowsTestAck(t, o.Home, r.Release, ended); h.task.EnginePID = 0 },
+		"no process id in it": func() { windowsTestAck(t, o.Home, r.Release, 0) },
+	} {
+		h.task.EnginePID, h.calls = uint32(os.Getpid()), nil
+		prepare()
+		if ensureWindowsTest(t, o).Changed || strings.Contains(strings.Join(h.calls, ","), "st") {
+			t.Errorf("%s: calls %v", name, h.calls)
+		}
 	}
 }
 
@@ -729,8 +883,8 @@ func TestWindowsScheduledTaskStartsDeliveryAgain(t *testing.T) {
 	if e = verifyWindowsActivation(ctx, o, d); e != nil {
 		t.Fatalf("the second run is not one of the task: %v %s", e, said)
 	}
-	if state, e = inspectTask(ctx, o, d); e != nil || state.State != 4 {
-		t.Fatalf("state %d after the second start: %v %s", state.State, e, said)
+	if state, e = inspectTask(ctx, o, d); e != nil || state.State != 4 || state.EnginePID == 0 || state.Waiting {
+		t.Fatalf("after the second start: %+v %v %s", state, e, said)
 	}
 	if _, e = taskCommand(ctx, o, "stop", d, state.XML); e != nil {
 		t.Fatalf("%v: %s", e, said)

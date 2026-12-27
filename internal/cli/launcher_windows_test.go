@@ -1150,6 +1150,64 @@ setTimeout(()=>{if(first)renameSync(process.execPath,process.execPath+'.away');p
 	}
 }
 
+// The script waits when the Node that wrote the acknowledgement has gone. The node.exe of
+// a version manager starts the real one, which then is no child of the script.
+func TestLauncherWindowsHostWaitsOnlyWithoutItsNode(t *testing.T) {
+	def, dir := launcherTestHost(t, "")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func() (process *exec.Cmd, end func()) {
+		t.Helper()
+		process = exec.Command(filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe"), "/d", "/q")
+		platform.Background(process)
+		in, err := process.StdinPipe() // it runs until this is closed
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := process.Start(); err != nil {
+			t.Fatal(err)
+		}
+		end = sync.OnceFunc(func() { in.Close(); _ = process.Wait() })
+		t.Cleanup(end)
+		// While this is open, no other process gets the id.
+		handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(process.Process.Pid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { windows.CloseHandle(handle) })
+		return process, end
+	}
+	ended, end := start()
+	end()
+	other, _ := start()
+	engine := os.Getpid()
+	for name, tc := range map[string]struct {
+		pid   int
+		node  string
+		ago   time.Duration
+		waits bool
+	}{
+		"runs, and is no child of the script": {engine, self, 0, false},
+		"runs, and its file has a new name":   {other.Process.Pid, self, 0, false},
+		"has gone":                            {ended.Process.Pid, self, 0, true},
+		"has gone, and its id was given away": {other.Process.Pid, self, time.Hour, true},
+	} {
+		ack := launcherStartAck{PID: uint32(tc.pid), HostPID: uint32(engine), HostCreated: procStart(engine), Node: tc.node}
+		path := filepath.Join(dir, "launcher-active.json")
+		if err := os.WriteFile(path, launcherManagedJSON(ack), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, time.Time{}, time.Now().Add(time.Second-tc.ago)); err != nil {
+			t.Fatal(err)
+		}
+		if waits := launcherHostWaits(def, uint32(engine)); waits != tc.waits {
+			t.Errorf("the Node %s: waits %t", name, waits)
+		}
+	}
+}
+
 // Windows PowerShell can take half a minute to search all modules for a command, so a
 // script may only use what is built in or comes from the modules that it imports.
 func TestLauncherWindowsScriptsImportTheirCommands(t *testing.T) {

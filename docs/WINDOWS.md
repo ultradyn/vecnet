@@ -99,7 +99,8 @@ after 20 s, 40 s and so on up to 5 minutes, and after 10 s again once it has run
 for 10 minutes. Task Scheduler shows the task as running meanwhile. Delivery that
 ends before it is up is not started again, and neither is a task that you stop. It
 starts at the next logon or with the next repair, which vecnet also runs in the
-background while you use it.
+background while you use it. `vecnet repair` also starts delivery that waits, and says so
+if it ends again right after its start.
 
 The connector uses Codex's built-in `app-server proxy` to the **existing daemon's
 private control endpoint**, with the same WebSocket framing, protocol limits and
