@@ -2722,6 +2722,21 @@ for (const seconds of [0, 5, 40]) for (const turn of ['has ended', 'runs', 'neve
     assert.ok(s.thread().turns.every(x => x.status !== 'inProgress'));
   });
 }
+for (const answered of [true, false]) {
+  test(`a launcher that dies right behind the first turn/start (${answered ? 'answered' : 'not answered'}) posts the result of that turn before a settle at its next start ends the job`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s, d = launch(h.clock.now(), s.input), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id, next = async () => new Map([['codex-app-server', await f.create()]]);
+    if (answered) { await h.restart({ backends: await next(), beforeRecordRef: () => { h.daemon.crash(); throw new Error('dead'); } }); await h.push('delivery', d).catch(() => {}); await until(() => f.store.has(`session:vl-${jobId}`) && f.owned(`vl-${jobId}`).initialSent === true, 'the prompt'); }
+    else { const answer = f.daemon.holdNextResponse('turn/start'); await h.push('delivery', d); await answer.received; h.daemon.crash(); }
+    await settle(20); f.daemon.complete(s.thread().turns[0].id, [final('the result')]); f.daemon.disconnect();
+    // The settle comes when the launcher knows that the prompt arrived, and has not read the turn yet.
+    const reads = Array.from({ length: answered ? 1 : 2 }, () => f.daemon.holdNextResponse('thread/turns/list')); await h.restart({ backends: await next() });
+    for (const read of reads.slice(0, -1)) { await read.received; read.release(); } await reads.at(-1)!.received; await settle(10);
+    const stop = message(thread, REQUESTER, 'settle'); stop.message.metadata = { 'launch.control': 'settle' }; await h.push('delivery', stop); await settle(20); reads.at(-1)!.release();
+    for (let n = 0; n < 30 && h.statuses(jobId).length < 3; n++) { h.clock.advance(1000); await settle(5); } assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the result']);
+    assert.deepEqual(h.statuses(jobId).map(x => x.state), ['accepted', 'running', 'succeeded']); await until(() => s.receipts(d.delivery_id).length > 0 && s.receipts(stop.delivery_id).length > 0, 'the receipts');
+    assert.deepEqual([s.receipts(d.delivery_id), s.receipts(stop.delivery_id)].map(r => r.map(x => x.state)), [['processed'], ['processed']]); assert.equal(f.methods('turn/start').length, 1);
+  });
+}
 test('a lost launch prompt goes out once more when Codex refuses the settle that held it back', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const p = await promptLookup(t), { s, f, h } = p; f.daemon.failNext('thread/archive', { code: -32603, message: 'cannot archive' });
   const { d } = await askEnd(s, 'settle', p); await settle(50); p.lookup.release(); await until(() => f.methods('thread/archive').length === 1, 'the settle'); await until(() => s.receipts(d!.delivery_id).length > 0, 'the refusal'); assert.deepEqual(s.receipts(d!.delivery_id).map(r => r.state), ['failed']);

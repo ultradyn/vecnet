@@ -754,10 +754,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     recovering = promptOpen = false;
     if (!busy) await drive();
   }
-  /** The launch prompt has arrived. Its turn sends what waited when it ends. */
+  /** The launch prompt has arrived. Its turn sends what waited when it ends. It can have ended already: until the stream gives it, an end waits for it. */
   function promptArrived() {
     if (!promptOpen || !handle || stopped || job().state === 'ended') return;
-    if (handle.state().kind === 'turn_running') ledger.tx(() => { ledger.updateJob(jobId, { sessionKind: 'turn_running' }); store.set('awaitingTurn', '1'); });
+    const running = handle.state().kind === 'turn_running';
+    if (running || !job().turnCursor) ledger.tx(() => { if (running) ledger.updateJob(jobId, { sessionKind: 'turn_running' }); store.set('awaitingTurn', '1'); });
     promptOpen = false;
   }
   function streamLater() {
@@ -906,9 +907,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         ['turn_running', 'waiting_approval', 'starting'].includes(current.sessionKind ?? '');
       recovering = awaitingTurn &&
         (state.kind === 'idle' || state.kind === 'parked' || (state.kind === 'ended' && state.resumable));
-      if (awaitingTurn) store.set('awaitingTurn', '1');
       // A stored cursor says that the prompt arrived or was given up.
       const arrival = current.turnCursor || promptOpen ? undefined : handle.promptArrival?.();
+      // A backend that can tell says that the prompt is no longer open: its turn is there, and nobody has read it.
+      if (awaitingTurn || handle.promptTaken && !arrival && !promptOpen && !current.turnCursor) store.set('awaitingTurn', '1');
       if (arrival) {
         promptOpen = true;
         void arrival.then(() => { promptHere = true; return serial(promptArrived); }).catch(scheduleRecovery);
