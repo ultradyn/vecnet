@@ -190,7 +190,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   let streamRetry: ReturnType<Clock['timer']> | undefined, streamAttempts = 0, streamBroken = false;
   // The finished upload of a turn that is not recorded yet, for the next reading of that turn.
   let uploaded: { turnId: string; sha256: string; until: number; attachment: NonNullable<SendRequest['attachments']>[number] } | undefined;
-  let cancelRetry: ReturnType<Clock['timer']> | undefined, cancelAttempts = 0;
+  let cancelRetry: ReturnType<Clock['timer']> | undefined, cancelAttempts = 0, endBroken: string | undefined;
   const backoff = (attempt: number) => Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5));
   const job = () => ledger.job(jobId)!;
   /** For timers: a job that cannot be read counts as open, and what follows is tried again. */
@@ -606,6 +606,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         throw error;
       }
       if (e.result) {
+        endBroken = undefined; cancelAttempts = 0;
         if (e.result.summary) e.result = { ...e.result, summary: redactText(e.result.summary).text };
         try { store.set('ending', JSON.stringify(e)); } catch { /* It is in memory, and the next try stores it. */ }
       }
@@ -642,7 +643,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   /** After the commit that ended the job. */
   function over() {
-    ending = undefined; jobOver = true;
+    ending = undefined; jobOver = true; endBroken = undefined;
     cancelRetries();
     controller?.abort(); deps.onEnded(jobId);
   }
@@ -973,6 +974,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   /** The end waits for a turn. When the session comes back it goes on at once, so until then it is not looked at every second. */
   function waitUnread() {
+    endBroken = undefined; cancelAttempts = 0;
     if (ending) store.set('ending', JSON.stringify(ending));
     tryAgain(handle ? 1000 : launchWaitUntil !== undefined ? Math.max(1, launchWaitUntil - clock.now()) : 30_000);
   }
@@ -980,7 +982,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (!stopped) cancelRetry ??= clock.timer(ms, () => { cancelRetry = undefined; void serial(endNow).catch(() => {}); });
   }
   function endLater() {
-    log.warn(ending ? 'session end not finished; retrying' : 'session cancel failed; retrying', { jobId });
+    const msg = ending ? 'session end not finished; retrying' : 'session cancel failed; retrying';
+    if (endBroken !== msg) log.warn(msg, { jobId });
+    endBroken = msg;
     if (ending) try { store.set('ending', JSON.stringify(ending)); } catch { /* The next try stores it. */ }
     unreadUntil = undefined; // A backend that cannot end the session may not have let the stream read its turn either: that gets its 10 s anew.
     tryAgain(backoff(cancelAttempts++));

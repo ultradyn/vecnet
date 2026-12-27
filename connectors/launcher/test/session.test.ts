@@ -2076,3 +2076,20 @@ test('a stored idle end gives way only to a cancel, a settle or the deadline, no
     assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).ended]), [[expectedState, expectedEnded]], how);
   }
 });
+
+test('endLater logs session end not finished once per outage, not on every retry', async t => {
+  const s = await setup(t);
+  const origSettle = s.handle.settle.bind(s.handle);
+  let failSettle = 5;
+  s.handle.settle = async m => { if (failSettle-- > 0) throw new SettleUnfinished('offline'); return origSettle(m); };
+  await s.lane.settle('requested', 'settled');
+  for (let n = 0; n < 4; n++) { s.clock.advance(30_000); await tick(); }
+  const count = () => s.log.entries.filter(e => e.msg === 'session end not finished; retrying').length;
+  assert.equal(count(), 1, 'logged once across 5 failed tries of one outage');
+  // Backend recovers and settles, then a new ledger outage hits recordEnd for 3 tries -> logged once more for the second outage.
+  refuseEnd(s, 3);
+  for (let n = 0; n < 3; n++) { s.clock.advance(30_000); await tick(); }
+  assert.equal(count(), 2, 'logged once more for a distinct later outage');
+  s.clock.advance(30_000); await tick();
+  assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
+});
