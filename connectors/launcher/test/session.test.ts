@@ -2047,3 +2047,32 @@ test('wrapupAgain does not count ledger write failures as backend refusals and k
     assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).summary]), [['succeeded', 'finished running wrapup']]);
   }
 });
+
+test('a stored idle end gives way only to a cancel, a settle or the deadline, not to process_exited', async t => {
+  // 1. process_exited must NOT overwrite a stored idle_wrapup end.
+  {
+    const s = await setup(t);
+    const origSettle = s.handle.settle.bind(s.handle);
+    let fail = true;
+    s.handle.settle = async m => { if (fail) { fail = false; throw new SettleUnfinished('lost_answer'); } return origSettle(m); };
+    await s.lane.settle('wrapup', 'idle_wrapup', { quiescence: 'proven' });
+    assert.equal(JSON.parse(s.ledger.kv('lane:job_one').get('ending')!).ended, 'idle_wrapup');
+    await s.emit({ type: 'process_exited', at: new Date(0).toISOString(), code: 1, resumable: false, reason: 'crashed' });
+    assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).ended]), [['succeeded', 'idle_wrapup']]);
+  }
+  // 2. settle, deadline and cancel still overtake a stored idle_wrapup end.
+  for (const [how, expectedState, expectedEnded] of [
+    ['settled', 'succeeded', 'settled'],
+    ['deadline', 'succeeded', 'deadline'],
+    ['cancel', 'cancelled', undefined],
+  ] as const) {
+    const s = await setup(t);
+    const origSettle = s.handle.settle.bind(s.handle);
+    let fail = true;
+    s.handle.settle = async m => { if (fail) { fail = false; throw new SettleUnfinished('lost_answer'); } return origSettle(m); };
+    await s.lane.settle('wrapup', 'idle_wrapup', { quiescence: 'proven' });
+    if (how === 'cancel') await s.lane.cancel('req');
+    else await s.lane.settle(how === 'deadline' ? 'wrapup' : 'requested', how);
+    assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).ended]), [[expectedState, expectedEnded]], how);
+  }
+});

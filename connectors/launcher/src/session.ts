@@ -561,8 +561,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       begun();
       // The backend may have ended the session for a stored end: whatever overtakes that one, the session is not opened again.
       const stored = store.get('ending') !== undefined;
-      // The first end counts. Only one that would still ask for a wrap-up turn, or that a cancel overtakes, gives way.
-      const again = ending !== undefined && (ending.result !== undefined || ended !== 'cancel' && (ending.ended !== 'idle_wrapup' || ended === 'idle_wrapup'));
+      // The first end counts. An idle end gives way to a stronger end (cancel, settle, deadline, expired, requester_retired), never to another idle end or process exit.
+      const again = ending !== undefined && (ending.result !== undefined || ended !== 'cancel' && (ending.ended !== 'idle_wrapup' || ended === 'idle_wrapup' || ended === 'session_exited'));
       if (!again) ending = { mode, ended, extra };
       holdPrompt();
       if (job().state !== 'ended') adopt();
