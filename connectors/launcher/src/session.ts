@@ -279,7 +279,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   function failUnconfirmedBatch(batchId: string, rows: InputRow[], refusedReason?: string) {
     ledger.tx(() => {
       failUnconfirmed(batchId, rows, `Message ${rows.map(r => r.messageId).join(', ')}`, refusedReason);
-      store.set('awaitingTurn', awaitingNow());
+      store.set('awaitingTurn', awaitingNow() === '1' || ledger.inputs(jobId, ['sent']).length > 0 ? '1' : '0');
     });
     // After a restart the lane may wait for the turn of this input. None comes.
     if (!ledger.inputs(jobId, ['sent']).length) recovering = false;
@@ -387,7 +387,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   // to the buffer. A single input that still cannot be sent fails with its
   // receipt (and any fixed refusal text), and dispatch continues with the next.
   async function rejectTooLarge(rows: InputRow[], mode: SendMode, replay: boolean, error: Error) {
-    const awaiting = awaitingNow();
+    const awaiting = awaitingNow() === '1' || ledger.inputs(jobId, ['sent']).length > 0 ? '1' : '0';
     const code = error.message;
     const detail = error.cause instanceof CommandRefusedError ? error.cause.message : undefined;
     if (rows.length > 1) {
