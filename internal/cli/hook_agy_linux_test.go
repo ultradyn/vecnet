@@ -9,8 +9,19 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 )
+
+func init() {
+	// When `go test` runs inside an agy session (agy -> bash -> go -> cli.test),
+	// that outer agy sits within three ancestors of the test binary. Exclude it
+	// so unit tests never inspect the outer session's /proc state.
+	if p := agyHookProc(); p.PID != 0 {
+		agyIgnorePID = p.PID
+	}
+}
 
 // agyNameSelf makes this test binary identify as the agy process, so the
 // sh -c → test-binary launch chain stands in for agy → sh -c → vecnet.
@@ -53,8 +64,13 @@ func fakeProcTree(t *testing.T, procs map[int]fakeProc) {
 		}
 	}
 	old := agyProcFS
+	oldIgnore := agyIgnorePID
 	agyProcFS = root
-	t.Cleanup(func() { agyProcFS = old })
+	agyIgnorePID = 0
+	t.Cleanup(func() {
+		agyProcFS = old
+		agyIgnorePID = oldIgnore
+	})
 }
 
 // The agy process is found by name, not by a fixed ancestor depth: bash
@@ -147,5 +163,260 @@ func TestAgyHookProcAncestorUnderSh(t *testing.T) {
 	}
 	if (hookProc{PID: 0}).same(hookProc{PID: 0}) {
 		t.Fatal("zero proc must never match")
+	}
+}
+
+// holdPresenceLock creates <dir>/presence/<conv>.lock and optionally acquires
+// an exclusive or shared flock on it for the duration of t.
+func holdPresenceLock(t *testing.T, dir, conv string, flockOp int) *os.File {
+	t.Helper()
+	pdir := filepath.Join(dir, "presence")
+	if err := os.MkdirAll(pdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(pdir, conv+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	if flockOp != 0 {
+		if err := syscall.Flock(int(f.Fd()), flockOp|syscall.LOCK_NB); err != nil {
+			t.Fatalf("flock %s: %v", conv, err)
+		}
+	}
+	return f
+}
+
+// On Linux, agy holds an exclusive flock on presence/<conv>.lock for the
+// conversation on screen (including right after /clear before the next prompt,
+// and for -p and stream-json runs). A hook for any other conversation (a
+// pending vecnet_wait waking an old cleared/forked conversation, or a /btw
+// side question) must neither bind nor claim.
+func TestHookAgyHiddenConversationRealLocks(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("presence-lock hidden detection reads Linux /proc")
+	}
+
+	t.Run("after clear before next prompt old wake is ignored", func(t *testing.T) {
+		env, path, polls := agyHub(t)
+		seedSession(t, path, func(*hookState) {})
+		dir := t.TempDir()
+		oldConv := "11111111-1111-1111-1111-111111111111"
+		newConv := "22222222-2222-2222-2222-222222222222"
+
+		// Step 1: old conversation is on screen and binds the profile.
+		oldLock := holdPresenceLock(t, dir, oldConv, syscall.LOCK_EX)
+		out, _ := agyRun(t, env, agyRootStdin("PreInvocation", oldConv, oldConv, 0, "warm"), "--profile p --event pre-invocation")
+		if ctx := agyContextOf(t, out); !strings.Contains(ctx, "turn one") {
+			t.Fatalf("visible old conv missed turn one: %q", ctx)
+		}
+
+		// Step 2: /clear releases old lock and locks the new conversation BEFORE
+		// the user types the next prompt.
+		oldLock.Close()
+		holdPresenceLock(t, dir, newConv, syscall.LOCK_EX)
+
+		// Step 3: pending vecnet_wait wakes oldConv (looks like a turn start,
+		// and then mid-turn). Must stay silent and leave turn two unclaimed.
+		pollsBefore := polls.Load()
+		for _, inv := range []int{0, 1} {
+			out, errs := agyRun(t, env, agyRootStdin("PreInvocation", oldConv, oldConv, inv, "GO_WAIT"), "--profile p --event pre-invocation")
+			if out != "{}\n" || errs != "" {
+				t.Fatalf("hidden old conv (inv=%d) out=%q errs=%q", inv, out, errs)
+			}
+		}
+		if polls.Load() != pollsBefore {
+			t.Fatalf("hidden old conv polled the hub (%d -> %d)", pollsBefore, polls.Load())
+		}
+
+		// Step 4: user prompts in newConv -> rebinds and receives turn two.
+		out, _ = agyRun(t, env, agyRootStdin("PreInvocation", newConv, newConv, 0, "after clear"), "--profile p --event pre-invocation")
+		if ctx := agyContextOf(t, out); !strings.Contains(ctx, "turn two") {
+			t.Fatalf("visible new conv missed turn two: %q", ctx)
+		}
+		if s := readHookState(t, path); s.Session != newConv {
+			t.Fatalf("binding = %q, want %q", s.Session, newConv)
+		}
+	})
+
+	t.Run("after clear and prompt old wake and btw cannot steal binding or claim", func(t *testing.T) {
+		env, path, polls := agyHub(t)
+		seedSession(t, path, func(*hookState) {})
+		dir := t.TempDir()
+		oldConv := "33333333-3333-3333-3333-333333333333"
+		newConv := "44444444-4444-4444-4444-444444444444"
+		btwConv := "55555555-5555-5555-5555-555555555555"
+
+		holdPresenceLock(t, dir, newConv, syscall.LOCK_EX)
+		out, _ := agyRun(t, env, agyRootStdin("PreInvocation", newConv, newConv, 0, "after clear"), "--profile p --event pre-invocation")
+		if ctx := agyContextOf(t, out); !strings.Contains(ctx, "turn one") {
+			t.Fatalf("newConv missed turn one: %q", ctx)
+		}
+
+		pollsBefore := polls.Load()
+		// Old cleared conversation wakes with turn-start payload.
+		out, errs := agyRun(t, env, agyRootStdin("PreInvocation", oldConv, oldConv, 0, "GO_WAIT"), "--profile p --event pre-invocation")
+		if out != "{}\n" || errs != "" {
+			t.Fatalf("hidden oldConv out=%q errs=%q", out, errs)
+		}
+		// /btw side question runs with its own conversationId == rootConversationId.
+		out, errs = agyRun(t, env, agyRootStdin("PreInvocation", btwConv, btwConv, 0, "aside question"), "--profile p --event pre-invocation")
+		if out != "{}\n" || errs != "" {
+			t.Fatalf("btw conv out=%q errs=%q", out, errs)
+		}
+		if polls.Load() != pollsBefore {
+			t.Fatalf("hidden runs polled the hub (%d -> %d)", pollsBefore, polls.Load())
+		}
+		if s := readHookState(t, path); s.Session != newConv {
+			t.Fatalf("binding stolen: got %q, want %q", s.Session, newConv)
+		}
+		// Next prompt in visible newConv still gets turn two.
+		out, _ = agyRun(t, env, agyRootStdin("PreInvocation", newConv, newConv, 0, "next prompt"), "--profile p --event pre-invocation")
+		if ctx := agyContextOf(t, out); !strings.Contains(ctx, "turn two") {
+			t.Fatalf("newConv missed turn two after hidden runs: %q", ctx)
+		}
+	})
+
+	t.Run("unlocked or shared-locked presence file of another process does not hide", func(t *testing.T) {
+		env, path, _ := agyHub(t)
+		seedSession(t, path, func(*hookState) {})
+		dir := t.TempDir()
+		// Open another conversation's presence file without LOCK_EX, and another
+		// with shared LOCK_SH: neither is an exclusive presence lock held by us.
+		holdPresenceLock(t, dir, "other-unlocked", 0)
+		holdPresenceLock(t, dir, "other-shared", syscall.LOCK_SH)
+		out, _ := agyRun(t, env, agyRootStdin("PreInvocation", "acp-conv", "acp-conv", 0, "acp prompt"), "--profile p --event pre-invocation")
+		if ctx := agyContextOf(t, out); !strings.Contains(ctx, "turn one") {
+			t.Fatalf("unheld presence file hid conversation: %q", ctx)
+		}
+	})
+
+	t.Run("shared agy server holding locks of several conversations", func(t *testing.T) {
+		env, path, polls := agyHub(t)
+		seedSession(t, path, func(*hookState) {})
+		dir := t.TempDir()
+		convA := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+		convB := "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+		hidden := "cccccccc-cccc-cccc-cccc-cccccccccccc"
+
+		holdPresenceLock(t, dir, convA, syscall.LOCK_EX)
+		holdPresenceLock(t, dir, convB, syscall.LOCK_EX)
+
+		// Both locked conversations are visible (neither is hidden by the other).
+		out, _ := agyRun(t, env, agyRootStdin("PreInvocation", convB, convB, 0, "from B"), "--profile p --event pre-invocation")
+		if ctx := agyContextOf(t, out); !strings.Contains(ctx, "turn one") {
+			t.Fatalf("locked convB on shared server was hidden: %q", ctx)
+		}
+		// A third conversation not among the held locks is hidden.
+		pollsBefore := polls.Load()
+		out, errs := agyRun(t, env, agyRootStdin("PreInvocation", hidden, hidden, 0, "stale wait"), "--profile p --event pre-invocation")
+		if out != "{}\n" || errs != "" || polls.Load() != pollsBefore {
+			t.Fatalf("unlocked conv on shared server was not hidden: out=%q errs=%q", out, errs)
+		}
+		// convA (also locked) is not hidden either (moves binding in same proc).
+		out, _ = agyRun(t, env, agyRootStdin("PreInvocation", convA, convA, 0, "from A"), "--profile p --event pre-invocation")
+		if ctx := agyContextOf(t, out); !strings.Contains(ctx, "turn two") {
+			t.Fatalf("locked convA on shared server was hidden: %q", ctx)
+		}
+	})
+}
+
+func TestAgyHiddenInProcCases(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("presence-lock hidden detection reads Linux /proc")
+	}
+	const (
+		data  = "/h/.gemini/antigravity-cli"
+		plain = "pos:\t0\nflags:\t02100002\nmnt_id:\t28\nino:\t13\n"
+		held  = plain + "lock:\t1: FLOCK  ADVISORY  WRITE 100 fc:06:13 0 EOF\n"
+	)
+	type fdSpec struct{ target, info string }
+	setup := func(t *testing.T, pids map[int][]fdSpec) string {
+		t.Helper()
+		root := t.TempDir()
+		for pid, fds := range pids {
+			fdDir := filepath.Join(root, strconv.Itoa(pid), "fd")
+			infoDir := filepath.Join(root, strconv.Itoa(pid), "fdinfo")
+			if err := os.MkdirAll(fdDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(infoDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for i, f := range fds {
+				num := strconv.Itoa(i + 3)
+				if err := os.Symlink(f.target, filepath.Join(fdDir, num)); err != nil {
+					t.Fatal(err)
+				}
+				if f.info != "" {
+					if err := os.WriteFile(filepath.Join(infoDir, num), []byte(f.info), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+		return root
+	}
+
+	for _, tc := range []struct {
+		name string
+		fds  []fdSpec
+		conv string
+		want bool
+	}{
+		{"visible match (TUI/-p/stream-json)", []fdSpec{{data + "/presence/c1.lock", held}}, "c1", false},
+		{"other locked (cleared/forked/btw)", []fdSpec{{data + "/presence/c2.lock", held}}, "c1", true},
+		{"no presence fds (agy acp)", []fdSpec{{"/dev/pts/1", plain}, {"socket:[7]", plain}}, "c1", false},
+		{"open without flock (another process's file)", []fdSpec{{data + "/presence/c2.lock", plain}}, "c1", false},
+		{"shared flock READ ignored", []fdSpec{{data + "/presence/c2.lock", strings.Replace(held, "WRITE", "READ ", 1)}}, "c1", false},
+		{"POSIX lock ignored", []fdSpec{{data + "/presence/c2.lock", strings.Replace(held, "FLOCK", "POSIX", 1)}}, "c1", false},
+		{"missing fdinfo ignored", []fdSpec{{data + "/presence/c2.lock", ""}}, "c1", false},
+		{"deleted lock ignored", []fdSpec{{data + "/presence/c2.lock (deleted)", held}}, "c1", false},
+		{"wrong directory ignored", []fdSpec{{data + "/other/c2.lock", held}}, "c1", false},
+		{"wrong suffix ignored", []fdSpec{{data + "/presence/c2.txt", held}}, "c1", false},
+		{"empty id ignored", []fdSpec{{data + "/presence/.lock", held}}, "c1", false},
+		{"shared server multiple locks matches second", []fdSpec{{data + "/presence/c1.lock", held}, {data + "/presence/c2.lock", held}}, "c2", false},
+		{"shared server multiple locks hides third", []fdSpec{{data + "/presence/c1.lock", held}, {data + "/presence/c2.lock", held}}, "c3", true},
+		{"duplicate fd for same lock", []fdSpec{{data + "/presence/c1.lock", held}, {data + "/presence/c1.lock", held}}, "c1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := setup(t, map[int][]fdSpec{100: tc.fds})
+			if got := agyHiddenIn(root, 100, tc.conv); got != tc.want {
+				t.Fatalf("agyHiddenIn(%q) = %v, want %v", tc.conv, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("two agy processes isolated", func(t *testing.T) {
+		root := setup(t, map[int][]fdSpec{
+			100: {{data + "/presence/c1.lock", held}},
+			200: {{data + "/presence/c2.lock", held}},
+		})
+		if agyHiddenIn(root, 100, "c1") || agyHiddenIn(root, 200, "c2") {
+			t.Fatal("each process's own visible conversation must not be hidden")
+		}
+		if !agyHiddenIn(root, 100, "c2") || !agyHiddenIn(root, 200, "c1") {
+			t.Fatal("each process must treat the other conversation as hidden")
+		}
+	})
+
+	t.Run("reused fd between readlink and fdinfo is ignored", func(t *testing.T) {
+		root := setup(t, map[int][]fdSpec{
+			100: {{data + "/presence/c2.lock", held}},
+		})
+		old := agyBeforeRecheck
+		agyBeforeRecheck = func(pid int, fd string) {
+			link := filepath.Join(root, strconv.Itoa(pid), "fd", fd)
+			_ = os.Remove(link)
+			_ = os.Symlink("/tmp/other.file", link)
+		}
+		t.Cleanup(func() { agyBeforeRecheck = old })
+		if agyHiddenIn(root, 100, "c1") {
+			t.Fatal("reused fd must not mark conversation hidden")
+		}
+	})
+
+	if agyHiddenIn("/nonexistent-proc", 100, "c1") || agyHiddenIn(t.TempDir(), 0, "c1") {
+		t.Fatal("unknown pid or unreadable /proc must not be hidden")
 	}
 }
