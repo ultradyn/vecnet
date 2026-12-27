@@ -861,6 +861,81 @@ test('launcher registration drops when absent, removed or changed after outage, 
   }
 });
 
+test('launcher registration survives momentary absence of a symlinked target and drops if the link is repointed', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  // 1. A symlink whose target is absent for one pass preserves the registration.
+  {
+    const id = uuid(157), s = await setup(t, { threads: [{ id, status: { type: 'notLoaded' } }] });
+    const realCfg = s.env.VECNET_CONFIG!, realCfgDir = dirname(realCfg);
+    const linkCfgDir = join(s.dir, 'cfg-link'), linkHome = join(s.dir, 'home-link');
+    symlinkSync(realCfgDir, linkCfgDir);
+    symlinkSync(s.home, linkHome);
+    const linkCfg = join(linkCfgDir, 'config.toml');
+    s.writeBindings([s.binding(id, 1, { config_path: linkCfg, codex_home: linkHome, attended: true })]);
+    const c = s.start(); await s.ready();
+    let ensured = 0;
+    c.addLauncherBinding({ configPath: linkCfg, generation: '0'.repeat(31) + '1', profile: 'p1',
+      hub: 'https://hub.invalid', caller: 'peer_1', codexHome: linkHome, threadId: id,
+      createdAt: T + 1000, expiresAt: T + 24 * hour, attended: true, ensureLoaded: async () => { ensured++; return false; } });
+    await eventually(() => ensured > 0, 'initial symlinked ensureLoaded');
+    const status = () => JSON.parse(readFileSync(s.bindingsPath + '.status.json', 'utf8')).bindings;
+
+    for (const [label, target] of [
+      ['config file absent', realCfg],
+      ['config dir link dangling', realCfgDir],
+      ['codex_home link dangling', s.home],
+    ] as const) {
+      renameSync(target, target + '.away');
+      await s.reload();
+      assert.deepEqual(status(), [], `${label}: engine retired while target absent`);
+      const before = ensured;
+      renameSync(target + '.away', target);
+      await s.reload();
+      await eventually(() => ensured > before, `${label}: launcher ensureLoaded preserved across momentary absence`);
+    }
+  }
+
+  // 2. A symlink pointed at another directory is a changed binding and drops the registration.
+  for (const kind of ['codex_home', 'config_dir_empty', 'config_dir_with_file'] as const) {
+    const id = uuid(kind === 'codex_home' ? 158 : kind === 'config_dir_empty' ? 159 : 161);
+    const s = await setup(t, { threads: [{ id, status: { type: 'notLoaded' } }] });
+    const realCfgDir = dirname(s.env.VECNET_CONFIG!);
+    const linkCfgDir = join(s.dir, 'cfg-link'), linkHome = join(s.dir, 'home-link');
+    symlinkSync(realCfgDir, linkCfgDir);
+    symlinkSync(s.home, linkHome);
+    const linkCfg = join(linkCfgDir, 'config.toml');
+    s.writeBindings([s.binding(id, 1, { config_path: linkCfg, codex_home: linkHome, attended: true })]);
+    const c = s.start(); await s.ready();
+    let ensured = 0;
+    c.addLauncherBinding({ configPath: linkCfg, generation: '0'.repeat(31) + '1', profile: 'p1',
+      hub: 'https://hub.invalid', caller: 'peer_1', codexHome: linkHome, threadId: id,
+      createdAt: T + 1000, expiresAt: T + 24 * hour, attended: true, ensureLoaded: async () => { ensured++; return false; } });
+    await eventually(() => ensured > 0, `${kind}: initial ensureLoaded`);
+
+    const otherDir = join(s.dir, 'other-dir');
+    mkdirSync(otherDir, { mode: 0o700 });
+    if (kind === 'config_dir_with_file') writeFileSync(join(otherDir, 'config.toml'), '', { mode: 0o600 });
+    if (kind === 'codex_home') {
+      rmSync(linkHome);
+      symlinkSync(otherDir, linkHome);
+    } else {
+      rmSync(linkCfgDir);
+      symlinkSync(otherDir, linkCfgDir);
+    }
+    await s.reload();
+    const before = ensured;
+    if (kind === 'codex_home') {
+      rmSync(linkHome);
+      symlinkSync(s.home, linkHome);
+    } else {
+      rmSync(linkCfgDir);
+      symlinkSync(realCfgDir, linkCfgDir);
+    }
+    await s.reload();
+    await s.reload();
+    assert.equal(ensured, before, `${kind}: repointed link dropped launcher registration`);
+  }
+});
+
 
 test('readiness exposes approval refusal and corruption removes ready owners', { skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const id = uuid(160), s = await setup(t, { threads: [{ id, approvalPolicy: 'on-request' }] });

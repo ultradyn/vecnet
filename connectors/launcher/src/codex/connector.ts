@@ -229,7 +229,50 @@ export function codexMaxBindings(env: NodeJS.ProcessEnv): number {
 }
 
 type Entry = { binding: Binding; engine: Engine; print: string; over: boolean; expired: boolean };
+type Registration = {
+  binding: Binding;
+  unresolvedConfig: string;
+  unresolvedHome: string;
+  configAncestors: readonly [string, string][];
+  homeAncestors: readonly [string, string][];
+};
 const fingerprint = (b: Binding) => b.origin + ':' + bindingFingerprint(b);
+
+function tryRealpath(path: string): string | undefined {
+  try { return realpathSync(path); } catch { return undefined; }
+}
+
+function resolvedAncestors(path: string): [string, string][] {
+  const out: [string, string][] = [];
+  for (let cur = dirname(path), prev = ''; cur !== prev; prev = cur, cur = dirname(cur)) {
+    const real = tryRealpath(cur);
+    if (real !== undefined) out.push([cur, real]);
+  }
+  return out;
+}
+
+/** Compare a stored binding path canonically when resolvable; when it cannot be
+ * resolved for the moment (absent target or FD shortage), compare the
+ * unresolved path noted at registration while still rejecting any resolvable
+ * ancestor link that now points somewhere else. */
+function pathMatchesRegistration(storedPath: string | undefined, regCanonical: string | undefined, regUnresolved: string, regAncestors: readonly [string, string][]): boolean {
+  if (storedPath === undefined || regCanonical === undefined) return false;
+  const real = tryRealpath(storedPath);
+  if (real !== undefined) return real === regCanonical;
+  if (storedPath !== regUnresolved) return false;
+  for (const [anc, expectedReal] of regAncestors) {
+    const ancReal = tryRealpath(anc);
+    if (ancReal !== undefined) return ancReal === expectedReal;
+  }
+  return true;
+}
+
+function storedMatchesRegistration(stored: Binding, reg: Registration): boolean {
+  if (!pathMatchesRegistration(stored.configPath, reg.binding.configPath, reg.unresolvedConfig, reg.configAncestors)) return false;
+  if (!pathMatchesRegistration(stored.codexHome, reg.binding.codexHome, reg.unresolvedHome, reg.homeAncestors)) return false;
+  return bindingFingerprint({ ...stored, configPath: reg.binding.configPath, codexHome: reg.binding.codexHome })
+    === bindingFingerprint(reg.binding);
+}
 
 /** One engine per authoritative canonical home/thread, one connector per file.
  * Launcher registrations supply lifecycle callbacks, never delivery authority. */
@@ -257,7 +300,7 @@ export function startCodexConnector(o: {
       return current.dev === electedState.dev && current.ino === electedState.ino;
     } catch { return false; }
   }
-  const entries = new Map<string, Entry>(), registrations = new Map<string, Binding>();
+  const entries = new Map<string, Entry>(), registrations = new Map<string, Registration>();
   let stopped = false, stopping: Promise<void> | undefined, chain: Promise<void> = Promise.resolve(), timer: { cancel(): void } | undefined;
   let recovery: ReturnType<typeof openRecovery> | undefined;
   let stopReason: CodexConnectorOutcome['reason'] = 'stopped';
@@ -344,8 +387,8 @@ export function startCodexConnector(o: {
     const wanted = new Map<string, Binding>();
     for (const b of sorted) {
       const key = threadKey(b), registered = registrations.get(key);
-      if (registered && bindingFingerprint(registered) === bindingFingerprint(b) && now < registered.expiresAt) {
-        wanted.set(key, { ...b, origin: 'launcher', ensureLoaded: registered.ensureLoaded });
+      if (registered && bindingFingerprint(registered.binding) === bindingFingerprint(b) && now < registered.binding.expiresAt) {
+        wanted.set(key, { ...b, origin: 'launcher', ensureLoaded: registered.binding.ensureLoaded });
       } else {
         registrations.delete(key);
         wanted.set(key, b);
@@ -356,12 +399,12 @@ export function startCodexConnector(o: {
     if (s.state === 'ok' || s.state === 'absent') {
       for (const [key, reg] of registrations) {
         if (wanted.has(key)) continue;
-        const stillStored = s.state === 'ok' && now < reg.expiresAt
-          && s.stored.some(b => threadKey(b) === key && bindingFingerprint(b) === bindingFingerprint(reg));
+        const stillStored = s.state === 'ok' && now < reg.binding.expiresAt
+          && s.stored.some(b => storedMatchesRegistration(b, reg));
         if (!stillStored) registrations.delete(key);
       }
     } else {
-      for (const [key, reg] of registrations) if (now >= reg.expiresAt) registrations.delete(key);
+      for (const [key, reg] of registrations) if (now >= reg.binding.expiresAt) registrations.delete(key);
     }
     const counts = new Map<string, number>(), over = new Map<string, boolean>();
     for (const [key, b] of wanted) {
@@ -437,11 +480,25 @@ export function startCodexConnector(o: {
         if (!electedStateIntact()) { onAuthorityLost(); return; }
         const s = readBindings(path, euid, env, o.authority !== undefined);
         const authority = b && s.state === 'ok' ? s.bindings.find(row => bindingFingerprint(row) === bindingFingerprint(b)) : undefined;
-        if (!b || !authority || clock.now() >= b.expiresAt || typeof input.ensureLoaded !== 'function') {
+        if (!b || s.state !== 'ok' || !authority || clock.now() >= b.expiresAt || typeof input.ensureLoaded !== 'function') {
           log.warn('codex_launcher_binding_unauthorized', { threadId: input.threadId });
           await reload(); return;
         }
-        registrations.set(threadKey(b), { ...b, ensureLoaded: input.ensureLoaded });
+        const stored = s.stored.find(row => {
+          const cfg = row.configPath !== undefined ? tryRealpath(row.configPath) : undefined;
+          const home = tryRealpath(row.codexHome);
+          return cfg !== undefined && home !== undefined
+            && bindingFingerprint({ ...row, configPath: cfg, codexHome: home }) === bindingFingerprint(b);
+        });
+        const unresolvedConfig = stored?.configPath ?? resolve(input.configPath!);
+        const unresolvedHome = stored?.codexHome ?? resolve(input.codexHome);
+        registrations.set(threadKey(b), {
+          binding: { ...b, ensureLoaded: input.ensureLoaded },
+          unresolvedConfig,
+          unresolvedHome,
+          configAncestors: resolvedAncestors(unresolvedConfig),
+          homeAncestors: resolvedAncestors(unresolvedHome),
+        });
         await reload();
       });
     },
@@ -449,7 +506,7 @@ export function startCodexConnector(o: {
       void serial(async () => {
         let home: string | undefined;
         if (codexHome !== undefined) { try { home = realpathSync(codexHome); } catch { return; } }
-        const matches = [...registrations].filter(([, b]) => b.threadId === threadId && (home === undefined || b.codexHome === home));
+        const matches = [...registrations].filter(([, r]) => r.binding.threadId === threadId && (home === undefined || r.binding.codexHome === home));
         if (matches.length !== 1) return;
         registrations.delete(matches[0][0]);
         await reload();
