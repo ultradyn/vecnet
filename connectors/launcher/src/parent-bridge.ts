@@ -39,7 +39,7 @@ const hash = (id: string) => createHash('sha256').update(id).digest('hex').slice
 const ASKED_AGAIN = 'The agent asked again in a newer message, after the launcher had lost its connection to the agent.';
 type Alarm = { cancel(): void };
 /** A card on the hub, an approval or a question, for notes under it. */
-interface Card { id: string; jobId: string; to: string; thread: string | null; message: string | null; parent?: string }
+interface Card { id: string; jobId: string; approval: boolean; to: string; thread: string | null; message: string | null; parent?: string }
 interface LiveQuestion { promise: Promise<QuestionAnswer>; finish(answer: QuestionAnswer): void; request: AgentQuestion }
 interface LiveApproval {
   promise: Promise<PermissionDecision>; finish(answer: PermissionDecision): void;
@@ -105,18 +105,46 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     // ends a session whose job thread refuses a post as expired. The first
     // message of the thread lives as long as the session.
     const root=approval && row.route==='operator' ? kv.get(`opener.${row.jobId}`) : job?.launchMessageId;
-    return {id:approval ? row.approvalId : row.questionId,jobId:row.jobId,to:approval ? row.addressee : job?.requester ?? '',
+    return {id:approval ? row.approvalId : row.questionId,jobId:row.jobId,approval,to:approval ? row.addressee : job?.requester ?? '',
       thread:approval ? row.threadId : job?.threadId ?? null,message,parent:clock.now()-row.createdAt<20*3600000 ? message ?? root : root};
+  }
+  const outboxKey = (id: string, approval: boolean) => approval ? `vl.ar.${id}` : `vl.${id}`;
+  /** Follows replacements to the newest card that was actually queued in the outbox. */
+  function queuedReplacement(id: string, approval: boolean): string | undefined {
+    let newest: string | undefined;
+    const seen = new Set<string>([id]);
+    for (let next = kv.get(`replaced.${id}`); next && !seen.has(next); next = kv.get(`replaced.${next}`)) {
+      seen.add(next);
+      if (ledger.enqueued(outboxKey(next, approval))) newest = next;
+    }
+    return newest;
+  }
+  function replacedFrom(id: string): string | undefined {
+    return kv.get(`replaces.${id}`) ?? kv.keys('replaced.').find(k => kv.get(k) === id)?.slice('replaced.'.length);
   }
   /** Says under a replaced card that it no longer counts. One still in the outbox gets the note from onSent. */
   function noteReplaced(old: Card) {
-    if (!kv.get(`replaced.${old.id}`) || !old.message || !old.thread) return;
+    if (!queuedReplacement(old.id, old.approval) || !old.message || !old.thread) return;
     // The new card wakes its reader, so this only has to be read with it.
     send({idempotency_key:`vl.nt.replaced.${old.id}`,kind:'message',priority:'hold',thread_id:old.thread,...(old.parent ? {in_reply_to:old.parent} : {}),
       recipients:[old.to],content:{text:`${ASKED_AGAIN} Please answer that one: an answer to this one has no effect.`}},old.jobId);
   }
-  function replace(old: ApprovalRow | QuestionRow, by: string) {
-    const c=card(old);kv.set(`replaced.${c.id}`,by);noteReplaced(c);
+  function recordReplaced(old: ApprovalRow | QuestionRow, by: string) {
+    const id = 'approvalId' in old ? old.approvalId : old.questionId;
+    kv.set(`replaced.${id}`, by);
+    kv.set(`replaces.${by}`, id);
+  }
+  /** After a replacement card is queued, notifies the latest prior queued card (if already sent). */
+  function notifyReplaced(row: ApprovalRow | QuestionRow) {
+    const approval = 'approvalId' in row, id = approval ? row.approvalId : row.questionId;
+    const seen = new Set<string>([id]);
+    for (let prev = replacedFrom(id); prev && !seen.has(prev); prev = replacedFrom(prev)) {
+      seen.add(prev);
+      if (!ledger.enqueued(outboxKey(prev, approval))) continue;
+      const prior = approval ? ledger.approval(prev) : ledger.question(prev);
+      if (prior) noteReplaced(card(prior));
+      return;
+    }
   }
   function authorized(job: JobRow, sender: string) {
     return sender === job.requester || dir.isOperator(sender) || job.input.relay_from?.includes(sender) === true;
@@ -166,11 +194,12 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const row: QuestionRow = {questionId,jobId:job.jobId,messageId:null,blocking:request.blocking,questions:request.questions,
       state:'open',answeredBy:null,createdAt:clock.now(),expiresAt:clock.now()+cfg.questions.blocking_timeout_ms};
     ledger.tx(() => {
-      if (abandoned) replace(abandoned,questionId);
       ledger.putQuestion(row);
+      if (abandoned) recordReplaced(abandoned,questionId);
       // A connection that drops again and again must not wake the requester each time.
       const repeated = n>3 && abandoned && clock.now()-abandoned.createdAt<60_000;
       send({...jobMessage(job),...(repeated ? {priority:'wake_idle'} : {}),kind:'message',idempotency_key:`vl.q.${name}`,...message},job.jobId);
+      if (abandoned) notifyReplaced(row);
     });
     if (request.blocking) alarm = clock.timer(cfg.questions.blocking_timeout_ms,()=>timeoutQuestion(questionId));
     signal.addEventListener('abort',abort,{once:true});
@@ -238,6 +267,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
         expires_at:new Date(Math.min(live.job.deadlineAt,clock.now()+7*86400000)).toISOString()}),
       content:{text:live.card.text},metadata:{'launch.permission':row.permission,'launch.job_id':row.jobId,...(parentId ? {'launch.escalated_from':parentId} : {})},
       approval_request:{approval_id:id,question:live.card.question,options:row.options.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:false}},row.jobId);
+    notifyReplaced(row);
   }
   function releaseOperator(jobId: string, id: string) {
     const owner = kv.get(`opening.${jobId}`);
@@ -346,13 +376,16 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       addressee:target,backendRequestId:req.requestId,options:rowOptions,defaultOnExpiry:req.defaultOnExpiry,permission,state:'open',decidedBy:null,decidedVia:null,decision:null,escalatedTo:null,
       createdAt:clock.now(),expiresAt:clock.now()+(toOperator ? cfg.approvals.operator_expires_ms : route.parentExpiresMs),decidedAt:null};
     ledger.tx(() => {
-      if (abandoned) replace(abandoned,id);
       ledger.putApproval(row);kv.set(requestKey,id);
       if (parentId) {kv.set(`parent.${id}`,parentId);ledger.updateApproval(parentId,{escalatedTo:id});}
+      if (abandoned) recordReplaced(abandoned,id);
       approvals.set(id,live);alarms.set(id,trackTimer(row,live));
       if (toOperator) dispatchOperator(id);
-      else send({...jobMessage(job),idempotency_key:`vl.ar.${id}`,kind:'approval_request',content:{text:live.card.text},metadata:{'launch.permission':permission},
-        approval_request:{approval_id:id,question:live.card.question,options:rowOptions.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:route.escalateToOperator}},job.jobId);
+      else {
+        send({...jobMessage(job),idempotency_key:`vl.ar.${id}`,kind:'approval_request',content:{text:live.card.text},metadata:{'launch.permission':permission},
+          approval_request:{approval_id:id,question:live.card.question,options:rowOptions.map(o=>o.label),expires_at:new Date(row.expiresAt).toISOString(),escalate_to_operator:route.escalateToOperator}},job.jobId);
+        if (abandoned) notifyReplaced(row);
+      }
     });
     signal.addEventListener('abort',abort,{once:true});if(signal.aborted) abort();
     return promise;
@@ -438,7 +471,8 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   function unanswered(row: ApprovalRow | QuestionRow): string | undefined {
     if (row.state==='expired') return 'The request had expired, so the launcher had already denied it.';
     if (row.state!=='abandoned') return;
-    return kv.get(`replaced.${card(row).id}`) ? `${ASKED_AGAIN} Please answer that one.` :
+    const c = card(row);
+    return queuedReplacement(c.id, c.approval) ? `${ASKED_AGAIN} Please answer that one.` :
       'The turn that asked had ended, or the launcher had lost its connection to the agent. If the agent still waits for an answer, you will be asked again.';
   }
   /** For a reply to a card that is closed. The person's own answer may be the one that counted, so only the reply is said to be lost. */

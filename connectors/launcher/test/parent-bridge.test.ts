@@ -968,6 +968,125 @@ for (const mode of ['persisted key', 'legacy outbox scan', 'opener rejected'] as
   });
 }
 
+for (const endHow of ['expiry', 'override', 'abandon'] as const) {
+  test(`an unqueued waiting replacement that ends by ${endHow} before the opener sends causes no replacement note or reply`, async t => {
+    const s = setup(t), c1 = new AbortController(), p1 = s.hooks.onPermissionRequest(permission(), c1.signal);
+    const parent = s.prompts()[0], parentSent = s.deliverSend(parent);
+    await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+    const op1 = s.prompts()[0];
+    c1.abort(); await p1;
+
+    const c2 = new AbortController(), p2 = s.hooks.onPermissionRequest(permission(), c2.signal);
+    assert.deepEqual(s.prompts().map(r => r.idempotency_key), [op1.idempotency_key], 'op2 waits behind op1');
+    if (endHow === 'expiry') {
+      s.clock.advance(s.cfg.approvals.operator_expires_ms);
+      assert.deepEqual(await p2, { optionId: 'deny', decidedBy: 'expired' });
+    } else if (endHow === 'override') {
+      const d = threadDelivery(parentSent.thread_id, 'peer_operator', '', 'wake');
+      d.message.in_reply_to = parentSent.message_id; d.message.metadata = { 'launch.decision': 'Allow once' };
+      assert.equal(await s.bridge.handleThreadReply(d), 'consumed');
+      assert.deepEqual(await p2, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+    } else {
+      c2.abort(); await p2;
+    }
+
+    const op1Sent = s.deliverSend(op1, 'thr_esc_single');
+    assert.equal(s.prompts().length, 0, 'ended waiting card is never queued');
+    assert.equal(replacedNotes(s).length, 0, 'no false asked-again note when no newer card was queued');
+
+    await s.bridge.handleApprovalResponse(s.response({ ...op1, thread_id: op1Sent.thread_id }, 'Allow once', 'peer_operator'));
+    assert.equal(lateNotes(s).length, 1);
+    assert.match(lateNotes(s)[0].content.text, /The turn that asked had ended/);
+    assert.doesNotMatch(lateNotes(s)[0].content.text, /asked again in a newer message/);
+
+    const reply = threadDelivery(op1Sent.thread_id, 'peer_operator', 'still needed?', 'wake');
+    reply.message.in_reply_to = op1Sent.message_id;
+    const before = s.sends().length;
+    await s.bridge.handleThreadReply(reply);
+    assert.equal(s.sends().length, before, 'late note already posted once for op1 and peer_operator');
+  });
+}
+
+for (const order of ['op3 after op1 sent', 'op3 while op1 pending', 'op3 also ends before op1 sent'] as const) {
+  test(`replacement chain past an unqueued waiting op2 (${order})`, async t => {
+    const s = setup(t), c1 = new AbortController(), p1 = s.hooks.onPermissionRequest(permission(), c1.signal);
+    const parent = s.prompts()[0]; s.deliverSend(parent);
+    await s.bridge.handleApprovalResponse(s.response(parent, 'escalate'));
+    const op1 = s.prompts()[0];
+    c1.abort(); await p1;
+
+    const c2 = new AbortController(), p2 = s.hooks.onPermissionRequest(permission(), c2.signal);
+    c2.abort(); await p2; // op2 waited behind op1 and was never queued.
+
+    if (order === 'op3 after op1 sent') {
+      const op1Sent = s.deliverSend(op1, 'thr_esc_chain');
+      assert.equal(s.prompts().length, 0);
+      assert.equal(replacedNotes(s).length, 0);
+
+      const p3 = s.hooks.onPermissionRequest(permission(), signal());
+      const [op3] = s.prompts();
+      assert.ok(op3);
+      assert.equal(op3.thread_id, 'thr_esc_chain');
+      assert.deepEqual(replacedNotes(s).map(r => [r.thread_id, r.in_reply_to]), [['thr_esc_chain', op1Sent.message_id]]);
+      const op3Row = s.rows().find(r => r.key === op3.idempotency_key)!;
+      const noteRow = s.rows().find(r => r.key === `vl.nt.replaced.${op1.approval_request!.approval_id}`)!;
+      assert.ok(op3Row.id < noteRow.id, 'newer card must be queued before the replacement note');
+
+      await s.bridge.handleApprovalResponse(s.response({ ...op1, thread_id: op1Sent.thread_id }, 'Allow once', 'peer_operator'));
+      assert.match(lateNotes(s)[0].content.text, /^Your answer was not applied\. .*asked again in a newer message/);
+
+      s.deliverSend(op3);
+      await s.bridge.handleApprovalResponse(s.response(op3, 'Allow once', 'peer_operator'));
+      assert.deepEqual(await p3, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+    } else if (order === 'op3 while op1 pending') {
+      const p3 = s.hooks.onPermissionRequest(permission(), signal());
+      assert.deepEqual(s.prompts().map(r => r.idempotency_key), [op1.idempotency_key]);
+      assert.equal(replacedNotes(s).length, 0);
+
+      const op1Sent = s.deliverSend(op1, 'thr_esc_chain');
+      const [op3] = s.prompts();
+      assert.ok(op3);
+      assert.equal(op3.thread_id, 'thr_esc_chain');
+      assert.deepEqual(replacedNotes(s).map(r => [r.thread_id, r.in_reply_to]), [['thr_esc_chain', op1Sent.message_id]]);
+      const op3Row = s.rows().find(r => r.key === op3.idempotency_key)!;
+      const noteRow = s.rows().find(r => r.key === `vl.nt.replaced.${op1.approval_request!.approval_id}`)!;
+      assert.ok(op3Row.id < noteRow.id, 'newer card must be queued before the replacement note');
+
+      s.deliverSend(op3);
+      await s.bridge.handleApprovalResponse(s.response(op3, 'Allow once', 'peer_operator'));
+      assert.deepEqual(await p3, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+    } else {
+      const c3 = new AbortController(), p3 = s.hooks.onPermissionRequest(permission(), c3.signal);
+      s.clock.advance(s.cfg.approvals.operator_expires_ms);
+      assert.deepEqual(await p3, { optionId: 'deny', decidedBy: 'expired' });
+      const op1Sent = s.deliverSend(op1, 'thr_esc_chain');
+      assert.equal(s.prompts().length, 0);
+      assert.equal(replacedNotes(s).length, 0);
+      await s.bridge.handleApprovalResponse(s.response({ ...op1, thread_id: op1Sent.thread_id }, 'Allow once', 'peer_operator'));
+      assert.match(lateNotes(s)[0].content.text, /The turn that asked had ended/);
+      assert.doesNotMatch(lateNotes(s)[0].content.text, /asked again in a newer message/);
+    }
+  });
+}
+
+test('replacement notes are queued after the newer card for requester approvals and questions', async t => {
+  const s = setup(t), c1 = new AbortController(), a1 = s.hooks.onPermissionRequest(permission(), c1.signal);
+  const oldA = s.prompts()[0]; s.deliverSend(oldA); c1.abort(); await a1;
+  const a2 = s.hooks.onPermissionRequest(permission(), signal()), newA = s.prompts()[0];
+  const newARow = s.rows().find(r => r.key === newA.idempotency_key)!;
+  const noteARow = s.rows().find(r => r.key === `vl.nt.replaced.${oldA.approval_request!.approval_id}`)!;
+  assert.ok(newARow.id < noteARow.id);
+
+  const c2 = new AbortController(), q1 = s.hooks.onQuestion(question(), c2.signal);
+  const oldQ = cards(s)[0], oldQId = parseQuestion(oldQ.metadata)!.question_id; s.deliverSend(oldQ); c2.abort(); await q1;
+  const q2 = s.hooks.onQuestion(question(), signal()), newQ = cards(s)[0];
+  const newQRow = s.rows().find(r => r.key === newQ.idempotency_key)!;
+  const noteQRow = s.rows().find(r => r.key === `vl.nt.replaced.${oldQId}`)!;
+  assert.ok(newQRow.id < noteQRow.id);
+
+  s.bridge.abandonAll(s.job.jobId, 'session_ended'); await Promise.all([a2, q2]);
+});
+
 test('a replayed escalated approval still checks request identity strictly on options and authority', async t => {
   for (const change of ['options', 'operator'] as const) {
     const s = setup(t), c = new AbortController(), first = s.hooks.onPermissionRequest(permission(), c.signal);
