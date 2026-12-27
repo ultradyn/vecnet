@@ -3155,3 +3155,42 @@ test('an unsure launch prompt that holds a turn behind a policy change is not sk
   assert.deepEqual(h.statuses(jobId).slice(2).map(x => x.state), [end.state]);
   assert.equal(s.thread().archived, true);
 });
+
+test('startInitial verifies effective policy after a disconnect and sends no turn/start on an unverified connection', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), b1 = await f.create();
+  f.daemon.failNext('turn/start', 'drop');
+  const h1 = await b1.launch(f.spec(), f.hooks);
+  const ref = h1.ref, thread = f.daemon.threads.get(ref.id)!;
+  f.daemon.disconnect();
+
+  const b2 = await f.create(), re = await b2.reattach(ref, f.hooks);
+  if (re.found === 'none') throw new Error('expected reattached handle');
+  const handle = re.handle;
+
+  const holdLookup = f.daemon.holdNextResponse('thread/turns/list');
+  const ac = new AbortController();
+  const iter = handle.turns(undefined, ac.signal)[Symbol.asyncIterator]();
+  const nextTurn = iter.next();
+  await holdLookup.received;
+
+  // settle() holds ending[id] while awaiting activeTurn() -> thread/turns/list.
+  const holdSettle = f.daemon.holdNextResponse('thread/turns/list');
+  const settling = assert.rejects(handle.settle('requested'), SettleUnfinished);
+  await holdSettle.received;
+
+  // Let takenBy() finish (wholeTurns + probe + recentTurns) so startInitial() waits on ending[id].
+  holdLookup.release();
+  await until(() => f.methods('thread/turns/list').length >= 3 && f.methods('thread/read').length >= 1, 'takenBy completed');
+  await settle(20);
+
+  const startsBefore = f.methods('turn/start').length;
+  thread.effective!.sandbox = { type: 'readOnly', networkAccess: false };
+  f.daemon.disconnect();
+  holdSettle.release();
+  await settling;
+
+  await assert.rejects(nextTurn, (e: unknown) => e instanceof SessionRefused && /Codex effective sandbox mismatch/.test(e.message));
+  assert.equal(f.methods('turn/start').length, startsBefore, 'no turn/start sent to policy-changed connection');
+  assert.equal(thread.turns.length, 0);
+  ac.abort();
+});

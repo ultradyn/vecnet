@@ -546,11 +546,15 @@ export default definePlugin<CodexConfig>({
         if (this.o.initialSent) return;
         if (!this.o.prompt) throw new Error('Codex initial instructions unavailable');
         const clientId = this.o.tag + '-initial';
-        if (!this.o.initialSending) await this.ensure();
-        else if (await this.takenBy(clientId)) { this.initialDone(); return; }
+        if (this.o.initialSending && await this.takenBy(clientId)) { this.initialDone(); return; }
         // A settle or cancel does not wait for this lookup, and nothing may run after it.
-        let r = await rpc();
-        while (ending.has(this.ref.id)) { await ending.get(this.ref.id); r = await rpc(); }
+        let r: CodexRpc;
+        for (;;) {
+          while (ending.has(this.ref.id)) await ending.get(this.ref.id);
+          if (this.o.settled || this.o.archiving || this.closed.signal.aborted || stop?.aborted) return;
+          r = await this.ensure();
+          if (!ending.has(this.ref.id)) break;
+        }
         // Nothing waits between this look and the request.
         if (this.o.settled || this.o.archiving || this.closed.signal.aborted || stop?.aborted) return;
         const again = this.o.initialSending;
@@ -596,8 +600,14 @@ export default definePlugin<CodexConfig>({
           if (active) params.expectedTurnId = active.id;
           else mode = 'start';
         }
-        const r = await this.ensure();
-        if (this.o.settled || this.closed.signal.aborted) throw new Error('Codex session settled');
+        let r: CodexRpc;
+        for (;;) {
+          while (ending.has(this.ref.id)) await ending.get(this.ref.id);
+          if (this.o.settled || this.o.archiving || this.closed.signal.aborted) throw new Error('Codex session settled');
+          r = await this.ensure();
+          if (!ending.has(this.ref.id)) break;
+        }
+        if (this.o.settled || this.o.archiving || this.closed.signal.aborted) throw new Error('Codex session settled');
         ctx.store.set('consumed:' + clientId, JSON.stringify(deliveries));
         ctx.store.set('sending:' + clientId, this.ref.id);
         // A server rejection confirms no input was accepted. Transport failures
