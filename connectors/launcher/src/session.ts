@@ -147,6 +147,8 @@ const unresolved = (error: unknown): error is Error & { cursor?: string } => err
 /** The backend refused an input before it went out. After any other error the agent may have it. */
 const tooLarge = (error: unknown) => error instanceof Error && error.message === 'input_too_large';
 const neverSent = (error: unknown) => tooLarge(error) || error instanceof SessionRefused;
+const ledgerFailure = (error: unknown) => !!error && typeof error === 'object' &&
+  (typeof (error as { errcode?: unknown }).errcode === 'number' || (error as { code?: unknown }).code === 'ERR_SQLITE_ERROR');
 
 export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   const { ledger, outbox, clock, log } = deps;
@@ -484,10 +486,16 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     const tooLong = failure !== undefined && waitedOut('wrapup', failure);
     if (unresolved(failure)) { if (!tooLong) return true; }
     else if (!recorded && !neverSent(failure)) {
+      if (ledgerFailure(failure)) return true;
       const now = await to.activity().catch(error => error instanceof SessionKept ? 'kept' as const : undefined);
       if (jobOver) return false;
       if (!now) return true; // The backend is away.
-      if (result && now !== 'kept' && now.turnRunning) { wrapupRuns(); return false; }
+      if (now !== 'kept' && now.turnRunning) {
+        if (result) { wrapupRuns(); return false; }
+        return true; // The backend says a turn still runs; keep waiting for it.
+      }
+      // Do not count a failed ledger write as a refusal of the backend.
+      if (failure !== undefined) { try { store.set('wrapup', JSON.stringify(w)); } catch { return true; } }
       // Paseo sends an input at most once and cannot tell whether that arrived. If it did, the stream gives its turn soon.
       wrapupUntil ??= clock.now() + UNREAD_MS;
       // After an error the prompt can have arrived all the same, and only the next try finds out.

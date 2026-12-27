@@ -2010,3 +2010,40 @@ test('an in-flight lane.cancel aborting a long wrap-up upload decides the end as
   assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
   assert.equal(s.delivered(), 0);
 });
+
+test('wrapupAgain does not count ledger write failures as backend refusals and keeps trying while a turn runs', async t => {
+  // 1. Ledger write errors during sendWrapup (both SQLite errcode errors and store write outage) are not counted against the 3-failure limit.
+  {
+    const s = await setup(t, { input: { idle: { wrapup_turn: true } } });
+    const origSend = s.handle.send.bind(s.handle);
+    let sendAttempt = 0;
+    s.handle.send = async (inp, mode) => {
+      sendAttempt++;
+      if (sendAttempt === 1) throw new Error('transport_lost'); // initial startWrapup -> leaves wrapup unsure
+      if (sendAttempt <= 6) throw Object.assign(new Error('database is locked'), { errcode: 5 }); // 5 ledger errors in wrapupAgain
+      return origSend(inp, mode);
+    };
+    await s.lane.settle('wrapup', 'idle_wrapup');
+    for (let n = 0; n < 5; n++) { s.clock.advance(30_000); await tick(); }
+    assert.equal(s.ledger.kv('lane:job_one').get('wrapup') && JSON.parse(s.ledger.kv('lane:job_one').get('wrapup')!).state, 'sent', 'wrapup must still be pending after 5 ledger errors');
+    s.clock.advance(30_000); await tick();
+    assert.equal(s.sends.length, 1, 'wrapup sent once ledger recovered');
+    await s.emit(finished('wrap', 'summary after ledger outage'));
+    assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).summary]), [['succeeded', 'summary after ledger outage']]);
+  }
+
+  // 2. While backend activity reports turnRunning === true, wrapupAgain keeps trying instead of giving up after 3 errors.
+  {
+    const s = await setup(t, { input: { idle: { wrapup_turn: true } } });
+    let running = true, tries = 0;
+    s.handle.send = async () => { tries++; throw new Error('busy'); };
+    s.handle.activity = async () => ({ turnRunning: running, openApprovals: 0, queuedInputs: 0, backgroundTasks: { known: 0, observable: true }, lastActivityAt: new Date(s.clock.now()).toISOString() });
+    await s.lane.settle('wrapup', 'idle_wrapup');
+    for (let n = 0; n < 5; n++) { s.clock.advance(30_000); await tick(); }
+    assert.ok(tries >= 6, 'tried at least 6 times');
+    assert.equal(JSON.parse(s.ledger.kv('lane:job_one').get('wrapup')!).state, 'sent', 'wrapup must not be abandoned while turnRunning is true');
+    running = false;
+    await s.emit(finished('wrap', 'finished running wrapup'));
+    assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).summary]), [['succeeded', 'finished running wrapup']]);
+  }
+});
