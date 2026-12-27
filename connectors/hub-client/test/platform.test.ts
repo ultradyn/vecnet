@@ -114,8 +114,9 @@ test('on Windows a bare name that PATH does not have starts nothing from the wor
 test('on Windows a bare name skips relative and drive-relative entries of PATH', t => {
   const win = process.platform === 'win32';
   const { dir, env } = windowsLookup(t, 'git.EXE', 'bin/git.EXE', 'node_modules/.bin/git.CMD', 'real/git.EXE', 'tools/git.EXE');
-  const driveless = win ? [dir.slice(2), dir.slice(2).replaceAll('\\', '/')] : [];
-  const relativeEntries = ['.', './', 'bin', '"bin"', 'node_modules\\.bin', 'node_modules/.bin', '\\tools', 'C:tools', ...driveless];
+  const drive = win ? dir.slice(0, 2) : 'C:';
+  const driveless = win ? [dir.slice(2), dir.slice(2).replaceAll('\\', '/'), '/tools'] : [];
+  const relativeEntries = ['.', './', 'bin', '"bin"', 'node_modules\\.bin', 'node_modules/.bin', '\\tools', `${drive}tools`, ...driveless];
   for (const rel of relativeEntries) {
     // Skips the relative workspace entry and finds the real program later on PATH.
     const found = commandInvocation(['git', 'status'], { ...env, PATH: `${rel};${join(dir, 'real')}` }, dir);
