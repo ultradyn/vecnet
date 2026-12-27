@@ -37,7 +37,8 @@ type launcherFakeTasks struct {
 	ends                      bool // the launcher ends right after its start
 	waits                     bool // and its task goes on
 	restartErr                error
-	earlier, seen             bool // for launcherWindowsRepairOfAStopped
+	inspectErr                error // an inspection answers with the state and this error
+	earlier, seen             bool  // for launcherWindowsRepairOfAStopped
 }
 
 func (m *launcherFakeTasks) Inspect(ctx context.Context, name string) (launcherTaskState, error) {
@@ -50,7 +51,7 @@ func (m *launcherFakeTasks) Inspect(ctx context.Context, name string) (launcherT
 			m.state.Active = !m.state.Active
 		}
 	}
-	return m.state, nil
+	return m.state, m.inspectErr
 }
 func (m *launcherFakeTasks) Register(ctx context.Context, def launcherTaskDefinition, enabled bool) error {
 	if err := ctx.Err(); err != nil {
@@ -3226,6 +3227,20 @@ func TestLauncherWindowsRepairStatusOmitsActiveLauncherNotes(t *testing.T) {
 				}
 			}
 			newLauncherTaskController = prevCtl
+
+			// The same when the inspection itself fails, whatever state comes with the error.
+			manager.state.Active, manager.state.Waiting, manager.inspectErr = true, false, errors.New("inspection failed")
+			for _, asJSON := range []bool{false, true} {
+				manager.calls = nil
+				out, err := statusRun(t, a, asJSON)
+				if err != nil || !strings.Contains(out, tc.wantNote) {
+					t.Fatalf("failed inspection json=%t dropped note (err=%v):\n%s", asJSON, err, out)
+				}
+				if len(manager.calls) == 0 {
+					t.Fatalf("failed inspection json=%t: --status did not look at the task", asJSON)
+				}
+			}
+			manager.inspectErr = nil
 
 			// Once the task is active and not waiting, drop the note without modifying
 			// repair-status.json or calling Register/Restart.
