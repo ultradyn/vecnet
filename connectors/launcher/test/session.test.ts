@@ -1281,6 +1281,154 @@ test('an interrupt control refused with CommandRefusedError fails once with plai
   s.clock.advance(120_000); await tick();
   assert.equal(interrupts, 1);
 });
+test('a refused single-row replay clears recovering on an idle session so waiting input dispatches', async t => {
+  const s = await setup(t, { attach: false, kind: 'idle' });
+  const detail = 'The command with its quoting is too long for the batch file t3-bridge.cmd. Use a native .exe, or node.exe with the path of the script.';
+  const bad = s.message('BAD_SINGLE'), waiting = s.message('good waiting');
+  s.ledger.addInput({ deliveryId: bad.delivery_id, jobId: 'job_one', messageId: bad.message.message_id, sender: 'req', text: 'BAD_SINGLE', priority: 'wake', createdAt: 100 });
+  s.ledger.addInput({ deliveryId: waiting.delivery_id, jobId: 'job_one', messageId: waiting.message.message_id, sender: 'req', text: 'good waiting', priority: 'wake', createdAt: 101 });
+  s.ledger.markInputs([bad.delivery_id], { state: 'sending', mode: 'start', batchId: 'b_old', turnSeq: 0 });
+  s.ledger.kv('lane:job_one').set('batch:b_old', JSON.stringify({ input: { batchId: 'b_old', items: [{ deliveryId: bad.delivery_id, messageId: bad.message.message_id, from: 'req', text: 'BAD_SINGLE', attachments: [] }] }, parts: {} }));
+  s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
+  const send = s.handle.send.bind(s.handle);
+  s.handle.send = async (input, mode) => {
+    if (input.items.some(i => i.text.includes('BAD_SINGLE'))) throw new Error('input_too_large', { cause: new CommandRefusedError('too_long', detail) });
+    return send(input, mode);
+  };
+  s.lane.attach(s.handle); await tick();
+  assert.deepEqual(s.receipts(), [{ delivery_id: bad.delivery_id, state: 'failed', note: `input_too_large: ${detail}` }]);
+  assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[waiting.delivery_id]]);
+  await s.emit(finished('turn-1', 'waiting reply'));
+  assert.ok(s.receipts().some(r => r.delivery_id === waiting.delivery_id && r.state === 'processed'));
+  const later = s.message('later');
+  assert.equal(await s.lane.handleMessage(later), 'relayed');
+  assert.deepEqual(s.sends.at(-1)!.input.items.map(i => i.deliveryId), [later.delivery_id]);
+});
+test('a refused replayed batch of two returns to the buffer and splits cleanly through flush', async t => {
+  const s = await setup(t, { attach: false, kind: 'idle' });
+  const detail = 'The command with its quoting is too long for the batch file t3-bridge.cmd. Use a native .exe, or node.exe with the path of the script.';
+  const bad = s.message('BAD_ITEM'), ok = s.message('good item');
+  s.ledger.addInput({ deliveryId: bad.delivery_id, jobId: 'job_one', messageId: bad.message.message_id, sender: 'req', text: 'BAD_ITEM', priority: 'wake', createdAt: 100 });
+  s.ledger.addInput({ deliveryId: ok.delivery_id, jobId: 'job_one', messageId: ok.message.message_id, sender: 'req', text: 'good item', priority: 'wake', createdAt: 101 });
+  s.ledger.markInputs([bad.delivery_id, ok.delivery_id], { state: 'sending', mode: 'start', batchId: 'b_pair', turnSeq: 0 });
+  s.ledger.kv('lane:job_one').set('batch:b_pair', JSON.stringify({
+    input: { batchId: 'b_pair', items: [
+      { deliveryId: bad.delivery_id, messageId: bad.message.message_id, from: 'req', text: 'BAD_ITEM', attachments: [] },
+      { deliveryId: ok.delivery_id, messageId: ok.message.message_id, from: 'req', text: 'good item', attachments: [] },
+    ] },
+    parts: {},
+  }));
+  s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
+  const send = s.handle.send.bind(s.handle);
+  s.handle.send = async (input, mode) => {
+    if (input.items.some(i => i.text.includes('BAD_ITEM'))) throw new Error('input_too_large', { cause: new CommandRefusedError('too_long', detail) });
+    return send(input, mode);
+  };
+  s.lane.attach(s.handle); await tick();
+  assert.deepEqual(s.receipts(), [{ delivery_id: bad.delivery_id, state: 'failed', note: `input_too_large: ${detail}` }]);
+  assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[ok.delivery_id]]);
+  s.clock.advance(60_000); await tick();
+  assert.equal(s.sends.length, 1);
+});
+for (const shape of ['single', 'pair'] as const) {
+  test(`a refused ${shape} replay while an earlier turn has ended unread keeps that turn's number and reply before sending waiting input`, async t => {
+    const s = await setup(t, { attach: false, kind: 'idle' });
+    const detail = 'The command with its quoting is too long for the batch file t3-bridge.cmd. Use a native .exe, or node.exe with the path of the script.';
+    const earlier = s.message('earlier'), ok = s.message('waiting ok'), bad = s.message('BAD_REPLAY');
+    s.ledger.updateJob('job_one', { sessionKind: 'turn_running' });
+    s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
+    s.ledger.addInput({ deliveryId: earlier.delivery_id, jobId: 'job_one', messageId: earlier.message.message_id, sender: 'req', text: 'earlier', priority: 'wake', createdAt: 90 });
+    s.ledger.markInputs([earlier.delivery_id], { state: 'sent', mode: 'start', batchId: 'b_prev', turnSeq: 0 });
+    if (shape === 'single') {
+      s.ledger.addInput({ deliveryId: bad.delivery_id, jobId: 'job_one', messageId: bad.message.message_id, sender: 'req', text: 'BAD_REPLAY', priority: 'wake', createdAt: 100 });
+      s.ledger.addInput({ deliveryId: ok.delivery_id, jobId: 'job_one', messageId: ok.message.message_id, sender: 'req', text: 'waiting ok', priority: 'wake', createdAt: 101 });
+      s.ledger.markInputs([bad.delivery_id], { state: 'sending', mode: 'start', batchId: 'b_rep', turnSeq: 0 });
+      s.ledger.kv('lane:job_one').set('batch:b_rep', JSON.stringify({ input: { batchId: 'b_rep', items: [{ deliveryId: bad.delivery_id, messageId: bad.message.message_id, from: 'req', text: 'BAD_REPLAY', attachments: [] }] }, parts: {} }));
+    } else {
+      // Put the valid item first: if replay split eagerly before turn 1 was read, it would send `ok` onto turn 1.
+      s.ledger.addInput({ deliveryId: ok.delivery_id, jobId: 'job_one', messageId: ok.message.message_id, sender: 'req', text: 'waiting ok', priority: 'wake', createdAt: 100 });
+      s.ledger.addInput({ deliveryId: bad.delivery_id, jobId: 'job_one', messageId: bad.message.message_id, sender: 'req', text: 'BAD_REPLAY', priority: 'wake', createdAt: 101 });
+      s.ledger.markInputs([ok.delivery_id, bad.delivery_id], { state: 'sending', mode: 'start', batchId: 'b_rep', turnSeq: 0 });
+      s.ledger.kv('lane:job_one').set('batch:b_rep', JSON.stringify({
+        input: { batchId: 'b_rep', items: [
+          { deliveryId: ok.delivery_id, messageId: ok.message.message_id, from: 'req', text: 'waiting ok', attachments: [] },
+          { deliveryId: bad.delivery_id, messageId: bad.message.message_id, from: 'req', text: 'BAD_REPLAY', attachments: [] },
+        ] },
+        parts: {},
+      }));
+    }
+    const send = s.handle.send.bind(s.handle);
+    s.handle.send = async (input, mode) => {
+      if (input.items.some(i => i.text.includes('BAD_REPLAY'))) throw new Error('input_too_large', { cause: new CommandRefusedError('too_long', detail) });
+      return send(input, mode);
+    };
+    s.lane.attach(s.handle); await tick();
+    // Waiting input must not dispatch before the unread completion of turn 1 is recorded.
+    assert.equal(s.sends.length, 0);
+    await s.emit(finished('turn-1', 'earlier reply'));
+    assert.equal(s.ledger.job('job_one')!.turns, 1);
+    assert.deepEqual(s.replies().map(r => [r.metadata!['launch.turn_id'], r.content.text, r.metadata!['launch.consumed']]), [['turn-1', 'earlier reply', [earlier.message.message_id]]]);
+    assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[ok.delivery_id]]);
+    await s.emit(finished('turn-2', 'second reply'));
+    assert.equal(s.ledger.job('job_one')!.turns, 2);
+    assert.deepEqual(s.receipts().filter(r => r.delivery_id === bad.delivery_id), [{ delivery_id: bad.delivery_id, state: 'failed', note: `input_too_large: ${detail}` }]);
+    assert.deepEqual(s.replies().map(r => [r.metadata!['launch.turn_id'], r.content.text, r.metadata!['launch.consumed']]), [
+      ['turn-1', 'earlier reply', [earlier.message.message_id]],
+      ['turn-2', 'second reply', [ok.message.message_id]],
+    ]);
+  });
+}
+for (const shape of ['single', 'pair'] as const) {
+  test(`a refused ${shape} replay while an earlier turn still runs keeps that turn running and sends waiting input after it finishes`, async t => {
+    const s = await setup(t, { attach: false, kind: 'turn_running' });
+    const detail = 'The command with its quoting is too long for the batch file t3-bridge.cmd. Use a native .exe, or node.exe with the path of the script.';
+    const earlier = s.message('earlier'), ok = s.message('waiting ok', 'wake_idle'), bad = s.message('BAD_RUN', 'wake_idle');
+    s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
+    s.ledger.addInput({ deliveryId: earlier.delivery_id, jobId: 'job_one', messageId: earlier.message.message_id, sender: 'req', text: 'earlier', priority: 'wake', createdAt: 90 });
+    s.ledger.markInputs([earlier.delivery_id], { state: 'sent', mode: 'start', batchId: 'b_prev', turnSeq: 0 });
+    if (shape === 'single') {
+      s.ledger.addInput({ deliveryId: bad.delivery_id, jobId: 'job_one', messageId: bad.message.message_id, sender: 'req', text: 'BAD_RUN', priority: 'wake_idle', createdAt: 100 });
+      s.ledger.addInput({ deliveryId: ok.delivery_id, jobId: 'job_one', messageId: ok.message.message_id, sender: 'req', text: 'waiting ok', priority: 'wake_idle', createdAt: 101 });
+      s.ledger.kv('lane:job_one').set(`plan:${bad.delivery_id}`, 'queue-launcher');
+      s.ledger.kv('lane:job_one').set(`plan:${ok.delivery_id}`, 'queue-launcher');
+      s.ledger.markInputs([bad.delivery_id], { state: 'sending', mode: 'start', batchId: 'b_run', turnSeq: 0 });
+      s.ledger.kv('lane:job_one').set('batch:b_run', JSON.stringify({ input: { batchId: 'b_run', items: [{ deliveryId: bad.delivery_id, messageId: bad.message.message_id, from: 'req', text: 'BAD_RUN', attachments: [] }] }, parts: {} }));
+    } else {
+      s.ledger.addInput({ deliveryId: ok.delivery_id, jobId: 'job_one', messageId: ok.message.message_id, sender: 'req', text: 'waiting ok', priority: 'wake_idle', createdAt: 100 });
+      s.ledger.addInput({ deliveryId: bad.delivery_id, jobId: 'job_one', messageId: bad.message.message_id, sender: 'req', text: 'BAD_RUN', priority: 'wake_idle', createdAt: 101 });
+      s.ledger.kv('lane:job_one').set(`plan:${ok.delivery_id}`, 'queue-launcher');
+      s.ledger.kv('lane:job_one').set(`plan:${bad.delivery_id}`, 'queue-launcher');
+      s.ledger.markInputs([ok.delivery_id, bad.delivery_id], { state: 'sending', mode: 'start', batchId: 'b_run', turnSeq: 0 });
+      s.ledger.kv('lane:job_one').set('batch:b_run', JSON.stringify({
+        input: { batchId: 'b_run', items: [
+          { deliveryId: ok.delivery_id, messageId: ok.message.message_id, from: 'req', text: 'waiting ok', attachments: [] },
+          { deliveryId: bad.delivery_id, messageId: bad.message.message_id, from: 'req', text: 'BAD_RUN', attachments: [] },
+        ] },
+        parts: {},
+      }));
+    }
+    const send = s.handle.send.bind(s.handle);
+    s.handle.send = async (input, mode) => {
+      if (input.items.some(i => i.text.includes('BAD_RUN'))) throw new Error('input_too_large', { cause: new CommandRefusedError('too_long', detail) });
+      return send(input, mode);
+    };
+    s.lane.attach(s.handle); await tick();
+    // Turn 1 is still running, so waiting wake_idle input must not be dispatched yet.
+    assert.equal(s.sends.length, 0);
+    assert.equal(s.ledger.kv('lane:job_one').get('awaitingTurn'), '1');
+    await s.emit(finished('turn-1', 'running reply'));
+    assert.equal(s.ledger.job('job_one')!.turns, 1);
+    assert.deepEqual(s.replies().map(r => [r.metadata!['launch.turn_id'], r.content.text, r.metadata!['launch.consumed']]), [['turn-1', 'running reply', [earlier.message.message_id]]]);
+    assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[ok.delivery_id]]);
+    await s.emit(finished('turn-2', 'after reply'));
+    assert.equal(s.ledger.job('job_one')!.turns, 2);
+    assert.deepEqual(s.receipts().filter(r => r.delivery_id === bad.delivery_id), [{ delivery_id: bad.delivery_id, state: 'failed', note: `input_too_large: ${detail}` }]);
+    assert.deepEqual(s.replies().map(r => [r.metadata!['launch.turn_id'], r.content.text, r.metadata!['launch.consumed']]), [
+      ['turn-1', 'running reply', [earlier.message.message_id]],
+      ['turn-2', 'after reply', [ok.message.message_id]],
+    ]);
+  });
+}
 /** A lane whose first send is lost. `answer` is what the backend says each time the lane asks about it. */
 async function lostSend(t: TestContext) {
   const s=await setup(t),send=s.handle.send.bind(s.handle),state={answer:'input_unresolved',asked:0};

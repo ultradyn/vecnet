@@ -397,6 +397,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         store.set('awaitingTurn', awaiting);
       });
       log.warn('backend refused a batch; splitting it', { jobId, inputs: rows.length, reason: code, ...(detail ? { detail } : {}) });
+      if (replay) {
+        if (!ledger.inputs(jobId, ['sent']).length) recovering = false;
+        return;
+      }
       await sendBatch([ledger.inputs(jobId, ['buffered']).find(r => r.deliveryId === first.deliveryId)!], mode);
       return;
     }
@@ -405,6 +409,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       ledger.markInputs([rows[0].deliveryId], { state: 'failed' });
       store.set('awaitingTurn', awaiting);
     });
+    if (!ledger.inputs(jobId, ['sent']).length) recovering = false;
     log.warn('backend refused an input', { jobId, reason: code, ...(detail ? { detail } : {}) });
     // reconcile releases any held completion and re-drives the buffer itself.
     if (!replay) await flush(mode);
