@@ -1754,3 +1754,95 @@ test('the note about a lost session of a backend without resume promises no reat
   const text = h.replies(thread)[0].content.text!;
   assert.match(text, /cannot resume a session/); assert.match(text, /cancel it/); assert.doesNotMatch(text, /reattached/);
 });
+
+for (const how of ['cancel, then the launcher dies, the turn ends meanwhile', 'launcher away, the turn ends, cancel at its start', 'stream lost, the turn ends, then the cancel'] as const) {
+  test(`a stored cancel decides how the job ends when the wrap-up turn finishes (${how})`, async t => {
+    const backend = createFakeBackend({ clock: fakeClock(T0), caps: { backgroundTasks: 'opaque' } });
+    let broken = false, slow = false;
+    const patch = (x: Awaited<ReturnType<typeof backend.launch>>) => {
+      const turns = x.turns.bind(x), interrupt = x.interrupt.bind(x);
+      x.turns = async function* (a, s) { if (broken) throw new Error('lost'); for await (const e of turns(a, s)) { if (broken) throw new Error('lost'); yield e; } };
+      x.interrupt = async r => { if (slow) throw new Error('no answer'); return interrupt(r); };
+      return x;
+    };
+    const launch0 = backend.launch.bind(backend), reattach0 = backend.reattach.bind(backend);
+    backend.launch = async (...a) => patch(await launch0(...a));
+    backend.reattach = async (...a) => { const x = await reattach0(...a); if (x.found !== 'none') patch(x.handle); return x; };
+    const root = mkdtempSync(join(tmpdir(), 'launcher-cancel-wrapup-'));
+    t.after(() => removeTree(root));
+    const repo = join(root, 'repo'), origin = join(root, 'origin.git');
+    const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...a],
+      { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' } }).trim();
+    git('init', '-q', '--bare', origin); git('init', '-q', '-b', 'master', repo);
+    git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'base'); git('-C', repo, 'remote', 'add', 'origin', origin);
+    const h = await harness(t, { backend, cfg: { projects: { repo: { repo_root: repo, base_ref: 'master' } },
+      idle: { park_after_ms: '10h', settle_opaque_ms: '1h', settle_observable_ms: '1h', check_every_ms: '60s', deadline_margin_ms: '5m' } } });
+    const { jobId, thread } = await launched(h, { idle: { wrapup_turn: true }, deliver: { push_branch: true } });
+    const session = () => backend.sessions()[0];
+    git('-C', repo, 'branch', 'launch/' + jobId);
+    backend.finishTurn(jobId, 'the result');
+    await until(() => h.replies(thread).length === 1, 'the result');
+    await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER).length === 0), 'posted');
+    for (let k = 0; k < 80 && !session().sent.length; k++) { h.clock.advance(60_000); await settle(3); }
+    assert.equal(session().sent.length, 1, 'the wrap-up turn');
+    await settle(20);
+    const stop = control(thread, jobId, 'cancel');
+    const stored = () => h.inspect(l => l.kv('lane:' + jobId).get('cancel') !== undefined || l.job(jobId)!.state === 'ended');
+    if (how.startsWith('cancel')) {
+      slow = true; void h.push('delivery', stop).catch(() => {}); await until(stored, 'the stored cancel');
+      h.daemon.crash(); slow = false; backend.finishTurn(jobId, 'last text'); await h.restart();
+    } else if (how.startsWith('launcher')) {
+      h.daemon.crash(); backend.finishTurn(jobId, 'last text'); broken = true; await h.restart();
+      void h.push('delivery', stop).catch(() => {}); await until(stored, 'the stored cancel'); await settle(20); broken = false;
+    } else {
+      broken = true; backend.hookEvent(jobId, { type: 'progress', turnId: 'x', summary: 'x' });
+      backend.finishTurn(jobId, 'last text'); await settle(20);
+      void h.push('delivery', stop).catch(() => {}); await until(stored, 'the stored cancel'); await settle(20); broken = false;
+    }
+    const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    for (let k = 0; k < 40 && !over().length; k++) { h.clock.advance(1000); await settle(4); }
+    await until(() => finals(h, stop).length > 0, 'the cancel receipt');
+    assert.deepEqual(over().map(s => [s.state, (s.output as Record<string, unknown>).ended, (s.output as Record<string, unknown>).pushed]), [['cancelled', undefined, undefined]]);
+    assert.deepEqual(h.replies(thread).map(r => r.content.text), ['the result', 'last text']);
+    assert.deepEqual(finals(h, stop), ['processed undefined']);
+    assert.equal(git('-C', origin, 'for-each-ref', '--format=%(refname:short)'), '');
+    assert.equal(session().sent.length, 1);
+  });
+}
+
+for (const by of ['idle clock', 'deadline'] as const) {
+  test(`the ${by} ends a job with a stored cancel as cancelled and pushes nothing when interrupt is refused`, async t => {
+    const backend = createFakeBackend({ clock: fakeClock(T0), caps: { backgroundTasks: 'opaque' } });
+    let refuse = false;
+    const launch0 = backend.launch.bind(backend);
+    backend.launch = async (...a) => {
+      const x = await launch0(...a), interrupt = x.interrupt.bind(x);
+      x.interrupt = async r => { if (refuse) throw new Error('refused'); return interrupt(r); };
+      return x;
+    };
+    const root = mkdtempSync(join(tmpdir(), 'launcher-cancel-clock-'));
+    t.after(() => removeTree(root));
+    const repo = join(root, 'repo'), origin = join(root, 'origin.git');
+    const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...a],
+      { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' } }).trim();
+    git('init', '-q', '--bare', origin); git('init', '-q', '-b', 'master', repo);
+    git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'base'); git('-C', repo, 'remote', 'add', 'origin', origin);
+    const h = await harness(t, { backend, cfg: { projects: { repo: { repo_root: repo, base_ref: 'master' } },
+      idle: { park_after_ms: '10h', settle_opaque_ms: '1h', settle_observable_ms: '1h', check_every_ms: '60s', deadline_margin_ms: '5m' } } });
+    const { jobId, thread } = await launched(h, { deliver: { push_branch: true } });
+    git('-C', repo, 'branch', 'launch/' + jobId);
+    if (by === 'idle clock') { backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the result'); }
+    const stop = control(thread, jobId, 'cancel');
+    refuse = true;
+    void h.push('delivery', stop).catch(() => {});
+    await until(() => h.inspect(l => l.kv('lane:' + jobId).get('cancel') !== undefined), 'stored cancel');
+    const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    if (by === 'idle clock') { for (let k = 0; k < 120 && !over().length; k++) { h.clock.advance(60_000); await settle(3); } }
+    else await untilDeadline(h, jobId, () => over().length > 0);
+    await until(() => over().length > 0, 'the end');
+    await until(() => finals(h, stop).length > 0, 'the cancel receipt');
+    assert.deepEqual(over().map(s => [s.state, (s.output as Record<string, unknown>).ended, (s.output as Record<string, unknown>).pushed]), [['cancelled', undefined, undefined]]);
+    assert.deepEqual(finals(h, stop), ['processed undefined']);
+    assert.equal(git('-C', origin, 'for-each-ref', '--format=%(refname:short)'), '');
+  });
+}

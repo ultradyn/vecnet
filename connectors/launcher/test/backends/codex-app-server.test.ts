@@ -1291,6 +1291,34 @@ for (const [had, parked] of [['before Codex has it', false], ['before Codex has 
     if (then === 'nothing') assert.deepEqual(ends().map(x => [x.ended, h.replies(job.thread).map(r => r.content.text)]), [['idle_wrapup', ['the result', 'the summary']]]); if (then === 'a settle') assert.deepEqual(ends().map(x => x.ended), ['settled']); else assert.equal(wraps.length, 1);
   });
 }
+for (const how of ['Codex starts again, the turn is interrupted', 'only the connection is lost, the turn ends'] as const) {
+  test(`a stored cancel while Codex is away during the wrap-up turn ends the job as cancelled and pushes nothing (${how})`, { timeout: 30_000, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s, origin = join(f.dir, 'origin.git');
+    await f.git('init', '--bare', origin); await f.git('-C', f.repo, 'remote', 'add', 'origin', origin);
+    const job = await launched(h, { ...s.input, idle: { wrapup_turn: true, wrapup_after: '25m' }, deliver: { push_branch: true } }), { turns } = s.thread();
+    f.daemon.complete(turns[0].id, [final('the result')]); await until(() => h.replies(job.thread).length === 1, 'the result');
+    for (let k = 0; k < 40 && turns.length < 2; k++) { h.clock.advance(60_000); await settle(5); }
+    assert.equal(turns.length, 2, 'the wrap-up turn'); await settle(20);
+    for (let k = 0; k < 5000; k++) f.daemon.failNext('initialize', 'drop');
+    if (how.startsWith('Codex')) f.daemon.startAgain();
+    else { f.daemon.disconnect(); f.daemon.complete(turns[1].id, [final('the summary')]); }
+    await settle(20); h.clock.advance(1000); await settle(10);
+    const stop = message(job.thread, REQUESTER, 'cancel');
+    Object.assign(stop.message, { kind: 'job_status', job_status: { job_id: job.jobId, sequence: 1, state: 'cancelled' } });
+    void h.push('delivery', stop).catch(() => {});
+    await until(() => h.inspect(l => l.kv('lane:' + job.jobId).get('cancel') !== undefined || l.job(job.jobId)!.state === 'ended'), 'the stored cancel');
+    for (let k = 0; k < 36; k++) { h.clock.advance(5000); await settle(3); }
+    assert.equal(h.statuses(job.jobId).length, 2);
+    f.daemon.clearFailures('initialize');
+    for (let k = 0; k < 90 && h.statuses(job.jobId).length < 3; k++) { h.clock.advance(1000); await settle(8); }
+    await settle(40);
+    assert.deepEqual(h.statuses(job.jobId).slice(2).map(x => [x.state, (x.output as { ended?: string; pushed?: boolean }).ended, (x.output as { pushed?: boolean }).pushed]), [['cancelled', undefined, undefined]]);
+    assert.deepEqual(s.receipts(stop.delivery_id).map(r => r.state), ['processed']);
+    if (!how.startsWith('Codex')) assert.deepEqual(h.replies(job.thread).map(r => r.content.text), ['the result', 'the summary']);
+    assert.equal(await f.git('-C', origin, 'for-each-ref', '--format=%(refname:short)'), '');
+    assert.equal(s.thread().archived, true);
+  });
+}
 test('a reattach says apart which answers of Codex are final: archived, or no record of a thread that has its prompt', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), { id } = handle.ref, again = async () => { f.daemon.disconnect(); return (await f.create()).reattach(handle.ref, f.hooks); };
   const gone = { code: -32600, message: `no rollout found for thread id ${id}` }; f.daemon.failNext('thread/resume', gone); await assert.rejects(again(), SessionKept);

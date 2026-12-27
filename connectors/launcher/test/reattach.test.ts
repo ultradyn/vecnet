@@ -332,3 +332,22 @@ test('the note about a backend that stays away does not speak of a session when 
   const notes = ledger.pendingOutbox(100,clock.now()).map(r => r.payload as SendRequest).filter(p => p.kind === 'message');
   assert.deepEqual(notes.map(n => n.content.text),['backend not ready; the job will be started when it is']);
 });
+
+for (const why of ['session gone', 'no tag match', 'not launched yet'] as const) {
+  test(`a stored cancel ends the job as cancelled when reattach finds ${why}`, async t => {
+    const {deps,ledger,job,backend,reports} = setup(t);
+    if (why === 'session gone') {
+      await startLaunch(job(),deps);
+      backend.reattach = async () => ({found:'none'});
+    } else if (why === 'no tag match') {
+      ledger.updateJob(job().jobId,{state:'launching'});
+    }
+    ledger.kv(`lane:${job().jobId}`).set('cancel','peer-requester');
+    const [r] = await reattachAll(deps);
+    assert.equal(r.outcome,'lost');
+    assert.equal(job().state,'ended'); assert.equal(job().terminal,'cancelled');
+    assert.equal(ledger.kv(`lane:${job().jobId}`).get('cancel'),undefined);
+    assert.deepEqual(reports().filter(x => ['succeeded','failed','cancelled'].includes(x.state)).map(x => x.state),['cancelled']);
+    if (why === 'not launched yet') assert.equal(backend.sessions().length,0);
+  });
+}

@@ -1339,7 +1339,7 @@ for (const how of ['cancel', 'settle'] as const) {
     await assert.rejects(s.lane.handleMessage(s.message('go on'))); s.handle.send = send; await s.lane.cancel('req');
     s.clock.advance(500); await tick(); void s.emit(finished('T', 'the result')); await tick(); s.handle.interrupt = interrupt;
     if (how === 'cancel') { s.clock.advance(500); await tick(); } else await s.lane.control('settle', 'req');
-    assert.deepEqual(s.statuses().map(x => x.state), [how === 'cancel' ? 'cancelled' : 'succeeded']);
+    assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
     assert.deepEqual(s.replies().filter(r => r.metadata?.['launch.turn_id']).map(r => r.content.text), ['the result']);
   });
 }
@@ -1873,4 +1873,39 @@ test('a settle whose session is over keeps its own outcome at the deadline', asy
   const s = await setup(t), heal = refuseEnd(s); await s.lane.settle('requested', 'settled', { note: 'kept' }); assert.deepEqual(s.statuses(), []);
   heal(); await s.lane.expire(); assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).ended, (x.output as Record<string, unknown>).note]), [['succeeded', 'settled', 'kept']]);
   assert.equal(s.ledger.job('job_one')!.reattachPending, false); s.clock.advance(120_000); await tick(); assert.equal(s.statuses().length, 1);
+});
+test('a stored cancel keeps idle settle from starting a wrap-up prompt or pushing, and stops park', async t => {
+  const s = await setup(t, { input: { idle: { wrapup_turn: true }, deliver: { push_branch: true } } });
+  let parks = 0; s.handle.park = async () => { parks++; }; s.handle.interrupt = async () => { throw new Error('refused'); };
+  await s.lane.cancel('req'); assert.deepEqual(s.statuses(), []);
+  await s.lane.park(); assert.equal(parks, 0);
+  await s.lane.settle('wrapup', 'idle_wrapup', { quiescence: 'assumed' });
+  assert.equal(s.sends.length, 0); assert.equal(s.delivered(), 0);
+  assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
+});
+test('a stored cancel decides how the job ends on process exit, at expire, and behind a settle whose session is over', async t => {
+  const exited = await setup(t, { kind: 'turn_running', input: { deliver: { push_branch: true } } });
+  exited.handle.interrupt = async () => { throw new Error('refused'); };
+  await exited.lane.cancel('req');
+  await exited.emit({ type: 'process_exited', at: new Date(0).toISOString(), code: 1, resumable: false });
+  assert.deepEqual(exited.statuses().map(x => x.state), ['cancelled']); assert.equal(exited.delivered(), 0);
+
+  const expired = await setup(t, { input: { deliver: { push_branch: true } } });
+  expired.handle.interrupt = async () => { throw new Error('refused'); };
+  expired.handle.settle = async () => { throw new Error('refused'); };
+  await expired.lane.cancel('req');
+  await expired.lane.expire();
+  assert.deepEqual(expired.statuses().map(x => x.state), ['cancelled']);
+  assert.equal(expired.ledger.job('job_one')!.reattachPending, true);
+
+  const over = await setup(t, { input: { deliver: { push_branch: true } } }), heal = refuseEnd(over);
+  let pushes = 0, pushAllowed = false;
+  over.deps.deliver = async () => { if (!pushAllowed) throw new Error('network'); pushes++; return { pushed: true }; };
+  // First settle ends the backend session, then fails before recording the end.
+  await over.lane.settle('requested', 'settled');
+  assert.deepEqual(over.statuses(), []); assert.equal(pushes, 0);
+  heal(); pushAllowed = true;
+  await over.lane.cancel('req');
+  assert.deepEqual(over.statuses().map(x => x.state), ['cancelled']);
+  assert.equal(pushes, 0); assert.deepEqual(over.calls, ['settle:requested']);
 });

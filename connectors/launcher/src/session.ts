@@ -500,30 +500,37 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
    * fails, before the session is over or after it, the lane goes on with the end by itself. */
   async function end(mode: SettleMode, ended: Ended, extra: Record<string, unknown> = {}) {
     if (jobOver) return;
-    // The first end counts. Only one that would still ask for a wrap-up turn, or that a cancel overtakes, gives way.
-    const again = ending !== undefined && (ending.result !== undefined || ended !== 'cancel' && (ending.ended !== 'idle_wrapup' || ended === 'idle_wrapup'));
-    if (!again) ending = { mode, ended, extra };
-    holdPrompt();
+    let cancelled = false;
     try {
+      // A stored cancel decides how the job ends: it overtakes any other end, pushes nothing and starts no wrap-up turn.
+      cancelled = store.get('cancel') !== undefined;
+      // The stream that reports the exit has given all turns before it, and endNow() has already checked unread('cancel').
+      const checkUnread = ended !== 'session_exited' && ended !== 'cancel';
+      if (cancelled) { mode = 'cancel'; ended = 'cancel'; extra = {}; }
+      begun();
+      // The first end counts. Only one that would still ask for a wrap-up turn, or that a cancel overtakes, gives way.
+      const again = ending !== undefined && (ending.result !== undefined || ended !== 'cancel' && (ending.ended !== 'idle_wrapup' || ended === 'idle_wrapup'));
+      if (!again) ending = { mode, ended, extra };
+      holdPrompt();
       if (job().state !== 'ended') adopt();
-      // The stream that reports the exit has given all turns before it, and a cancel has looked before.
-      if (ended !== 'session_exited' && ended !== 'cancel' && !ending!.result && await unread(ended)) waitUnread();
+      if (checkUnread && !ending!.result && await unread(ended)) waitUnread();
       else if (!jobOver) await finishEnd(again);
     } catch (error) {
-      if (!ending) throw error;
+      if (!ending && !cancelled) throw error;
       endLater();
     }
   }
   async function finishEnd(again: boolean) {
     if (job().state === 'ended') { ending = undefined; return; }
-    const e = begun();
+    let e = begun();
     if (!e) return;
+    if (store.get('cancel') !== undefined && e.ended !== 'cancel') e = ending = { ...e, mode: 'cancel', ended: 'cancel', extra: {} };
     const { mode, ended, extra } = e;
     const asks = !e.result && mode === 'wrapup' && ended === 'idle_wrapup' && job().input.idle?.wrapup_turn === true, w = asks ? wrapup() : undefined;
     const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); if (!wrapupSure) scheduleRecovery(); };
     if (w?.state === 'sent' && handle) { running(); return; } // the wrap-up turn is still running
     const cut = await endWait(again);
-    const asked = !jobOver && asks && !w && !store.get('cancel') && await startWrapup(extra);
+    const asked = !jobOver && asks && !w && await startWrapup(extra);
     if (jobOver) return; // Its deadline came meanwhile, and nothing opens it again.
     if (asked) { running(); return; }
     if (!e.result) {
@@ -584,12 +591,13 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     try { await endWait(true); } catch (error) { if (expiries++ < 3) throw error; }
     if (jobOver) return;
     const e = begun();
-    if (e?.result) recordEnd(e, e.result); // The session is over, so its end is known.
+    if (e?.result) recordEnd(store.get('cancel') !== undefined ? { ...e, mode: 'cancel', ended: 'cancel', extra: {} } : e, e.result); // The session is over, so its end is known.
     else {
       ledger.tx(() => {
         // The agent may still run: retryPending settles the session when its backend answers again.
         markPending(jobId, deps);
-        deps.jobs.report(jobId, 'failed', unknownEnd(job()));
+        if (store.get('cancel') !== undefined) deps.jobs.report(jobId, 'cancelled', { branch: job().branch, workspace_kept: true });
+        else deps.jobs.report(jobId, 'failed', unknownEnd(job()));
         store.delete('ending'); store.delete('cancel');
       });
       log.warn('session given up at its deadline', { jobId, backend: job().backend });
@@ -1093,7 +1101,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       } finally { cancelling--; }
     },
     endUpload() { upload?.end(); },
-    park: () => serial(async () => { if (!stopped && job().state !== 'ended' && !begun() && handle?.park) { await handle.park(); if (!jobOver) ledger.updateJob(jobId, { sessionKind: 'parked', parkedAt: clock.now() }); } }),
+    park: () => serial(async () => { if (!stopped && job().state !== 'ended' && !closing() && handle?.park) { await handle.park(); if (!jobOver) ledger.updateJob(jobId, { sessionKind: 'parked', parkedAt: clock.now() }); } }),
     settle: (mode, ended, extra) => serial(() => end(mode, ended, extra)),
     expire,
     activity: () => serial(async () => ({ ...(await handle?.activity().catch(error => { if (error instanceof SessionKept) return { ...noActivity(), kept: true as const }; throw error; }) ?? noActivity()), ...(upload ? { turnRunning: true } : {}), launcherBuffered: ledger.inputs(jobId, ['buffered', 'sending']).length, lastRelayAt: Number(store.get('lastRelayAt') ?? initial.lastActivityAt) })),

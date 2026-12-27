@@ -172,7 +172,11 @@ export async function recoverFailedLaunch(job: JobRow, backend: Backend, deps: L
     }
     deps.ledger.tx(() => {
       clearPending(job.jobId,deps);
-      deps.jobs.report(job.jobId,'failed',{error:'backend_error',reason:fence.reason,...(settled ? {settled_orphan:true} : {})});
+      const lane = deps.ledger.kv(`lane:${job.jobId}`);
+      if (lane.get('cancel') !== undefined) {
+        deps.jobs.report(job.jobId,'cancelled',{branch:job.branch,workspace_kept:true});
+        lane.delete('ending'); lane.delete('cancel');
+      } else deps.jobs.report(job.jobId,'failed',{error:'backend_error',reason:fence.reason,...(settled ? {settled_orphan:true} : {})});
       store.delete(job.jobId);
     });
     return 'lost';
@@ -188,7 +192,7 @@ export async function startLaunch(job: JobRow, deps: LaunchDeps, signal?: AbortS
   // callers must never invoke launch a second time, even on an idempotent fake.
   const claimed = deps.ledger.tx(() => {
     const current = deps.ledger.job(job.jobId);
-    if (!current || current.terminal !== null || current.state !== 'accepted') return false;
+    if (!current || current.terminal !== null || current.state !== 'accepted' || deps.ledger.kv(`lane:${job.jobId}`).get('cancel') !== undefined) return false;
     deps.ledger.updateJob(job.jobId,{state:'launching'});
     return true;
   });
