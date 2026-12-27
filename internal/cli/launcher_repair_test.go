@@ -94,7 +94,7 @@ case "$2" in
   if [ -f "$state/on-show" ]; then . "$state/on-show"; fi
   ;;
  daemon-reload) if [ -f "$state/on-reload" ]; then . "$state/on-reload"; fi; if [ -f "$state/fail-reload" ]; then exit 1; fi ;;
- restart) if [ -f "$state/fail-restart" ]; then printf failed > "$state/active"; exit 1; fi; printf active > "$state/active"
+ restart) if [ -f "$state/fail-restart" ]; then if [ -s "$state/fail-restart" ]; then /bin/cat "$state/fail-restart" >&2; fi; if [ -f "$state/fail-restart-active" ]; then /bin/cat "$state/fail-restart-active" > "$state/active"; else printf failed > "$state/active"; fi; exit 1; fi; printf active > "$state/active"
   if [ -f "$state/on-restart" ]; then . "$state/on-restart"; else
    umask 077; /bin/mkdir -p "${status%%/*}"
    printf '{"schema":1,"pid":%%s,"process_start":"","started_at":1,"written_at":%%s,"sessions":0}\n' "$(/bin/cat "$state/pid")" "$(/bin/date +%%s%%3N)" > "$status"
@@ -2469,3 +2469,80 @@ esac
 		}
 	})
 }
+
+// When systemd cancels our restart job because the user stopped the launcher,
+// the next repair must install without starting it and without an unasked note.
+func TestLauncherRepairClearsRestartingWhenRestartJobIsCanceled(t *testing.T) {
+	for _, tc := range []struct {
+		name, active, result string
+		automatic            bool
+	}{
+		{"explicit stopped after timeout", "failed", "timeout", false},
+		{"automatic stopped after timeout", "failed", "timeout", true},
+		{"automatic stopped cleanly", "inactive", "success", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, a, project, art, state := launcherUpgradeFixture(t, true)
+			if err := os.WriteFile(filepath.Join(state, "enabled"), []byte("enabled"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.automatic {
+				// Make an automatic repair overdue so Unasked is set before the restart.
+				if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+					t.Fatal(err)
+				}
+				oldDefer := launcherDeferred{Schema: 1, At: time.Now().Add(-launcherDeferral - time.Minute), Sessions: -1, Why: "this version does not say how many", Since: time.Now().Add(-launcherUnknownLimit - time.Hour)}
+				if err := os.WriteFile(filepath.Join(filepath.Dir(art.Path), launcherDeferredFile), launcherManagedJSON(oldDefer), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				oldSpeak := launcherSpeakLimit
+				launcherSpeakLimit = 0
+				t.Cleanup(func() { launcherSpeakLimit = oldSpeak })
+			}
+
+			var unasked []launcherUnasked
+			a.repairUnasked = func(u launcherUnasked) { unasked = append(unasked, u) }
+
+			msg := fmt.Sprintf("Job for %s canceled.\n", filepath.Base(f.paths.Unit))
+			if err := os.WriteFile(filepath.Join(state, "fail-restart"), []byte(msg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(state, "fail-restart-active"), []byte(tc.active), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(state, "result"), []byte(tc.result), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := a.repairLauncherArtifactFor(project, art, tc.automatic); err == nil {
+				t.Fatal("canceled restart counted as done")
+			}
+
+			var intent launcherRepairIntent
+			if err := json.Unmarshal(launcherTestRead(t, filepath.Join(filepath.Dir(art.Path), "repair-pending.json")), &intent); err != nil {
+				t.Fatal(err)
+			}
+			if intent.Restarting || intent.Unasked != "" {
+				t.Fatalf("canceled restart left Restarting=%t Unasked=%q", intent.Restarting, intent.Unasked)
+			}
+
+			if err := os.Remove(filepath.Join(state, "fail-restart")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(state, "fail-restart-active")); err != nil {
+				t.Fatal(err)
+			}
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if err != nil || done.Version != "0.3.0" {
+				t.Fatalf("next repair failed: %+v %v", done, err)
+			}
+			if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != "inactive" {
+				t.Fatalf("next repair started the stopped launcher: %s", got)
+			}
+			if len(unasked) != 0 {
+				t.Fatalf("unexpected unasked notice: %+v", unasked)
+			}
+		})
+	}
+}
+
