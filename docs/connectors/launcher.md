@@ -431,7 +431,7 @@ A launcher that is not running when an upgrade comes, or while one is pending, g
 
 - **Stopped** (`inactive`): it stays stopped.
 - **Failed** (`failed`): it stays stopped, and its failed state is reset. It had ended for good, for example with code 3, or systemd had to kill it when you stopped it, and you may be running it by hand.
-- **Between two starts** (`activating`, `auto-restart`): it is meant to run, so the new version is started. So is that of an enabled unit with `Result=start-limit-hit`, which was started too often within 10 s. A release that ends at once and that you start by hand again and again can end up as `failed` instead, and then it stays stopped.
+- **Between two starts** (`activating`, `auto-restart`): it is meant to run, so the new version is started. So is an enabled unit in `failed` with `Result=start-limit-hit`, or with `Result=exit-code` and an exit code other than 0 and 3 (which met the start limit rather than ending with code 3 or timing out at a stop).
 - **Down because a restart by the repair itself failed or was cut off**: the next repair starts it, unless you have disabled it since. The repair cannot tell this from a launcher that you stopped soon after such a restart, or from one whose upgrade by 0.3.0 is still pending, so it can start that one too. Disable the unit to keep it down.
 - **Started by you while its upgrade was pending**: it counts as running, and is asked for its sessions as described below.
 

@@ -91,6 +91,8 @@ case "$2" in
   printf 'ExecStart={ path=%%s ; argv[]=%%s ; ignore_errors=no ; }\n' "$node" "$command"
   if [ "$active" = active ]; then echo "MainPID=$(/bin/cat "$state/pid")"; else echo MainPID=0; fi
   if [ -f "$state/result" ]; then echo "Result=$(/bin/cat "$state/result")"; else echo Result=success; fi
+  if [ -f "$state/exec_code" ]; then echo "ExecMainCode=$(/bin/cat "$state/exec_code")"; else echo ExecMainCode=0; fi
+  if [ -f "$state/exec_status" ]; then echo "ExecMainStatus=$(/bin/cat "$state/exec_status")"; else echo ExecMainStatus=0; fi
   if [ -f "$state/on-show" ]; then . "$state/on-show"; fi
   ;;
  daemon-reload) if [ -f "$state/on-reload" ]; then . "$state/on-reload"; fi; if [ -f "$state/fail-reload" ]; then exit 1; fi ;;
@@ -1428,19 +1430,29 @@ func TestLauncherRepairLeavesAFailedLauncherDown(t *testing.T) {
 }
 
 // systemd refuses the sixth start in 10 s, and shows the launcher as failed. Whoever
-// asked for that start wants it to run, unless it was turned off since.
+// asked for that start wants it to run, unless it was turned off since, exited 3,
+// timed out on stop, or ended on a signal.
 func TestLauncherRepairStartsALauncherAtTheStartLimit(t *testing.T) {
 	for _, tc := range []struct {
-		result, enabled, want string
+		name, result, code, status, enabled, want string
 	}{
-		{"start-limit-hit", "enabled", "active"},
-		{"start-limit-hit", "disabled", "inactive"},
-		{"exit-code", "enabled", "inactive"},
-		{"timeout", "enabled", "inactive"},
+		{"start-limit-hit enabled", "start-limit-hit", "2", "15", "enabled", "active"},
+		{"start-limit-hit disabled", "start-limit-hit", "2", "15", "disabled", "inactive"},
+		{"exit-code 1 enabled", "exit-code", "1", "1", "enabled", "active"},
+		{"exit-code 2 enabled", "exit-code", "1", "2", "enabled", "active"},
+		{"exit-code 203 enabled", "exit-code", "1", "203", "enabled", "active"},
+		{"exit-code 1 disabled", "exit-code", "1", "1", "disabled", "inactive"},
+		{"exit-code 3 enabled", "exit-code", "1", "3", "enabled", "inactive"},
+		{"exit-code 0 enabled", "exit-code", "1", "0", "enabled", "inactive"},
+		{"exit-code non-exited code", "exit-code", "2", "1", "enabled", "inactive"},
+		{"timeout enabled", "timeout", "2", "9", "enabled", "inactive"},
+		{"signal enabled", "signal", "2", "9", "enabled", "inactive"},
 	} {
-		t.Run(tc.result+" "+tc.enabled, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			_, a, project, art, state := launcherUpgradeFixture(t, true)
-			for name, value := range map[string]string{"active": "failed", "result": tc.result, "enabled": tc.enabled} {
+			for name, value := range map[string]string{
+				"active": "failed", "result": tc.result, "exec_code": tc.code, "exec_status": tc.status, "enabled": tc.enabled,
+			} {
 				if err := os.WriteFile(filepath.Join(state, name), []byte(value), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -1450,10 +1462,34 @@ func TestLauncherRepairStartsALauncherAtTheStartLimit(t *testing.T) {
 				t.Fatalf("not upgraded: %+v %v", done, err)
 			}
 			if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != tc.want {
-				t.Fatalf("the launcher is %s", got)
+				t.Fatalf("the launcher is %s, want %s", got, tc.want)
 			}
 		})
 	}
+	t.Run("superseded broken release at start limit", func(t *testing.T) {
+		_, a, project, art, state, intent := launcherFailedUpgrade(t, true)
+		// Previous broken release was restarted once, left Restarting=false, then hit start limit on exit 1.
+		intent.Restarting = false
+		intent.Checksum = intent.checksum()
+		if err := os.WriteFile(filepath.Join(filepath.Dir(art.Path), "repair-pending.json"), launcherManagedJSON(intent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for name, value := range map[string]string{
+			"active": "failed", "result": "exit-code", "exec_code": "1", "exec_status": "1", "enabled": "enabled",
+		} {
+			if err := os.WriteFile(filepath.Join(state, name), []byte(value), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		localVersion = "0.3.1"
+		done, err := a.repairLauncherArtifactFor(project, art, true)
+		if err != nil || done.Version != "0.3.1" {
+			t.Fatalf("later version did not repair: %+v %v", done, err)
+		}
+		if got := string(launcherTestRead(t, filepath.Join(state, "active"))); got != "active" {
+			t.Fatalf("later version left launcher %s, want active", got)
+		}
+	})
 }
 
 // Up to 0.3.0 an upgrade noted no restart, and stayed pending mostly because that
@@ -2424,6 +2460,8 @@ case "$2" in
   printf 'ExecStart={ path=%%s ; argv[]=%%s ; ignore_errors=no ; }\n' "$node" "$command"
   if [ "$active" = active ]; then echo "MainPID=$$"; else echo MainPID=0; fi
   echo Result=success
+  echo ExecMainCode=0
+  echo ExecMainStatus=0
   ;;
  daemon-reload) ;;
  reset-failed)

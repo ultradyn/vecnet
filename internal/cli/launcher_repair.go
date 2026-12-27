@@ -96,7 +96,7 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 	if runtime.GOOS == "windows" {
 		return a.launcherWindowsManagerInspect(meta, recoveringActive)
 	}
-	raw, err := a.launcherManager("show", filepath.Base(meta.UnitPath), "--property=LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,ExecStart,MainPID,Result")
+	raw, err := a.launcherManager("show", filepath.Base(meta.UnitPath), "--property=LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,ExecStart,MainPID,Result,ExecMainCode,ExecMainStatus")
 	if err != nil {
 		return launcherManagerState{}, err
 	}
@@ -108,12 +108,20 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 		}
 		values[key] = value
 	}
-	for _, key := range []string{"LoadState", "ActiveState", "SubState", "UnitFileState", "FragmentPath", "DropInPaths", "ExecStart", "MainPID", "Result"} {
+	for _, key := range []string{"LoadState", "ActiveState", "SubState", "UnitFileState", "FragmentPath", "DropInPaths", "ExecStart", "MainPID", "Result", "ExecMainCode", "ExecMainStatus"} {
 		if _, ok := values[key]; !ok {
 			return launcherManagerState{}, fmt.Errorf("service manager omitted %s", key)
 		}
 	}
 	pid, err := strconv.Atoi(values["MainPID"])
+	if err != nil {
+		return launcherManagerState{}, errors.New("uncertain service manager response")
+	}
+	execCode, err := strconv.Atoi(values["ExecMainCode"])
+	if err != nil {
+		return launcherManagerState{}, errors.New("uncertain service manager response")
+	}
+	execStatus, err := strconv.Atoi(values["ExecMainStatus"])
 	if err != nil {
 		return launcherManagerState{}, errors.New("uncertain service manager response")
 	}
@@ -137,9 +145,9 @@ func (a *app) launcherManagerInspect(meta launcherManaged, recoveringActive bool
 	if state.Enabled != "enabled" && state.Enabled != "disabled" {
 		return state, errors.New("launcher enablement is uncertain; require enabled or disabled")
 	}
-	if state.Active == "failed" && values["Result"] == "start-limit-hit" && state.Enabled == "enabled" {
-		// Somebody started it too often within 10 s, so it is to run. A launcher that
-		// keeps ending is started every 10 s, which systemd's own limit allows.
+	if state.Active == "failed" && state.Enabled == "enabled" && (values["Result"] == "start-limit-hit" || values["Result"] == "exit-code" && execCode == 1 && execStatus != 0 && execStatus != 3) {
+		// Somebody started it too often within 10 s, or a failing release met the start
+		// limit, so it is meant to run. Exit 3, timeout, and signal stay down.
 		state.Active = "activating"
 	}
 	return state, nil
