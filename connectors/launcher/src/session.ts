@@ -225,7 +225,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   function queuedCancel(): boolean {
     try { const current = job(); return ledger.queued(500).some(row => cancelsJob(row.delivery.message, current)); } catch { return false; }
   }
-  const hasCancel = () => store.get('cancel') !== undefined || queuedCancel();
+  const hasCancel = () => cancelling > 0 || store.get('cancel') !== undefined || queuedCancel();
   /** Nothing goes to the agent any more: the job is cancelled, or its end has begun. */
   const closing = () => !!store.get('cancel') || begun() !== undefined;
   /** The process has exited for good, and the stream has yet to say so. Not for a session that somebody settled: T3 reports no exit

@@ -1991,3 +1991,22 @@ test('a clock setback never subtracts from the 10-minute unconfirmed wait for a 
   for (let n = 0; n < 30; n++) { l.clock.advance(30_000); await tick(); } // 15 minutes of retries
   assert.equal(l.ledger.job('job_one')!.turnCursor, '{"withoutPrompt":true}');
 });
+
+test('an in-flight lane.cancel aborting a long wrap-up upload decides the end as cancelled without delivering', async t => {
+  let putStarted!: () => void;
+  const uploading = new Promise<void>(r => { putStarted = r; });
+  const s = await setup(t, { input: { idle: { wrapup_turn: true }, deliver: { push_branch: true } } });
+  s.deps.hub.putBlob = async (_b, _t, signal) => {
+    putStarted();
+    return new Promise((_res, rej) => {
+      if (signal?.aborted) { rej(new Error('aborted')); return; }
+      signal?.addEventListener('abort', () => rej(new Error('aborted')), { once: true });
+    });
+  };
+  await s.lane.settle('wrapup', 'idle_wrapup', { quiescence: 'assumed' });
+  s.publish(finished('twrap', 'x'.repeat(1_200_000)));
+  await uploading;
+  await s.lane.cancel('req');
+  assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
+  assert.equal(s.delivered(), 0);
+});
