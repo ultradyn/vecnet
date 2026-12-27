@@ -549,8 +549,115 @@ func TestHookAppServerPointerWhenTooBig(t *testing.T) {
 	f.mu.Unlock()
 	got, _, _ := f.run(t, "c1", "wake")
 	appHookIDs(t, got, strings.Repeat("d", 80))
-	if !got.Pointer || len(got.Entries) != 0 || !strings.Contains(got.Stub, "inbox --since 'e1.0'") || strings.Contains(got.Stub, "1 more") || !strings.Contains(got.Stub, "bodies were omitted") {
+	if !got.Pointer || len(got.Entries) != 0 || !strings.Contains(got.Stub, "inbox --since 'e1.0'") || strings.Contains(got.Stub, "1 more") || !strings.Contains(got.Stub, "bodies were omitted") || strings.Contains(got.Stub, "blob get") {
 		t.Fatalf("pointer %+v", got)
+	}
+}
+
+func TestHookAppServerPointerSpilledNamesBlobGet(t *testing.T) {
+	f := newAppHookFixture(t)
+	profile := strings.Repeat("p", 64)
+	rawCfg, err := os.ReadFile(f.env["VECNET_CONFIG"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawCfg = bytes.ReplaceAll(rawCfg, []byte("profiles.p]"), []byte("profiles."+profile+"]"))
+	cfgPath := filepath.Join(filepath.Dir(f.env["VECNET_CONFIG"]), "explicit-long-config-file-name.toml")
+	if err := cliFixtureWriteFile(cfgPath, rawCfg, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.env["VECNET_CONFIG"] = cfgPath
+	f.env["VECNET_PROFILE"] = profile
+	f.updateOwner(t, func(b *codexBinding) {
+		b.Profile = profile
+		b.ConfigPath = cfgPath
+	})
+	f.path, err = statePath(func(k string) string { return f.env[k] }, profile, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedHook(t, f.path, "e1.0")
+	f.seed(t, `{"poll_cursor":"e1.0","app_cursor":"e1.0","shown":[]}`)
+
+	sha := strings.Repeat("f", 64)
+	spilled := hookSpillEvent(1, "spilled preview text", sha, 10000)
+	var raw map[string]any
+	_ = json.Unmarshal(spilled.Data, &raw)
+	raw["delivery_id"] = "dly_0123456789ABCDEFGHJKMNPQRS"
+	msg := raw["message"].(map[string]any)
+	msg["priority"] = "wake"
+	msg["message_id"] = "msg_0123456789ABCDEFGHJKMNPQRS"
+	msg["thread_id"] = "thr_0123456789ABCDEFGHJKMNPQRS"
+	msg["sender"] = "peer_0123456789ABCDEFGHJKMNPQR"
+	msg["sender_info"] = map[string]any{"name": "sender-c"}
+	spilled.Data, _ = json.Marshal(raw)
+	f.mu.Lock()
+	f.events = append(f.events, spilled)
+	f.mu.Unlock()
+
+	got, _, _ := f.run(t, "c1", "wake")
+	appHookIDs(t, got, "dly_0123456789ABCDEFGHJKMNPQRS")
+	if !got.Pointer || len(got.Entries) != 0 {
+		t.Fatalf("expected pointer fallback: %+v", got)
+	}
+	for _, want := range []string{
+		"inbox --since 'e1.0' --json.",
+		"vecnet --net " + profile + " blob get <sha> --out FILE.",
+	} {
+		if !strings.Contains(got.Stub, want) {
+			t.Fatalf("spilled pointer stub missing %q:\n%s", want, got.Stub)
+		}
+	}
+
+	// Tight limit check: when the pipe cap cannot fit the extra blob get
+	// sentence on a single pointer item, the stub still fits by omitting it.
+	f.release(t, "c1", 1)
+	hint := newHookHint(profile, "", cfgPath)
+	plainOut := appServerOut{
+		Version:    1,
+		Deliveries: []string{"dly_0123456789ABCDEFGHJKMNPQRS"},
+		Entries:    []appServerEntry{},
+		Priorities: map[string]string{"dly_0123456789ABCDEFGHJKMNPQRS": "wake"},
+		More:       hookPageLimit + appServerReplayLimit,
+		Pointer:    true,
+		Again:      true,
+		inboxAfter: "e1.0",
+	}
+	plainOut.Stub = appServerStub(hint, plainOut)
+	tightLimit := len(appServerJSON(plainOut)) + 4
+	var published []byte
+	var errs bytes.Buffer
+	a := &app{
+		ctx:    context.Background(),
+		stdin:  strings.NewReader(""),
+		stdout: &bytes.Buffer{},
+		stderr: &errs,
+		getenv: func(k string) string { return f.env[k] },
+	}
+	o, err := parseFlags("hook", []string{
+		"--event", "app-server", "--profile", profile,
+		"--thread", bindT1, "--codex-home", f.env["CODEX_HOME"],
+		"--expect-hub", f.hub, "--expect-caller", "peer_test",
+		"--expect-generation", appHookGeneration,
+		"--claim", "c2", "--priorities", "wake",
+	}, hookFlagKinds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.net = profile
+	a.hookAppServer(o, func() {}, func(b []byte) error {
+		published = append([]byte(nil), b...)
+		return nil
+	}, tightLimit)
+	if len(published) == 0 || len(published) > tightLimit {
+		t.Fatalf("tight pointer published=%d bytes, limit=%d stderr=%q", len(published), tightLimit, errs.String())
+	}
+	var tightGot appHookOutput
+	if err := json.Unmarshal(published, &tightGot); err != nil {
+		t.Fatalf("tight pointer json: %v %q", err, published)
+	}
+	if !tightGot.Pointer || len(tightGot.Deliveries) != 1 || strings.Contains(tightGot.Stub, "blob get") {
+		t.Fatalf("expected tight pointer stub without blob get: %+v", tightGot)
 	}
 }
 func TestHookAppServerStubHasNoPeerText(t *testing.T) {
@@ -1042,5 +1149,74 @@ func TestHookAppServerBacklogHintReplaysPastHubAck(t *testing.T) {
 				t.Fatal("manual replay lost claims/cursor or failed to retire printed unread remainder")
 			}
 		})
+	}
+}
+
+func TestHookAppServerMarksCutRespacedAndZeroText(t *testing.T) {
+	// Direct n=0 test: when appServerRender shrinks text to n=0, the entry still
+	// marks cut=true outside text="" and names how to read the original.
+	hint := newHookHint(strings.Repeat("p", 64), "", "/x/v.toml")
+	item := hookItem{
+		Cursor:   "e1.1",
+		Thread:   "thr_X",
+		From:     "peer_h",
+		Name:     strings.Repeat("名", 32),
+		Message:  "msg_1",
+		Delivery: "dly_1",
+		Kind:     "message",
+		Text:     strings.Repeat("😀", 300),
+	}
+	entry, ok := appServerRender(hint, item)
+	if !ok {
+		t.Fatal("expected entry to fit at reduced n")
+	}
+	if len(entry.Value) > appServerEntryBytes {
+		t.Fatalf("entry=%d > %d", len(entry.Value), appServerEntryBytes)
+	}
+	if !strings.Contains(entry.Value, ` cut=true text=""`) {
+		t.Fatalf("expected n=0 cut=true mark in app-server entry: %q", entry.Value)
+	}
+	if !strings.Contains(entry.Value, hint.cmd+" thread <thread> --json") {
+		t.Fatalf("missing thread --json footer in app-server entry: %q", entry.Value)
+	}
+
+	// Bare LF and CRLF messages count as respaced (not silent empty text).
+	for _, nl := range []string{"\n", "\r\n"} {
+		nlEntry, ok := appServerRender(newHookHint("p", "", ""), hookItem{
+			Cursor: "e1.1", Thread: "thr_X", From: "peer_h",
+			Message: "msg_1", Delivery: "dly_1", Kind: "message", Text: nl,
+		})
+		if !ok || !strings.Contains(nlEntry.Value, ` respaced=true text=""`) || !strings.Contains(nlEntry.Value, "vecnet --net p thread <thread> --json") {
+			t.Fatalf("bare %q app-server entry=%q ok=%v", nl, nlEntry.Value, ok)
+		}
+	}
+
+	// End-to-end: respaced, cut (>300), and hub-spilled messages through app-server.
+	f := newAppHookFixture(t)
+	sha := strings.Repeat("b", 64)
+	f.add(t, "wake", "key:\n  nested: val\n", "")
+	f.add(t, "wake", strings.Repeat("q", 350), "")
+	// Add a hub-spilled delivery directly into f.events.
+	f.mu.Lock()
+	spilled := hookSpillEvent(3, "spilled preview", sha, 9000)
+	var raw map[string]any
+	_ = json.Unmarshal(spilled.Data, &raw)
+	raw["message"].(map[string]any)["priority"] = "wake"
+	spilled.Data, _ = json.Marshal(raw)
+	f.events = append(f.events, spilled)
+	f.mu.Unlock()
+
+	got, _, _ := f.run(t, "c1", "wake")
+	if len(got.Entries) != 3 {
+		t.Fatalf("entries=%d want 3: %+v", len(got.Entries), got)
+	}
+	if !strings.Contains(got.Entries[0].Value, ` respaced=true text="`) || !strings.Contains(got.Entries[0].Value, "vecnet --net p thread <thread> --json") {
+		t.Fatalf("respaced app-server entry=%q", got.Entries[0].Value)
+	}
+	if !strings.Contains(got.Entries[1].Value, ` cut=true text="`) || !strings.Contains(got.Entries[1].Value, "vecnet --net p thread <thread> --json") {
+		t.Fatalf("cut app-server entry=%q", got.Entries[1].Value)
+	}
+	if !strings.Contains(got.Entries[2].Value, " cut=true spill="+sha+` text="`) || !strings.Contains(got.Entries[2].Value, "blob get <sha> --out FILE") {
+		t.Fatalf("spilled app-server entry=%q", got.Entries[2].Value)
 	}
 }

@@ -2240,7 +2240,13 @@ func (a *app) cmdThread(args []string) error {
 	}
 	a.rememberMessages(ch, pairs)
 	if a.json {
-		return a.emitJSON(raw)
+		if err := a.emitJSON(raw); err != nil {
+			return err
+		}
+		if body.NextAfter != nil {
+			a.noteNextPage("more", "thread "+o.pos[0]+" --json --after", *body.NextAfter)
+		}
+		return nil
 	}
 	for _, m := range body.Messages {
 		from := m.Sender

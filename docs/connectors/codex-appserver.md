@@ -206,8 +206,19 @@ request, and the connection stays open.
   version. A config credential rotation retaining the
   authenticated identity does not transfer ownership; identity replacement stops
   delivery and requires deliberate repair.
-- Each context entry is capped at 1000 bytes, eight per batch. `hold` never rides
-  with pushed messages. Claims, accepted sends and receipts do not auto-ack.
+- Each context entry is capped at 1000 bytes, eight per batch. Message bodies
+  are inert-escaped attribute text (line breaks, tabs and runs of spaces become
+  single spaces, and the hub spills messages above 4,096 UTF-8 bytes into a
+  `message.md` blob); to fit within 1000 bytes, an entry shortens `text="..."`
+  through 300, 200, 120, 60 and 0 runes. Any cut, hub-spilled or respaced entry
+  carries `cut=true` (including at 0 runes, where `text=""`), `cut=true spill=<sha>`
+  (or `cut=true spilled=true`), or `respaced=true` outside `text="..."`, plus one
+  shared line behind `</vecnet-inbox>` naming `vecnet --net P thread <thread> --json`
+  (and `blob get <sha> --out FILE` when spilled). Clean entries add nothing extra.
+  When even 0 runes exceeds 1000 bytes, the entry is omitted and the stub points
+  to `inbox --since <cursor> --json` (and names `blob get <sha> --out FILE` when
+  an omitted message was hub-spilled and it fits within the stub cap). `hold` never rides with pushed messages.
+  Claims, accepted sends and receipts do not auto-ack.
 
 ### Opt-out and display proof
 

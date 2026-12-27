@@ -6,14 +6,15 @@ import {copyFile, lstat, mkdir, readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
-const scopes={
+export const sourceScopes={
   go:['bench','cmd','internal','connectors','docs/protocol','scripts/ci','scripts/npm'],
   package:['connectors','scripts/ci','scripts/npm','npm'],
+  node:['.github/workflows','connectors','docs/protocol','internal/envelope','npm','scripts'],
 };
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const git=(root,args)=>execFileSync('git',args,{cwd:root,encoding:'utf8',timeout:45000,maxBuffer:4*1024*1024});
 export async function stageSource(root,bundle,scope='go'){
-  const folders=scopes[scope];
+  const folders=sourceScopes[scope];
   if(!Array.isArray(folders))throw new Error('unknown source archive scope');
   root=path.resolve(root); bundle=path.resolve(bundle);
   const revision=git(root,['rev-parse','HEAD']).trim();
