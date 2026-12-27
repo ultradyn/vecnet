@@ -594,11 +594,11 @@ jobs:
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 4
 
-  # Let every ARM Go lane become runnable before package tests claim slots.
+  # Let every Go lane become runnable before Windows package tests claim slots.
   # Windows packages additionally wait for the x64 Node completion milestone.
   test-artifact-windows:
     name: test-artifact (${{ matrix.runner }})
-    needs: [build, test-compile-windows-arm, test-node-windows-x64]
+    needs: [build, test-compile-linux, test-compile-windows-x64, test-compile-windows-arm, test-node-windows-x64]
     strategy:
       fail-fast: false
       matrix:
@@ -652,9 +652,11 @@ jobs:
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node --test scripts/npm/package-launcher.test.mjs
 
+  # Short Linux package tests run right after build while runners are idle
+  # before the Go test wave starts.
   test-artifact-linux:
     name: test-artifact (${{ matrix.runner }})
-    needs: [build, test-compile-windows-arm]
+    needs: build
     strategy:
       fail-fast: false
       matrix:

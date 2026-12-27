@@ -285,6 +285,15 @@ test('each test of the packed release has a step of its own on every system',()=
  for(const step of runs){assert.equal(field(step,'timeout-minutes'),'1');assert.equal(field(step,'if'),undefined);}
 });
 
+test('package tests do not delay the Go test wave',()=>{
+ const jobs=jobsOf(workflowText('release.yml'));
+ const needs=name=>field(jobs.get(name),'needs').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).filter(Boolean).sort();
+ // Linux package tests run right after build while runners are idle before Go compiles finish.
+ assert.deepEqual(needs('test-artifact-linux'),['build']);
+ // Windows package tests wait until every Go producer and the x64 Node milestone have finished.
+ assert.deepEqual(needs('test-artifact-windows'),['build','test-compile-linux','test-compile-windows-arm','test-compile-windows-x64','test-node-windows-x64']);
+});
+
 test('the Go cache workflow runs only for a push to master or by hand on master',()=>{
  const {text,jobs}=saver();
  const triggers=text.match(/^on:\n((?: .*\n)+)/m)?.[1];
