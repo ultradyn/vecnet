@@ -1,5 +1,14 @@
-// The steps of release.yml name each group; audit.test.mjs compares them.
-export const nodeGroups = 6;
+// The steps of release.yml name each group; audit.mjs and audit.test.mjs compare them.
+export const nodeGroups = 12;
+export const nodeJobGroups = {
+ 'test-node (ubuntu-24.04)': [0, 1, 2, 3, 4],
+ 'test-node-extra (ubuntu-24.04)': [5, 6, 7],
+ 'test-e2e (ubuntu-24.04)': [8, 9, 10, 11],
+ 'test-node (windows-2025)': [0, 1, 2, 3, 4],
+ 'test-e2e (windows-2025)': [5, 6, 7, 8, 9, 10, 11],
+ 'test-node (windows-11-arm)': [0, 1, 2, 3, 4, 5],
+ 'test-e2e (windows-11-arm)': [6, 7, 8, 9, 10, 11],
+};
 
 // Runtime discovery supplies every file. Measurements only choose placement;
 // unknown files are whole tasks with a positive conservative cost.

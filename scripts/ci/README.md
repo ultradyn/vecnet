@@ -196,8 +196,8 @@ policy, not assuming the cold Release bin will pass or meet the budget.
 
 Each platform's consumers wait only for its matching producer, not the
 slowest of all three compile jobs. YAML step/strategy anchors share identical
-commands, not coverage exceptions. There are 34 executed jobs including acceptance
-(33 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
+commands, not coverage exceptions. There are 35 executed jobs including acceptance
+(34 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
 in 351s, with a 60s Linux Node artifact download and a failing ARM Go group.
 The critical path was ARM Go lane 4, then acceptance; Linux Go started up to
 49s after its producer and also finished late. Replaying the same R12 PASS
@@ -246,7 +246,7 @@ times too high. Placement mostly compares hints with each other, so this matters
 little. Do not reset them from a few runs: see the last refresh above.
 
 Node file discovery remains exhaustive. Measured file costs place whole files
-across six groups with a positive fallback for unknown files. A hosted Linux or
+across twelve groups with a positive fallback for unknown files. A hosted Linux or
 Windows group runs three files at once, every other place two (`nodeWorkers`).
 Files too long for one group have registration shards, at most one for each
 group; the `split` map
@@ -606,19 +606,25 @@ were 8–9s for selection versus 6–7s for setup-node; R23's critical setup-nod
 steps took 29s and 22s. The change targets that startup variance and does not
 establish a median speedup or a successful overall budget.
 
-On Linux and Windows ARM64, Node groups 0, 1 and 2 run with the helper guards;
-groups 3, 4 and 5 follow the four E2E groups. Windows x64 runs groups 0 and 1 with
-the guards, and groups 2 to 5 after E2E. There were four groups until 2026-12-26,
-when a slow Linux runner took 50 of the 53 seconds for one, and five until
-2026-12-27, when one ran out of time (run 52041830589). R26's previous x64 layout put all
+On Linux, Node groups 0 to 4 run in `test-node-linux` with the helper guards
+and web UI tests, groups 5 to 7 run in `test-node-linux-extra` (which waits on
+`target` and `build` so it queues behind the Go test wave), and groups 8 to 11
+follow the four E2E groups. On Windows x64, groups 0 to 4 run with the guards
+and groups 5 to 11 follow E2E. On Windows ARM64, groups 0 to 5 run with the
+guards and groups 6 to 11 follow E2E. There were four groups until 2026-12-26,
+when a slow Linux runner took 50 of the 53 seconds for one, five until
+2026-12-27, when one ran out of time (run 52041830589), and six until
+2026-12-28, when a slow Windows x64 runner cut off group 3 of 6 at 51.5s
+(run 52146757493) and a slow Linux `test-e2e` job stretched run 52146024279 to
+278s. R26's previous x64 layout put all
 four Node groups after E2E, producing a 209s job and the final test completion
 at +314s. Returning groups 0 and 1 to the Node job moves 52s in that fixed
 duration comparison; package eligibility also moves later and runner queues
 still require native measurement. All groups,
-platforms, shards and assertions remain admitted once, without additional
-jobs. These changes enable overlap and remove repeated checkout work; actual
-native completion below 300 seconds and individual steps below 60 seconds
-are still required.
+platforms, shards and assertions remain admitted once, and `audit.mjs` enforces
+every required Node/E2E job name and completed group step alongside the Go
+lanes. Actual native completion below 300 seconds and individual steps below
+60 seconds are still required.
 
 The three Node platform jobs keep identical steps but expose completion
 milestones for package admission. Windows package gates wait for build, all
