@@ -6,7 +6,7 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {nodeGroups,nodeJobGroups,nodeWorkers,planNode} from './node-schedule.mjs';
+import {linuxBinaryFiles,nodeGroups,nodeJobGroups,nodeWorkers,planNode} from './node-schedule.mjs';
 
 test('weighted dynamic files and case shards conserve new files without duplicating a file per group',()=>{
  const files=['a','b','c','new'];
@@ -49,6 +49,25 @@ test('nodeJobGroups partitions every connector group exactly once on every platf
   assert.deepEqual([...groups].sort((a,b)=>a-b),Array.from({length:nodeGroups},(_,i)=>i),runner);
  }
 });
+test('Linux binary-using connector files stay in binary-equipped e2e groups and fail closed if oversharded',()=>{
+ const binaryFile=linuxBinaryFiles[0];
+ assert.ok(binaryFile);
+ const fillers=Array.from({length:nodeGroups},(_,i)=>`c${i}.test.ts`);
+ const profile={[binaryFile]:{seconds:5},...Object.fromEntries(fillers.map(f=>[f,{seconds:20}]))};
+ const linuxPlan=planNode([binaryFile,...fillers],profile,{platform:'linux'});
+ const e2eGroups=new Set(nodeJobGroups['test-e2e (ubuntu-24.04)']);
+ const placed=linuxPlan.flatMap((tasks,g)=>tasks.filter(t=>t.file===binaryFile).map(()=>g));
+ assert.equal(placed.length,1);
+ assert.ok(e2eGroups.has(placed[0]),`expected ${binaryFile} in [${[...e2eGroups]}], got group ${placed[0]}`);
+ assert.deepEqual(planNode([...fillers,binaryFile].reverse(),profile,{platform:'linux'}),linuxPlan);
+ // Windows installs vecnet.exe in every Node and E2E job, so all groups remain eligible.
+ const winProfile={[binaryFile]:{seconds:[10,10,10,10]},...Object.fromEntries(fillers.map(f=>[f,{seconds:20}]))};
+ const winPlan=planNode([binaryFile,...fillers],winProfile,{platform:'windows'});
+ assert.equal(winPlan.flat().filter(t=>t.file===binaryFile).length,4);
+ // Oversharding a Linux binary file beyond the binary-equipped groups fails closed.
+ assert.throws(()=>planNode([binaryFile],{[binaryFile]:{seconds:20,shards:e2eGroups.size+1}},{platform:'linux'}),/eligible group/);
+});
+
 test('discovered inventory splits only the measured large files, each shard in its own group',()=>{
  const cwd=fileURLToPath(new URL('../../',import.meta.url));
  const profiles=JSON.parse(readFileSync(new URL('./node-timings.json',import.meta.url),'utf8')).profiles;
@@ -70,8 +89,24 @@ test('discovered inventory splits only the measured large files, each shard in i
  for(const file of Object.values(split).flatMap(Object.keys))assert.ok(discovered.has(file),`${file} must be discovered`);
  assert.ok(!discovered.has(added),'the simulated new file must not exist');
  for(const platform of ['windows','linux']){
-  const plan=planNode([...files,added],profiles[platform]);
+  const plan=planNode([...files,added],profiles[platform],{platform});
   assert.equal(plan.length,nodeGroups);
+  // Every connector group stays under 50 s at 1.7x measured times with 3 workers.
+  const workers=nodeWorkers(platform==='windows'?'win32':'linux',{GITHUB_ACTIONS:'true'});
+  const measured=planNode(files,profiles[platform],{platform});
+  for(const [group,tasks] of measured.entries()){
+   const loads=Array(workers).fill(0);
+   for(const task of tasks)loads[loads.indexOf(Math.min(...loads))]+=task.seconds*1.7;
+   assert.ok(Math.max(...loads)<50,`${platform} group ${group} 1.7x makespan ${Math.max(...loads).toFixed(1)}s must be <50s`);
+  }
+  if(platform==='linux'){
+   const e2eGroups=new Set(nodeJobGroups['test-e2e (ubuntu-24.04)']);
+   for(const [group,tasks] of plan.entries()){
+    for(const task of tasks){
+     if(linuxBinaryFiles.includes(normalize(task.file)))assert.ok(e2eGroups.has(group),`linux ${task.file} landed in group ${group}`);
+    }
+   }
+  }
   const byFile=new Map();
   for(const [group,tasks] of plan.entries()){
    const allocated=new Set();
