@@ -216,7 +216,8 @@ request, and the connection stays open.
   shared line behind `</vecnet-inbox>` naming `vecnet --net P thread <thread> --json`
   (and `blob get <sha> --out FILE` when spilled). Clean entries add nothing extra.
   When even 0 runes exceeds 1000 bytes, the entry is omitted and the stub points
-  to `inbox --since <cursor> --json`. `hold` never rides with pushed messages.
+  to `inbox --since <cursor> --json` (and names `blob get <sha> --out FILE` when
+  an omitted message was hub-spilled and it fits within the stub cap). `hold` never rides with pushed messages.
   Claims, accepted sends and receipts do not auto-ack.
 
 ### Opt-out and display proof
