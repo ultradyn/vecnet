@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/localruntime"
 )
 
 func launcherRepairFixture(t *testing.T, active bool) (launcherFixture, *app, string, localArtifact, string) {
@@ -2909,4 +2911,374 @@ func TestLauncherRepairRefusesChangedUnitOrManifestWithCommand(t *testing.T) {
 			})
 		}
 	}
+}
+
+// repair --status (text and --json) drops stopped-launcher notes once the unit is
+// active again, without modifying repair-status.json or starting anything. Legacy
+// 0.3.1 reports without the structured field stay untouched until the next repair,
+// and failed or timed-out unit looks keep the note.
+func TestLauncherRepairStatusOmitsActiveLauncherNotes(t *testing.T) {
+	runWith := func(t *testing.T, ctx context.Context, env map[string]string, args ...string) (int, string, string) {
+		t.Helper()
+		var out, errs bytes.Buffer
+		code := RunContext(ctx, args, strings.NewReader(""), &out, &errs, func(k string) string { return env[k] })
+		return code, out.String(), errs.String()
+	}
+
+	for _, tc := range []struct {
+		name      string
+		wasActive bool
+		setup     func(t *testing.T, state string, run func(...string) (int, string, string))
+		wantNote  string
+	}{
+		{
+			name:      "enabled_not_running",
+			wasActive: false,
+			setup: func(t *testing.T, state string, _ func(...string) (int, string, string)) {
+				if err := os.WriteFile(filepath.Join(state, "active"), []byte("inactive"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantNote: "is enabled but not running",
+		},
+		{
+			name:      "stopped_for_good_failed",
+			wasActive: true,
+			setup: func(t *testing.T, state string, _ func(...string) (int, string, string)) {
+				if err := os.WriteFile(filepath.Join(state, "active"), []byte("failed"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantNote: "because it had failed",
+		},
+		{
+			name:      "stopped_while_pending",
+			wasActive: true,
+			setup: func(t *testing.T, state string, run func(...string) (int, string, string)) {
+				launcherTestOnRestart(t, state, "fail-reload", "")
+				if code, _, _ := run("repair", "--background"); code == 0 {
+					t.Fatal("expected fail-reload to leave pending repair")
+				}
+				if err := os.Remove(filepath.Join(state, "fail-reload")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(state, "active"), []byte("inactive"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantNote: "stays stopped",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			localPolicyBudget(t)
+			f, a, _, _, state := launcherUpgradeFixture(t, tc.wasActive)
+			if err := os.WriteFile(filepath.Join(state, "enabled"), []byte("enabled"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			run := func(args ...string) (int, string, string) {
+				return runWith(t, t.Context(), f.env, args...)
+			}
+			tc.setup(t, state, run)
+
+			if code, out, errs := run("repair", "--background"); code != 0 {
+				t.Fatalf("repair exit %d: out=%q err=%q", code, out, errs)
+			}
+			savedBefore, err := a.readLocalState("repair-status.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// While stopped, both text and JSON --status show the note.
+			code, textDown, errs := run("repair", "--status")
+			if code != 0 || !strings.Contains(textDown, tc.wantNote) || !strings.Contains(textDown, "launcher install --write --start") {
+				t.Fatalf("down text --status (exit %d, err=%q):\n%s", code, errs, textDown)
+			}
+			code, jsonDown, errs := run("repair", "--status", "--json")
+			if code != 0 || !strings.Contains(jsonDown, tc.wantNote) || !strings.Contains(jsonDown, "launcher install --write --start") {
+				t.Fatalf("down json --status (exit %d, err=%q):\n%s", code, errs, jsonDown)
+			}
+
+			// Once the launcher is active, --status drops the note without another repair,
+			// without editing repair-status.json, and without starting or changing the unit.
+			if err := os.WriteFile(filepath.Join(state, "active"), []byte("active"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(state, "commands"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			code, textUp, errs := run("repair", "--status")
+			if code != 0 || strings.Contains(textUp, tc.wantNote) || strings.Contains(textUp, "launcher install --write --start") {
+				t.Fatalf("active text --status kept stale note (exit %d, err=%q):\n%s", code, errs, textUp)
+			}
+			code, jsonUp, errs := run("repair", "--status", "--json")
+			if code != 0 || strings.Contains(jsonUp, tc.wantNote) || strings.Contains(jsonUp, "launcher install --write --start") {
+				t.Fatalf("active json --status kept stale note (exit %d, err=%q):\n%s", code, errs, jsonUp)
+			}
+			var decoded localRepairReport
+			if err := json.Unmarshal([]byte(jsonUp), &decoded); err != nil {
+				t.Fatalf("decode json --status: %v\n%s", err, jsonUp)
+			}
+			if decoded.State != "ready" {
+				t.Fatalf("json --status state=%q, want ready", decoded.State)
+			}
+
+			savedAfter, err := a.readLocalState("repair-status.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(savedBefore, savedAfter) {
+				t.Fatalf("--status modified repair-status.json:\nbefore: %s\nafter:  %s", savedBefore, savedAfter)
+			}
+			for _, line := range strings.Split(strings.TrimSpace(launcherTestCommands(t, state)), "\n") {
+				if line != "" && !strings.HasPrefix(line, "--user show ") {
+					t.Fatalf("--status ran non-read-only systemctl command: %q", line)
+				}
+			}
+		})
+	}
+
+	t.Run("two_launchers_only_active_omitted", func(t *testing.T) {
+		localPolicyBudget(t)
+		localPolicyVersion(t, "0.2.8")
+		f, a, _, art1, state := launcherRepairFixture(t, false)
+		cfg, err := loadConfig(f.env["VECNET_CONFIG"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Profiles["launcher/second"] = cfg.Profiles["launcher/test"]
+		if err := saveConfig(f.env["VECNET_CONFIG"], cfg); err != nil {
+			t.Fatal(err)
+		}
+		run := func(args ...string) (int, string, string) {
+			return runWith(t, t.Context(), f.env, args...)
+		}
+		if err := os.WriteFile(filepath.Join(f.env["PATH"], "systemctl"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		setup2 := append([]string{"--net", "launcher/second", "launcher"}, append(f.setup, "--write")...)
+		if code, _, errs := run(setup2...); code != 0 {
+			t.Fatalf("setup second launcher exit %d: %s", code, errs)
+		}
+		source := launcherTestSource(t)
+		if code, _, errs := run("--net", "launcher/second", "launcher", "install", "--source", source, "--vecnet-bin", filepath.Join(f.env["PATH"], "vecnet"), "--write"); code != 0 {
+			t.Fatalf("install second launcher exit %d: %s", code, errs)
+		}
+		projects, err := a.localProjects()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var art2 localArtifact
+		for _, p := range projects {
+			for _, v := range p.Artifacts {
+				if v.Kind == "launcher-profile" && v.Path != art1.Path {
+					art2 = v
+				}
+			}
+		}
+		if art2.Path == "" {
+			t.Fatal("second launcher artifact not registered")
+		}
+		meta2 := launcherTestMetaAt(t, art2.Path)
+		meta2.SourceDefault = true
+		if err := os.WriteFile(art2.Path, launcherManagedJSON(meta2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.registerLocalArtifactForProject(meta2.ProjectRoots[0], art2.Path, "launcher-profile", meta2.Version, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		unit1, unit2 := filepath.Base(f.paths.Unit), filepath.Base(meta2.UnitPath)
+		unitsDir := filepath.Dir(f.paths.Unit)
+		writeUnit := func(unitName, field, val string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(state, unitName+"."+field), []byte(val), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeUnit(unit1, "enabled", "enabled")
+		writeUnit(unit1, "active", "inactive")
+		writeUnit(unit2, "enabled", "enabled")
+		writeUnit(unit2, "active", "inactive")
+
+		script := fmt.Sprintf(`#!/bin/sh
+state=%s
+units=%s
+case "$2" in
+ show)
+  u="$3"
+  unit="$units/$u"
+  active=$(/bin/cat "$state/$u.active")
+  printf 'LoadState=loaded\nActiveState=%%s\n' "$active"
+  if [ "$active" = active ]; then echo SubState=running; else echo SubState=dead; fi
+  printf 'UnitFileState=%%s\nFragmentPath=%%s\nDropInPaths=\n' "$(/bin/cat "$state/$u.enabled")" "$unit"
+  command=$(/bin/sed -n 's/^ExecStart=//p' "$unit" | /bin/sed 's/"//g')
+  node=${command%%%% *}
+  printf 'ExecStart={ path=%%s ; argv[]=%%s ; ignore_errors=no ; }\n' "$node" "$command"
+  if [ "$active" = active ]; then echo "MainPID=$$"; else echo MainPID=0; fi
+  echo Result=success
+  echo ExecMainCode=0
+  echo ExecMainStatus=0
+  ;;
+ daemon-reload) ;;
+ *) exit 1 ;;
+esac
+`, shellLauncherTestQuote(state), shellLauncherTestQuote(unitsDir))
+		if err := os.WriteFile(filepath.Join(f.env["PATH"], "systemctl"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		localVersion = "0.3.0"
+		if code, out, errs := run("repair", "--background"); code != 0 {
+			t.Fatalf("repair exit %d: out=%q err=%q", code, out, errs)
+		}
+		// Start only the first launcher.
+		writeUnit(unit1, "active", "active")
+		for _, args := range [][]string{{"repair", "--status"}, {"repair", "--status", "--json"}} {
+			code, out, errs := run(args...)
+			if code != 0 || strings.Contains(out, "launcher launcher/test") || !strings.Contains(out, "launcher launcher/second") {
+				t.Fatalf("%v (exit %d, err=%q): want only launcher/second:\n%s", args, code, errs, out)
+			}
+		}
+		// Start the second launcher too.
+		writeUnit(unit2, "active", "active")
+		for _, args := range [][]string{{"repair", "--status"}, {"repair", "--status", "--json"}} {
+			code, out, errs := run(args...)
+			if code != 0 || strings.Contains(out, "launcher launcher/test") || strings.Contains(out, "launcher launcher/second") {
+				t.Fatalf("%v (exit %d, err=%q): want neither launcher:\n%s", args, code, errs, out)
+			}
+		}
+	})
+
+	t.Run("legacy_031_report_without_field_kept_until_next_repair", func(t *testing.T) {
+		localPolicyBudget(t)
+		f, a, _, _, state := launcherUpgradeFixture(t, true)
+		if err := os.WriteFile(filepath.Join(state, "enabled"), []byte("enabled"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := func(args ...string) (int, string, string) {
+			return runWith(t, t.Context(), f.env, args...)
+		}
+		// Seed a 0.3.1-format repair-status.json (note only in reason, no structured field).
+		legacyReason := "launcher launcher/test is enabled but not running; to start it, run vecnet --net launcher/test launcher install --write --start"
+		legacy := fmt.Sprintf(`{"state":"ready","reason":%q,"version":"0.3.0","attempted_at":%q}`, legacyReason, time.Now().UTC().Format(time.RFC3339Nano))
+		if err := a.writeLocalState("repair-status.json", []byte(legacy)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(state, "commands"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Even though the unit is active, do not guess the launcher from reason text.
+		for _, args := range [][]string{{"repair", "--status"}, {"repair", "--status", "--json"}} {
+			code, out, errs := run(args...)
+			if code != 0 || !strings.Contains(out, legacyReason) {
+				t.Fatalf("legacy %v dropped note without field (exit %d, err=%q):\n%s", args, code, errs, out)
+			}
+		}
+		if cmds := strings.TrimSpace(launcherTestCommands(t, state)); cmds != "" {
+			t.Fatalf("legacy report without field invoked systemctl:\n%s", cmds)
+		}
+		// Next repair clears it.
+		if code, out, errs := run("repair", "--background"); code != 0 {
+			t.Fatalf("next repair exit %d: out=%q err=%q", code, out, errs)
+		}
+		for _, args := range [][]string{{"repair", "--status"}, {"repair", "--status", "--json"}} {
+			code, out, errs := run(args...)
+			if code != 0 || strings.Contains(out, "is enabled but not running") {
+				t.Fatalf("after next repair %v kept note (exit %d, err=%q):\n%s", args, code, errs, out)
+			}
+		}
+	})
+
+	t.Run("failed_unit_look_keeps_note", func(t *testing.T) {
+		localPolicyBudget(t)
+		f, _, _, _, state := launcherUpgradeFixture(t, false)
+		if err := os.WriteFile(filepath.Join(state, "enabled"), []byte("enabled"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := func(args ...string) (int, string, string) {
+			return runWith(t, t.Context(), f.env, args...)
+		}
+		if code, out, errs := run("repair", "--background"); code != 0 {
+			t.Fatalf("repair exit %d: out=%q err=%q", code, out, errs)
+		}
+		if err := os.WriteFile(filepath.Join(state, "uncertain"), []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"repair", "--status"}, {"repair", "--status", "--json"}} {
+			code, out, errs := run(args...)
+			if code != 0 || !strings.Contains(out, "is enabled but not running") {
+				t.Fatalf("failed look %v dropped note (exit %d, err=%q):\n%s", args, code, errs, out)
+			}
+		}
+		// Also when systemctl is missing from PATH.
+		noPath := map[string]string{}
+		for k, v := range f.env {
+			noPath[k] = v
+		}
+		noPath["PATH"] = t.TempDir()
+		code, out, errs := runWith(t, t.Context(), noPath, "repair", "--status")
+		if code != 0 || !strings.Contains(out, "is enabled but not running") {
+			t.Fatalf("missing systemctl dropped note (exit %d, err=%q):\n%s", code, errs, out)
+		}
+	})
+
+	t.Run("hanging_systemctl_returns_within_limit_and_keeps_note", func(t *testing.T) {
+		localPolicyBudget(t)
+		f, _, _, _, state := launcherUpgradeFixture(t, false)
+		if err := os.WriteFile(filepath.Join(state, "enabled"), []byte("enabled"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := func(args ...string) (int, string, string) {
+			return runWith(t, t.Context(), f.env, args...)
+		}
+		if code, out, errs := run("repair", "--background"); code != 0 {
+			t.Fatalf("repair exit %d: out=%q err=%q", code, out, errs)
+		}
+		// Replace systemctl with a hanging command (exec so SIGKILL leaves no sleeper).
+		if err := os.WriteFile(filepath.Join(f.env["PATH"], "systemctl"), []byte("#!/bin/sh\nexec /bin/sleep 60\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		began := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		code, out, errs := runWith(t, ctx, f.env, "repair", "--status")
+		elapsed := time.Since(began)
+		if code != 0 || !strings.Contains(out, "is enabled but not running") {
+			t.Fatalf("hanging systemctl (exit %d, elapsed=%s, err=%q):\n%s", code, elapsed, errs, out)
+		}
+		if elapsed > 10*time.Second {
+			t.Fatalf("--status took %s on hanging systemctl, expected prompt timeout", elapsed)
+		}
+	})
+
+	t.Run("reportKeptRuntime_filters_active_stopped_notes", func(t *testing.T) {
+		localPolicyBudget(t)
+		f, a, _, _, state := launcherUpgradeFixture(t, false)
+		if err := os.WriteFile(filepath.Join(state, "enabled"), []byte("enabled"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := func(args ...string) (int, string, string) {
+			return runWith(t, t.Context(), f.env, args...)
+		}
+		if code, out, errs := run("repair", "--background"); code != 0 {
+			t.Fatalf("repair exit %d: out=%q err=%q", code, out, errs)
+		}
+		if err := os.WriteFile(filepath.Join(state, "active"), []byte("active"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		kept := &localruntime.KeptError{
+			Installed: localruntime.Result{Version: "9.9.9", BinarySHA256: strings.Repeat("a", 64), Release: "/rel", Unit: "vecnet-codex-delivery.service"},
+			Active:    true,
+		}
+		if err := a.reportKeptRuntime(kept); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := a.readLocalState("repair-status.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "is enabled but not running") {
+			t.Fatalf("reportKeptRuntime kept active launcher's stopped note: %s", raw)
+		}
+	})
 }

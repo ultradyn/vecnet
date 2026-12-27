@@ -3152,3 +3152,131 @@ func TestLauncherWindowsRepairPrunesStaleTempFiles(t *testing.T) {
 		t.Fatalf("stale temp not removed on steady-state repair: %s (%v)", staleSteady, err)
 	}
 }
+
+// On Windows, repair --status (text and --json) drops stopped-launcher notes
+// (both enabled-not-running and stopped-while-pending) once the task is active
+// and not waiting to retry, keeps them while waiting or when Inspect fails, and
+// leaves legacy 0.3.1 reports without the structured field unchanged.
+func TestLauncherWindowsRepairStatusOmitsActiveLauncherNotes(t *testing.T) {
+	statusRun := func(t *testing.T, a *app, asJSON bool) (string, error) {
+		t.Helper()
+		var out, errs bytes.Buffer
+		w := *a
+		w.stdout, w.stderr, w.json = &out, &errs, asJSON
+		err := w.cmdLocalRepair([]string{"--status"})
+		return out.String(), err
+	}
+
+	for _, tc := range []struct {
+		name      string
+		wasActive bool
+		wantNote  string
+	}{
+		{"enabled_not_running", false, "is enabled but not running; it starts at the next logon"},
+		{"stopped_while_pending", true, "stays stopped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			localPolicyVersion(t, "0.2.8")
+			_, a, manager, _, _ := launcherWindowsRepairFixture(t, tc.wasActive, true)
+			a.localLauncherTasks = func(context.Context) ([]string, error) {
+				return []string{manager.state.Definition.Name}, nil
+			}
+			localVersion = "0.2.9"
+			if tc.wasActive {
+				manager.failRegister = true
+				if err := a.cmdLocalRepair([]string{"--yes"}); err == nil || !strings.Contains(err.Error(), "injected registration failure") {
+					t.Fatalf("expected failRegister to leave pending repair, got: %v", err)
+				}
+				manager.failRegister, manager.state.Active = false, false
+			}
+			if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+				t.Fatalf("repair failed: %v", err)
+			}
+			savedBefore, err := a.readLocalState("repair-status.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// While inactive, both text and JSON --status show the note.
+			for _, asJSON := range []bool{false, true} {
+				out, err := statusRun(t, a, asJSON)
+				if err != nil || !strings.Contains(out, tc.wantNote) || !strings.Contains(out, "launcher install --write --start") {
+					t.Fatalf("inactive json=%t err=%v:\n%s", asJSON, err, out)
+				}
+			}
+
+			// While active but Waiting (retrying after an error -> activating), keep the note.
+			manager.state.Active, manager.state.Waiting = true, true
+			for _, asJSON := range []bool{false, true} {
+				out, err := statusRun(t, a, asJSON)
+				if err != nil || !strings.Contains(out, tc.wantNote) {
+					t.Fatalf("waiting json=%t dropped note (err=%v):\n%s", asJSON, err, out)
+				}
+			}
+
+			// When looking at the task fails, keep the note.
+			prevCtl := newLauncherTaskController
+			newLauncherTaskController = func(*app) (launcherTaskController, error) {
+				return nil, errors.New("task scheduler unavailable")
+			}
+			for _, asJSON := range []bool{false, true} {
+				out, err := statusRun(t, a, asJSON)
+				if err != nil || !strings.Contains(out, tc.wantNote) {
+					t.Fatalf("inspect error json=%t dropped note (err=%v):\n%s", asJSON, err, out)
+				}
+			}
+			newLauncherTaskController = prevCtl
+
+			// Once the task is active and not waiting, drop the note without modifying
+			// repair-status.json or calling Register/Restart.
+			manager.state.Active, manager.state.Waiting, manager.calls = true, false, nil
+			for _, asJSON := range []bool{false, true} {
+				out, err := statusRun(t, a, asJSON)
+				if err != nil || strings.Contains(out, tc.wantNote) || strings.Contains(out, "launcher install --write --start") {
+					t.Fatalf("active json=%t kept stale note (err=%v):\n%s", asJSON, err, out)
+				}
+				if asJSON {
+					var got localRepairReport
+					if err := json.Unmarshal([]byte(out), &got); err != nil {
+						t.Fatalf("decode json: %v\n%s", err, out)
+					}
+					if got.State != "ready" {
+						t.Fatalf("state=%q, want ready", got.State)
+					}
+				}
+			}
+			savedAfter, err := a.readLocalState("repair-status.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(savedBefore, savedAfter) {
+				t.Fatalf("--status modified repair-status.json:\nbefore: %s\nafter:  %s", savedBefore, savedAfter)
+			}
+			for _, call := range manager.calls {
+				if !strings.HasPrefix(call, "inspect ") {
+					t.Fatalf("--status invoked non-read-only task call: %q", call)
+				}
+			}
+		})
+	}
+
+	t.Run("legacy_031_report_without_field_kept_when_active", func(t *testing.T) {
+		localPolicyVersion(t, "0.2.8")
+		_, a, manager, _, _ := launcherWindowsRepairFixture(t, true, true)
+		legacyReason := "launcher launcher is enabled but not running; it starts at the next logon; to start it now, run vecnet --net launcher launcher install --write --start"
+		legacy := fmt.Sprintf(`{"state":"ready","reason":%q,"version":"0.2.8","attempted_at":%q}`, legacyReason, time.Now().UTC().Format(time.RFC3339Nano))
+		if err := a.writeLocalState("repair-status.json", []byte(legacy)); err != nil {
+			t.Fatal(err)
+		}
+		manager.calls = nil
+		for _, asJSON := range []bool{false, true} {
+			out, err := statusRun(t, a, asJSON)
+			if err != nil || !strings.Contains(out, legacyReason) {
+				t.Fatalf("legacy json=%t dropped note (err=%v):\n%s", asJSON, err, out)
+			}
+		}
+		if len(manager.calls) != 0 {
+			t.Fatalf("legacy report without field invoked task scheduler: %v", manager.calls)
+		}
+	})
+}

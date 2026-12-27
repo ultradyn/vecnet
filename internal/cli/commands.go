@@ -314,6 +314,7 @@ type app struct {
 	// this. Nil agrees.
 	launcherEnds         func(meta launcherManaged, says launcherSays) error
 	repairNote           func(string) // takes what a repair did that its report has to say
+	repairStopped        func(launcherStoppedNote)
 	repairUnasked        func(launcherUnasked)
 	localProjectRoot     string // saved enrollment target during repair; never ownership
 	localEnrollmentRetry bool   // saved intent must never clear durable unbind opt-out

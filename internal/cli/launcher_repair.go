@@ -62,6 +62,104 @@ type launcherManagerState struct {
 // which systemd gives it 90 s.
 var launcherStopLimit = 100 * time.Second
 
+// launcherStatusLimit bounds systemd unit-state looks during `vecnet repair --status`,
+// matching `launcher status`.
+var launcherStatusLimit = 3 * time.Second
+
+func launcherUnitID(path string) (string, bool) {
+	if !localRegistryPath(path) || filepath.Base(path) != "managed.json" {
+		return "", false
+	}
+	id := filepath.Base(filepath.Dir(path))
+	if !strings.HasPrefix(id, "p-") || !launcherTaskHex(strings.TrimPrefix(id, "p-")) {
+		return "", false
+	}
+	return id, true
+}
+
+// stoppedStill leaves out stopped-launcher notes whose unit is active now.
+// Notes without a valid launcher record or whose unit cannot be checked stay.
+func (a *app) stoppedStill(all []launcherStoppedNote) []launcherStoppedNote {
+	if len(all) == 0 {
+		return nil
+	}
+	ctx := a.localRegistryContext()
+	if runtime.GOOS != "windows" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, launcherStatusLimit)
+		defer cancel()
+	}
+	var ctl launcherTaskController
+	var ctlErr error
+	if runtime.GOOS == "windows" {
+		ctl, ctlErr = newLauncherTaskController(a)
+	}
+	checked := map[string]bool{}
+	active := map[string]bool{}
+	var seen []launcherStoppedNote
+	kept := slices.DeleteFunc(slices.Clone(all), func(n launcherStoppedNote) bool {
+		if slices.Contains(seen, n) {
+			return true
+		}
+		seen = append(seen, n)
+		if n.Launcher == "" {
+			return false
+		}
+		if !checked[n.Launcher] {
+			checked[n.Launcher] = true
+			if ctx.Err() == nil {
+				if runtime.GOOS == "windows" {
+					if ctlErr == nil {
+						active[n.Launcher] = launcherTaskActiveNow(ctx, ctl, n.Launcher)
+					}
+				} else {
+					active[n.Launcher] = a.launcherSystemdActiveNow(ctx, n.Launcher)
+				}
+			}
+		}
+		return active[n.Launcher]
+	})
+	if len(kept) == 0 {
+		return nil
+	}
+	return kept
+}
+
+func (a *app) launcherSystemdActiveNow(ctx context.Context, launcher string) bool {
+	id, ok := launcherUnitID(launcher)
+	if !ok || a.getenv == nil {
+		return false
+	}
+	bin, err := launcherExecutable("systemctl", a.getenv("PATH"))
+	if err != nil {
+		return false
+	}
+	cmd := exec.CommandContext(ctx, bin, "--user", "show", "vecnet-launcher-"+id+".service", "--property=ActiveState,SubState")
+	cmd.WaitDelay = 100 * time.Millisecond
+	raw, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	values := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok || hasLauncherManagerKey(values, key) {
+			return false
+		}
+		values[key] = value
+	}
+	return values["ActiveState"] == "active" && values["SubState"] == "running"
+}
+
+func launcherTaskActiveNow(ctx context.Context, ctl launcherTaskController, launcher string) bool {
+	id, ok := launcherUnitID(launcher)
+	if !ok {
+		return false
+	}
+	state, err := ctl.Inspect(ctx, "vecnet-launcher-"+id)
+	return err == nil && state.Exists && state.Active && !state.Waiting
+}
+
 func (a *app) launcherManager(args ...string) ([]byte, error) {
 	limit := 15 * time.Second
 	if args[0] == "restart" || args[0] == "stop" {
