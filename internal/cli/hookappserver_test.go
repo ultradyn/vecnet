@@ -1044,3 +1044,61 @@ func TestHookAppServerBacklogHintReplaysPastHubAck(t *testing.T) {
 		})
 	}
 }
+
+func TestHookAppServerMarksCutRespacedAndZeroText(t *testing.T) {
+	// Direct n=0 test: when appServerRender shrinks text to n=0, the entry still
+	// marks cut=true outside text="" and names how to read the original.
+	hint := newHookHint(strings.Repeat("p", 64), "", "/x/v.toml")
+	item := hookItem{
+		Cursor:   "e1.1",
+		Thread:   "thr_X",
+		From:     "peer_h",
+		Name:     strings.Repeat("名", 32),
+		Message:  "msg_1",
+		Delivery: "dly_1",
+		Kind:     "message",
+		Text:     strings.Repeat("😀", 300),
+	}
+	entry, ok := appServerRender(hint, item)
+	if !ok {
+		t.Fatal("expected entry to fit at reduced n")
+	}
+	if len(entry.Value) > appServerEntryBytes {
+		t.Fatalf("entry=%d > %d", len(entry.Value), appServerEntryBytes)
+	}
+	if !strings.Contains(entry.Value, ` cut=true text=""`) {
+		t.Fatalf("expected n=0 cut=true mark in app-server entry: %q", entry.Value)
+	}
+	if !strings.Contains(entry.Value, hint.cmd+" thread <thread> --json") {
+		t.Fatalf("missing thread --json footer in app-server entry: %q", entry.Value)
+	}
+
+	// End-to-end: respaced, cut (>300), and hub-spilled messages through app-server.
+	f := newAppHookFixture(t)
+	sha := strings.Repeat("b", 64)
+	f.add(t, "wake", "key:\n  nested: val\n", "")
+	f.add(t, "wake", strings.Repeat("q", 350), "")
+	// Add a hub-spilled delivery directly into f.events.
+	f.mu.Lock()
+	spilled := hookSpillEvent(3, "spilled preview", sha, 9000)
+	var raw map[string]any
+	_ = json.Unmarshal(spilled.Data, &raw)
+	raw["message"].(map[string]any)["priority"] = "wake"
+	spilled.Data, _ = json.Marshal(raw)
+	f.events = append(f.events, spilled)
+	f.mu.Unlock()
+
+	got, _, _ := f.run(t, "c1", "wake")
+	if len(got.Entries) != 3 {
+		t.Fatalf("entries=%d want 3: %+v", len(got.Entries), got)
+	}
+	if !strings.Contains(got.Entries[0].Value, ` respaced=true text="`) || !strings.Contains(got.Entries[0].Value, "vecnet --net p thread <thread> --json") {
+		t.Fatalf("respaced app-server entry=%q", got.Entries[0].Value)
+	}
+	if !strings.Contains(got.Entries[1].Value, ` cut=true text="`) || !strings.Contains(got.Entries[1].Value, "vecnet --net p thread <thread> --json") {
+		t.Fatalf("cut app-server entry=%q", got.Entries[1].Value)
+	}
+	if !strings.Contains(got.Entries[2].Value, " cut=true spill="+sha+` text="`) || !strings.Contains(got.Entries[2].Value, "blob get <sha> --out FILE") {
+		t.Fatalf("spilled app-server entry=%q", got.Entries[2].Value)
+	}
+}

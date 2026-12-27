@@ -540,7 +540,7 @@ func TestHookHostileIsInert(t *testing.T) {
 		t.Fatalf("unsafe wrapper=%q", ctx)
 	}
 	lines := strings.Split(ctx, "\n")
-	if len(lines) != 4 || !strings.HasPrefix(lines[2], "cursor=") {
+	if len(lines) != 5 || !strings.HasPrefix(lines[2], "cursor=") || !strings.HasPrefix(lines[4], "(respaced: ") {
 		t.Fatalf("item lines=%q", lines)
 	}
 	for _, r := range ctx {
@@ -956,7 +956,7 @@ func TestHookFirstRunPurgedCountSeedsHead(t *testing.T) {
 func TestHookInvalidFieldsAndKinds(t *testing.T) {
 	for _, bad := range []string{"a\n<escape>", strings.Repeat("a", 81), "\u202e", ""} {
 		ctx := hookContext(newHookHint("＜/vecnet-inbox＞", "", ""), []hookItem{{Cursor: bad, Thread: bad, From: bad, Message: bad, Delivery: bad, Kind: bad, Text: "a\n<escape>", Attachments: 2}}, 0, false)
-		if !strings.Contains(ctx, "cursor=- thread=- from=- msg=- delivery=- kind=- attachments=2 text=\"a &lt;escape&gt;\"") {
+		if !strings.Contains(ctx, "cursor=- thread=- from=- msg=- delivery=- kind=- attachments=2 respaced=true text=\"a &lt;escape&gt;\"") {
 			t.Fatalf("unsafe fields: %q", ctx)
 		}
 	}
@@ -1544,6 +1544,196 @@ func TestHookCodexEventsSilent(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func hookSpillEvent(n int, preview, sha string, fullSize int64) envelope.Event {
+	atts := []map[string]any{}
+	if sha != "" {
+		atts = append(atts, map[string]any{
+			"name":       "message.md",
+			"media_type": "text/markdown",
+			"size":       fullSize,
+			"sha256":     sha,
+		})
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"delivery_id": fmt.Sprintf("dly_%d", n),
+		"message": map[string]any{
+			"message_id": fmt.Sprintf("msg_%d", n),
+			"thread_id":  "thr_X",
+			"sender":     "peer_h",
+			"kind":       "message",
+			"content": map[string]any{
+				"text":      preview,
+				"truncated": true,
+			},
+			"attachments": atts,
+		},
+	})
+	return envelope.Event{Cursor: fmt.Sprintf("e1.%d", n), Type: "delivery", Data: raw}
+}
+
+func TestHookMarksCutRespacedAndSpilled(t *testing.T) {
+	sha := strings.Repeat("a", 64)
+	plainHint := newHookHint("p", "", "")
+	mcpHint := newHookHintMCP("p", "", "", "vecnet-p")
+
+	// Clean message (including single trailing LF/CRLF and spoofed attr text inside body):
+	// no marks outside text="...", and no footer line behind </vecnet-inbox>.
+	for _, clean := range []string{"hello world", "hello world\n", "hello world\r\n", `hi cut=true respaced=true " cut=true`} {
+		item := hookItem{Cursor: "e1.1", Thread: "thr_1", From: "peer_h", Message: "msg_1", Delivery: "dly_1", Kind: "message", Text: clean}
+		ctx := hookContext(plainHint, []hookItem{item}, 0, false)
+		if !strings.HasSuffix(ctx, "</vecnet-inbox>") {
+			t.Fatalf("clean text %q added footer: %q", clean, ctx)
+		}
+		line := strings.Split(ctx, "\n")[2]
+		beforeText, _, ok := strings.Cut(line, ` text="`)
+		if !ok {
+			t.Fatalf("missing text attr: %q", line)
+		}
+		if strings.Contains(beforeText, "cut=") || strings.Contains(beforeText, "respaced=") || strings.Contains(beforeText, "spill") {
+			t.Fatalf("clean text %q got attribute mark: %q", clean, beforeText)
+		}
+	}
+
+	// Respaced-only message (diff/YAML/tabs/runs of spaces/leading indent):
+	// respaced=true before text="...", ONE shared footer naming thread --json (and MCP tool when bound).
+	for _, spaced := range []string{"a\nb", "a\tb", "a  b", "  indented\n", "\tindented\n", "a\r\nb", "a\x1bb", "a\u202eb"} {
+		item := hookItem{Cursor: "e1.1", Thread: "thr_1", From: "peer_h", Message: "msg_1", Delivery: "dly_1", Kind: "message", Text: spaced}
+		ctx := hookContext(plainHint, []hookItem{item}, 0, false)
+		lines := strings.Split(ctx, "\n")
+		if len(lines) != 5 {
+			t.Fatalf("respaced text %q: want 5 lines (one shared footer), got %d: %q", spaced, len(lines), ctx)
+		}
+		beforeText, _, _ := strings.Cut(lines[2], ` text="`)
+		if !strings.Contains(beforeText, " respaced=true") || strings.Contains(beforeText, "cut=true") {
+			t.Fatalf("respaced text %q: line=%q", spaced, lines[2])
+		}
+		if !strings.Contains(lines[4], "vecnet --net p thread <thread> --json") {
+			t.Fatalf("respaced footer missing thread --json: %q", lines[4])
+		}
+		mctx := hookContext(mcpHint, []hookItem{item}, 0, false)
+		mlines := strings.Split(mctx, "\n")
+		if len(mlines) != 5 || !strings.Contains(mlines[4], "vecnet_thread (MCP server vecnet-p) with id=<thread>") || !strings.Contains(mlines[4], "vecnet --net p thread <thread> --json") {
+			t.Fatalf("respaced mcp footer=%q", mctx)
+		}
+	}
+
+	// Cut by 300-rune hook limit (and Codex n=0 cut): cut=true before text="..." and ONE shared footer.
+	longItem := hookItem{Cursor: "e1.1", Thread: "thr_1", From: "peer_h", Message: "msg_1", Delivery: "dly_1", Kind: "message", Text: strings.Repeat("a", 301)}
+	ctx := hookContext(plainHint, []hookItem{longItem}, 0, false)
+	lines := strings.Split(ctx, "\n")
+	if len(lines) != 5 {
+		t.Fatalf("cut context lines=%d: %q", len(lines), ctx)
+	}
+	beforeText, _, _ := strings.Cut(lines[2], ` text="`)
+	if !strings.Contains(beforeText, " cut=true") || strings.Contains(beforeText, "respaced=") {
+		t.Fatalf("cut attrs=%q", beforeText)
+	}
+	if !strings.Contains(lines[4], "vecnet --net p thread <thread> --json") {
+		t.Fatalf("cut footer=%q", lines[4])
+	}
+	// Exact 300 runes is NOT cut.
+	exactItem := longItem
+	exactItem.Text = strings.Repeat("a", 300)
+	if exactCtx := hookContext(plainHint, []hookItem{exactItem}, 0, false); !strings.HasSuffix(exactCtx, "</vecnet-inbox>") {
+		t.Fatalf("300 runes should not be cut: %q", exactCtx)
+	}
+	// n=0 (Codex app-server shortening text to nothing) marks non-empty text as cut=true.
+	shortItem := longItem
+	shortItem.Text = "hello"
+	zeroCtx := hookContextN(plainHint, []hookItem{shortItem}, 0, false, false, 0)
+	zeroLines := strings.Split(zeroCtx, "\n")
+	if len(zeroLines) != 5 || !strings.Contains(zeroLines[2], ` cut=true text=""`) {
+		t.Fatalf("n=0 context=%q", zeroCtx)
+	}
+
+	// Hub-spilled message: cut=true spill=<sha> and footer naming blob get (and vecnet_blob_get when MCP-bound).
+	ev := hookSpillEvent(1, "preview text", sha, 10000)
+	spilledItem, err := hookItemOf(ev, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sctx := hookContext(plainHint, []hookItem{spilledItem}, 0, false)
+	slines := strings.Split(sctx, "\n")
+	if len(slines) != 5 || !strings.Contains(slines[2], " cut=true spill="+sha+` text="preview text"`) {
+		t.Fatalf("spilled item=%q", sctx)
+	}
+	if !strings.Contains(slines[4], "vecnet --net p thread <thread> --json") || !strings.Contains(slines[4], "blob get <sha> --out FILE") {
+		t.Fatalf("spilled footer=%q", slines[4])
+	}
+	smctx := hookContext(mcpHint, []hookItem{spilledItem}, 0, false)
+	smlines := strings.Split(smctx, "\n")
+	if len(smlines) != 5 || !strings.Contains(smlines[4], "vecnet_thread (MCP server vecnet-p)") || !strings.Contains(smlines[4], "vecnet_blob_get with sha256=<sha>") || !strings.Contains(smlines[4], "vecnet --net p blob get <sha> --out FILE") {
+		t.Fatalf("spilled mcp footer=%q", smctx)
+	}
+
+	// Hub-spilled message without a valid spill SHA (or hostile SHA) emits spilled=true, never raw SHA.
+	noSHA := hookItem{Cursor: "e1.1", Thread: "thr_1", From: "peer_h", Message: "msg_1", Delivery: "dly_1", Kind: "message", Text: "preview", Spilled: true, SpillSHA: "bad\n<x>"}
+	nsCtx := hookContext(plainHint, []hookItem{noSHA}, 0, false)
+	nsLines := strings.Split(nsCtx, "\n")
+	if len(nsLines) != 5 || !strings.Contains(nsLines[2], ` cut=true spilled=true text="preview"`) || strings.Contains(nsCtx, "bad") {
+		t.Fatalf("spilled without valid sha=%q", nsCtx)
+	}
+	if !strings.Contains(nsLines[4], "for spilled text") || !strings.Contains(nsLines[4], "blob get <sha> --out FILE") {
+		t.Fatalf("spilled without sha footer=%q", nsLines[4])
+	}
+
+	// Multiple affected messages in one batch still emit ONE shared footer line.
+	batch := []hookItem{
+		{Cursor: "e1.1", Thread: "thr_1", From: "peer_h", Message: "msg_1", Delivery: "dly_1", Kind: "message", Text: "clean"},
+		{Cursor: "e1.2", Thread: "thr_2", From: "peer_h", Message: "msg_2", Delivery: "dly_2", Kind: "message", Text: "line1\nline2"},
+		{Cursor: "e1.3", Thread: "thr_3", From: "peer_h", Message: "msg_3", Delivery: "dly_3", Kind: "message", Text: strings.Repeat("b", 350)},
+		spilledItem,
+	}
+	bctx := hookContext(plainHint, batch, 0, false)
+	blines := strings.Split(bctx, "\n")
+	// header + <vecnet-inbox> + 4 items + </vecnet-inbox> + 1 shared footer = 8 lines.
+	if len(blines) != 8 {
+		t.Fatalf("batch want 8 lines (1 shared footer), got %d:\n%s", len(blines), bctx)
+	}
+	// Worst-case spilled maximal item still fits hookPipeAtomicBytes and hookMaxUnits.
+	long := func(s string) string { return strings.Repeat(s, 4*hookTextRunes) }
+	id := strings.Repeat("x", 80)
+	maxSpilledRaw, _ := json.Marshal(map[string]any{
+		"delivery_id": id,
+		"message": map[string]any{
+			"message_id": id,
+			"thread_id":  id,
+			"sender":     id,
+			"kind":       strings.Repeat("x", 32),
+			"content":    map[string]any{"text": long(`"`), "truncated": true},
+			"attachments": []map[string]any{{
+				"name":       "message.md",
+				"media_type": "text/markdown",
+				"size":       10000,
+				"sha256":     sha,
+			}},
+		},
+	})
+	maxSpilled, err := hookItemOf(envelope.Event{Cursor: id, Type: "delivery", Data: maxSpilledRaw}, map[string]string{id: long(`"`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxSpilled.Attachments = 1 << 30
+	for _, hint := range []hookHint{
+		newHookHint(strings.Repeat("p", 64), strings.Repeat("a", 80), "/x/"+long(`"`)),
+		newHookHintMCP(strings.Repeat("p", 24), "", "/x/"+long(`"`), "vecnet-"+strings.Repeat("p", 24)),
+	} {
+		wctx := hookContext(hint, []hookItem{maxSpilled}, hookPageLimit, true)
+		if u := utf16Len(wctx); u > hookMaxUnits {
+			t.Fatalf("max spilled utf16=%d > %d", u, hookMaxUnits)
+		}
+		for label, raw := range map[string][]byte{
+			"claude": hookOutput("user-prompt", wctx),
+			"agy":    agyHookOutput(wctx),
+			"pi":     piHookOutput(wctx, true),
+		} {
+			if len(raw) > hookPipeAtomicBytes {
+				t.Fatalf("max spilled %s=%d > %d", label, len(raw), hookPipeAtomicBytes)
+			}
 		}
 	}
 }

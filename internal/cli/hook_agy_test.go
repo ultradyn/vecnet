@@ -827,3 +827,39 @@ func TestHookAgyHiddenConversationSeam(t *testing.T) {
 		t.Fatal("hidden conversation changed binding")
 	}
 }
+
+func TestHookAgyMarksCutRespacedAndSpilled(t *testing.T) {
+	sha := strings.Repeat("c", 64)
+	events := []envelope.Event{
+		hookEvent(1, "line1\n  line2\n"),
+		hookEvent(2, strings.Repeat("x", 350)),
+		hookSpillEvent(3, "hub preview", sha, 8000),
+	}
+	env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		hookPage(w, events, "e1.3")
+	})
+	seedSession(t, path, boundTo("c1-root"))
+	out, errs := runAgyHook(t, env, strings.NewReader(agyStdin("PreInvocation", "c1-root", 0, "hi")), "--profile", "p", "--event", "pre-invocation", "--mcp", "vecnet-p")
+	if errs != "" {
+		t.Fatalf("stderr=%q", errs)
+	}
+	ctx := agyContextOf(t, out)
+	for _, want := range []string{
+		` respaced=true text="line1 line2"`,
+		` cut=true text="`,
+		" cut=true spill=" + sha + ` text="hub preview"`,
+		"vecnet_thread (MCP server vecnet-p) with id=<thread>",
+		"vecnet --net p thread <thread> --json",
+		"vecnet_blob_get with sha256=<sha>",
+		"vecnet --net p blob get <sha> --out FILE",
+	} {
+		if !strings.Contains(ctx, want) {
+			t.Fatalf("agy context missing %q:\n%s", want, ctx)
+		}
+	}
+	// Exactly one shared footer line behind </vecnet-inbox>.
+	_, after, ok := strings.Cut(ctx, "</vecnet-inbox>")
+	if !ok || strings.Count(after, "\n") != 1 {
+		t.Fatalf("want exactly one shared footer line behind </vecnet-inbox>: %q", after)
+	}
+}
