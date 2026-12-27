@@ -2,7 +2,7 @@ import { OWNED_LAUNCH_REFUSAL, SessionKept, SessionRefused } from './backend.ts'
 import type { OwnedLaunchRefusal, SessionHandle } from './backend.ts';
 import type { JobRow } from './ledger.ts';
 import type { LaunchDeps } from './launch.ts';
-import { storedCancel, storedEnd } from './session.ts';
+import { hasCancelFor, storedEnd } from './session.ts';
 import { clearPending, markPending, pendingDue, recordEndedLaunchMiss, recordRunning, recoverFailedLaunch, settleLateHandle, startLaunch } from './launch.ts';
 
 export type ReattachOutcome =
@@ -30,7 +30,7 @@ function resumingHandle(handle: SessionHandle, job: JobRow, deps: LaunchDeps): S
 function lost(job: JobRow, deps: LaunchDeps, reason?: string): ReattachOutcome {
   deps.ledger.tx(() => {
     clearPending(job.jobId,deps);
-    if (storedCancel(deps.ledger,job.jobId)) {
+    if (hasCancelFor(deps.ledger,job)) {
       deps.jobs.report(job.jobId,'cancelled',{branch:job.branch,workspace_kept:true});
       const store = deps.ledger.kv(`lane:${job.jobId}`);
       store.delete('ending'); store.delete('cancel');
@@ -42,7 +42,7 @@ function lost(job: JobRow, deps: LaunchDeps, reason?: string): ReattachOutcome {
  * records that end, with a handle that has nothing left to do. */
 function gone(job: JobRow, deps: LaunchDeps): ReattachOutcome {
   const ref = job.sessionRef;
-  if (!ref || job.state === 'ended' || storedCancel(deps.ledger,job.jobId) || !storedEnd(deps.ledger,job.jobId)) return lost(job,deps);
+  if (!ref || job.state === 'ended' || hasCancelFor(deps.ledger,job) || !storedEnd(deps.ledger,job.jobId)) return lost(job,deps);
   clearPending(job.jobId,deps);
   return {job:deps.ledger.job(job.jobId)!,outcome:'live',handle:{
     ref,state:() => ({kind:'ended',reason:'settled',resumable:false}),async send() { throw new Error('session ended'); },
@@ -62,7 +62,7 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
   // Read before the backend is asked: what it says before its first check has ended ends no job.
   const wait = deps.unanswered?.(job.backend) ?? false;
   if (wait && (job.state === 'accepted' || deps.ledger.kv('launch-failure').get(job.jobId))) return unreachable(job,deps);
-  if (job.state === 'accepted') return storedCancel(deps.ledger,job.jobId) ? lost(job,deps) : {job,outcome:'launch_started',result:await startLaunch(job,deps)};
+  if (job.state === 'accepted') return hasCancelFor(deps.ledger,job) ? lost(job,deps) : {job,outcome:'launch_started',result:await startLaunch(job,deps)};
   if (deps.ledger.kv('launch-failure').get(job.jobId)) {
     const outcome = await recoverFailedLaunch(job,backend,deps,false);
     return {job:deps.ledger.job(job.jobId)!,outcome};

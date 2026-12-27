@@ -35,7 +35,7 @@ import { redactingLog } from './redact.ts';
 import { createRestartFiles, STATUS_EVERY_MS } from './restart-files.ts';
 import { userHome } from '../../hub-client/src/platform.ts';
 import { localPlatform, readPrivateFile } from './private-files.ts';
-import { createLane, storedCancel } from './session.ts';
+import { createLane, hasCancelFor } from './session.ts';
 import type { SessionLane } from './session.ts';
 import { sweep } from './sweep.ts';
 import { createUploadGate } from './uploads.ts';
@@ -514,7 +514,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       for (const job of ledger.openJobs()) {
         if (!unattachedOver(job, launchDeps, pass)) continue;
         log.warn('unattached job ended at its deadline', { jobId: job.jobId, backend: job.backend });
-        if (storedCancel(ledger, job.jobId)) ledger.tx(() => {
+        if (hasCancelFor(ledger, job)) ledger.tx(() => {
           jobs.report(job.jobId, 'cancelled', { branch: job.branch, workspace_kept: true });
           const store = ledger.kv(`lane:${job.jobId}`);
           store.delete('ending'); store.delete('cancel');

@@ -11,7 +11,7 @@ import type { Outbox } from './outbox.ts';
 import type { JobReporter } from './jobs.ts';
 import { markPending, settleUnattached, unknownEnd } from './launch.ts';
 import { planInput } from './input-plan.ts';
-import { cancelsJob, formatRelayed, relayDecision } from './relay.ts';
+import { cancelsJob, formatRelayed, queuedCancelFor, relayDecision } from './relay.ts';
 import { redactText } from './redact.ts';
 import type { UploadGate, UploadPlace } from './uploads.ts';
 import { prefix, REPLY_CAP, shortened } from './turn-text.ts';
@@ -58,6 +58,9 @@ const laneStore = (ledger: Pick<Ledger, 'kv'>, jobId: string) => ledger.kv(`lane
 type ControlDecision = { command: 'interrupt' | 'settle' | 'extend'; state: 'claimed' | 'done'; turnSeq: number; turnId?: string };
 /** Whether the lane has taken the cancel of this job: it goes on until the job has ended, also after a restart. */
 export const storedCancel = (ledger: Pick<Ledger, 'kv'>, jobId: string) => laneStore(ledger, jobId).get('cancel') !== undefined;
+/** Whether a cancel for this job is stored in the lane or already queued in ingress. */
+export const hasCancelFor = (ledger: Pick<Ledger, 'kv' | 'queued'>, job: Pick<JobRow, 'jobId' | 'threadId' | 'requester'>) =>
+  storedCancel(ledger, job.jobId) || queuedCancelFor(ledger, job);
 /** For the transaction that ends a job: it answers the controls and cancels that are still open. Finishes their
  * ingress rows and returns their deliveries. A second receipt would come from a write that fails behind it. */
 export function answeredByEnd(ledger: Ledger, job: JobRow): string[] {
@@ -221,13 +224,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (saved) { const before = JSON.parse(saved) as Ending; if (!ending || before.result) ending = before; }
     return ending;
   }
-  /** A cancel can also wait in the ingress queue (e.g. behind a message or a failed write). */
-  function queuedCancel(): boolean {
-    try { const current = job(); return ledger.queued(500).some(row => cancelsJob(row.delivery.message, current)); } catch { return false; }
-  }
+  /** A cancel can also wait in the ingress queue (e.g. behind a message or a crash before dispatch). */
+  const queuedCancel = () => { try { return queuedCancelFor(ledger, job()); } catch { return false; } };
   const hasCancel = () => cancelling > 0 || store.get('cancel') !== undefined || queuedCancel();
   /** Nothing goes to the agent any more: the job is cancelled, or its end has begun. */
-  const closing = () => !!store.get('cancel') || begun() !== undefined;
+  const closing = () => hasCancel() || begun() !== undefined;
   /** The process has exited for good, and the stream has yet to say so. Not for a session that somebody settled: T3 reports no exit
    * for one, so a message kept for it would wait until the deadline. */
   const exited = () => { const s = handle?.state(); return s?.kind === 'ended' && !s.resumable && s.reason !== 'settled'; };
@@ -952,9 +953,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (job().state === 'ended' || !closing()) return;
       adopt();
       const over = begun()?.result !== undefined;
-      if (!over && await unread(store.get('cancel') ? 'cancel' : begun()!.ended)) waitUnread();
+      const cancelled = hasCancel();
+      if (!over && await unread(cancelled ? 'cancel' : begun()!.ended)) waitUnread();
       else if (jobOver) return;
-      else if (!over && store.get('cancel')) {
+      else if (!over && cancelled) {
         await endWait(true); // The reply does not wait for a backend that cannot be reached.
         await handle?.interrupt('cancel');
         await end('cancel', 'cancel');
@@ -1057,7 +1059,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       }
       if (closing()) await endNow(); // An end that was stored has nothing to wait for.
     }),
-    unanswered: () => serial(async () => { if (!handle && store.get('cancel')) await endNow(); }),
+    unanswered: () => serial(async () => { if (!handle && hasCancel()) await endNow(); }),
     handleMessage(d) {
       return serial(async () => {
         const m = d.message;

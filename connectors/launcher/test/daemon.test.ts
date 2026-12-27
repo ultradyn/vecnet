@@ -2012,3 +2012,156 @@ test('a cancel arriving while handle.settle is in flight stops deliver push and 
   assert.deepEqual(finals(h, stop), ['processed undefined']);
   assert.equal(git('-C', origin, 'for-each-ref', '--format=%(refname:short)'), '', 'branch must not be pushed');
 });
+
+test('a cancel queued in ingress before restart stops reattachAll from launching an accepted job and ends gone, failed-launch, wrapup and deadline jobs as cancelled', async t => {
+  // P2: accepted job with queued cancel in ingress before crash -> reattachAll ends it as cancelled without launching.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    let holdCaps = false, inCaps!: () => void, releaseCaps!: () => void;
+    const capsEntered = new Promise<void>(r => { inCaps = r; }), capsRelease = new Promise<void>(r => { releaseCaps = r; });
+    const origCaps = backend.capabilities.bind(backend);
+    backend.capabilities = async () => { if (holdCaps) { holdCaps = false; inCaps(); await capsRelease; } return origCaps(); };
+    const h = await harness(t, { backend });
+    holdCaps = true;
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d); await capsEntered;
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p2', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.daemon.crash(); releaseCaps();
+    await h.restart();
+    const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    await until(() => over().length > 0 && finals(h, c).length > 0, 'P2 cancelled');
+    assert.equal(backend.sessions().length, 0, 'P2: accepted job must not be launched');
+    assert.deepEqual(over().map(s => s.state), ['cancelled']);
+    assert.deepEqual(finals(h, c), ['processed undefined']);
+  }
+
+  // F1c: accepted job in startJob capabilities() with queued cancel -> startLaunch does not launch.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    let holdCaps = false, inCaps!: () => void, releaseCaps!: () => void;
+    const capsEntered = new Promise<void>(r => { inCaps = r; }), capsRelease = new Promise<void>(r => { releaseCaps = r; });
+    const origCaps = backend.capabilities.bind(backend);
+    backend.capabilities = async () => { if (holdCaps) { holdCaps = false; inCaps(); await capsRelease; } return origCaps(); };
+    const h = await harness(t, { backend });
+    holdCaps = true;
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d); await capsEntered;
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-f1c', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    releaseCaps(); await settle(60);
+    assert.equal(h.launches(), 0, 'F1c: startLaunch must not launch when cancel is queued in ingress');
+  }
+
+  // P3: session gone on restart with queued cancel in ingress -> lost() ends as cancelled.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const h = await harness(t, { backend });
+    const { jobId, thread } = await launched(h);
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p3', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.daemon.crash(); backend.lose(jobId);
+    await h.restart();
+    const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    await until(() => over().length > 0 && finals(h, c).length > 0, 'P3 cancelled');
+    assert.deepEqual(over().map(s => s.state), ['cancelled']);
+    assert.deepEqual(finals(h, c), ['processed undefined']);
+  }
+
+  // F1b: failed-launch recovery on restart with queued cancel in ingress -> ends as cancelled, not failed.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    let findMode: 'throw' | 'null' = 'throw';
+    backend.launch = async () => { throw new Error('boom'); };
+    backend.findByTag = async () => { if (findMode === 'throw') throw new Error('away'); return null; };
+    const h = await harness(t, { backend });
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    for (let k = 0; k < 40 && !h.inspect(l => l.job(jobId)?.reattachPending); k++) { h.clock.advance(2_000); await settle(5); }
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-f1b', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.daemon.crash(); findMode = 'null';
+    await h.restart();
+    const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    await until(() => over().length > 0 && finals(h, c).length > 0, 'F1b cancelled');
+    assert.deepEqual(over().map(s => s.state), ['cancelled']);
+    assert.deepEqual(finals(h, c), ['processed undefined']);
+  }
+
+  // P4: unsure wrapup on restart with queued cancel in ingress -> wrapupAgain sends nothing, job ends as cancelled.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const h = await harness(t, { backend, cfg: { idle: { park_after_ms: '10h', settle_opaque_ms: '1h', settle_observable_ms: '1h', check_every_ms: '60s', deadline_margin_ms: '5m' } } });
+    const { jobId, thread } = await launched(h, { idle: { wrapup_turn: true } });
+    backend.finishTurn(jobId, 'the result');
+    await until(() => h.replies(thread).length === 1, 'first result');
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => {
+      l.kv(`lane:${jobId}`).set('wrapup', JSON.stringify({ state: 'sent', extra: { quiescence: 'assumed' } }));
+      l.admit({ deliveryId: c.delivery_id, cursor: 'c-p4', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() });
+    });
+    h.daemon.crash();
+    await h.restart();
+    const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    await until(() => over().length > 0 && finals(h, c).length > 0, 'P4 cancelled');
+    assert.equal(backend.sessions()[0].sent.length, 0, 'P4: wrapup prompt must not be sent');
+    assert.deepEqual(over().map(s => s.state), ['cancelled']);
+  }
+
+  // P7: unattached job at deadline on restart with queued cancel in ingress -> endUnattached ends as cancelled.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const h = await harness(t, { backend, cfg: { idle: { park_after_ms: '10h', settle_opaque_ms: '10h', settle_observable_ms: '10h', check_every_ms: '60s', deadline_margin_ms: '5m' } } });
+    const { jobId, thread } = await launched(h);
+    const c = control(thread, jobId, 'cancel');
+    const deadline = h.inspect(l => l.job(jobId)!.deadlineAt);
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p7', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.daemon.crash(); backend.failReattach(100);
+    h.clock.advance(deadline - h.clock.now() - 30_000);
+    await h.restart();
+    const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    await until(() => over().length > 0 && finals(h, c).length > 0, 'P7 cancelled');
+    assert.deepEqual(over().map(s => s.state), ['cancelled']);
+    assert.deepEqual(finals(h, c), ['processed undefined']);
+  }
+});
+
+test('a cancel queued in ingress stops flush and wrapupAgain from sending another prompt', async t => {
+  // P5: buffered input does not flush when a cancel is queued in ingress.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const h = await harness(t, { backend });
+    const { jobId, thread } = await launched(h);
+    const m = message(thread, REQUESTER, 'follow up'); m.message.priority = 'wake_idle';
+    await h.push('delivery', m);
+    await until(() => h.inspect(l => l.inputs(jobId, ['buffered']).length === 1), 'buffered');
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p5', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    backend.finishTurn(jobId, 'turn 1 done');
+    await until(() => h.replies(thread).length === 1, 'turn 1 reply');
+    await settle(40);
+    assert.equal(backend.sessions()[0].sent.length, 0, 'P5: buffered input must not be sent while cancel is queued');
+  }
+
+  // P9: unsure wrap-up prompt is not resent by reconcile while a cancel is queued in ingress.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    let failSend = true;
+    const origLaunch = backend.launch.bind(backend);
+    backend.launch = async (...a) => {
+      const x = await origLaunch(...a), origSend = x.send.bind(x);
+      x.send = async (inp, mode) => { if (failSend && inp.items.some(i => i.deliveryId.startsWith('vl-wrapup'))) { failSend = false; throw new Error('network lost'); } return origSend(inp, mode); };
+      return x;
+    };
+    const h = await harness(t, { backend, cfg: { idle: { park_after_ms: '10h', settle_opaque_ms: '1h', settle_observable_ms: '1h', check_every_ms: '60s', deadline_margin_ms: '5m' } } });
+    const { jobId, thread } = await launched(h, { idle: { wrapup_turn: true } });
+    backend.finishTurn(jobId, 'the result');
+    await until(() => h.replies(thread).length === 1, 'first result');
+    for (let k = 0; k < 61 && failSend; k++) { h.clock.advance(60_000); await settle(3); }
+    assert.equal(failSend, false, 'first sendWrapup failed');
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p9', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.clock.advance(5_000); await settle(40);
+    assert.equal(backend.sessions()[0].sent.length, 0, 'P9: wrapup prompt must not be resent while cancel is queued');
+  }
+});
