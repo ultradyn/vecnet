@@ -116,3 +116,68 @@ test('stop() confirms the end when the process that the agent left behind ends i
   await delay(50); assert.deepEqual(f.seen, ['lost']);
   f.endHelper(); await stopping; assert.deepEqual(f.seen, ['lost', 'exit 7']);
 });
+
+test('AcpRpc handles real EMFILE without TypeError or unhandled error', { skip: process.platform === 'win32' && 'POSIX ulimit -n', timeout: 20_000 }, async () => {
+  const rpcUrl = new URL('../src/backends/acp/rpc.ts', import.meta.url).href;
+  const script = `
+    import { openSync, closeSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import { AcpRpc } from ${JSON.stringify(rpcUrl)};
+    const uncaught = [];
+    process.on('uncaughtException', e => uncaught.push(String(e)));
+    process.on('unhandledRejection', e => uncaught.push(String(e)));
+    const fds = [];
+    try { while (true) fds.push(openSync('/dev/null', 'r')); } catch {}
+    let rpc, threw = null;
+    try {
+      rpc = new AcpRpc([process.execPath, '-e', ''], tmpdir(), {}, { sleep: () => Promise.resolve() });
+    } catch (e) { threw = String(e); }
+    for (const fd of fds) closeSync(fd);
+    let stopped = false;
+    if (rpc) { await rpc.stop(); stopped = true; }
+    await new Promise(r => setTimeout(r, 50));
+    process.stdout.write(JSON.stringify({ threw, started: rpc?.started, alive: rpc?.alive, stopped, uncaught }));
+  `;
+  const res = childProcess.spawnSync('bash', ['-c', 'ulimit -n 64 && exec "$@"', '_',
+    process.execPath, '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script],
+    { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(res.status, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.threw, null);
+  assert.equal(out.started, false);
+  assert.equal(out.alive, false);
+  assert.equal(out.stopped, true);
+  assert.deepEqual(out.uncaught, []);
+});
+
+for (const missing of ['stdin', 'stdout', 'stderr'] as const) {
+  test(`AcpRpc kills a child with a pid that lacks ${missing} and waits for real close`, async t => {
+    const clock = fakeClock(), ended: string[][] = [], platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const child = Object.assign(new EventEmitter(), {
+      pid: 4242,
+      stdin: missing === 'stdin' ? null : new PassThrough(),
+      stdout: missing === 'stdout' ? null : new PassThrough(),
+      stderr: missing === 'stderr' ? null : new PassThrough(),
+      exitCode: null as number | null, signalCode: null, kill() { throw new Error('killed'); },
+    });
+    const mocked = t.mock.method(childProcess, 'spawn', (_file: string, args: string[]) => {
+      if (args[0] !== '/pid') return child;
+      ended.push(args); return new EventEmitter();
+    });
+    t.after(() => { Object.defineProperty(process, 'platform', platform); mocked.mock.restore(); syncBuiltinESMExports(); });
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' }); syncBuiltinESMExports();
+    const rpc = new AcpRpc([process.execPath], tmpdir(), {}, { sleep: clock.sleep } as PluginContext);
+    assert.equal(rpc.started, true, 'a child with a pid is not counted as never started');
+    assert.equal(rpc.alive, false);
+    assert.deepEqual(ended, [['/pid', '4242', '/T', '/F']], 'missing-pipe child with pid is ended immediately');
+    // Without close, stop() does not confirm exit and never throws TypeError on unref().
+    let open = true;
+    const stopping = rpc.stop().finally(() => { open = false; });
+    const rejected = assert.rejects(stopping, { message: 'acp_process_exit_unconfirmed' });
+    for (let i = 0; open && i < 100; i++) { clock.advance(100); await turns(); }
+    await rejected;
+    // Once close arrives, stop() resolves cleanly.
+    child.exitCode = 0; child.emit('close', 0, null);
+    await rpc.stop();
+  });
+}
