@@ -50,8 +50,11 @@ test('tag preflight admits238s but refuses239s with the full publication reserve
 
 test('actual publication command caps fit the tag reserve and remain below60s',()=>{
  const workflow=readFileSync(new URL('../../.github/workflows/release.yml',import.meta.url),'utf8');
- const checkout=workflow.match(/steps: &node-steps[\s\S]*?sparse-checkout: \|\n((?:            .+\n)+)/);
- assert.ok(checkout?.[1].trim().split(/\s+/).some(folder=>'.github/workflows/release.yml'.startsWith(folder+'/')),'Node test checkout must include the workflow audited here');
+ const jobs=jobsOf(workflowText('release.yml'));
+ for(const job of ['test-node-linux','test-node-windows-x64']){
+  const folders=block(jobs.get(job),'sparse-checkout')?.trim().split(/\s+/)??[];
+  assert.ok(folders.some(folder=>'.github/workflows/release.yml'.startsWith(folder+'/')),`${job} checkout must include the workflow audited here`);
+ }
  const accept=workflow.slice(workflow.indexOf('\n  accept:'));
  const npm=accept.match(/run: node scripts\/ci\/budget\.mjs (\d+) node scripts\/npm\/release\.mjs publish\b/);
  const github=accept.match(/run: node scripts\/ci\/budget\.mjs (\d+) bash scripts\/ci\/github-release\.sh\b/);
@@ -171,60 +174,119 @@ const block=(text,name)=>text.match(new RegExp(`^ *${name}: \\|\\n((?: {12}.+\\n
 const condition=(text,values)=>new Function(...Object.keys(values),`return ${text.replace(/^\$\{\{(.+)\}\}$/,'$1')}`)(...Object.values(values));
 const saver=()=>{const text=workflowText('go-cache.yml'),jobs=jobsOf(text);return {text,jobs,steps:[...jobs.values()].flatMap(stepsOf)};};
 
-test('the web UI tests run in the Linux Node job and nowhere else',()=>{
- const jobs=jobsOf(workflowText('release.yml')),shared=jobs.get('test-node-linux');
- assert.match(shared,/^    steps: &node-steps$/m);
- const steps=stepsOf(shared).filter(step=>step.includes('internal/ui/jstest'));
- assert.equal(steps.length,1);
- assert.equal(field(steps[0],'run'),'node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 internal/ui/jstest/');
- assert.equal(field(steps[0],'timeout-minutes'),'1');
- // The Windows Node jobs reuse these steps, and the UI is the same on every platform.
- for(const [os,runs] of [['Linux',true],['Windows',false]])assert.equal(condition(field(steps[0],'if'),{runner:{os}}),runs,os);
- assert.ok(block(shared,'sparse-checkout').split(/\s+/).includes('internal'),'the job must check out the UI and its tests');
+test('the web UI tests run in their own Wave-1 Linux job and nowhere else',()=>{
+ const jobs=jobsOf(workflowText('release.yml')),ui=jobs.get('test-node-ui');
+ assert.ok(ui,'test-node-ui job must exist');
+ const head=ui.slice(0,ui.indexOf('\n    steps:')),steps=stepsOf(ui);
+ assert.equal(field(head,'name'),'test-node-ui (ubuntu-24.04)');
+ assert.equal(field(head,'runs-on'),'ubuntu-24.04');
+ assert.equal(field(head,'timeout-minutes'),'5');
+ assert.equal(field(head,'needs'),undefined,'web UI tests need no target binary and run in Wave 1');
+ assert.equal(field(head,'if'),undefined);
+ const uiSteps=steps.filter(step=>step.includes('internal/ui/jstest'));
+ assert.equal(uiSteps.length,1);
+ assert.equal(field(uiSteps[0],'run'),'node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 internal/ui/jstest/');
+ assert.equal(field(uiSteps[0],'timeout-minutes'),'1');
+ assert.equal(field(uiSteps[0],'if'),undefined);
+ assert.equal(field(uiSteps[0],'continue-on-error'),undefined);
+ const folders=block(ui,'sparse-checkout').trim().split(/\s+/);
+ for(const folder of ['connectors','docs/protocol','internal','scripts'])assert.ok(folders.includes(folder),folder);
+ assert.equal(field(steps.find(step=>step.includes('actions/checkout@')),'persist-credentials'),'false');
+ assert.ok(steps.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs'));
+ for(const step of steps)assert.equal(field(step,'timeout-minutes'),'1',step);
  assert.equal(workflowText('release.yml').split('internal/ui/jstest').length,2);
 });
 
 test('every system runs each Node group exactly once',()=>{
- const jobs=jobsOf(workflowText('release.yml')),shared=stepsOf(jobs.get('test-node-linux')),extra=stepsOf(jobs.get('test-node-linux-extra')),e2e=stepsOf(jobs.get('test-e2e'));
- // The loop below reads the steps once for all three systems: these jobs must run them, each on its own system, and nothing may switch one off.
- for(const [job,runner,steps] of [['test-node-linux','ubuntu-24.04','&node-steps'],['test-node-windows-x64','windows-2025','*node-steps'],['test-node-windows-arm','windows-11-arm','*node-steps']]){
-  const text=jobs.get(job),head=text.slice(0,text.indexOf('\n    steps:'));
-  assert.equal(field(head,'name'),`test-node (${runner})`,job);
-  assert.equal(field(head,'runs-on'),runner,job);assert.equal(field(text,'steps'),steps,job);assert.equal(field(head,'if'),undefined,job);
-  assert.ok(field(head,'needs').split(/[\[\], ]+/).includes('target'),job);
+ const jobs=jobsOf(workflowText('release.yml'));
+ const linNode=stepsOf(jobs.get('test-node-linux')),linUi=stepsOf(jobs.get('test-node-ui')),linExtra=stepsOf(jobs.get('test-node-linux-extra'));
+ const winNode=stepsOf(jobs.get('test-node-windows-x64')),winExtra=stepsOf(jobs.get('test-node-windows-extra')),e2e=stepsOf(jobs.get('test-e2e'));
+ const parseNeeds=head=>(field(head,'needs')??'').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).filter(Boolean).sort();
+ {
+  const text=jobs.get('test-node-linux'),head=text.slice(0,text.indexOf('\n    steps:'));
+  assert.equal(field(head,'name'),'test-node (ubuntu-24.04)');
+  assert.equal(field(head,'runs-on'),'ubuntu-24.04');
+  assert.equal(field(head,'timeout-minutes'),'5');
+  assert.equal(field(head,'needs'),undefined);assert.equal(field(head,'if'),undefined);
+  const folders=block(text,'sparse-checkout').trim().split(/\s+/);
+  for(const folder of ['.github/workflows','connectors','npm','scripts'])assert.ok(folders.includes(folder),folder);
+  assert.ok(!folders.includes('internal'),'Linux guards do not need the full internal tree');
+  assert.equal(field(linNode.find(step=>step.includes('actions/checkout@')),'persist-credentials'),'false');
+  for(const step of linNode)assert.equal(field(step,'timeout-minutes'),'1',step);
  }
  {
   const text=jobs.get('test-node-linux-extra'),head=text.slice(0,text.indexOf('\n    steps:'));
-  assert.equal(field(head,'name'),'test-node-extra (ubuntu-24.04)');
+  assert.equal(field(head,'name'),'test-node-extra-${{ matrix.part }} (ubuntu-24.04)');
   assert.equal(field(head,'runs-on'),'ubuntu-24.04');
   assert.equal(field(head,'timeout-minutes'),'5');
-  assert.equal(field(head,'VECNET_BIN'),'${{ github.workspace }}/bin/vecnet');
-  assert.equal(field(head,'if'),undefined);
-  assert.deepEqual(field(head,'needs').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).sort(),['build','target']);
-  // It has a checkout of its own, and without the tests in it the job could not run them.
+  assert.equal(field(head,'fail-fast'),'false');
+  assert.equal(field(head,'part'),'[1, 2, 3, 4, 5]');
+  assert.equal(field(head,'needs'),undefined);assert.equal(field(head,'if'),undefined);
   const folders=block(text,'sparse-checkout').trim().split(/\s+/);
-  for(const folder of ['connectors','docs/protocol','internal','npm','scripts'])assert.ok(folders.includes(folder),folder);
-  assert.equal(field(extra.find(step=>step.includes('actions/checkout@')),'persist-credentials'),'false');
-  for(const step of extra)assert.equal(field(step,'timeout-minutes'),'1',step);
-  assert.ok(extra.some(step=>field(step,'pattern')==='native-linux-x64'&&step.includes('actions/download-artifact@')));
-  assert.ok(extra.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs'));
+  for(const folder of ['connectors','docs/protocol','internal/envelope','npm','scripts'])assert.ok(folders.includes(folder),folder);
+  assert.ok(!folders.includes('internal'),'connector jobs only need internal/envelope');
+  assert.equal(field(linExtra.find(step=>step.includes('actions/checkout@')),'persist-credentials'),'false');
+  assert.ok(linExtra.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs'));
+  for(const step of linExtra)assert.equal(field(step,'timeout-minutes'),'1',step);
+ }
+ for(const [job,runner,steps] of [['test-node-windows-x64','windows-2025','&node-windows-steps'],['test-node-windows-arm','windows-11-arm','*node-windows-steps']]){
+  const text=jobs.get(job),head=text.slice(0,text.indexOf('\n    steps:'));
+  assert.equal(field(head,'name'),`test-node (${runner})`,job);
+  assert.equal(field(head,'runs-on'),runner,job);assert.equal(field(text,'steps'),steps,job);assert.equal(field(head,'if'),undefined,job);
+  assert.ok(parseNeeds(head).includes('target'),job);
+ }
+ {
+  const folders=block(jobs.get('test-node-windows-x64'),'sparse-checkout').trim().split(/\s+/);
+  for(const folder of ['.github/workflows','connectors','docs/protocol','internal/envelope','npm','scripts'])assert.ok(folders.includes(folder),folder);
+  assert.ok(!folders.includes('internal'),'Windows node jobs only need internal/envelope');
+  assert.equal(field(winNode.find(step=>step.includes('actions/checkout@')),'persist-credentials'),'false');
+  for(const step of winNode)assert.equal(field(step,'timeout-minutes'),'1',step);
+ }
+ const winExtraRows=[];
+ {
+  const text=jobs.get('test-node-windows-extra'),head=text.slice(0,text.indexOf('\n    steps:'));
+  assert.equal(field(head,'name'),'test-node-extra-${{ matrix.part }} (${{ matrix.runner }})');
+  assert.equal(field(head,'runs-on'),'${{ matrix.runner }}');
+  assert.equal(field(head,'timeout-minutes'),'5');
+  assert.equal(field(head,'fail-fast'),'false');
+  assert.equal(field(head,'if'),undefined);
+  assert.deepEqual(parseNeeds(head),['build','target','test-compile-linux','test-compile-windows-arm','test-compile-windows-x64','test-node-windows-x64']);
+  for(const m of head.matchAll(/- \{runner: ([\w.-]+), part: (\d+), first: (\d+)\}/g))winExtraRows.push({runner:m[1],part:Number(m[2]),first:Number(m[3])});
+  assert.equal(winExtraRows.length,5);
+  const folders=block(text,'sparse-checkout').trim().split(/\s+/);
+  for(const folder of ['connectors','docs/protocol','internal/envelope','npm','scripts'])assert.ok(folders.includes(folder),folder);
+  assert.ok(!folders.includes('internal'),'Windows extra jobs only need internal/envelope');
+  assert.equal(field(winExtra.find(step=>step.includes('actions/checkout@')),'persist-credentials'),'false');
+  assert.ok(winExtra.some(step=>step.includes('actions/download-artifact@')&&field(step,'name')?.includes('native-win32-')));
+  assert.ok(winExtra.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs'));
+  assert.ok(winExtra.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs'));
+  for(const step of winExtra)assert.equal(field(step,'timeout-minutes'),'1',step);
  }
  assert.equal(field(jobs.get('test-e2e'),'runner'),'[ubuntu-24.04, windows-2025, windows-11-arm]');
  {
   // Without a name GitHub calls the jobs "test-e2e (<runner>)", which is what the audit looks for.
   const text=jobs.get('test-e2e'),head=text.slice(0,text.indexOf('\n    steps:'));
   assert.equal(field(head,'name'),undefined);assert.equal(field(head,'if'),undefined);
-  assert.ok(field(head,'needs').split(/[\[\], ]+/).includes('target'));
+  assert.ok(parseNeeds(head).includes('target'));
+  const folders=block(text,'sparse-checkout').trim().split(/\s+/);
+  for(const folder of ['connectors','docs/protocol','internal/envelope','npm','scripts'])assert.ok(folders.includes(folder),folder);
+  assert.ok(!folders.includes('internal'),'e2e jobs only need internal/envelope');
+  assert.ok(e2e.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/native-node.mjs'));
  }
  assert.deepEqual(e2e.map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs e2e 0 (\d+)$/)?.[1],field(step,'if')]).filter(([,group])=>group!==undefined),[0,1,2,3].map(g=>[`e2e complete group ${g+1} of 4`,String(g),undefined]));
- for(const step of [...shared,...extra,...e2e])assert.equal(field(step,'continue-on-error'),undefined);
+ for(const step of [...linNode,...linUi,...linExtra,...winNode,...winExtra,...e2e])assert.equal(field(step,'continue-on-error'),undefined);
+ const extract=(list,ctx)=>list.filter(step=>condition(field(step,'if')??'true',ctx))
+  .map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs node 0 (\d+)$/)?.[1],field(step,'timeout-minutes')]).filter(([,group])=>group!==undefined);
  for(const [os,arch,runner] of [['Linux','X64','ubuntu-24.04'],['Windows','X64','windows-2025'],['Windows','ARM64','windows-11-arm']]){
-  const extract=list=>list.filter(step=>condition(field(step,'if')??'true',{runner:{os,arch}}))
-   .map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs node 0 (\d+)$/)?.[1],field(step,'timeout-minutes')]).filter(([,group])=>group!==undefined);
-  const byJob=[
-   [`test-node (${runner})`,extract(shared)],
-   ...(os==='Linux'?[[`test-node-extra (${runner})`,extract(extra)]]:[]),
-   [`test-e2e (${runner})`,extract(e2e)],
+  const byJob=os==='Linux'?[
+   [`test-node (${runner})`,extract(linNode,{runner:{os,arch}})],
+   [`test-node-ui (${runner})`,extract(linUi,{runner:{os,arch}})],
+   ...[1,2,3,4,5].map(part=>[`test-node-extra-${part} (${runner})`,extract(linExtra,{runner:{os,arch},matrix:{part}})]),
+   [`test-e2e (${runner})`,extract(e2e,{runner:{os,arch}})],
+  ]:[
+   [`test-node (${runner})`,extract(winNode,{runner:{os,arch}})],
+   ...winExtraRows.filter(row=>row.runner===runner).map(row=>[`test-node-extra-${row.part} (${runner})`,extract(winExtra,{runner:{os,arch},matrix:row})]),
+   [`test-e2e (${runner})`,extract(e2e,{runner:{os,arch}})],
   ];
   for(const [jobName,ran] of byJob){
    assert.deepEqual(ran.map(([,group])=>Number(group)).sort((a,b)=>a-b),nodeJobGroups[jobName],jobName);
@@ -276,11 +338,12 @@ test('every system runs every scheduled Go lane and group exactly once and relea
  const acceptNeeds=field(acceptHead,'needs').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).sort();
  assert.deepEqual(acceptNeeds,[...jobs.keys()].filter(name=>name!=='accept').sort());
  const expanded=[...jobs.entries()].reduce((sum,[name,text])=>{
-  const include=[...text.matchAll(/^ +- platform: /gm)].length;
+  const head=text.slice(0,text.indexOf('\n    steps:'));
+  const include=[...head.matchAll(/^ +- (?:\{|platform: )/gm)].length;
   if(include)return sum+include;
-  const list=text.match(/^ +(?:lane|runner): \[([^\]]+)\]/m);
+  const list=head.match(/^ +(?:lane|runner|part): \[([^\]]+)\]/m);
   if(list)return sum+list[1].split(',').length;
-  if(field(text,'strategy')==='*go-strategy')return sum+sharedLanes.length;
+  if(field(head,'strategy')==='*go-strategy')return sum+sharedLanes.length;
   return sum+1;
  },0);
  assert.equal(expanded,releaseJobCount());
@@ -365,7 +428,10 @@ test('audit rejects a missing Node job or a missing or skipped Node group step',
  });
  const nodeJob=(id,name,groups)=>({
   id,name,run_attempt:1,status:'completed',conclusion:'success',completed_at:at(120),
-  steps:groups.map((g,i)=>({name:`node complete group ${g+1} of ${nodeGroups}`,conclusion:'success',started_at:at(20+i*5),completed_at:at(24+i*5)})),
+  steps:[
+   {name:'setup',conclusion:'success',started_at:at(10),completed_at:at(12)},
+   ...groups.map((g,i)=>({name:`node complete group ${g+1} of ${nodeGroups}`,conclusion:'success',started_at:at(20+i*5),completed_at:at(24+i*5)})),
+  ],
  });
  const all=[];
  let id=1;
@@ -384,6 +450,7 @@ test('audit rejects a missing Node job or a missing or skipped Node group step',
  }
  // Skipping or omitting any required Node group step fails closed.
  for(const [name,groups] of Object.entries(nodeJobGroups)){
+  if(!groups.length)continue;
   const groupNum=groups[0]+1,stepName=`node complete group ${groupNum} of ${nodeGroups}`;
   const skipped=full.map(j=>j.name===name?{...j,steps:j.steps.map(s=>s.name===stepName?{...s,conclusion:'skipped'}:s)}:j);
   assert.ok(audit(run,skipped,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes(`${name}: missing completed Node group ${groupNum} of ${nodeGroups}`),`${name} skipped`);
@@ -391,7 +458,7 @@ test('audit rejects a missing Node job or a missing or skipped Node group step',
   assert.ok(audit(run,omitted,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes(`${name}: missing completed Node group ${groupNum} of ${nodeGroups}`),`${name} omitted`);
  }
  // Legacy group-total step names are refused.
- const firstJob=Object.keys(nodeJobGroups)[0],wrongTotal=nodeGroups===6?5:6;
+ const firstJob=Object.keys(nodeJobGroups).find(name=>nodeJobGroups[name].length>0),wrongTotal=nodeGroups===6?5:6;
  const legacy=full.map(j=>j.name===firstJob?{...j,steps:nodeJobGroups[firstJob].map((g,i)=>({name:`node complete group ${g+1} of ${wrongTotal}`,conclusion:'success',started_at:at(20+i*5),completed_at:at(24+i*5)}))}:j);
  assert.ok(audit(run,legacy,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes(`${firstJob}: missing completed Node group ${nodeJobGroups[firstJob][0]+1} of ${nodeGroups}`));
  // An extra or duplicate Node/E2E job masking a dropped unrelated job fails closed.
@@ -423,19 +490,20 @@ test('each test of the packed release has a step of its own on every system',()=
  for(const step of runs){assert.equal(field(step,'timeout-minutes'),'1');assert.equal(field(step,'if'),undefined);}
 });
 
-test('package tests do not delay the Go test wave',()=>{
+test('package tests and extra Windows jobs do not delay the Go test wave',()=>{
  const jobs=jobsOf(workflowText('release.yml'));
- const needs=name=>field(jobs.get(name),'needs').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).filter(Boolean).sort();
- for(const name of ['test-artifact-linux','test-artifact-windows']){
+ const needs=name=>(field(jobs.get(name).slice(0,jobs.get(name).indexOf('\n    steps:')),'needs')??'').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).filter(Boolean).sort();
+ for(const name of ['test-artifact-linux','test-artifact-windows','test-node-windows-extra']){
   const text=jobs.get(name),head=text.slice(0,text.indexOf('\n    steps:'));
   assert.equal(field(head,'if'),undefined,name);
  }
- // Extra Linux connector job waits for build so it queues behind the Go test wave.
- assert.deepEqual(needs('test-node-linux-extra'),['build','target']);
+ // Linux guards, web UI and Wave-1 connector jobs need no target binary and finish before the Go wave saturates.
+ for(const name of ['test-node-linux','test-node-ui','test-node-linux-extra'])assert.deepEqual(needs(name),[],name);
  // Linux package tests run right after build while runners are idle before Go compiles finish.
  assert.deepEqual(needs('test-artifact-linux'),['build']);
- // Windows package tests wait until every Go producer and the x64 Node milestone have finished.
+ // Windows package tests and extra connector jobs wait until every Go producer and the short x64 Node milestone have finished.
  assert.deepEqual(needs('test-artifact-windows'),['build','test-compile-linux','test-compile-windows-arm','test-compile-windows-x64','test-node-windows-x64']);
+ assert.deepEqual(needs('test-node-windows-extra'),['build','target','test-compile-linux','test-compile-windows-arm','test-compile-windows-x64','test-node-windows-x64']);
 });
 
 test('the Go cache workflow runs only for a push to master or by hand on master',()=>{

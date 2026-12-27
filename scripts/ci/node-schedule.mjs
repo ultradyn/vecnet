@@ -1,13 +1,23 @@
 // The steps of release.yml name each group; audit.mjs and audit.test.mjs compare them.
 export const nodeGroups = 12;
 export const nodeJobGroups = {
- 'test-node (ubuntu-24.04)': [0, 1, 2, 3, 4],
- 'test-node-extra (ubuntu-24.04)': [5, 6, 7],
- 'test-e2e (ubuntu-24.04)': [8, 9, 10, 11],
- 'test-node (windows-2025)': [0, 1, 2, 3, 4],
- 'test-e2e (windows-2025)': [5, 6, 7, 8, 9, 10, 11],
- 'test-node (windows-11-arm)': [0, 1, 2, 3, 4, 5],
- 'test-e2e (windows-11-arm)': [6, 7, 8, 9, 10, 11],
+ 'test-node (ubuntu-24.04)': [],
+ 'test-node-ui (ubuntu-24.04)': [],
+ 'test-node-extra-1 (ubuntu-24.04)': [0, 1],
+ 'test-node-extra-2 (ubuntu-24.04)': [2, 3],
+ 'test-node-extra-3 (ubuntu-24.04)': [4, 5],
+ 'test-node-extra-4 (ubuntu-24.04)': [6, 7],
+ 'test-node-extra-5 (ubuntu-24.04)': [8, 9],
+ 'test-e2e (ubuntu-24.04)': [10, 11],
+ 'test-node (windows-2025)': [0, 1],
+ 'test-node-extra-1 (windows-2025)': [2, 3],
+ 'test-node-extra-2 (windows-2025)': [4, 5],
+ 'test-node-extra-3 (windows-2025)': [6, 7],
+ 'test-e2e (windows-2025)': [8, 9, 10, 11],
+ 'test-node (windows-11-arm)': [0, 1, 2, 3],
+ 'test-node-extra-1 (windows-11-arm)': [4, 5],
+ 'test-node-extra-2 (windows-11-arm)': [6, 7],
+ 'test-e2e (windows-11-arm)': [8, 9, 10, 11],
 };
 
 // Connector files that invoke vecnet on Linux must land in a group whose job

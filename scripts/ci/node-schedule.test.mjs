@@ -41,10 +41,20 @@ test('a hosted Linux or Windows group runs three files at once, every other plac
 
 test('nodeJobGroups partitions every connector group exactly once on every platform',()=>{
  assert.equal(nodeGroups,12);
- assert.ok(Object.hasOwn(nodeJobGroups,'test-node-extra (ubuntu-24.04)'));
+ for(const name of [
+  'test-node (ubuntu-24.04)','test-node-ui (ubuntu-24.04)',
+  'test-node-extra-1 (ubuntu-24.04)','test-node-extra-2 (ubuntu-24.04)','test-node-extra-3 (ubuntu-24.04)','test-node-extra-4 (ubuntu-24.04)','test-node-extra-5 (ubuntu-24.04)',
+  'test-node-extra-1 (windows-2025)','test-node-extra-2 (windows-2025)','test-node-extra-3 (windows-2025)',
+  'test-node-extra-1 (windows-11-arm)','test-node-extra-2 (windows-11-arm)',
+ ])assert.ok(Object.hasOwn(nodeJobGroups,name),name);
+ assert.deepEqual(nodeJobGroups['test-node (ubuntu-24.04)'],[]);
+ assert.deepEqual(nodeJobGroups['test-node-ui (ubuntu-24.04)'],[]);
+ assert.deepEqual(nodeJobGroups['test-e2e (ubuntu-24.04)'],[10,11]);
+ assert.deepEqual(nodeJobGroups['test-node (windows-2025)'],[0,1]);
+ assert.deepEqual(nodeJobGroups['test-node (windows-11-arm)'],[0,1,2,3]);
  for(const runner of ['ubuntu-24.04','windows-2025','windows-11-arm']){
   const entries=Object.entries(nodeJobGroups).filter(([name])=>name.endsWith(`(${runner})`));
-  assert.ok(entries.length>=2,runner);
+  assert.ok(entries.length>=4,runner);
   const groups=entries.flatMap(([,list])=>list);
   assert.deepEqual([...groups].sort((a,b)=>a-b),Array.from({length:nodeGroups},(_,i)=>i),runner);
  }
