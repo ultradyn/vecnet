@@ -339,8 +339,10 @@ type watcher struct {
 	pendingAck   string
 	shown        *stateFile
 	identity     *hookIdentity // binds shown to this run's hub and caller
-	replayed     bool
-	deferred     *monitorDeferred
+	replayed          bool
+	replayBefore      map[string]struct{} // Displayed IDs present before replay() started
+	replaySnapshotted bool                // snapshotReplayDisplayed succeeded for this watch
+	deferred          *monitorDeferred
 	name         string
 	profile      Profile
 	move         *envelope.HubNotice
@@ -1418,9 +1420,53 @@ func (w *watcher) longPoll() error {
 	return nil
 }
 
-// replay prints the unacked backlog even if another consumer showed it.
-// Only the subsequent live stream consults shared display proof.
+// snapshotReplayDisplayed records the delivery IDs already in state.Displayed
+// before replay() starts. Those pre-existing displays are still replayed on
+// watch start (PROTOCOL §13.7), while deliveries newly displayed by a concurrent
+// hook while replay() waits in paceWait are skipped.
+func (w *watcher) snapshotReplayDisplayed() {
+	if w.replaySnapshotted || !w.sharedDisplay() || w.shown == nil || !w.identity.confirmed() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(w.a.ctx, 250*time.Millisecond)
+	defer cancel()
+	unavailable := func(err error) bool { return unwritable(err) || errors.Is(err, os.ErrNotExist) }
+	unlock, err := lockPath(ctx, w.shown.path+".lock")
+	if err == nil {
+		defer unlock()
+	} else if !unavailable(err) {
+		return // busy or cancelled: keep replayBefore nil so pre-watch items are never skipped
+	}
+	raw, err := platform.ReadFile(w.shown.path)
+	if errors.Is(err, os.ErrNotExist) {
+		w.replayBefore = map[string]struct{}{}
+		w.replaySnapshotted = true
+		return
+	}
+	if err != nil {
+		return
+	}
+	var s hookState
+	if validateCodexStateJSON(raw) != nil || json.Unmarshal(raw, &s) != nil {
+		return
+	}
+	if err := s.displayScope(*w.identity); err != nil && !errors.Is(err, errStateOtherHub) {
+		return
+	}
+	before := make(map[string]struct{}, len(s.Displayed))
+	for _, id := range s.Displayed {
+		before[id] = struct{}{}
+	}
+	w.replayBefore = before
+	w.replaySnapshotted = true
+}
+
+// replay prints the unacked backlog, replaying deliveries shown before the
+// watch started (PROTOCOL §13.7) while skipping any newly displayed by a
+// concurrent hook during paced replay waits. Only the subsequent live stream
+// skips all shared display proof.
 func (w *watcher) replay() error {
+	w.snapshotReplayDisplayed()
 	for {
 		if err := w.a.ctx.Err(); err != nil {
 			return err
@@ -1452,6 +1498,7 @@ func (w *watcher) replay() error {
 		}
 	}
 	w.replayed = true
+	w.replayBefore = nil
 	w.connected = false
 	return nil
 }
@@ -1862,7 +1909,11 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 				continue
 			}
 			if w.sharedDisplay() && f.deliveryID != "" {
-				err = w.displayShared(f.deliveryID, replay, printEvent)
+				replayDelivery := replay
+				if replayDelivery && w.replayBefore != nil {
+					_, replayDelivery = w.replayBefore[f.deliveryID]
+				}
+				err = w.displayShared(f.deliveryID, replayDelivery, printEvent)
 				if errors.Is(err, errPaceRetry) {
 					continue
 				}

@@ -1544,3 +1544,121 @@ func TestWatchMonitorMoveDueDuringSystemLineWaitCarriedOut(t *testing.T) {
 		t.Fatalf("move not carried out: cfg=%+v err=%v", cfg, err)
 	}
 }
+
+// During a paced replay, deliveries already displayed before the watch started
+// are still replayed (PROTOCOL §13.7), while deliveries newly displayed by a
+// concurrent hook during paceWait are skipped instead of being printed twice.
+func TestWatchMonitorReplaySkipsHookShownDuringPaceWaitButReplaysPreExisting(t *testing.T) {
+	f := newDisplayFixture(t)
+	const total = 24
+	pad := strings.Repeat("x", 550)
+	evs := make([]envelope.Event, total)
+	for i := range total {
+		evs[i] = hookEvent(i+1, fmt.Sprintf("RP%02d- %s", i+1, pad))
+	}
+	f.mu.Lock()
+	f.evs = evs
+	f.mu.Unlock()
+
+	id := hookIdentity{Hub: f.hub, Caller: "peer_test", Cred: hookCredential("vn_peer_test")}
+	if err := (stateFile{path: f.path}).update(t.Context(), func(s *hookState) error {
+		s.bind(id)
+		s.recordDisplay("dly_1")
+		s.PollCursor = "e1.1"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clk := newPaceClock(time.Unix(1000, 0), 0)
+	sim := newMonitorSim(clk.nowReal)
+	out := new(hookWatchOutput)
+	var hookOut strings.Builder
+	hookRuns := 0
+
+	w := &watcher{
+		identityOff: true,
+		a:           &app{ctx: t.Context(), stdout: io.MultiWriter(out, sim), stderr: io.Discard, getenv: func(k string) string { return f.env[k] }},
+		c:           newClient(f.hub, "vn_peer_test"),
+		name:        "p",
+		forMonitor:  true,
+		autoAck:     true,
+		shown:       &stateFile{path: f.path},
+		identity:    &id,
+		seen:        newDedupe(dedupeWindow),
+		names:       map[string]string{},
+		now:         clk.now,
+		sleep: func(ctx context.Context, d time.Duration) bool {
+			// Run a real hook while watch is sleeping in paceWait.
+			got, errs := runHook(t, f.env, "--event", "user-prompt")
+			if errs != "" {
+				t.Errorf("hook stderr: %s", errs)
+			}
+			hookOut.WriteString(got)
+			hookRuns++
+			return clk.sleep(ctx, d)
+		},
+	}
+
+	if err := w.replay(); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	w.flushAck()
+	sim.flush()
+
+	if sim.cut != 0 || sim.dropped != 0 {
+		t.Fatalf("monitor sim: cut=%d dropped=%d", sim.cut, sim.dropped)
+	}
+	if hookRuns == 0 {
+		t.Fatal("expected concurrent hook runs during replay pace waits")
+	}
+
+	watchDelivered := strings.Join(sim.delivered, "\n")
+	hookDelivered := hookOut.String()
+
+	// dly_1 was displayed BEFORE watch started: PROTOCOL §13.7 requires replay.
+	if !strings.Contains(watchDelivered, "RP01-") {
+		t.Fatalf("pre-watch displayed delivery RP01- was not replayed:\n%s", watchDelivered)
+	}
+
+	var lost, doubled []int
+	hookCount := 0
+	for i := 2; i <= total; i++ {
+		tag := fmt.Sprintf("RP%02d-", i)
+		inWatch := strings.Contains(watchDelivered, tag)
+		inHook := strings.Contains(hookDelivered, tag)
+		if inHook {
+			hookCount++
+		}
+		if !inWatch && !inHook {
+			lost = append(lost, i)
+		}
+		if inWatch && inHook {
+			doubled = append(doubled, i)
+		}
+	}
+	if hookCount == 0 {
+		t.Fatalf("hook displayed 0 deliveries during replay (runs=%d)", hookRuns)
+	}
+	if len(lost) != 0 {
+		t.Fatalf("lost deliveries: %v", lost)
+	}
+	if len(doubled) != 0 {
+		t.Fatalf("watch duplicated deliveries shown by hook during replay: %v (hookCount=%d)", doubled, hookCount)
+	}
+
+	// Verify acks never outran delivered events (all 24 were delivered, and final ack is e1.24).
+	var lastAck string
+	for {
+		select {
+		case cur := <-f.acks:
+			lastAck = cur
+		default:
+			goto doneAcks
+		}
+	}
+doneAcks:
+	if lastAck != "e1.24" {
+		t.Fatalf("last ack = %q, want e1.24", lastAck)
+	}
+}
