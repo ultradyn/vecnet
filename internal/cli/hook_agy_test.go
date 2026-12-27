@@ -827,3 +827,104 @@ func TestHookAgyHiddenConversationSeam(t *testing.T) {
 		t.Fatal("hidden conversation changed binding")
 	}
 }
+
+func TestHookAgyMarksCutRespacedAndSpilled(t *testing.T) {
+	sha := strings.Repeat("c", 64)
+	events := []envelope.Event{
+		hookEvent(1, "line1\n  line2\n"),
+		hookEvent(2, strings.Repeat("x", 350)),
+		hookSpillEvent(3, "hub preview", sha, 8000),
+	}
+	env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		hookPage(w, events, "e1.3")
+	})
+	seedSession(t, path, boundTo("c1-root"))
+	out, errs := runAgyHook(t, env, strings.NewReader(agyStdin("PreInvocation", "c1-root", 0, "hi")), "--profile", "p", "--event", "pre-invocation", "--mcp", "vecnet-p")
+	if errs != "" {
+		t.Fatalf("stderr=%q", errs)
+	}
+	ctx := agyContextOf(t, out)
+	for _, want := range []string{
+		` respaced=true text="line1 line2"`,
+		` cut=true text="`,
+		" cut=true spill=" + sha + ` text="hub preview"`,
+		"vecnet_thread (MCP server vecnet-p) with id=<thread>",
+		"vecnet --net p thread <thread> --json",
+		"vecnet_blob_get with sha256=<sha>",
+		"vecnet --net p blob get <sha> --out FILE",
+	} {
+		if !strings.Contains(ctx, want) {
+			t.Fatalf("agy context missing %q:\n%s", want, ctx)
+		}
+	}
+	// Exactly one shared footer line behind </vecnet-inbox>.
+	_, after, ok := strings.Cut(ctx, "</vecnet-inbox>")
+	if !ok || strings.Count(after, "\n") != 1 {
+		t.Fatalf("want exactly one shared footer line behind </vecnet-inbox>: %q", after)
+	}
+}
+
+// The agy runtime ignores --auto-ack: the installer refuses it, and agy
+// hooks never acknowledge anything (docs/connectors/agy.md). A hand-run
+// agy hook passing --auto-ack still delivers, but never acks.
+func TestHookAgyAutoAckIgnored(t *testing.T) {
+	var acks atomic.Int32
+	env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/ack" {
+			acks.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		hookPage(w, []envelope.Event{hookEvent(1, "turn one")}, "e1.1")
+	})
+	seedSession(t, path, func(s *hookState) {
+		boundTo("c1-root")(s)
+		s.BacklogClear = true
+	})
+	out, _ := runAgyHook(t, env, strings.NewReader(agyStdin("PreInvocation", "c1-root", 0, "hi")), "--profile", "p", "--event", "pre-invocation", "--auto-ack")
+	if ctx := agyContextOf(t, out); !strings.Contains(ctx, "turn one") {
+		t.Fatalf("delivery missed: %q", ctx)
+	}
+	if acks.Load() != 0 {
+		t.Fatalf("agy run acknowledged %d times", acks.Load())
+	}
+}
+
+type agyRejectLargeWriter struct {
+	max int
+	buf bytes.Buffer
+}
+
+func (w *agyRejectLargeWriter) Write(p []byte) (int, error) {
+	if len(p) > w.max {
+		return 0, errHookOutputTooLarge
+	}
+	return w.buf.Write(p)
+}
+
+// When the worker's publish fails before any bytes reach stdout (for example
+// errHookOutputTooLarge), cmdHook must still emit {} so agy receives valid
+// JSON on exit 0 and leaves the unprinted delivery unclaimed.
+func TestHookAgyPublishErrorFallsBackToEmptyJSON(t *testing.T) {
+	env, path, _ := agyHub(t)
+	seedSession(t, path, boundTo("c1-root"))
+	w := &agyRejectLargeWriter{max: 16}
+	var errs bytes.Buffer
+	code := RunContext(
+		context.Background(),
+		[]string{"hook", "--client", "agy", "--profile", "p", "--event", "pre-invocation"},
+		strings.NewReader(agyStdin("PreInvocation", "c1-root", 0, "hi")),
+		w,
+		&errs,
+		func(k string) string { return env[k] },
+	)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%q", code, errs.String())
+	}
+	if got := w.buf.String(); got != "{}\n" {
+		t.Fatalf("agy stdout=%q, want valid empty JSON \"{}\\n\"", got)
+	}
+	if s := readHookState(t, path); s.PollCursor != "e1.0" || len(s.Shown) != 0 {
+		t.Fatalf("failed publish must not advance cursor or claim delivery: %+v", s)
+	}
+}
