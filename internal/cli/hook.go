@@ -330,6 +330,7 @@ type hookEvents struct {
 	ids  []string      // the delivery id of each event, "" for other types
 	more bool          // events may follow the last one, so a count is a lower bound
 	cut  bool          // the rest of the answer had not arrived in time
+	late bool          // the read reached its time limit
 	took time.Duration // without the time to connect
 }
 
@@ -386,6 +387,10 @@ func hookPollTime(left time.Duration) time.Duration {
 	return time.Duration(float64(left) * hookPollShare)
 }
 
+// hookReadNow is the clock used to bound reads of the log. Tests may replace it
+// with a coarse clock to match Windows's 15.625 ms tick.
+var hookReadNow = time.Now
+
 // hookReadTime is how long a run may go on reading the log. Its times are zero in
 // a run without a limit.
 type hookReadTime struct {
@@ -400,14 +405,14 @@ func newHookReadTime(ctx context.Context, save float64) hookReadTime {
 	if !limited {
 		return hookReadTime{}
 	}
-	left := time.Until(end)
+	left := end.Sub(hookReadNow())
 	return hookReadTime{last: end.Add(hookPollTime(left) - left), save: end.Add(-time.Duration(float64(left) * save))}
 }
 
 // more reports whether the run may start another read. One that holds messages must
 // also have time for a read like the last, which took took.
 func (t hookReadTime) more(holds bool, took time.Duration) bool {
-	now := time.Now()
+	now := hookReadNow()
 	return t.last.IsZero() || now.Before(t.last) && !(holds && now.Add(took).After(t.save))
 }
 
@@ -415,7 +420,7 @@ func (t hookReadTime) more(holds bool, took time.Duration) bool {
 // request, which took took, how far away the hub is. When the time is too short for
 // this read and another it is a whole page.
 func (t hookReadTime) limit(took time.Duration) int {
-	now := time.Now()
+	now := hookReadNow()
 	if !t.last.IsZero() && (now.Add(took).After(t.last) || now.Add(2*took).After(t.save)) {
 		return hookPageLimit
 	}
@@ -456,6 +461,10 @@ func hookPast(s *hookState, room int, takes func(envelope.Event) bool) func(enve
 // it is here already, and the connection then serves the next read.
 const hookPollRest = 50 * time.Millisecond
 
+// hookPollAfterFunc schedules hookPoll's read timer; tests may replace it to
+// exercise a timer that already fired before its callback ran.
+var hookPollAfterFunc = time.AfterFunc
+
 var errHookPollCut = errors.New("hook poll stopped with what had arrived")
 
 // hookPoll reads one page and decodes the events as they arrive.
@@ -470,14 +479,15 @@ func (a *app) hookPoll(c *client, r hookRead) (hookEvents, error) {
 		wait = min(wait, time.Until(r.by))
 	}
 	var late, arrived atomic.Bool
-	defer time.AfterFunc(wait, func() {
+	timer := hookPollAfterFunc(wait, func() {
 		late.Store(true)
 		if !r.patient || arrived.Load() {
 			stop(errHookPollCut)
 		} else if r.late != nil {
 			r.late()
 		}
-	}).Stop()
+	})
+	defer timer.Stop()
 	var page hookEvents
 	// took leaves out the time until the connection is there: a further read has one.
 	start := time.Now()
@@ -494,9 +504,13 @@ func (a *app) hookPoll(c *client, r hookRead) (hookEvents, error) {
 			time.AfterFunc(hookPollRest, func() { stop(errHookPollCut) })
 		}
 	})
+	stopped := timer.Stop()
 	page.cut = errors.Is(err, errHookPollCut)
+	// Stop returns false when the timer already fired, even if its AfterFunc
+	// goroutine has not yet executed late.Store(true).
+	page.late = wait <= 0 || !stopped || late.Load()
 	if err != nil && !page.cut {
-		return hookEvents{}, err
+		return hookEvents{late: page.late}, err
 	}
 	if page.cut {
 		page.NextCursor = r.after
@@ -1135,17 +1149,28 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			}
 			// The head is saved even when the count runs out of time: a run that
 			// started over each time would never get past a long backlog.
+			start := time.Now()
 			page, e := read(hookRead{})
+			purged := hookPurged(e)
+			if purged {
+				if oldest, ok := oldestCursor(e); ok && !page.late && readTime.more(true, time.Since(start)) {
+					page, e = read(hookRead{after: oldest, by: readTime.save})
+				}
+			}
 			if e != nil && !hookPurged(e) {
 				return e
 			}
 			// The backlog is counted here, not shown, so --auto-ack must not
 			// cover it until it has been displayed or acked.
-			s.BacklogClear = displayVerified && e == nil && backlogDisplayed(page, "", s.Displayed)
-			if e == nil {
-				if count, _ := page.unread(s); count > 0 || page.more {
-					output = hookSummary(hint, count, page.more)
-				}
+			s.BacklogClear = displayVerified && !purged && e == nil && backlogDisplayed(page, "", s.Displayed)
+			// On a principal-wide stream (or when the caller could not be verified
+			// as a single peer), details.oldest_cursor is the highest retention
+			// floor across peers, so other peers may still hold deliveries below it.
+			lowerBound := page.more || purged && a.as == "" && !strings.HasPrefix(id.Caller, "peer_")
+			if e != nil {
+				output = hookSummary(hint, 0, true)
+			} else if count, _ := page.unread(s); count > 0 || lowerBound {
+				output = hookSummary(hint, count, lowerBound)
 			}
 			s.PollCursor = head.NextCursor
 			return finish(s)
@@ -1259,8 +1284,8 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				break // what is left comes first in the next run
 			}
 			// A full page says nothing about what follows it: receipts can lie between
-			// two messages. One that was cut used up the time.
-			if page.cut || !readTime.more(len(items) > 0, page.took) {
+			// two messages. One that was cut or ran past its share used up the time.
+			if page.cut || page.late || !readTime.more(len(items) > 0, page.took) {
 				s.PollShort = true
 				break
 			}
