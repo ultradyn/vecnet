@@ -946,8 +946,11 @@ func TestHookFirstRunPurgedCountSeedsHead(t *testing.T) {
 		fmt.Fprint(w, `{"error":{"code":"cursor_purged","details":{"oldest_cursor":"e0.5"}}}`)
 	})
 	out, _ := runHook(t, env, "--event", "user-prompt", "--auto-ack")
-	if s := readHookState(t, path); out != "" || s.PollCursor != "e1.900" || len(s.Shown) != 0 {
-		t.Fatalf("purged first run: out=%q state=%+v", out, s)
+	if got := contextOf(t, out); got != hookSummary(newHookHint("p", "", env["VECNET_CONFIG"]), 0, true) {
+		t.Fatalf("purged first run summary=%q", got)
+	}
+	if s := readHookState(t, path); s.PollCursor != "e1.900" || s.BacklogClear || len(s.Shown) != 0 {
+		t.Fatalf("purged first run: state=%+v", s)
 	}
 }
 func TestHookInvalidFieldsAndKinds(t *testing.T) {
