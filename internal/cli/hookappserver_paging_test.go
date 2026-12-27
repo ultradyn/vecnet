@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -315,6 +316,82 @@ func TestHookAppServerNoNewerMessageBeforeOneThatWaits(t *testing.T) {
 	f.answerWith(nil)
 	got, _, _ = f.run(t, "c3", "wake,wake_idle")
 	appHookIDs(t, got, "dly_3", "dly_4", "dly_5")
+}
+
+// setCoarseHookReadClock steps hookReadNow in ticks of step, anchored at its
+// first reading, so a test does not depend on wall-clock phase.
+func setCoarseHookReadClock(t *testing.T, step time.Duration) {
+	t.Helper()
+	previous := hookReadNow
+	var mu sync.Mutex
+	var base time.Time
+	hookReadNow = func() time.Time {
+		now := time.Now()
+		mu.Lock()
+		defer mu.Unlock()
+		if base.IsZero() {
+			base = now
+		}
+		return base.Add((now.Sub(base) / step) * step)
+	}
+	t.Cleanup(func() { hookReadNow = previous })
+	awaitHookWorkers(t)
+}
+
+// With Windows's 15.625 ms clock, the cut timer can fire before hookReadNow
+// advances past t.last. A cut replay page with claimed deliveries or a purged
+// cursor must still end the claim's reading so newer messages never overtake
+// waiting replays.
+func TestHookAppServerCutReplayStopsUnderCoarseClock(t *testing.T) {
+	const step = 15625 * time.Microsecond
+	const cutAfter = 16*step + time.Millisecond // 251 ms: 1 ms past tick 16, 14.625 ms before tick 17
+
+	t.Run("claimed deliveries", func(t *testing.T) {
+		f := newAppHookFixture(t)
+		for range 4 {
+			f.add(t, "wake_idle", "when idle", "")
+		}
+		f.run(t, "c1", "wake")
+		f.add(t, "wake", "new", "")
+		f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+			if n == 1 {
+				hookPartOf(w, r, f.events, 2)
+			}
+			return n == 1
+		})
+		setCoarseHookReadClock(t, step)
+		got, out := f.runCut(t, cutAfter, "c2", "wake,wake_idle")
+		appHookIDs(t, got, "dly_1", "dly_2")
+		if s := f.state(t); !got.Again || got.More != 2 || len(f.asked) != 1 || s.AppCursor != "e1.4" || len(s.Replay) != 2 {
+			t.Fatalf("output=%q state=%+v polls=%q", out, s, f.asked)
+		}
+		f.answerWith(nil)
+		got, _, _ = f.run(t, "c3", "wake,wake_idle")
+		appHookIDs(t, got, "dly_3", "dly_4", "dly_5")
+	})
+
+	t.Run("moved cursor after purged replay", func(t *testing.T) {
+		f := newAppHookFixture(t)
+		f.add(t, "hold", "not the replay", "")
+		f.add(t, "wake_idle", "waiting", "")
+		f.add(t, "wake", "new", "")
+		f.seed(t, `{"poll_cursor":"e1.0","app_cursor":"e1.2","replay":[{"ID":"dly_gone","After":"purged","Priority":"wake"},{"ID":"dly_2","After":"e1.0","Priority":"wake_idle"}]}`)
+		f.purged["purged"] = true
+		f.answerWith(func(n int, w http.ResponseWriter, r *http.Request) bool {
+			if n == 2 {
+				hookPartOf(w, r, f.events, 1) // only the hold event arrives before the cut
+			}
+			return n == 2
+		})
+		setCoarseHookReadClock(t, step)
+		got, out := f.runCut(t, cutAfter, "c1", "wake,wake_idle")
+		if s := f.state(t); !got.Again || got.Retry || len(got.Deliveries) != 0 || len(f.asked) != 2 || s.AppCursor != "e1.2" || len(s.Replay) != 1 || s.Replay[0].ID != "dly_2" {
+			t.Fatalf("output=%q state=%+v polls=%q", out, s, f.asked)
+		}
+		f.answerWith(nil)
+		got, _, _ = f.run(t, "c2", "wake,wake_idle")
+		appHookIDs(t, got, "dly_2", "dly_3")
+	})
 }
 
 // Every answer takes as long as over a distant hub. Whatever a claim has time for,

@@ -495,9 +495,16 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 				}
 				after = ev.Cursor
 			}
+			// A read that reached its time limit used up the share for reading, even
+			// if a coarse clock has not ticked past t.last yet. Leave the empty-work
+			// case alone so a claim can still get past a missing replay reference.
+			if page.late && (len(claimed) > 0 || moved) {
+				waiting = true
+				break
+			}
 		}
 		// Saving the claims comes before a look at the newer messages.
-		if waiting || len(claimed) > 0 && !mayRead() {
+		if waiting || (len(claimed) > 0 || moved) && !mayRead() {
 			return finish(true)
 		}
 		// A whole page is read up to one message more than the claim can still take.
@@ -586,7 +593,7 @@ func (a *app) hookAppServer(o opts, afterPoll func(), publish func([]byte) error
 			if page.NextCursor == start && !page.cut {
 				page.more = false // a full page that leads nowhere: another claim would get it too
 			}
-			if page.cut || len(claimed) == hookMaxItems || !page.more || !mayRead() {
+			if page.cut || page.late || len(claimed) == hookMaxItems || !page.more || !mayRead() {
 				break
 			}
 			after = page.NextCursor
