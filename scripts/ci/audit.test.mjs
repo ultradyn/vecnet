@@ -59,7 +59,7 @@ test('actual publication command caps fit the tag reserve and remain below60s',(
  assert.ok(sourceScopes.node.some(folder=>'.github/workflows/release.yml'.startsWith(folder+'/')),'Windows node source archive must include the workflow audited here');
  const accept=workflow.slice(workflow.indexOf('\n  accept:'));
  const npm=accept.match(/run: node scripts\/ci\/budget\.mjs (\d+) node scripts\/npm\/release\.mjs publish\b/);
- const github=accept.match(/run: node scripts\/ci\/budget\.mjs (\d+) bash scripts\/ci\/github-release\.sh\b/);
+ const github=accept.match(/run: node scripts\/ci\/budget\.mjs (\d+) node scripts\/ci\/github-release\.mjs\b/);
  assert.ok(npm,'accept must own the real npm publication command');
  assert.ok(github,'accept must own GitHub Release creation');
  assert.equal(Number(npm[1]),40000,'npm upload needs more than the failed14s cap');
