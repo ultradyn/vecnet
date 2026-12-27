@@ -196,8 +196,8 @@ policy, not assuming the cold Release bin will pass or meet the budget.
 
 Each platform's consumers wait only for its matching producer, not the
 slowest of all three compile jobs. YAML step/strategy anchors share identical
-commands, not coverage exceptions. There are 35 executed jobs including acceptance
-(34 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
+commands, not coverage exceptions. There are 45 executed jobs including acceptance
+(44 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
 in 351s, with a 60s Linux Node artifact download and a failing ARM Go group.
 The critical path was ARM Go lane 4, then acceptance; Linux Go started up to
 49s after its producer and also finished late. Replaying the same R12 PASS
@@ -260,10 +260,10 @@ registration fails closed for review, not silently losing coverage. Each child
 reports registered/selected counts and file elapsed time; all errors drain the
 other worker and propagate. E2E files retain original whole-file grouping.
 
-The web UI tests (`internal/ui/jstest/`) run as one step of the Linux Node job.
-The Windows Node jobs share its step list but skip that step: the UI is plain
-JavaScript and the same on every platform. It needs no job of its own, so the
-job count is unchanged.
+The web UI tests (`internal/ui/jstest/`) run in their own Linux job
+(`test-node-ui (ubuntu-24.04)`) with no upstream dependency, using the idle
+runners beside `target` and `test-compile-*`. The UI is plain JavaScript and
+the same on every platform, so Windows does not repeat it.
 
 Four independent target builds produce exact-source/version/toolchain/hash
 receipts and all eight CLI/hub binaries. Node/E2E reuse those fresh matching
@@ -574,11 +574,15 @@ workers; the current hosted ordinary pool is documented above. Producer compilat
 and all time/coverage/source gates are unchanged. Full native acceptance is
 required; these focused comparisons do not establish the overall300s budget.
 
-Node/E2E checkouts retain complete connectors, internal, scripts, docs/protocol
-and npm directories plus root files. Discovery still sees all connector test
+Connector and E2E checkouts retain `connectors`, `docs/protocol`,
+`internal/envelope`, `npm` and `scripts` plus root files (and `.github/workflows`
+in `test-node-windows-*`). `test-node-linux` checks out `.github/workflows`,
+`connectors`, `npm` and `scripts`; `test-node-ui` retains `connectors`,
+`docs/protocol`, `internal` and `scripts` because its contract tests read
+fixtures across `internal/` subpackages. Discovery still sees all connector test
 files, backend fixtures, embedded protocol schemas and cross-platform scripts;
-unrelated documentation screenshots are omitted from these consumers. Target
-producers retain cmd, internal, connectors, scripts/ci, scripts/npm and npm,
+unrelated Go packages and documentation screenshots are omitted from connector
+consumers. Target producers retain cmd, internal, connectors, scripts/ci, scripts/npm and npm,
 including the Go package that embeds connector assets. Test producers retain bench, cmd,
 internal, connectors, docs/protocol, scripts/ci and scripts/npm. Every Go package
 and embedded asset remains present, and the source archive still selects from
@@ -600,37 +604,51 @@ source checkout's `.git` directory is not required by the native Go tests.
 Windows Go consumers use the runner's existing Node for this plain JavaScript
 source restore, then `native-node.mjs` selects a cached canonical Node 24 and
 verifies its actual version, native architecture and platform before publishing
-PATH. This avoids npm/yarn version discovery in jobs that only require Node.
-A missing or mismatched cache fails explicitly. Earlier unloaded measurements
-were 8–9s for selection versus 6–7s for setup-node; R23's critical setup-node
-steps took 29s and 22s. The change targets that startup variance and does not
-establish a median speedup or a successful overall budget.
+PATH. `test-node-ui`, `test-node-linux-extra`, `test-node-windows-extra` and
+`test-e2e` (like `accept` and Windows package tests) use the same selector,
+while `test-node-linux` and `test-node-windows-*` keep `actions/setup-node` for
+their npm guard tests. This avoids npm/yarn version discovery in jobs that only
+require Node. A missing or mismatched cache fails explicitly. Earlier unloaded
+measurements were 8–9s for selection versus 6–7s for setup-node; R23's critical
+setup-node steps took 29s and 22s. The change targets that startup variance and
+does not establish a median speedup or a successful overall budget.
 
-On Linux, Node groups 0 to 4 run in `test-node-linux` with the helper guards
-and web UI tests, groups 5 to 7 run in `test-node-linux-extra` (which waits on
-`target` and `build` so it queues behind the Go test wave), and groups 8 to 11
-follow the four E2E groups. On Windows x64, groups 0 to 4 run with the guards
-and groups 5 to 11 follow E2E. On Windows ARM64, groups 0 to 5 run with the
-guards and groups 6 to 11 follow E2E. There were four groups until 2026-12-26,
-when a slow Linux runner took 50 of the 53 seconds for one, five until
-2026-12-27, when one ran out of time (run 52041830589), and six until
-2026-12-28, when a slow Windows x64 runner cut off group 3 of 6 at 51.5s
-(run 52146757493) and a slow Linux `test-e2e` job stretched run 52146024279 to
-278s. R26's previous x64 layout put all
-four Node groups after E2E, producing a 209s job and the final test completion
-at +314s. Returning groups 0 and 1 to the Node job moves 52s in that fixed
-duration comparison; package eligibility also moves later and runner queues
-still require native measurement. All groups,
-platforms, shards and assertions remain admitted once, and `audit.mjs` enforces
-every required Node/E2E job name and completed group step alongside the Go
-lanes. Actual native completion below 300 seconds and individual steps below
-60 seconds are still required.
+On Linux, `test-node-linux` (helper guards and offline Codex busy tests),
+`test-node-ui` (web UI tests) and five two-group `test-node-linux-extra` jobs
+(groups 0 to 9) run with no upstream dependency, using runners that otherwise
+sit idle beside `target` and `test-compile-*`. Only
+`connectors/launcher/test/windows-platform.test.ts` invokes `vecnet` during
+Linux connector unit tests; `node-schedule.mjs` pins it on Linux to the groups
+of `test-e2e (ubuntu-24.04)` (groups 10 and 11), which still installs the fresh
+`native-linux-x64` binary. On Windows x64, groups 0 and 1 run in
+`test-node (windows-2025)` with the guards, groups 2 to 7 run in three
+two-group `test-node-windows-extra` jobs, and groups 8 to 11 follow E2E. On
+Windows ARM64, groups 0 to 3 run in `test-node (windows-11-arm)` with the
+guards, groups 4 to 7 run in two two-group `test-node-windows-extra` jobs, and
+groups 8 to 11 follow E2E. There were four groups until 2026-12-26, when a slow
+Linux runner took 50 of the 53 seconds for one, five until 2026-12-27, when one
+ran out of time (run 52041830589), and six until 2026-12-28, when a slow
+Windows x64 runner cut off group 3 of 6 at 51.5s (run 52146757493) and a slow
+Linux `test-e2e` job stretched run 52146024279 to 278s. Moving to twelve groups
+left `test-e2e (windows-2025)`, `test-e2e (windows-11-arm)` and
+`test-node (windows-11-arm)` long enough that preflight audit started around
+248–251s (runs 52159579456, 52160742165 and 52161336309), past the 239s cutoff
+needed by the 61s tag publication reserve. Moving non-binary Linux jobs to
+Wave 1 leaves only six jobs waiting on `target` (`build`, `test-e2e` on three
+runners, and the two Windows `test-node` jobs), so 14 of the 15 Go lanes can
+start immediately at 20 concurrent runners instead of 13. All groups, platforms,
+shards and assertions remain admitted once, and `audit.mjs` enforces every
+required Node/E2E job name and completed group step alongside the Go lanes.
+Actual native completion below 300 seconds and individual steps below 60 seconds
+are still required.
 
-The three Node platform jobs keep identical steps but expose completion
-milestones for package admission. Windows package gates wait for build, all
-three Go test producers and x64 Node completion, so every Go lane is eligible
-before Windows package gates claim runner slots. Linux package gates wait only
-for build, letting the two short Linux package jobs run in the idle window
-before the Go test wave instead of racing with it. Actual GitHub allocation,
-full native correctness and the strict overall budget remain required; the
-dependency graph does not guarantee a queue order.
+The two Windows `test-node` jobs share `&node-windows-steps` (with groups 2 and
+3 gated to ARM64) and expose the short x64 completion milestone (~102–124s).
+Both `test-artifact-windows` and `test-node-windows-extra` wait for `build`,
+all three Go test producers and `test-node-windows-x64`, so every Go lane
+enters the queue ahead of them even on cold-compile runs (where `test-compile-*`
+can finish ~20s after `build`). Linux package gates wait only for `build`,
+letting the two short Linux package jobs run before the Go test wave peaks
+instead of racing with it. Actual GitHub allocation, full native correctness
+and the strict overall budget remain required; the dependency graph does not
+guarantee a queue order.
