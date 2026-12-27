@@ -2223,3 +2223,249 @@ func TestLauncherRepairKeepsStoppedLauncherNoteAcrossBackgroundPasses(t *testing
 		})
 	}
 }
+
+// One launcher produces one note per repair pass even when multiple projects
+// enroll it, keeping the first note; two launchers still produce two notes.
+func TestLauncherRepairNotePerLauncherAcrossProjects(t *testing.T) {
+	enrollSecondProject := func(t *testing.T, a *app, proj1, proj2 string, art localArtifact) {
+		t.Helper()
+		var meta launcherManaged
+		if err := json.Unmarshal(launcherTestRead(t, art.Path), &meta); err != nil {
+			t.Fatal(err)
+		}
+		roots := append(append([]string(nil), meta.ProjectRoots...), proj2)
+		slices.Sort(roots)
+		meta.ProjectRoots = roots
+		if err := os.WriteFile(art.Path, launcherManagedJSON(meta), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, pr := range []string{proj1, proj2} {
+			w := *a
+			w.localProjectRoot = pr
+			if _, err := w.observeLocalProject(meta.Version, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.registerLocalArtifactForProject(pr, art.Path, "launcher-profile", meta.Version, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		wasActive bool
+		wantFirst string
+	}{
+		{name: "failed", wasActive: true, wantFirst: "because it had failed"},
+		{name: "stopped_while_pending", wasActive: true, wantFirst: "stays stopped"},
+		{name: "already_stopped", wasActive: false, wantFirst: "is enabled but not running"},
+	} {
+		t.Run("one_launcher_two_projects/"+tc.name, func(t *testing.T) {
+			localPolicyBudget(t)
+			f, a, proj1, art, state := launcherUpgradeFixture(t, tc.wasActive)
+			proj2 := t.TempDir()
+			if err := os.Chmod(proj2, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			enrollSecondProject(t, a, proj1, proj2, art)
+
+			write := func(name, val string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(state, name), []byte(val), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run := func(args ...string) (int, string, string) {
+				t.Helper()
+				var out, errs bytes.Buffer
+				code := RunContext(t.Context(), args, strings.NewReader(""), &out, &errs, func(k string) string { return f.env[k] })
+				return code, out.String(), errs.String()
+			}
+
+			write("enabled", "enabled")
+			switch tc.name {
+			case "failed":
+				write("active", "failed")
+			case "stopped_while_pending":
+				launcherTestOnRestart(t, state, "fail-reload", "")
+				if code, _, _ := run("repair", "--background"); code == 0 {
+					t.Fatal("expected fail-reload to leave pending repair")
+				}
+				os.Remove(filepath.Join(state, "fail-reload"))
+				write("active", "inactive")
+			case "already_stopped":
+				write("active", "inactive")
+			}
+
+			// Pass 1: upgrade finishes while stopped; first note wins, one line total.
+			if code, out, errs := run("repair", "--background"); code != 0 {
+				t.Fatalf("first repair exit %d: stdout=%q stderr=%q", code, out, errs)
+			}
+			code, status1, errs := run("repair", "--status")
+			if code != 0 {
+				t.Fatalf("first status exit %d: %s", code, errs)
+			}
+			if n := strings.Count(status1, "launcher install --write --start"); n != 1 {
+				t.Fatalf("pass 1: want 1 start command line for 1 launcher across 2 projects, got %d:\n%s", n, status1)
+			}
+			if !strings.Contains(status1, tc.wantFirst) {
+				t.Fatalf("pass 1: want first note %q in:\n%s", tc.wantFirst, status1)
+			}
+			if tc.name != "already_stopped" && strings.Contains(status1, "is enabled but not running") {
+				t.Fatalf("pass 1: second project overwrote or added steady-state note:\n%s", status1)
+			}
+
+			// Pass 2: steady-state background repair keeps one line for that launcher.
+			if code, out, errs := run("repair", "--background"); code != 0 {
+				t.Fatalf("second repair exit %d: stdout=%q stderr=%q", code, out, errs)
+			}
+			code, status2, errs := run("repair", "--status")
+			if code != 0 {
+				t.Fatalf("second status exit %d: %s", code, errs)
+			}
+			if n := strings.Count(status2, "launcher install --write --start"); n != 1 {
+				t.Fatalf("pass 2: want 1 kept start command line, got %d:\n%s", n, status2)
+			}
+			if !strings.Contains(status2, "is enabled but not running") {
+				t.Fatalf("pass 2: want kept stopped note in:\n%s", status2)
+			}
+		})
+	}
+
+	t.Run("two_launchers_two_projects_keep_two_lines", func(t *testing.T) {
+		localPolicyBudget(t)
+		localPolicyVersion(t, "0.2.8")
+		f, a, proj1, art1, state := launcherRepairFixture(t, true)
+		proj2 := t.TempDir()
+		if err := os.Chmod(proj2, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		// Add a second launcher profile to the same config and install it at 0.2.8.
+		cfg, err := loadConfig(f.env["VECNET_CONFIG"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Profiles["launcher/second"] = cfg.Profiles["launcher/test"]
+		if err := saveConfig(f.env["VECNET_CONFIG"], cfg); err != nil {
+			t.Fatal(err)
+		}
+		run := func(args ...string) (int, string, string) {
+			t.Helper()
+			var out, errs bytes.Buffer
+			code := RunContext(t.Context(), args, strings.NewReader(""), &out, &errs, func(k string) string { return f.env[k] })
+			return code, out.String(), errs.String()
+		}
+		// Temporarily accept install's systemctl calls cleanly.
+		if err := os.WriteFile(filepath.Join(f.env["PATH"], "systemctl"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		setup2 := append([]string{"--net", "launcher/second", "launcher"}, append(f.setup, "--write")...)
+		if code, _, errs := run(setup2...); code != 0 {
+			t.Fatalf("setup second launcher exit %d: %s", code, errs)
+		}
+		source := launcherTestSource(t)
+		if code, _, errs := run("--net", "launcher/second", "launcher", "install", "--source", source, "--vecnet-bin", filepath.Join(f.env["PATH"], "vecnet"), "--write"); code != 0 {
+			t.Fatalf("install second launcher exit %d: %s", code, errs)
+		}
+		projects, err := a.localProjects()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var art2 localArtifact
+		for _, p := range projects {
+			for _, v := range p.Artifacts {
+				if v.Kind == "launcher-profile" && v.Path != art1.Path {
+					art2 = v
+				}
+			}
+		}
+		if art2.Path == "" {
+			t.Fatal("second launcher artifact not registered")
+		}
+		var meta2 launcherManaged
+		if err := json.Unmarshal(launcherTestRead(t, art2.Path), &meta2); err != nil {
+			t.Fatal(err)
+		}
+		meta2.SourceDefault = true
+		if err := os.WriteFile(art2.Path, launcherManagedJSON(meta2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Enroll both projects in both launchers.
+		enrollSecondProject(t, a, proj1, proj2, art1)
+		enrollSecondProject(t, a, proj1, proj2, art2)
+
+		unit1, unit2 := filepath.Base(f.paths.Unit), filepath.Base(meta2.UnitPath)
+		unitsDir := filepath.Dir(f.paths.Unit)
+		writeUnit := func(unitName, field, val string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(state, unitName+"."+field), []byte(val), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeUnit(unit1, "enabled", "enabled")
+		writeUnit(unit1, "active", "failed")
+		writeUnit(unit2, "enabled", "enabled")
+		writeUnit(unit2, "active", "inactive")
+
+		script := fmt.Sprintf(`#!/bin/sh
+state=%s
+units=%s
+case "$2" in
+ show)
+  u="$3"
+  unit="$units/$u"
+  active=$(/bin/cat "$state/$u.active")
+  printf 'LoadState=loaded\nActiveState=%%s\n' "$active"
+  if [ "$active" = active ]; then echo SubState=running; elif [ "$active" = failed ]; then echo SubState=failed; else echo SubState=dead; fi
+  printf 'UnitFileState=%%s\nFragmentPath=%%s\nDropInPaths=\n' "$(/bin/cat "$state/$u.enabled")" "$unit"
+  command=$(/bin/sed -n 's/^ExecStart=//p' "$unit" | /bin/sed 's/"//g')
+  node=${command%%%% *}
+  printf 'ExecStart={ path=%%s ; argv[]=%%s ; ignore_errors=no ; }\n' "$node" "$command"
+  if [ "$active" = active ]; then echo "MainPID=$$"; else echo MainPID=0; fi
+  echo Result=success
+  ;;
+ daemon-reload) ;;
+ reset-failed)
+  u="$3"
+  if [ "$(/bin/cat "$state/$u.active")" = failed ]; then printf inactive > "$state/$u.active"; fi
+  ;;
+ *) exit 1 ;;
+esac
+`, shellLauncherTestQuote(state), shellLauncherTestQuote(unitsDir))
+		if err := os.WriteFile(filepath.Join(f.env["PATH"], "systemctl"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		localVersion = "0.3.0"
+		// Pass 1: upgrade both launchers; 2 projects each, still 2 lines total (1 per launcher).
+		if code, out, errs := run("repair", "--background"); code != 0 {
+			t.Fatalf("pass 1 repair exit %d: stdout=%q stderr=%q", code, out, errs)
+		}
+		code, status1, errs := run("repair", "--status")
+		if code != 0 {
+			t.Fatalf("pass 1 status exit %d: %s", code, errs)
+		}
+		if n := strings.Count(status1, "launcher install --write --start"); n != 2 {
+			t.Fatalf("pass 1: want 2 lines for 2 launchers, got %d:\n%s", n, status1)
+		}
+		if !strings.Contains(status1, "launcher launcher/test is stopped, and its upgrade") || !strings.Contains(status1, "launcher launcher/second is enabled but not running") {
+			t.Fatalf("pass 1: unexpected notes for two launchers:\n%s", status1)
+		}
+
+		// Pass 2: steady-state background repair keeps 2 lines (1 per launcher).
+		if code, out, errs := run("repair", "--background"); code != 0 {
+			t.Fatalf("pass 2 repair exit %d: stdout=%q stderr=%q", code, out, errs)
+		}
+		code, status2, errs := run("repair", "--status")
+		if code != 0 {
+			t.Fatalf("pass 2 status exit %d: %s", code, errs)
+		}
+		if n := strings.Count(status2, "launcher install --write --start"); n != 2 {
+			t.Fatalf("pass 2: want 2 kept lines for 2 launchers, got %d:\n%s", n, status2)
+		}
+		if !strings.Contains(status2, "launcher launcher/test is enabled but not running") || !strings.Contains(status2, "launcher launcher/second is enabled but not running") {
+			t.Fatalf("pass 2: unexpected kept notes for two launchers:\n%s", status2)
+		}
+	})
+}

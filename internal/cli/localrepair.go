@@ -678,6 +678,7 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 	installed := map[string]string{}
 	reported := map[string]bool{} // hook files whose failure names the command that fixes them
 	down := map[string]error{}    // launchers that this pass has restarted in vain
+	noted := map[string]string{}  // first note emitted per launcher in this pass, by art.Path
 	named := map[string]bool{}
 	keep := func(art localArtifact, version string) {
 		if !named[art.Path] {
@@ -749,6 +750,11 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 					worker.localProjectRoot = p.Root
 					worker.stdout, worker.stderr = io.Discard, io.Discard
 					worker.repairNote = func(note string) {
+						if prev, ok := noted[art.Path]; ok {
+							said = joinLocalReasons(said, prev)
+							return
+						}
+						noted[art.Path] = note
 						said = joinLocalReasons(said, note)
 						if a.repairNote != nil {
 							a.repairNote(note)
