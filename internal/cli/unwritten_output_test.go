@@ -14,16 +14,16 @@ import (
 )
 
 var (
-	notifyIDRE  = regexp.MustCompile(`ntf_[0-9A-HJKMNP-TV-Z]+`)
-	whsecRE     = regexp.MustCompile(`whsec_[A-Za-z0-9+/=_-]+`)
-	groupIDRE   = regexp.MustCompile(`grp_[0-9A-HJKMNP-TV-Z]+`)
-	msgIDRE     = regexp.MustCompile(`msg_[0-9A-HJKMNP-TV-Z]+`)
-	thrIDRE     = regexp.MustCompile(`thr_[0-9A-HJKMNP-TV-Z]+`)
-	noticeIDRE  = regexp.MustCompile(`ntc_[0-9A-HJKMNP-TV-Z]+`)
-	peerIDRE    = regexp.MustCompile(`peer_[0-9A-HJKMNP-TV-Z]+`)
-	peerSecRE   = regexp.MustCompile(`vn_peer_[A-Za-z0-9_-]+`)
-	enrolTokRE  = regexp.MustCompile(`vn_enrol_[A-Za-z0-9_-]+`)
-	linkCodeRE  = regexp.MustCompile(`[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}`)
+	notifyIDRE = regexp.MustCompile(`ntf_[0-9A-HJKMNP-TV-Z]+`)
+	whsecRE    = regexp.MustCompile(`whsec_[A-Za-z0-9+/=_-]+`)
+	groupIDRE  = regexp.MustCompile(`grp_[0-9A-HJKMNP-TV-Z]+`)
+	msgIDRE    = regexp.MustCompile(`msg_[0-9A-HJKMNP-TV-Z]+`)
+	thrIDRE    = regexp.MustCompile(`thr_[0-9A-HJKMNP-TV-Z]+`)
+	noticeIDRE = regexp.MustCompile(`ntc_[0-9A-HJKMNP-TV-Z]+`)
+	peerIDRE   = regexp.MustCompile(`peer_[0-9A-HJKMNP-TV-Z]+`)
+	peerSecRE  = regexp.MustCompile(`vn_peer_[A-Za-z0-9_-]+`)
+	enrolTokRE = regexp.MustCompile(`vn_enrol_[A-Za-z0-9_-]+`)
+	linkCodeRE = regexp.MustCompile(`[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}`)
 )
 
 // Every command that creates or prints an id or secret exits 1 when stdout
@@ -199,7 +199,7 @@ func TestUnwrittenOutputExitsOneAndExplainsWorkDone(t *testing.T) {
 				dir := t.TempDir()
 				cfg := filepath.Join(dir, "config.toml")
 				envMap := map[string]string{
-					"VECNET_CONFIG":            cfg,
+					"VECNET_CONFIG":              cfg,
 					"VECNET_ALLOW_INSECURE_HTTP": "1",
 				}
 				getenv := func(k string) string { return envMap[k] }
@@ -433,11 +433,11 @@ func TestAgentAddWriteErrCommandsWorkAsPrinted(t *testing.T) {
 
 	wantNetFlag := "--net 'op'\"'\"'s'"
 	cases := []struct {
-		name      string
-		kind      string
-		extra     []string
-		wantSub   []string // expected subcommand keywords across printed commands
-		checkOut  func(t *testing.T, cmd, out string)
+		name     string
+		kind     string
+		extra    []string
+		wantSub  []string // expected subcommand keywords across printed commands
+		checkOut func(t *testing.T, cmd, out string)
 	}{
 		{
 			name:    "session",
