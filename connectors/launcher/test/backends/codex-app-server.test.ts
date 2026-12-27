@@ -3213,11 +3213,12 @@ test('an unsure follow-up after skipping the launch prompt reports policy refusa
 
   // 2. End-to-end daemonHarness: skipLaunchPrompt dispatches a follow-up before streamRetry runs turns(withoutPrompt).
   const s = await daemonHarness(t), { f, h } = s;
+  // Unreadable from the start: after one good look at the history the launcher would send the lost prompt again, and the follow-up would not wait.
+  f.daemon.setMethodUnavailable('thread/turns/list', { code: -32603, message: 'broken' });
   f.daemon.failNext('turn/start', 'drop');
   const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
   await h.push('delivery', first);
   await until(() => h.statuses(jobId).length === 2, 'running job');
-  f.daemon.setMethodUnavailable('thread/turns/list', { code: -32603, message: 'broken' });
   await s.restart();
 
   const d = message(thread, REQUESTER, 'follow-up after skipped launch');
