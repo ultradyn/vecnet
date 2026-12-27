@@ -242,7 +242,7 @@ func (a *app) noteLostAgentSubmit(id string, err error) error {
 }
 
 // agentRecoveryHint is the copy-paste status command and the same-id retry.
-// The selected profile (--net, else VECNET_PROFILE) is single-quoted into
+// The selected profile (--net, else VECNET_PROFILE) is quoted into
 // both so a later run does not refuse or query another hub. A value that
 // cannot be quoted safely is not interpolated; the operator must pass the
 // original --net selection.
@@ -276,6 +276,15 @@ func (a *app) commandSelection() (flags, missing string) {
 	return flags, missing
 }
 
+// commandWord is value as one word of a suggested command, or name in its place when it
+// cannot be quoted, and then missing says what to put there.
+func commandWord(value, name string) (word, missing string) {
+	if word, ok := shellQuote(value); ok {
+		return word, ""
+	}
+	return name, "; for " + name + " put " + displayText(value) + " in the quotes of your shell"
+}
+
 // noteAgentReplay says how to replace the one-time output, which a replay
 // leaves out. The first answer may have been lost behind a gateway status that
 // postAgent retried. A connected peer no longer needs it.
@@ -304,11 +313,34 @@ func (a *app) noteAgentReplay(spec onboarding.KindSpec, inputs map[string]any, r
 		res.RequestID, what, vecnet, command, peer, selection)
 }
 
-// shellQuote returns a single-quoted POSIX word. Control characters are
-// refused so the one-line hint cannot embed a break.
-func shellQuote(s string) (string, bool) {
+// shellQuote returns s as one word of a command that vecnet prints for a person to
+// copy: single-quoted for a POSIX shell, and on Windows a word that cmd.exe and
+// PowerShell read alike. Control characters are refused so the one-line hint cannot
+// embed a break, and on Windows what no quotes keep from both shells.
+//
+// It is for arguments. PowerShell runs a quoted program only behind &, which cmd.exe
+// does not take, so printed commands begin with vecnet.
+func shellQuote(s string) (string, bool) { return shellQuoteFor(shellOS, s) }
+
+// shellOS is the system whose shells the printed commands are for; tests choose it.
+var shellOS = runtime.GOOS
+
+var windowsBareWord = regexp.MustCompile(`^[A-Za-z0-9_./:\\][A-Za-z0-9_./:\\-]*$`)
+
+func shellQuoteFor(goos, s string) (string, bool) {
 	if strings.IndexFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
 		return "", false
+	}
+	if goos == "windows" {
+		// PowerShell splits a bare -a.b, drops an empty word and takes typographic
+		// double quotes for plain ones.
+		if windowsBareWord.MatchString(s) {
+			return s, true
+		}
+		if s == "" || strings.ContainsAny(s, "\"%!$`\u201c\u201d\u201e") || strings.HasSuffix(s, `\`) {
+			return "", false
+		}
+		return `"` + s + `"`, true
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'", true
 }
