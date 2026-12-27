@@ -1701,3 +1701,317 @@ func TestPrincipalSubscribeInFlightPeerStop(t *testing.T) {
 		}
 	}
 }
+
+// When an operator removes a subscription while its challenge is in flight,
+// events/subscribe must not verify it, remember its verification, or write an
+// event_subscribe audit entry. If the peer was also stopped or moved, the
+// reply matches a fresh subscribe for that peer; otherwise it reports that the
+// subscription was removed instead of "internal error".
+func TestSubscribeInFlightSubscriptionRemoved(t *testing.T) {
+	ctx := context.Background()
+	principalCases := []struct {
+		name     string
+		alsoStop func(*testing.T, *testhub.Env, string)
+		restore  func(*testing.T, *testhub.Env, string)
+	}{
+		{
+			name: "removed_only",
+		},
+		{
+			name: "removed_and_disabled",
+			alsoStop: func(t *testing.T, env *testhub.Env, peer string) {
+				if err := env.Hub.SetPeerDisabled(ctx, peer, true); err != nil {
+					t.Fatal(err)
+				}
+			},
+			restore: func(t *testing.T, env *testhub.Env, peer string) {
+				if err := env.Hub.SetPeerDisabled(ctx, peer, false); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "removed_and_archived",
+			alsoStop: func(t *testing.T, env *testhub.Env, peer string) {
+				if err := env.Hub.SetPeerArchived(ctx, peer, true); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "removed_and_moved",
+			alsoStop: func(t *testing.T, env *testhub.Env, peer string) {
+				other, _ := env.NewPrincipal("other-owner")
+				if err := env.Hub.MovePeer(ctx, peer, other); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range principalCases {
+		for _, refresh := range []bool{false, true} {
+			for _, move := range []bool{false, true} {
+				label := tc.name + "/new"
+				if refresh {
+					label = tc.name + "/refresh"
+				}
+				if move {
+					label += "/cursor"
+				}
+				t.Run(label, func(t *testing.T) {
+					env := testhub.Start(t)
+					st := events.NewStore(env.Hub)
+					prn, secret := env.NewPrincipal("owner")
+					peer, _, err := env.Hub.AddPeer(ctx, "grokbot", "my-dot", prn)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, sender := env.NewPeer("session", "sender")
+					cb := testhub.NewCallback(t)
+					args := map[string]any{"peer_id": peer}
+
+					if refresh {
+						subscribeOK(t, env, secret, subParams(cb.URL, webhook.NewSecret(), map[string]any{"arguments": args}))
+					}
+					sendPriority(t, env, sender, peer, "msg", "wake")
+
+					var beforeAudits int
+					if err := env.Hub.DB.QueryRow(`SELECT count(*) FROM audit WHERE action = 'event_subscribe'`).Scan(&beforeAudits); err != nil {
+						t.Fatal(err)
+					}
+
+					held, release := make(chan struct{}), make(chan struct{})
+					var first, last sync.Once
+					answerAll := func() { last.Do(func() { close(release) }) }
+					t.Cleanup(answerAll)
+					cb.OnChallenge(func(challenge string, w http.ResponseWriter, _ *http.Request) {
+						first.Do(func() { close(held) })
+						<-release
+						_ = json.NewEncoder(w).Encode(map[string]string{"challenge": challenge})
+					})
+
+					whsec := webhook.NewSecret()
+					extra := map[string]any{"arguments": args}
+					if move {
+						extra["cursor"] = "head"
+					}
+					challenged := letInRPC(t, env, secret, "events/subscribe", subParams(cb.URL, whsec, extra))
+					select {
+					case <-held:
+					case <-time.After(time.Minute):
+						t.Fatal("callback did not receive challenge")
+					}
+
+					inFlight, err := st.Find(ctx, events.KindVecnet, prn, cb.URL, events.Name, args)
+					if err != nil {
+						t.Fatalf("find in-flight sub: %v", err)
+					}
+					if err := st.Remove(ctx, inFlight.ID); err != nil {
+						t.Fatalf("Remove: %v", err)
+					}
+					if tc.alsoStop != nil {
+						tc.alsoStop(t, env, peer)
+					}
+
+					var fresh rpcResp
+					if tc.alsoStop != nil {
+						fresh = rpc2026(t, env, secret, "events/subscribe", subParams(cb.URL+"/fresh", webhook.NewSecret(), map[string]any{"arguments": args}))
+						if fresh.Error == nil {
+							t.Fatalf("fresh subscribe after %s unexpectedly succeeded: %s", tc.name, fresh.Result)
+						}
+					}
+
+					answerAll()
+					got := <-challenged
+					if got.Error == nil {
+						t.Fatalf("subscribe succeeded after removal: %s", got.Result)
+					}
+					if got.Error.Code == mcpserver.ErrInternal {
+						t.Fatalf("got internal error (%+v), must not return internal error", got.Error)
+					}
+					if tc.alsoStop != nil {
+						if got.Error.Code != fresh.Error.Code || got.Error.Message != fresh.Error.Message || errReason(t, got) != errReason(t, fresh) {
+							t.Errorf("error = (%d, %q, reason=%q), want fresh (%d, %q, reason=%q)",
+								got.Error.Code, got.Error.Message, errReason(t, got),
+								fresh.Error.Code, fresh.Error.Message, errReason(t, fresh))
+						}
+					} else {
+						if got.Error.Code != mcpserver.ErrInvalidParams || errReason(t, got) != "subscription_removed" || !strings.Contains(got.Error.Message, "removed") {
+							t.Errorf("removed-only error = (%d, %q, reason=%q), want -32602 subscription_removed",
+								got.Error.Code, got.Error.Message, errReason(t, got))
+						}
+					}
+
+					// No subscription survives and no event_subscribe audit was written.
+					subs, err := st.Active(ctx, env.Now.Now())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(subs) != 0 {
+						t.Errorf("active subscriptions = %d, want 0", len(subs))
+					}
+					var afterAudits int
+					if err := env.Hub.DB.QueryRow(`SELECT count(*) FROM audit WHERE action = 'event_subscribe'`).Scan(&afterAudits); err != nil {
+						t.Fatal(err)
+					}
+					if afterAudits != beforeAudits {
+						t.Errorf("event_subscribe audits = %d, want %d", afterAudits, beforeAudits)
+					}
+
+					// Verification must NOT have been cached: a subsequent subscribe with
+					// the same callback URL and secret must run a new challenge.
+					if tc.alsoStop == nil || tc.restore != nil {
+						if tc.restore != nil {
+							tc.restore(t, env, peer)
+						}
+						challengesBefore := len(cb.Challenges())
+						cb.OnChallenge(nil)
+						subscribeOK(t, env, secret, subParams(cb.URL, whsec, map[string]any{"arguments": args}))
+						if gotC := len(cb.Challenges()); gotC != challengesBefore+1 {
+							t.Errorf("challenges after re-subscribe = %d (was %d); verification was wrongly remembered", gotC, challengesBefore)
+						}
+					}
+				})
+			}
+		}
+	}
+
+	// Peer credential: removed-only reports subscription_removed without caching
+	// or auditing; removed + disabled answers HTTP 401 like a fresh request.
+	t.Run("peer_caller/removed_only", func(t *testing.T) {
+		env := testhub.Start(t)
+		st := events.NewStore(env.Hub)
+		peer, secret := env.NewPeer("session", "solo")
+		cb := testhub.NewCallback(t)
+
+		held, release := make(chan struct{}), make(chan struct{})
+		var first, last sync.Once
+		answerAll := func() { last.Do(func() { close(release) }) }
+		t.Cleanup(answerAll)
+		cb.OnChallenge(func(challenge string, w http.ResponseWriter, _ *http.Request) {
+			first.Do(func() { close(held) })
+			<-release
+			_ = json.NewEncoder(w).Encode(map[string]string{"challenge": challenge})
+		})
+
+		whsec := webhook.NewSecret()
+		challenged := letInRPC(t, env, secret, "events/subscribe", subParams(cb.URL, whsec, nil))
+		select {
+		case <-held:
+		case <-time.After(time.Minute):
+			t.Fatal("callback did not receive challenge")
+		}
+		inFlight, err := st.Find(ctx, events.KindVecnet, peer, cb.URL, events.Name, map[string]any{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Remove(ctx, inFlight.ID); err != nil {
+			t.Fatal(err)
+		}
+		answerAll()
+		got := <-challenged
+		if got.Error == nil || got.Error.Code != mcpserver.ErrInvalidParams || errReason(t, got) != "subscription_removed" {
+			t.Fatalf("peer removed-only = %+v, want -32602 subscription_removed", got.Error)
+		}
+		var audits int
+		if err := env.Hub.DB.QueryRow(`SELECT count(*) FROM audit WHERE action = 'event_subscribe'`).Scan(&audits); err != nil {
+			t.Fatal(err)
+		}
+		if audits != 0 {
+			t.Errorf("event_subscribe audits = %d, want 0", audits)
+		}
+		challengesBefore := len(cb.Challenges())
+		cb.OnChallenge(nil)
+		subscribeOK(t, env, secret, subParams(cb.URL, whsec, nil))
+		if gotC := len(cb.Challenges()); gotC != challengesBefore+1 {
+			t.Errorf("challenges = %d (was %d); verification was wrongly remembered", gotC, challengesBefore)
+		}
+	})
+
+	t.Run("peer_caller/removed_and_disabled", func(t *testing.T) {
+		env := testhub.Start(t)
+		st := events.NewStore(env.Hub)
+		peer, secret := env.NewPeer("session", "solo-stop")
+		cb := testhub.NewCallback(t)
+
+		held, release := make(chan struct{}), make(chan struct{})
+		var first, last sync.Once
+		answerAll := func() { last.Do(func() { close(release) }) }
+		t.Cleanup(answerAll)
+		cb.OnChallenge(func(challenge string, w http.ResponseWriter, _ *http.Request) {
+			first.Do(func() { close(held) })
+			<-release
+			_ = json.NewEncoder(w).Encode(map[string]string{"challenge": challenge})
+		})
+
+		whsec := webhook.NewSecret()
+		raw, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "events/subscribe", "params": subParams(cb.URL, whsec, nil)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := make(chan struct{})
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{Got100Continue: func() { close(in) }}),
+			http.MethodPost, env.URL+"/mcp", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", mcpserver.ProtoCurrent)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		req.Header.Set("Expect", "100-continue")
+		client := &http.Client{Transport: &http.Transport{ExpectContinueTimeout: time.Minute, DisableKeepAlives: true}}
+		statusCh := make(chan int, 1)
+		go func() {
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Errorf("post: %v", err)
+				statusCh <- 0
+				return
+			}
+			defer resp.Body.Close()
+			statusCh <- resp.StatusCode
+		}()
+		select {
+		case <-in:
+		case <-time.After(time.Minute):
+			t.Fatal("hub did not accept request")
+		}
+		select {
+		case <-held:
+		case <-time.After(time.Minute):
+			t.Fatal("callback did not receive challenge")
+		}
+		inFlight, err := st.Find(ctx, events.KindVecnet, peer, cb.URL, events.Name, map[string]any{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Remove(ctx, inFlight.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.Hub.SetPeerDisabled(ctx, peer, true); err != nil {
+			t.Fatal(err)
+		}
+		answerAll()
+		if status := <-statusCh; status != http.StatusUnauthorized {
+			t.Errorf("disabled peer status = %d, want 401", status)
+		}
+		var audits int
+		if err := env.Hub.DB.QueryRow(`SELECT count(*) FROM audit WHERE action = 'event_subscribe'`).Scan(&audits); err != nil {
+			t.Fatal(err)
+		}
+		if audits != 0 {
+			t.Errorf("event_subscribe audits = %d, want 0", audits)
+		}
+		if err := env.Hub.SetPeerDisabled(ctx, peer, false); err != nil {
+			t.Fatal(err)
+		}
+		challengesBefore := len(cb.Challenges())
+		cb.OnChallenge(nil)
+		subscribeOK(t, env, secret, subParams(cb.URL, whsec, nil))
+		if gotC := len(cb.Challenges()); gotC != challengesBefore+1 {
+			t.Errorf("challenges = %d (was %d); verification was wrongly remembered", gotC, challengesBefore)
+		}
+	})
+}

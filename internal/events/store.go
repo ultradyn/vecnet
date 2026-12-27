@@ -143,12 +143,13 @@ func (st *Store) now() time.Time {
 type subscriberKey struct{}
 
 // WithSubscriber ties the writes of an events/subscribe or events/unsubscribe to the
-// credential that asked for it: with this context Upsert, SetCursor, MarkVerifiedAt
-// and Delete write nothing and return auth.ErrUnauthenticated once that credential has
-// ended. For a principal or operator caller, Upsert, SetCursor and MarkVerifiedAt also
-// require the subscription's peer to still exist, be enabled and belong to that
-// principal, returning the same error as Hub.StreamOwners; Delete leaves that check
-// off so a principal can still remove subscriptions for a stopped or moved peer.
+// credential that asked for it: with this context Upsert, SetCursor, MarkVerifiedAt,
+// ClearTruncated, SaveRefreshAdvice and Delete write nothing and return
+// auth.ErrUnauthenticated once that credential has ended. For a principal or
+// operator caller, the subscribe writes also require the subscription's peer to
+// still exist, be enabled and belong to that principal, returning the same error
+// as Hub.StreamOwners; Delete leaves that check off so a principal can still
+// remove subscriptions for a stopped or moved peer.
 func WithSubscriber(ctx context.Context, c auth.Caller) context.Context {
 	return context.WithValue(ctx, subscriberKey{}, c)
 }
@@ -190,7 +191,13 @@ func (st *Store) subscriberStandsForSub(ctx context.Context, tx *sql.Tx, subID s
 	var peerID string
 	if c.Kind == "principal" || c.Kind == "operator" {
 		err := tx.QueryRowContext(ctx, `SELECT peer_id FROM event_subscriptions WHERE sub_id = ?`, subID).Scan(&peerID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, sql.ErrNoRows) {
+			if err := st.hub.Auth.Recheck(ctx, tx, c); err != nil {
+				return err
+			}
+			return ErrNotFound
+		}
+		if err != nil {
 			return fmt.Errorf("events: subscription peer: %w", err)
 		}
 	}
@@ -524,15 +531,22 @@ func (st *Store) MarkVerified(ctx context.Context, id string) error {
 }
 
 // MarkVerifiedAt retains the original verification time when reusing a cached pass.
+// ErrNotFound when id has no row.
 func (st *Store) MarkVerifiedAt(ctx context.Context, id string, verified time.Time) error {
 	now := envelope.FormatTime(st.now())
 	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if err := st.subscriberStandsForSub(ctx, tx, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE event_subscriptions SET verified_at = ?, updated_at = ? WHERE sub_id = ?`, envelope.FormatTime(verified), now, id); err != nil {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE event_subscriptions SET verified_at = ?, updated_at = ? WHERE sub_id = ?`, envelope.FormatTime(verified), now, id)
+		if err != nil {
 			return fmt.Errorf("events: mark verified: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return fmt.Errorf("events: mark verified: %w", err)
+		} else if n == 0 {
+			return ErrNotFound
 		}
 		return nil
 	})
@@ -582,10 +596,16 @@ func (st *Store) SetCursor(ctx context.Context, id string, cur eventlog.Cursor, 
 			 WHERE sub_id=? AND (seq>? OR seq<=? OR parked=1) AND terminal='exhausted' AND body!=''`, id, cur.Seq, floor); err != nil {
 			return fmt.Errorf("events: rearm outbox: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx,
+		res, err := tx.ExecContext(ctx,
 			`UPDATE event_subscriptions SET cursor_epoch = ?, cursor_seq = ?, truncated = 0, updated_at = ? WHERE sub_id = ?`,
-			cur.Epoch, cur.Seq, envelope.FormatTime(st.now()), id); err != nil {
+			cur.Epoch, cur.Seq, envelope.FormatTime(st.now()), id)
+		if err != nil {
 			return fmt.Errorf("events: set cursor: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return fmt.Errorf("events: set cursor: %w", err)
+		} else if n == 0 {
+			return ErrNotFound
 		}
 		return nil
 	})
@@ -631,11 +651,23 @@ func checkReplayAvailable(ctx context.Context, q interface {
 }
 
 // ClearTruncated marks the truncated flag reported to the client.
+// ErrNotFound when id has no row.
 func (st *Store) ClearTruncated(ctx context.Context, id string) error {
-	if _, err := st.DB.ExecContext(ctx, `UPDATE event_subscriptions SET truncated = 0 WHERE sub_id = ?`, id); err != nil {
-		return fmt.Errorf("events: clear truncated: %w", err)
-	}
-	return nil
+	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if err := st.subscriberStandsForSub(ctx, tx, id); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE event_subscriptions SET truncated = 0 WHERE sub_id = ?`, id)
+		if err != nil {
+			return fmt.Errorf("events: clear truncated: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return fmt.Errorf("events: clear truncated: %w", err)
+		} else if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 }
 
 // Pause is the operator's stop for one subscription: nothing more is sent,
@@ -1178,6 +1210,9 @@ func (st *Store) SetRefreshBefore(ctx context.Context, id string, deadline time.
 func (st *Store) SaveRefreshAdvice(ctx context.Context, id string) (time.Time, error) {
 	var deadline time.Time
 	err := st.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if err := st.subscriberStandsForSub(ctx, tx, id); err != nil {
+			return err
+		}
 		interval, err := st.refreshInterval(ctx, tx)
 		if err != nil {
 			return err

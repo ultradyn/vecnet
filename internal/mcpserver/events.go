@@ -365,6 +365,14 @@ func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) 
 		}
 	}
 	failWrite := func(err error) error {
+		if errors.Is(err, events.ErrNotFound) {
+			if _, _, gotPeer, subErr := s.subscriber(ctx, principal, argPeer); subErr != nil {
+				return subErr
+			} else if gotPeer != peer {
+				return invalidReason("not_your_peer", "peer_id is not the peer this account is linked to")
+			}
+			return invalidReason("subscription_removed", "the subscription was removed")
+		}
 		var api *hub.APIError
 		if errors.Is(err, auth.ErrUnauthenticated) || errors.Is(err, hub.ErrPeerDisabled) || errors.As(err, &api) {
 			drop()
@@ -434,7 +442,7 @@ func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) 
 	}
 	if !move && sub.Truncated {
 		if err := s.Events.ClearTruncated(ctx, sub.ID); err != nil {
-			return nil, err
+			return nil, failWrite(err)
 		}
 	}
 	if verify && !cached {
@@ -448,7 +456,7 @@ func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) 
 
 	replay, err := s.Events.ReplayCursor(ctx, sub.ID, cur)
 	if err != nil {
-		return nil, subscriptionReplayError(err)
+		return nil, failWrite(err)
 	}
 	// A purge can commit between validation and replay. Report the newer
 	// owner floor using the existing truncated response, retaining exact outbox copies.
@@ -462,7 +470,7 @@ func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) 
 	// successful subscription replaces the previously returned deadline.
 	refresh, err := s.Events.SaveRefreshAdvice(ctx, sub.ID)
 	if err != nil {
-		return nil, err
+		return nil, failWrite(err)
 	}
 	lifecycle, outcome := "events.refresh", "refreshed"
 	if created {

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/auth"
 	"github.com/XertroV/vecnet/internal/eventlog"
 	"github.com/XertroV/vecnet/internal/events"
 	"github.com/XertroV/vecnet/internal/hub"
@@ -154,4 +155,102 @@ func TestPrincipalSubscriberStands(t *testing.T) {
 			t.Fatalf("missing peer Upsert err = %v, want 403 not_your_peer", err)
 		}
 	})
+}
+
+// MarkVerifiedAt, MarkVerified, SetCursor and ClearTruncated must return
+// ErrNotFound once a subscription row is gone, and still return
+// auth.ErrUnauthenticated when the caller's credential has ended.
+func TestRemovedSubscriptionRefusesWrites(t *testing.T) {
+	ctx := context.Background()
+	env := testhub.Start(t)
+	st := events.NewStore(env.Hub)
+	prn, prnSecret := env.NewPrincipal("owner")
+	peer, _, err := env.Hub.AddPeer(ctx, "grokbot", "dot", prn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller, err := env.Hub.Auth.Resolve(ctx, prnSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subCtx := events.WithSubscriber(ctx, caller)
+	sub, _, err := st.Upsert(subCtx, events.Subscription{
+		PrincipalKind: events.KindVecnet,
+		PrincipalID:   prn,
+		PeerID:        peer,
+		Name:          events.Name,
+		URL:           "https://example.test/removed",
+		Arguments:     map[string]any{"peer_id": peer},
+	}, webhook.NewSecret(), time.Hour, time.Time{})
+	if err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if err := st.Remove(ctx, sub.ID); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+
+	cur := eventlog.Cursor{Epoch: env.Hub.Log.Epoch(), Seq: 1}
+	for label, callCtx := range map[string]context.Context{"with_subscriber": subCtx, "without_subscriber": ctx} {
+		if err := st.MarkVerifiedAt(callCtx, sub.ID, env.Now.Now()); !errors.Is(err, events.ErrNotFound) {
+			t.Errorf("%s MarkVerifiedAt err = %v, want ErrNotFound", label, err)
+		}
+		if err := st.MarkVerified(callCtx, sub.ID); !errors.Is(err, events.ErrNotFound) {
+			t.Errorf("%s MarkVerified err = %v, want ErrNotFound", label, err)
+		}
+		if err := st.SetCursor(callCtx, sub.ID, cur, true); !errors.Is(err, events.ErrNotFound) {
+			t.Errorf("%s SetCursor err = %v, want ErrNotFound", label, err)
+		}
+		if err := st.ClearTruncated(callCtx, sub.ID); !errors.Is(err, events.ErrNotFound) {
+			t.Errorf("%s ClearTruncated err = %v, want ErrNotFound", label, err)
+		}
+	}
+
+	// Revoking the principal's credential still returns ErrUnauthenticated.
+	if _, err := env.Hub.RotatePrincipal(ctx, prn); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkVerifiedAt(subCtx, sub.ID, env.Now.Now()); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Errorf("revoked principal MarkVerifiedAt err = %v, want ErrUnauthenticated", err)
+	}
+	if err := st.SetCursor(subCtx, sub.ID, cur, true); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Errorf("revoked principal SetCursor err = %v, want ErrUnauthenticated", err)
+	}
+
+	// Peer caller: removed sub returns ErrNotFound while enabled, and
+	// ErrUnauthenticated once the peer is disabled.
+	peer2, peer2Secret := env.NewPeer("session", "peer-caller")
+	peerCaller, err := env.Hub.Auth.Resolve(ctx, peer2Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerCtx := events.WithSubscriber(ctx, peerCaller)
+	sub2, _, err := st.Upsert(peerCtx, events.Subscription{
+		PrincipalKind: events.KindVecnet,
+		PrincipalID:   peer2,
+		PeerID:        peer2,
+		Name:          events.Name,
+		URL:           "https://example.test/removed-peer",
+		Arguments:     map[string]any{},
+	}, webhook.NewSecret(), time.Hour, time.Time{})
+	if err != nil {
+		t.Fatalf("peer Upsert: %v", err)
+	}
+	if err := st.Remove(ctx, sub2.ID); err != nil {
+		t.Fatalf("Remove sub2: %v", err)
+	}
+	if err := st.MarkVerifiedAt(peerCtx, sub2.ID, env.Now.Now()); !errors.Is(err, events.ErrNotFound) {
+		t.Errorf("peer MarkVerifiedAt err = %v, want ErrNotFound", err)
+	}
+	if err := st.SetCursor(peerCtx, sub2.ID, cur, true); !errors.Is(err, events.ErrNotFound) {
+		t.Errorf("peer SetCursor err = %v, want ErrNotFound", err)
+	}
+	if err := env.Hub.SetPeerDisabled(ctx, peer2, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkVerifiedAt(peerCtx, sub2.ID, env.Now.Now()); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Errorf("disabled peer MarkVerifiedAt err = %v, want ErrUnauthenticated", err)
+	}
+	if err := st.SetCursor(peerCtx, sub2.ID, cur, true); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Errorf("disabled peer SetCursor err = %v, want ErrUnauthenticated", err)
+	}
 }
