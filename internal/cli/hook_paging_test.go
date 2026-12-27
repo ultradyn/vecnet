@@ -1106,6 +1106,91 @@ func TestHookFirstRunPurgedCursor(t *testing.T) {
 			t.Fatalf("state=%+v, want cursor unsaved on 503", s)
 		}
 	})
+	serveIdentity := func(h *pagingHub, me func(w http.ResponseWriter)) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/peers/me" {
+				me(w)
+				return
+			}
+			h.serve(w, r)
+		}
+	}
+	t.Run("principal stream with none above oldest_cursor", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(2, "old").receipts(3)
+		h.answer = func(_ int, w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Query().Get("after") == "" {
+				purge(w, "e1.2")
+				return true
+			}
+			return false
+		}
+		env, path := hookFixtureRaw(t, serveIdentity(h, func(w http.ResponseWriter) {
+			fmt.Fprint(w, `{"kind":"principal","principal_id":"prn_test"}`)
+		}))
+		out, _ := runHook(t, env, "--event", "user-prompt")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, "did not finish") || !strings.Contains(ctx, "unacked deliveries may be waiting") {
+			t.Fatalf("context=%q, want unfinished summary when principal stream cannot know below merged floor", ctx)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.5" || s.BacklogClear {
+			t.Fatalf("state=%+v", s)
+		}
+	})
+	t.Run("principal stream with deliveries above oldest_cursor", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(5, "waiting")
+		h.answer = func(_ int, w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Query().Get("after") == "" {
+				purge(w, "e1.2")
+				return true
+			}
+			return false
+		}
+		env, path := hookFixtureRaw(t, serveIdentity(h, func(w http.ResponseWriter) {
+			fmt.Fprint(w, `{"kind":"principal","principal_id":"prn_test"}`)
+		}))
+		out, _ := runHook(t, env, "--event", "user-prompt")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, "\nat least 3 unacked deliveries waiting; run") {
+			t.Fatalf("context=%q, want lower-bound count on principal stream", ctx)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.5" || s.BacklogClear {
+			t.Fatalf("state=%+v", s)
+		}
+	})
+	t.Run("principal narrowed with --as stays exact", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(2, "old").receipts(3)
+		h.answer = func(_ int, w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Query().Get("after") == "" {
+				purge(w, "e1.2")
+				return true
+			}
+			return false
+		}
+		env, _ := hookFixtureRaw(t, serveIdentity(h, func(w http.ResponseWriter) {
+			fmt.Fprint(w, `{"kind":"principal","principal_id":"prn_test"}`)
+		}))
+		if out, _ := runHookFormatting(t, env, "--as", "peer_b", "hook", "--event", "user-prompt"); out != "" {
+			t.Fatalf("out=%q, want silence on narrowed single-peer stream when nothing waits", out)
+		}
+	})
+	t.Run("unverified caller without --as is a lower bound", func(t *testing.T) {
+		h := (&pagingHub{}).deliveries(2, "old").receipts(3)
+		h.answer = func(_ int, w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Query().Get("after") == "" {
+				purge(w, "e1.2")
+				return true
+			}
+			return false
+		}
+		env, path := hookFixtureRaw(t, serveIdentity(h, func(w http.ResponseWriter) {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}))
+		out, _ := runHook(t, env, "--event", "user-prompt")
+		if ctx := contextOf(t, out); !strings.Contains(ctx, "did not finish") || !strings.Contains(ctx, "unacked deliveries may be waiting") {
+			t.Fatalf("context=%q, want unfinished summary when caller identity could not be verified", ctx)
+		}
+		if s := readHookState(t, path); s.PollCursor != "e1.5" || s.BacklogClear {
+			t.Fatalf("state=%+v", s)
+		}
+	})
 }
 
 // Only a count that ran out of time may be given up. After any other failure

@@ -1163,10 +1163,14 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			// The backlog is counted here, not shown, so --auto-ack must not
 			// cover it until it has been displayed or acked.
 			s.BacklogClear = displayVerified && !purged && e == nil && backlogDisplayed(page, "", s.Displayed)
+			// On a principal-wide stream (or when the caller could not be verified
+			// as a single peer), details.oldest_cursor is the highest retention
+			// floor across peers, so other peers may still hold deliveries below it.
+			lowerBound := page.more || purged && a.as == "" && !strings.HasPrefix(id.Caller, "peer_")
 			if e != nil {
 				output = hookSummary(hint, 0, true)
-			} else if count, _ := page.unread(s); count > 0 || page.more {
-				output = hookSummary(hint, count, page.more)
+			} else if count, _ := page.unread(s); count > 0 || lowerBound {
+				output = hookSummary(hint, count, lowerBound)
 			}
 			s.PollCursor = head.NextCursor
 			return finish(s)
