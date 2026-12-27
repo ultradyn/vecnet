@@ -1063,3 +1063,66 @@ test('paseo settle during paseo launch + crash during 20s wait ends soon on firs
   assert.equal(after.agents[0]?.archived, true, 'late Paseo agent archived');
   assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
 });
+
+for (const stage of ['preset', 'route'] as const) {
+  test(`paseo launch passes abort signal into capabilities (${stage}) and aborts cleanly on cancel`, async t => {
+    const p = await harness(t);
+    if (stage === 'route') Object.assign(p.config.presets.sol, { route: { base_url: 'http://127.0.0.1:9' } });
+    const execOrig = p.ctx.exec;
+    let inStage!: () => void, stageAborted = false, sawSignal = false, inLaunch = false, release: (() => void) | undefined;
+    const stageEntered = new Promise<void>(r => { inStage = r; });
+    t.after(() => release?.());
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 'paseo', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: p.repo, base_ref: 'main' } },
+      policies: { default: { backends: ['paseo'], permission_modes: ['full-access'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    p.ctx.now = () => new Date(h.clock.now());
+    p.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    if (stage === 'preset') {
+      p.ctx.exec = async (argv, opts) => {
+        if (inLaunch && argv[0] === 'fake-paseo-bridge' && argv[2] === 'preset') {
+          inLaunch = false;
+          sawSignal = opts.signal !== undefined;
+          inStage();
+          return new Promise((_res, rej) => {
+            release = () => rej(new Error('cleanup'));
+            if (opts.signal?.aborted) { stageAborted = true; rej(new Error('aborted')); return; }
+            opts.signal?.addEventListener('abort', () => { stageAborted = true; rej(new Error('aborted')); }, { once: true });
+          });
+        }
+        return execOrig(argv, opts);
+      };
+    } else {
+      p.ctx.checkRoute = async (_route, signal) => {
+        if (inLaunch) {
+          inLaunch = false;
+          sawSignal = signal !== undefined;
+          inStage();
+          return new Promise((_res, rej) => {
+            release = () => rej(new Error('cleanup'));
+            if (signal?.aborted) { stageAborted = true; rej(new Error('aborted')); return; }
+            signal?.addEventListener('abort', () => { stageAborted = true; rej(new Error('aborted')); }, { once: true });
+          });
+        }
+        return { ok: true, models: ['gpt'] };
+      };
+    }
+    const b = await p.create();
+    const origLaunch = b.launch.bind(b);
+    b.launch = (spec, hooks, signal) => { inLaunch = true; return origLaunch(spec, hooks, signal); };
+    await h.restart({ backends: new Map([['paseo', b]]) });
+    const d = launchDelivery(h.clock.now(), { backend: 'paseo', preset: 'sol', permission_mode: 'full-access' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d); await stageEntered;
+    const ctrl = message(thread, REQUESTER, 'cancel');
+    Object.assign(ctrl.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    await h.push('delivery', ctrl);
+    await until(() => h.statuses(jobId).some(s => s.state === 'cancelled'), 'cancelled during capabilities');
+    assert.equal(sawSignal, true, `capabilities(${stage}) must receive launch abort signal`);
+    await until(() => stageAborted, `${stage} call aborted by signal`);
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'pending mark cleared via LaunchAborted');
+    assert.equal(h.inspect(l => l.kv('launch-failure').get(jobId)), undefined, 'no launch-failure fence written');
+    assert.equal((await p.entries()).filter(e => e.args[1] === 'launch').length, 0, 'no paseo launch sent');
+  });
+}

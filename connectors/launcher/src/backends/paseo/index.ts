@@ -38,13 +38,13 @@ class PaseoBackend implements Backend {
     ref.id = agent.id;
     return ref;
   }
-  async capabilities(): Promise<BackendCapabilities> {
-    const available = await this.bridge.json<Preset[]>(['preset', 'list']);
+  async capabilities(signal?: AbortSignal): Promise<BackendCapabilities> {
+    const available = await this.bridge.json<Preset[]>(['preset', 'list'], { signal });
     if (!Array.isArray(available)) throw new Error('invalid_paseo_presets');
     // All at once: checkRoute itself lets only a few of them run at a time.
     const checked = await Promise.all(Object.entries(this.config.presets).map(async ([id, config]) => {
       const preset = available.find(p => p.name === config.preset && p.mode !== null && fullAccessModes.has(p.mode));
-      return { id, preset: preset && (!config.route || (await this.ctx.checkRoute(config.route)).ok) ? preset : undefined };
+      return { id, preset: preset && (!config.route || (await this.ctx.checkRoute(config.route, signal)).ok) ? preset : undefined };
     }));
     const presets = [];
     for (const { id, preset } of checked) {
@@ -80,7 +80,14 @@ class PaseoBackend implements Backend {
   async launch(spec: LaunchSpec, hooks: SessionHooks, signal?: AbortSignal): Promise<SessionHandle> {
     if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
     const preset = this.config.presets[spec.preset];
-    if (!preset || spec.permissionMode !== 'full-access' || !(await this.capabilities()).presets.some(p => p.id === spec.preset)) throw new Error('preset_not_allowed');
+    if (!preset || spec.permissionMode !== 'full-access') throw new Error('preset_not_allowed');
+    let caps: BackendCapabilities;
+    try { caps = await this.capabilities(signal); }
+    catch (error) {
+      if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
+      throw error;
+    }
+    if (!caps.presets.some(p => p.id === spec.preset)) throw new Error('preset_not_allowed');
     if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(spec.jobId) || spec.tag !== `vl-${spec.jobId}`) throw new Error('invalid_paseo_job');
     await mkdir(this.config.workspace_root, { recursive: true });
