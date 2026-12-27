@@ -1657,6 +1657,7 @@ JSON-RPC `data.reason` on `/mcp`, returned as a JSON-RPC error in an HTTP 200:
 - `peer_required` (`-32602`, `events/subscribe`): a principal credential did not name `arguments.peer_id`.
 - `peer_disabled` (`-32602`, `events/subscribe`): the peer to subscribe for is disabled.
 - `not_your_peer` (`-32602`, `events/subscribe`): `arguments.peer_id` names a peer this account or credential may not subscribe for. `events/subscribe` reports any other refusal of the peer the same way, under the hub's code for it.
+- `subscription_removed` (`-32602`, `events/subscribe`): the subscription was removed while the hub checked its callback. Nothing is stored; the client may subscribe again.
 - `forbidden` (`-32602`, `resources/read`): the URI is an inbox this caller may not read.
 - `not_found` (`-32602`, `resources/read`): the URI is not an inbox.
 - `not_subscribable` (`-32602`, `resources/subscribe`, `subscriptions/listen`): the URI is not an inbox this caller may read.

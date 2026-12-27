@@ -2,6 +2,7 @@ package events_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"testing"
@@ -155,6 +156,35 @@ func TestPrincipalSubscriberStands(t *testing.T) {
 			t.Fatalf("missing peer Upsert err = %v, want 403 not_your_peer", err)
 		}
 	})
+}
+
+// A subscription can be removed as soon as the write of Upsert is committed. So Upsert
+// returns what it has written, and reads nothing after that.
+func TestUpsertReadsBackInItsTransaction(t *testing.T) {
+	ctx := context.Background()
+	env := testhub.Start(t)
+	st := events.NewStore(env.Hub)
+	peer, _ := env.NewPeer("session", "agent")
+	want := events.Subscription{
+		PrincipalKind: events.KindVecnet, PrincipalID: peer, PeerID: peer, Name: events.Name,
+		URL: "https://example.test/callback", Arguments: map[string]any{"peer_id": peer},
+	}
+	noReads := *env.Hub.DB
+	closed, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	noReads.DB = closed
+	st.DB = &noReads
+	for _, wantNew := range []bool{true, false} {
+		got, created, err := st.Upsert(ctx, want, webhook.NewSecret(), time.Hour, time.Time{})
+		if err != nil || created != wantNew || got.ID == "" || got.URL != want.URL || got.PeerID != peer {
+			t.Fatalf("Upsert with created %t: %+v, %t, %v", wantNew, got, created, err)
+		}
+	}
 }
 
 // MarkVerifiedAt, MarkVerified, SetCursor and ClearTruncated must return

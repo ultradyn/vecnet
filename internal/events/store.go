@@ -277,10 +277,22 @@ func (st *Store) Upsert(ctx context.Context, s Subscription, secret string, ttl 
 	}
 	nowS, expiresS := envelope.FormatTime(now), envelope.FormatTime(expires)
 
-	var id string
+	var got Subscription
 	var created bool
 	err = st.DB.Tx(ctx, func(tx *sql.Tx) error {
-		id, created = "", false
+		var id string
+		created = false
+		// Read back here: after the commit an operator can remove the row.
+		save := func(next time.Time, interval time.Duration) error {
+			if err := saveRefreshSchedule(ctx, tx, id, interval, next); err != nil {
+				return err
+			}
+			var err error
+			if got, err = scanSub(tx.QueryRowContext(ctx, `SELECT `+subColumns+` FROM event_subscriptions WHERE sub_id = ?`, id)); err != nil {
+				return fmt.Errorf("events: read back subscription: %w", err)
+			}
+			return nil
+		}
 		if err := st.subscriberStands(ctx, tx, s.PeerID); err != nil {
 			return err
 		}
@@ -331,7 +343,7 @@ func (st *Store) Upsert(ctx context.Context, s Subscription, secret string, ttl 
 			if err != nil {
 				return fmt.Errorf("events: create subscription: %w", err)
 			}
-			return saveRefreshSchedule(ctx, tx, id, interval, RefreshDeadline(now, expires, interval))
+			return save(RefreshDeadline(now, expires, interval), interval)
 		}
 		old, err := hub.UnsealWith(st.Key, oldSealed)
 		if err != nil {
@@ -358,13 +370,12 @@ func (st *Store) Upsert(ctx context.Context, s Subscription, secret string, ttl 
 		if err := clearBackoff(ctx, tx, id); err != nil {
 			return err
 		}
-		return saveRefreshSchedule(ctx, tx, id, interval, RefreshDeadline(now, expires, interval))
+		return save(RefreshDeadline(now, expires, interval), interval)
 	})
 	if err != nil {
 		return Subscription{}, false, err
 	}
-	got, err := st.Get(ctx, id)
-	return got, created, err
+	return got, created, nil
 }
 
 // clearBackoff makes every unsettled outbox row of sub due now.
