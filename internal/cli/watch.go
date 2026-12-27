@@ -373,7 +373,9 @@ type watcher struct {
 	sleep     func(context.Context, time.Duration) bool
 	outage    reconnectStatus
 	hadLive   bool
-	ackOutage bool // a retryable acknowledgement failure still owes pendingAck
+	paceAt    time.Time // start of the current Monitor notification batch
+	paceUnits int       // UTF-16 code units written into it
+	ackOutage bool      // a retryable acknowledgement failure still owes pendingAck
 }
 
 // heldPin is a hub key this watch proved but could not save. It stands in for
@@ -874,7 +876,14 @@ func (w *watcher) systemLine(kind, text string) {
 	case w.a.json:
 		_ = w.a.emitValue(ev)
 	case w.forMonitor:
-		fmt.Fprintln(w.a.stdout, monitorLine(ev, nil))
+		line := monitorLine(ev, nil)
+		units := utf16LineUnits(line)
+		if w.paceWait(units) != nil {
+			return
+		}
+		if _, err := fmt.Fprintln(w.a.stdout, line); err == nil {
+			w.paceNote(units)
+		}
 	default:
 		fmt.Fprintln(w.a.stdout, inboxLine(ev, nil))
 	}
@@ -1640,6 +1649,9 @@ func (w *watcher) retryDeferred() error {
 				}
 				continue
 			}
+			if errors.Is(err, errMoveDue) {
+				return &relocationError{Code: "display_pending_move", Reason: "monitor delivery pending during hub move; re-run the command"}
+			}
 			return err
 		}
 		w.cursor = d.resume
@@ -1768,6 +1780,12 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 			w.pendingAck = ev.Cursor
 		}
 	}
+	var monLine string
+	var monUnits int
+	if w.forMonitor && !w.a.json && (ev.Type == "delivery" || !w.deliveriesOnly) {
+		monLine = monitorLine(ev, w.names)
+		monUnits = utf16LineUnits(monLine)
+	}
 	printed := false
 	printEvent := func() error {
 		if w.deferred != nil {
@@ -1784,7 +1802,7 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 			}
 			line = append(raw, '\n')
 		case w.forMonitor:
-			line = []byte(monitorLine(ev, w.names) + "\n")
+			line = []byte(monLine + "\n")
 		default:
 			line = []byte(inboxLine(ev, w.names) + "\n")
 		}
@@ -1796,6 +1814,7 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 			return fmt.Errorf("%w: %v", errWatchOutput, err)
 		}
 		printed = true
+		w.paceNote(monUnits)
 		return nil
 	}
 	if ev.Type == "delivery" {
@@ -1803,6 +1822,10 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 		if _, seen := w.seen.set[f.deliveryID]; f.deliveryID != "" && seen {
 			queueAck() // this watch already successfully handled the delivery
 			return nil
+		}
+		// Pace outside the state lock so a concurrent hook never waits on it.
+		if err := w.paceWait(monUnits); err != nil {
+			return err
 		}
 		// Before the line, as for a page: a reader can answer it at once, while the
 		// record of the line can take long to save.
@@ -1829,12 +1852,104 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 			return errOnceDone
 		}
 	} else if !w.deliveriesOnly {
+		if err := w.paceWait(monUnits); err != nil {
+			return err
+		}
 		if err := printEvent(); err != nil {
 			return err
 		}
 	}
 	queueAck()
 	return nil
+}
+
+// Claude Code's Monitor joins lines printed within 200 ms into one notification,
+// cuts that at 3,000 UTF-16 code units, and drops notifications past a burst of
+// about 10 refilled at one per 2 s. 2.05 s leaves headroom above 2 s for timer
+// jitter and Windows's ~15.6 ms clock ticks.
+const (
+	monitorBatchUnits = 2900
+	monitorBatchJoin  = 150 * time.Millisecond
+	monitorBatchEvery = 2050 * time.Millisecond
+)
+
+// utf16LineUnits is the UTF-16 code unit length of line plus its trailing
+// newline, matching how Claude Code's Monitor counts notification size.
+func utf16LineUnits(line string) int {
+	units := 1
+	for _, r := range line {
+		units++
+		if r >= 0x10000 {
+			units++
+		}
+	}
+	return units
+}
+
+// pacing reports whether this watch paces stdout lines for Claude Code's Monitor.
+// One-shot waiters (--once) and non-Monitor modes keep immediate output.
+func (w *watcher) pacing() bool {
+	return w.forMonitor && !w.a.json && !w.once
+}
+
+// paceWait waits outside any state lock until printing a line of units UTF-16
+// code units fits within Claude Code's Monitor batching and rate limits.
+func (w *watcher) paceWait(units int) error {
+	if !w.pacing() || w.paceAt.IsZero() {
+		return nil
+	}
+	since := max(time.Duration(0), w.clock().Sub(w.paceAt))
+	if since < monitorBatchJoin && w.paceUnits+units <= monitorBatchUnits {
+		return nil
+	}
+	if since >= monitorBatchEvery {
+		return nil
+	}
+	// Ack already-printed batches before blocking; the current event is not
+	// queued yet, so nothing is acknowledged before it is printed.
+	if w.pendingAck != "" && w.c != nil {
+		w.flushAck()
+		since = max(time.Duration(0), w.clock().Sub(w.paceAt))
+		if since >= monitorBatchEvery {
+			return nil
+		}
+	}
+	wait := monitorBatchEvery - since
+	if w.sleep != nil {
+		if !w.sleep(w.a.ctx, wait) {
+			if err := w.a.ctx.Err(); err != nil {
+				return err
+			}
+			return context.Canceled
+		}
+		return nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-w.a.ctx.Done():
+		return w.a.ctx.Err()
+	case <-w.moveC:
+		return errMoveDue
+	case <-timer.C:
+		return nil
+	}
+}
+
+// paceNote records a Monitor line that was actually written to stdout.
+func (w *watcher) paceNote(units int) {
+	if !w.pacing() {
+		return
+	}
+	now := w.clock()
+	if !w.paceAt.IsZero() {
+		since := now.Sub(w.paceAt)
+		if since >= 0 && since < monitorBatchJoin && w.paceUnits+units <= monitorBatchUnits {
+			w.paceUnits += units
+			return
+		}
+	}
+	w.paceAt, w.paceUnits = now, units
 }
 
 // flushAck acks the newest handled cursor (one ack per batch).
