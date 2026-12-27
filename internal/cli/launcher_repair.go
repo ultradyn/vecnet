@@ -1293,21 +1293,27 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 			}
 		}
 		if !started {
-			oldStart := procStart(state.PID)
+			var oldStart string
+			if state.PID != 0 {
+				oldStart = procStart(state.PID)
+			}
 			if err = a.launcherManagerRestart(target.Meta); err != nil {
 				if launcherRestartCanceled(err, target.Meta) {
 					// systemd cancels our restart job when somebody else stops the unit.
 					restarted("", false)
 					err = errors.Join(err, save())
 				} else if now, e := a.launcherManagerInspect(target.Meta, true); e == nil {
-					if state.Active == "active" && now.Active == "active" && now.PID == state.PID && (oldStart == "" || procStart(now.PID) == oldStart) {
+					if state.Active == "active" && state.PID != 0 && now.Active == "active" && now.PID == state.PID && (oldStart == "" || procStart(now.PID) == oldStart) {
 						// It still runs, and whoever stops or restarts it later is not this repair.
 						restarted("", false)
 						err = errors.Join(err, save())
 					} else if state.Active == "active" && intent.Unasked != "" {
-						// The restart command failed after ending the old process: report it now,
-						// while keeping Restarting so the next pass starts the launcher again.
-						sayUnasked(target.Meta.Version)
+						// Only report an unasked restart when the old process is known to be gone.
+						// When PID is 0 (Windows) and the task is still active, keep Restarting
+						// and drop Unasked without a line, as on master.
+						if now.Active != "active" || state.PID != 0 && now.PID != 0 {
+							sayUnasked(target.Meta.Version)
+						}
 						intent.Unasked = ""
 						err = errors.Join(err, save())
 					}

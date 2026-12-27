@@ -2890,3 +2890,120 @@ func TestLauncherWindowsSchedulerInspectReportsWaiting(t *testing.T) {
 		}
 	})
 }
+
+// On Windows, Task Scheduler does not report a PID (PID == 0). When Restart fails
+// while the task is still active (e.g. startup acknowledgement timed out), repair
+// must keep Restarting=true so the next repair brings the launcher back if the task
+// then exits, and must drop Unasked without emitting a notice since it cannot tell
+// whether the old task stopped. When the task is no longer active after the error,
+// an overdue unasked notice is emitted once.
+func TestLauncherWindowsFailedRestartWhileActiveKeepsRestarting(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		overdue         bool
+		ends, waits     bool
+		laterVersion    bool
+		wantUnaskedPass int
+	}{
+		{"plain active then exits, same version", false, false, false, false, 0},
+		{"plain active then exits, later version", false, false, false, true, 0},
+		{"overdue active drops unasked silently", true, false, false, true, 0},
+		{"overdue stopped reports unasked once", true, true, false, true, 1},
+		{"overdue waiting reports unasked once", true, false, true, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			localPolicyVersion(t, "0.2.8")
+			f, a, mgr, project, art := launcherWindowsRepairFixture(t, true, true)
+			localVersion = "0.3.0"
+
+			var unasked []launcherUnasked
+			a.repairUnasked = func(u launcherUnasked) { unasked = append(unasked, u) }
+
+			if tc.overdue {
+				root, err := launcherOpenDir(filepath.Dir(art.Path), filepath.Dir(art.Path), false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				oldDefer := launcherDeferred{
+					Schema:   1,
+					At:       time.Now().Add(-launcherDeferral - time.Minute),
+					Sessions: -1,
+					Why:      "this version does not say how many",
+					Since:    time.Now().Add(-launcherUnknownLimit - time.Hour),
+				}
+				err = launcherDurableWrite(root, launcherDeferredFile, launcherManagedJSON(oldDefer), 0o600)
+				root.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				oldSpeak := launcherSpeakLimit
+				launcherSpeakLimit = 0
+				t.Cleanup(func() { launcherSpeakLimit = oldSpeak })
+			} else {
+				if err := platform.MkdirAll(f.paths.State, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				sroot, err := launcherOpenDir(f.paths.State, f.paths.State, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				st := launcherSessions{
+					Schema:       1,
+					PID:          os.Getpid(),
+					ProcessStart: procStart(os.Getpid()),
+					StartedAt:    time.Now().UnixMilli(),
+					WrittenAt:    time.Now().UnixMilli(),
+					Sessions:     0,
+				}
+				err = launcherDurableWrite(sroot, launcherStatusFile, launcherManagedJSON(st), 0o600)
+				sroot.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			mgr.ends = tc.ends
+			mgr.waits = tc.waits
+			mgr.restartErr = errors.New("launcher startup acknowledgement pending: context deadline exceeded")
+			if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+				t.Fatal("pass 1 unexpectedly succeeded")
+			}
+
+			var intent launcherRepairIntent
+			if err := json.Unmarshal(launcherTestRead(t, filepath.Join(filepath.Dir(art.Path), "repair-pending.json")), &intent); err != nil {
+				t.Fatal(err)
+			}
+			if !intent.Restarting {
+				t.Fatalf("pass 1 cleared Restarting with PID=0: Restarting=%t Unasked=%q", intent.Restarting, intent.Unasked)
+			}
+			if intent.Unasked != "" {
+				t.Fatalf("pass 1 kept Unasked=%q", intent.Unasked)
+			}
+			if len(unasked) != tc.wantUnaskedPass {
+				t.Fatalf("pass 1 emitted %d unasked notices, want %d: %+v", len(unasked), tc.wantUnaskedPass, unasked)
+			}
+
+			// The new task now exits before acknowledging (State=3: Active=false, Waiting=false).
+			mgr.restartErr = nil
+			mgr.ends, mgr.waits = false, false
+			mgr.state.Active, mgr.state.Waiting = false, false
+
+			wantVer := "0.3.0"
+			if tc.laterVersion {
+				wantVer = "0.3.1"
+				launcherTestBinary(t, []byte("the program of 0.3.1"))
+				localVersion = wantVer
+			}
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if err != nil || done.Version != wantVer {
+				t.Fatalf("pass 2 failed: %+v %v", done, err)
+			}
+			if !mgr.state.Active || !mgr.state.Enabled {
+				t.Fatalf("pass 2 did not bring launcher back: active=%t enabled=%t", mgr.state.Active, mgr.state.Enabled)
+			}
+			if len(unasked) != tc.wantUnaskedPass {
+				t.Fatalf("pass 2 emitted extra unasked notice: got %d, want %d: %+v", len(unasked), tc.wantUnaskedPass, unasked)
+			}
+		})
+	}
+}
