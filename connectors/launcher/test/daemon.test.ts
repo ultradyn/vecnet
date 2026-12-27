@@ -2194,3 +2194,57 @@ test('an accepted launch skipped for a queued cancel still launches if that canc
   await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'accepted job launched after refused cancel');
   assert.equal(h.launches(), 1);
 });
+
+test('a queued cancel committed in finishEnd gets a processed receipt even if lane.cancel kv write later fails, while an uncommitted cancel gets failed and nothing acts on it later', async t => {
+  // 1. Committed cancel end (hits SettleUnfinished) -> cancel kv was persisted in same tx -> dispatcher answers processed, job ends cancelled.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const h = await harness(t, { backend });
+    const { jobId, thread } = await launched(h);
+    backend.finishTurn(jobId, 'done');
+    await until(() => h.replies(thread).length === 1, 'turn 1');
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-f5-ok', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.daemon.crash();
+    let failSettle = true, heal: (() => void) | undefined;
+    const origReattach = backend.reattach.bind(backend);
+    backend.reattach = async (...a) => {
+      const res = await origReattach(...a);
+      if (res.found !== 'none') {
+        const origS = res.handle.settle.bind(res.handle);
+        res.handle.settle = async m => {
+          if (failSettle) { failSettle = false; heal = failWrites(h, 'INSERT ON kv', "NEW.key = 'cancel'"); throw new SettleUnfinished('lost'); }
+          return origS(m);
+        };
+      }
+      return res;
+    };
+    await h.restart({ backends: new Map([['fake', backend]]) });
+    await until(() => finals(h, c).length > 0, 'cancel receipt');
+    heal?.();
+    h.clock.advance(5_000);
+    await until(() => h.statuses(jobId).some(s => ['succeeded', 'failed', 'cancelled'].includes(s.state)), 'terminal');
+    assert.deepEqual(finals(h, c), ['processed undefined']);
+    assert.deepEqual(h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state)).map(s => s.state), ['cancelled']);
+  }
+  // 2. Uncommitted cancel end (kv key='cancel' fails during finishEnd tx and lane.cancel) -> failed receipt, and nothing cancels the job later once ledger heals.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const h = await harness(t, { backend });
+    const { jobId, thread } = await launched(h);
+    backend.finishTurn(jobId, 'done');
+    await until(() => h.replies(thread).length === 1, 'turn 1');
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-f5-fail', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.daemon.crash();
+    const heal = failWrites(h, 'INSERT ON kv', "NEW.key = 'cancel'");
+    await h.restart({ backends: new Map([['fake', backend]]) });
+    await until(() => finals(h, c).length > 0, 'cancel failed receipt');
+    assert.deepEqual(finals(h, c), ['failed internal_error']);
+    heal();
+    for (let k = 0; k < 5; k++) { h.clock.advance(5_000); await settle(20); }
+    assert.equal(h.inspect(l => l.job(jobId)!.state), 'running', 'refused cancel must not cancel job later');
+    assert.equal(h.statuses(jobId).some(s => s.state === 'cancelled'), false);
+    assert.equal(backend.sessions()[0].settles, 0);
+  }
+});

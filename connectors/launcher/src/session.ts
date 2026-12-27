@@ -587,12 +587,19 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (jobOver) return; // Its deadline came meanwhile, and nothing opens it again.
     if (asked) { running(); return; }
     if (!e.result) {
-      ledger.tx(() => {
-        if (!handle && job().state === 'launching') e.launching = true;
-        if (!handle && job().state === 'accepted') e.accepted = true;
-        ledger.updateJob(jobId, { state: 'settling' });
-        store.set('ending', JSON.stringify(e));
-      });
+      const prevEnding = store.get('ending');
+      try {
+        ledger.tx(() => {
+          if (!handle && job().state === 'launching') e.launching = true;
+          if (!handle && job().state === 'accepted') e.accepted = true;
+          ledger.updateJob(jobId, { state: 'settling' });
+          store.set('ending', JSON.stringify(e));
+          if (e.ended === 'cancel' && store.get('cancel') === undefined) store.set('cancel', job().requester);
+        });
+      } catch (error) {
+        if (e.ended === 'cancel' && store.get('cancel') === undefined) ending = prevEnding ? JSON.parse(prevEnding) as Ending : undefined;
+        throw error;
+      }
       try { e.result = await handle?.settle(mode).catch(error => { if (error instanceof SessionKept) return { workspaceKept: true }; throw error; }); }
       catch (error) {
         // The session can be over all the same: a backend notes that in the ledger too, and its answer can be lost.
@@ -616,7 +623,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     }
     const result = e.result ?? { workspaceKept: true };
     // Look again directly before deliver() so a cancel that arrived during settle() stops the push and ends as cancelled.
-    const final = hasCancel() && e.ended !== 'cancel' ? (ending = { ...e, mode: 'cancel', ended: 'cancel', extra: {} }) : e;
+    const final = hasCancel() && e.ended !== 'cancel' ? { ...e, mode: 'cancel' as const, ended: 'cancel' as const, extra: {} } : e;
     final.pushed ??= !!job().input.deliver?.push_branch && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(final.ended) && (await deps.deliver(job(), result)).pushed;
     if (!jobOver) recordEnd(final, result);
   }
@@ -975,7 +982,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     } catch { endLater(); }
   }
   function saveEnding() {
-    if (!ending) return;
+    if (!ending || ending.ended === 'cancel' && store.get('cancel') === undefined) return;
     if (launchWaitUntil !== undefined) ledger.tx(() => {
       store.set('ending', JSON.stringify(ending));
       store.set('awaitingTurn', '1');
