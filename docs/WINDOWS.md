@@ -99,7 +99,8 @@ after 20 s, 40 s and so on up to 5 minutes, and after 10 s again once it has run
 for 10 minutes. Task Scheduler shows the task as running meanwhile. Delivery that
 ends before it is up is not started again, and neither is a task that you stop. It
 starts at the next logon or with the next repair, which vecnet also runs in the
-background while you use it.
+background while you use it. `vecnet repair` also starts delivery that waits, and says so
+if it ends again right after its start.
 
 The connector uses Codex's built-in `app-server proxy` to the **existing daemon's
 private control endpoint**, with the same WebSocket framing, protocol limits and
@@ -195,9 +196,15 @@ vecnet --net launch-host launcher check
 
 Profile launchers use separate owned per-user scheduled tasks. A launcher that ends with
 an error is started again like delivery above, except after code 3, which means that it
-needs you. Until then `launcher status` says `activating`. Nothing but a logon, an
-installation or you starts a launcher whose task you have stopped. `launcher status` and
-`vecnet repair` say when a launcher is enabled but not running.
+needs you. While it waits to be started again, `launcher status` says `activating`.
+Nothing but a logon, an installation or you starts a launcher whose task you have
+stopped. `launcher status` and `vecnet repair` say when a launcher is enabled but not
+running.
+
+The launcher needs the real `node.exe`. That of a version manager can be a small program
+that starts the real one: `launcher install --start` then does not see the launcher start,
+and nothing starts it again after an error. Pass the real path with `--node`;
+`node -p process.execPath` prints it.
 
 An upgrade installs the new version and retains whether the task is enabled. Whether it
 starts the launcher depends on the task:
@@ -217,6 +224,10 @@ installation fails while it registers the task, run the same command again.
 The task contains the `PATH` of the shell that installed the launcher, and Windows limits
 its length. With a `PATH` of more than about 4,000 characters the installation is refused:
 run it from a shell with a shorter one.
+
+vecnet 0.3.0 and older refuse a task that a later version registered. To go back to one of
+them, delete the launcher's task in Task Scheduler, then run `launcher install --write` with
+the older version.
 
 Native Codex still requires the existing daemon; ACP requires its provider's
 Windows-capable executable. T3 and Paseo require their corresponding host bridges;

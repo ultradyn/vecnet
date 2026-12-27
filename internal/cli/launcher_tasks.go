@@ -174,9 +174,17 @@ type launcherInstallPending struct {
 
 const launcherInstallPendingFile = "install-pending.json"
 
+// launcherEndedError is about a launcher that ended right after its start, as it would
+// after the next one.
+type launcherEndedError string
+
+func (e launcherEndedError) Error() string { return string(e) }
+
+const errLauncherEnded = launcherEndedError("the launcher ended with an error right after its start; its task goes on and starts it again")
+
 // launcherTaskIsOurs reports whether vecnet wrote this definition for the profile.
-// After an installation that failed, the unit file can be ahead of the task: then
-// managed.json or the note of that installation still has it.
+// After an installation or an upgrade that failed, the unit file can be ahead of the
+// task or behind it: then managed.json or the note of either still has the definition.
 func launcherTaskIsOurs(root *launcherRoot, p launcherPaths, live launcherTaskDefinition) bool {
 	if raw, err := launcherManagedRead(root, filepath.Base(p.Unit)); err == nil {
 		if def, err := launcherDecodeTask(raw); err == nil && reflect.DeepEqual(def, live) {
@@ -188,6 +196,16 @@ func launcherTaskIsOurs(root *launcherRoot, p launcherPaths, live launcherTaskDe
 		if launcherDecode(raw, &meta) == nil && launcherValidateMetadata(meta, filepath.Join(filepath.Dir(p.Manifest), "managed.json")) == nil {
 			if def, err := launcherExpectedTask(meta); err == nil && reflect.DeepEqual(def, live) {
 				return true
+			}
+		}
+	}
+	if raw, err := launcherManagedRead(root, "repair-pending.json"); err == nil {
+		var intent launcherRepairIntent
+		if launcherDecode(raw, &intent) == nil && intent.Checksum == intent.checksum() {
+			for _, unit := range [][]byte{intent.OldUnit, intent.NewUnit} {
+				if def, err := launcherDecodeTask(unit); err == nil && reflect.DeepEqual(def, live) {
+					return true
+				}
 			}
 		}
 	}
@@ -245,13 +263,22 @@ func (a *app) launcherWindowsPrepareInstall(p launcherPaths, raw []byte, enable,
 		if e != nil {
 			return e
 		}
-		if !final.Exists || !reflect.DeepEqual(final.Definition, def) || final.Enabled != enabled || (start && (!final.Active || final.Waiting)) || (!start && !now.Active && final.Active) {
+		if start && final.Waiting {
+			return errLauncherEnded
+		}
+		if !final.Exists || !reflect.DeepEqual(final.Definition, def) || final.Enabled != enabled || (start && !final.Active) || (!start && !now.Active && final.Active) {
 			return errors.New("launcher task final installation verification failed")
 		}
 		return nil
 	}
 	return func() error {
-		if err := apply(); err != nil {
+		err := apply()
+		if ended := launcherEndedError(""); errors.As(err, &ended) {
+			// The check needs a finished installation, but no launcher that runs.
+			flags, missing := a.commandSelection()
+			return fmt.Errorf("%w; to find the cause, run the same command without --start, and then vecnet%s launcher check%s", err, flags, missing)
+		}
+		if err != nil {
 			return fmt.Errorf("%w; the launcher is not completely installed, so run the same launcher install --write command again", err)
 		}
 		// One that stays only names tasks that are vecnet's own.

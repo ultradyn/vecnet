@@ -31,33 +31,38 @@ func TestCommandsAreForTheShellsOfThisSystem(t *testing.T) {
 
 // shellQuoteCases are the words for cmd.exe and PowerShell; an empty one is a refusal.
 var shellQuoteCases = map[string]string{
-	"p":                              `p`,
-	"launcher/test":                  `launcher/test`,
-	"e1.5":                           `e1.5`,
-	"msg_01-a:b":                     `msg_01-a:b`,
-	"007":                            `007`,
-	`C:\Users\me\node.exe`:           `C:\Users\me\node.exe`,
-	`C:\Users\me\`:                   `C:\Users\me\`,
-	`C:\Program Files\nodejs\n.exe`:  `"C:\Program Files\nodejs\n.exe"`,
-	"it's":                           `"it's"`,
-	"a&b|c<d>e^f(g),h;i=j @k #l ~*?": `"a&b|c<d>e^f(g),h;i=j @k #l ~*?"`,
-	"größe":                          `"größe"`,
-	"a\u2018b":                       "\"a\u2018b\"",
-	"-a.b":                           `"-a.b"`, // PowerShell makes two words of the bare one
-	"-":                              `"-"`,
-	`C:\Program Files\`:              "",
-	`-a\`:                            "",
-	`a"b`:                            "",
-	"50%":                            "",
-	"now!":                           "",
-	"$HOME":                          "",
-	"a`b":                            "",
-	"a\u201cb":                       "", // PowerShell takes these for double quotes
-	"a\u201db":                       "",
-	"a\u201eb":                       "",
-	"":                               "", // PowerShell leaves it out
-	"a\nb":                           "",
-	"a\x7fb":                         "",
+	"p":                             `p`,
+	"launcher/test":                 `launcher/test`,
+	"e1.5":                          `e1.5`,
+	"msg_01-a:b":                    `msg_01-a:b`,
+	"007":                           `007`,
+	`C:\Users\me\node.exe`:          `C:\Users\me\node.exe`,
+	`C:\Users\me\`:                  `C:\Users\me\`,
+	`C:\Program Files\nodejs\n.exe`: `"C:\Program Files\nodejs\n.exe"`,
+	"it's":                          `"it's"`,
+	"a(g),h;i=j @k #l ~*?":          `"a(g),h;i=j @k #l ~*?"`,
+	"größe":                         `"größe"`,
+	"a\u2018b":                      "\"a\u2018b\"",
+	"-a.b":                          `"-a.b"`, // PowerShell makes two words of the bare one
+	"-":                             `"-"`,
+	`C:\Program Files\`:             "",
+	`-a\`:                           "",
+	`a"b`:                           "",
+	"50%":                           "",
+	"now!":                          "",
+	"$HOME":                         "",
+	"a`b":                           "",
+	"a&b":                           "", // cmd.exe reads these behind npm's vecnet.cmd
+	"a|b":                           "",
+	"a<b":                           "",
+	"a>b":                           "",
+	"a ^b":                          "",
+	"a\u201cb":                      "", // PowerShell takes these for double quotes
+	"a\u201db":                      "",
+	"a\u201eb":                      "",
+	"":                              "", // PowerShell leaves it out
+	"a\nb":                          "",
+	"a\x7fb":                        "",
 }
 
 func TestShellQuoteForWindows(t *testing.T) {
@@ -86,7 +91,7 @@ func TestShellQuoteForPOSIX(t *testing.T) {
 func TestPrintedCommandsOnWindows(t *testing.T) {
 	setShellOS(t, "windows")
 	node := filepath.Join(t.TempDir(), "with a space", "node")
-	odd := filepath.Join(t.TempDir(), "a$b", "node")
+	odd := filepath.Join(t.TempDir(), "a$b & c", "node")
 	for _, path := range []string{node, odd} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
@@ -114,11 +119,13 @@ func TestPrintedCommandsOnWindows(t *testing.T) {
 		"send, no such key":     {hint("p", lost("a\nb")), ""},
 		"next page":             {hint("my hub", func(a *app) { a.noteNextPage("more", "inbox --since", "e1.5") }), "more: vecnet --net \"my hub\" inbox --since e1.5\n"},
 		"next page, odd":        {hint("p", func(a *app) { a.noteNextPage("more", "inbox --since", "e$1") }), "more: vecnet --net p inbox --since ID; for ID put e$1 in the quotes of your shell\n"},
+		"next page, and":        {hint("p", func(a *app) { a.noteNextPage("more", "inbox --since", "e&1") }), "more: vecnet --net p inbox --since ID; for ID put e&1 in the quotes of your shell\n"},
+		"recovery, odd":         {hint("a&b", func(a *app) { a.noteLostAgentSubmit("req_1", &netError{err: errors.New("lost")}) }), "--request-id req_1; pass the original --net selection\n"},
 		"rotate":                {hint("p", rotated("prn_1")), "`vecnet --net p principal rotate prn_1` makes another one"},
 		"rotate, odd":           {hint("p", rotated("prn$1")), "`vecnet --net p principal rotate PRINCIPAL` makes another one; for PRINCIPAL put prn$1 in the quotes of your shell"},
 		"recovery":              {hint("my hub", func(a *app) { a.noteLostAgentSubmit("req_1", &netError{err: errors.New("lost")}) }), "recover with `vecnet --net \"my hub\" agent status req_1` or the same agent add with --net \"my hub\" --request-id req_1\n"},
 		"install":               {launcherInstallCommand(launcherManaged{Profile: "launcher/test", Node: node, SourceDefault: true, PublicBinDefault: true}, true), "vecnet --net launcher/test launcher install --write --start --node \"" + node + "\""},
-		"install, odd":          {launcherInstallCommand(launcherManaged{Profile: "p", Node: odd, SourceDefault: true, PublicBinDefault: true}, false), "vecnet --net p launcher install --write --node NODE"},
+		"install, odd":          {launcherInstallCommand(launcherManaged{Profile: "p", Node: odd, SourceDefault: true, PublicBinDefault: true}, false), "vecnet --net p launcher install --write --node NODE (for NODE put " + odd + " in the quotes of your shell)"},
 	} {
 		if !strings.HasSuffix(tc.got, tc.want) || tc.want == "" && tc.got != "" {
 			t.Errorf("%s: %q, want %q", name, tc.got, tc.want)

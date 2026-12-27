@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/XertroV/vecnet/internal/localruntime"
 	"golang.org/x/sys/windows"
 )
 
@@ -72,15 +73,6 @@ func (p launcherLiveProcesses) alive() bool {
 	}
 	return true
 }
-func launcherProcessImage(handle windows.Handle) (string, error) {
-	path := make([]uint16, 32768)
-	n := uint32(len(path))
-	err := windows.QueryFullProcessImageName(handle, 0, &path[0], &n)
-	if err != nil {
-		return "", err
-	}
-	return windows.UTF16ToString(path[:n]), nil
-}
 func launcherPinStartProcesses(ack launcherStartAck, powershell string) (launcherLiveProcesses, error) {
 	var p launcherLiveProcesses
 	var err error
@@ -94,11 +86,11 @@ func launcherPinStartProcesses(ack launcherStartAck, powershell string) (launche
 		return p, err
 	}
 	fail := func(err error) (launcherLiveProcesses, error) { p.Close(); return launcherLiveProcesses{}, err }
-	childPath, err := launcherProcessImage(p.child)
+	childPath, err := localruntime.ProcessImage(p.child)
 	if err != nil {
 		return fail(err)
 	}
-	hostPath, err := launcherProcessImage(p.host)
+	hostPath, err := localruntime.ProcessImage(p.host)
 	if err != nil {
 		return fail(err)
 	}
@@ -126,8 +118,8 @@ func launcherPinStartProcesses(ack launcherStartAck, powershell string) (launche
 }
 
 // launcherHostWaits reports that the script of the running task is between two runs
-// of its launcher: the last acknowledgement is from this script, and the process that
-// wrote it has gone. engine is the process id of the script.
+// of its launcher: the last acknowledgement is from this script, and the Node that wrote
+// it has gone. engine is the process id of the script.
 func launcherHostWaits(def launcherTaskDefinition, engine uint32) bool {
 	dir := filepath.Dir(def.Args[4])
 	root, err := launcherOpenDir(dir, dir, false)
@@ -135,13 +127,16 @@ func launcherHostWaits(def launcherTaskDefinition, engine uint32) bool {
 		return false
 	}
 	defer root.Close()
+	info, err := root.Lstat("launcher-active.json")
+	if err != nil {
+		return false
+	}
 	raw, err := launcherReadFromNode(root, "launcher-active.json")
 	var ack launcherStartAck
 	if err != nil || launcherDecode(raw, &ack) != nil || engine == 0 || ack.HostPID != engine || ack.HostCreated != procStart(int(engine)) {
 		return false
 	}
-	child, err := launcherIsChild(ack.PID, engine)
-	return err == nil && !child
+	return localruntime.NodeEnded(ack.PID, ack.Node, info.ModTime())
 }
 
 // launcherIsChild reports whether the process runs and has this parent.
@@ -165,10 +160,12 @@ func launcherIsChild(pid, parent uint32) (bool, error) {
 func (c *launcherScheduler) waitForStart(ctx context.Context, before launcherSchedulerReply, request launcherStartRequest, def launcherTaskDefinition, root *launcherRoot) error {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	ended := errors.New("the launcher ended with an error right after its start; its task goes on and starts it again")
 	for {
 		final, err := c.inspect(ctx, def.Name)
 		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("launcher startup acknowledgement pending: %w", ctx.Err())
+			}
 			return err
 		}
 		if !final.Exists || final.Task != before.Task || final.Enabled != before.Enabled {
@@ -196,16 +193,16 @@ func (c *launcherScheduler) waitForStart(ctx context.Context, before launcherSch
 					return e
 				}
 				if launcherHostWaits(def, ack.HostPID) {
-					return ended
+					return errLauncherEnded
 				}
-				return errors.New("launcher scheduled child exited or changed during activation")
+				return launcherEndedError("launcher scheduled child exited or changed during activation")
 			}
 			if launcherHostWaits(def, ack.HostPID) {
-				return ended
+				return errLauncherEnded
 			}
 		}
 		if final.State != 4 && final.State != 2 {
-			return errors.New("launcher task stopped before child startup acknowledgement")
+			return launcherEndedError("launcher task stopped before child startup acknowledgement")
 		}
 		if !sleepCtx(ctx, 100*time.Millisecond) {
 			return fmt.Errorf("launcher startup acknowledgement pending: %w", ctx.Err())
