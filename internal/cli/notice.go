@@ -162,7 +162,11 @@ func (a *app) cmdNotice(args []string) error {
 		ids := o.pos
 		if o.has("kind") {
 			if k := o.str("kind"); k != "moving" && k != "restart" && k != "maintenance" {
-				return usageErr("notice clear: unknown notice kind " + displayText(k) + "; allowed: " + allowedNoticeKinds)
+				msg := "notice clear: unknown notice kind"
+				if safe := strings.TrimSpace(displayText(k)); safe != "" {
+					msg += " " + safe
+				}
+				return usageErr(msg + "; allowed: " + allowedNoticeKinds)
 			}
 			notices, e := a.activeNotices(c)
 			if e != nil {

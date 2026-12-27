@@ -97,6 +97,17 @@ func TestUnknownKindErrorsNameAllowedValues(t *testing.T) {
 			t.Errorf("notice clear hostile kind = exit %d %q", code, errs)
 		}
 
+		for _, empty := range []string{"", "   "} {
+			code, _, errs = op.run("notice", "clear", "--kind", empty)
+			if code != 1 {
+				t.Fatalf("notice clear --kind %q = exit %d %q, want 1", empty, code, errs)
+			}
+			want := "vecnet: notice clear: unknown notice kind; allowed: moving, restart, maintenance\n"
+			if errs != want {
+				t.Errorf("notice clear --kind %q stderr = %q, want %q", empty, errs, want)
+			}
+		}
+
 		code, _, errs = op.run("notice", "post", "--kind", "bogus", "--message", "hi")
 		if code != 2 {
 			t.Fatalf("notice post unknown kind = exit %d %q, want 2", code, errs)

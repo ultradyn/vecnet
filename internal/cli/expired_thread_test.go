@@ -60,6 +60,11 @@ func TestCLIAndMCPRelayAddExpiredThreadAdviceForOlderHub(t *testing.T) {
 					t.Errorf("%v stderr = %q, missing %q", args, errs, want)
 				}
 			}
+			if args[0] == "send" && len(args) > 2 && args[2] == "--reply-to" {
+				if !strings.Contains(errs, "--reply-to") {
+					t.Errorf("%v stderr = %q, want advice to mention --reply-to", args, errs)
+				}
+			}
 		}
 
 		// Missing expires_at still gives closed-thread advice.
@@ -150,8 +155,11 @@ func TestCLIAndMCPRelayAddExpiredThreadAdviceForOlderHub(t *testing.T) {
 			relayCall(4, "vecnet_send", map[string]any{
 				"recipients": []string{peerID}, "content": map[string]any{"text": "fresh"}, "priority": "wake", "idempotency_key": "k3",
 			}),
+			relayCall(5, "vecnet_send", map[string]any{
+				"recipients": []string{peerID}, "in_reply_to": msgID, "content": map[string]any{"text": "ref"}, "priority": "wake", "idempotency_key": "k4",
+			}),
 		})
-		relayIDs(t, replies, 1, 2, 3, 4)
+		relayIDs(t, replies, 1, 2, 3, 4, 5)
 
 		for idx, name := range []string{"vecnet_reply", "vecnet_send threaded"} {
 			var res struct {
@@ -193,6 +201,11 @@ func TestCLIAndMCPRelayAddExpiredThreadAdviceForOlderHub(t *testing.T) {
 		// Fresh vecnet_send without thread_id or in_reply_to is left unchanged.
 		if strings.Contains(string(replies[3].Result), "new thread") {
 			t.Errorf("fresh vecnet_send should not receive closed-thread advice: %s", replies[3].Result)
+		}
+
+		// vecnet_send with in_reply_to mentions in_reply_to in closed-thread advice.
+		if !strings.Contains(string(replies[4].Result), "in_reply_to") || !strings.Contains(string(replies[4].Result), "without thread_id or in_reply_to") {
+			t.Errorf("vecnet_send(in_reply_to) advice should mention in_reply_to: %s", replies[4].Result)
 		}
 	})
 

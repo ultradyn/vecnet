@@ -1563,7 +1563,11 @@ func expiredThreadError(req envelope.SendRequest, err error) error {
 		if !expiredThreadClosed(req.ExpiresAt, he.Details) {
 			return err
 		}
-		hint, when := expiredThreadHint(he.Details, "start a new thread with `vecnet send <recipient> ...` (without --thread)")
+		next := "start a new thread with `vecnet send <recipient> ...` (without --thread)"
+		if req.InReplyTo != nil && *req.InReplyTo != "" {
+			next = "start a new thread with `vecnet send <recipient> ...` (without --thread or --reply-to)"
+		}
+		hint, when := expiredThreadHint(he.Details, next)
 		if !expiredThreadAlreadyExplained(he.Message, when) {
 			he.Hint = hint
 		}

@@ -1142,7 +1142,11 @@ func (r *mcpRelay) mcpAnnotateExpired(raw, payload, result json.RawMessage) []by
 			details = nil
 		}
 	}
-	advice, when := expiredThreadHint(details, "start a new thread with vecnet_send (without thread_id)")
+	next := "start a new thread with vecnet_send (without thread_id)"
+	if call.Params.Arguments.InReplyTo != "" {
+		next = "start a new thread with vecnet_send (without thread_id or in_reply_to)"
+	}
+	advice, when := expiredThreadHint(details, next)
 	if expiredThreadAlreadyExplained(res.StructuredContent.Error.Message, when) {
 		return payload
 	}
