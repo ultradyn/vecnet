@@ -163,7 +163,8 @@ func nullable(s sql.NullString) *string {
 // SetSubscribePresence sets the caller's presence fan-out (PROTOCOL §8,
 // R22): "all", "teams" or "none", else 422 invalid_value. It needs a
 // credential with its own peer (a peer, or the operator); a bare principal
-// credential is 403 forbidden.
+// credential is 403 forbidden. A credential that ended while the request was
+// open is refused (401 unauthenticated).
 func (h *Hub) SetSubscribePresence(ctx context.Context, c auth.Caller, v string) error {
 	switch v {
 	case "all", "teams", "none":
@@ -175,10 +176,15 @@ func (h *Hub) SetSubscribePresence(ctx context.Context, c auth.Caller, v string)
 	if c.PeerID == "" {
 		return E(http.StatusForbidden, "forbidden", "this credential has no peer of its own")
 	}
-	if _, err := h.DB.ExecContext(ctx, `UPDATE peers SET subscribe_presence = ? WHERE peer_id = ?`, v, c.PeerID); err != nil {
-		return fmt.Errorf("hub: subscribe_presence: %w", err)
-	}
-	return nil
+	return h.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if err := h.Auth.Recheck(ctx, tx, c); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE peers SET subscribe_presence = ? WHERE peer_id = ?`, v, c.PeerID); err != nil {
+			return fmt.Errorf("hub: subscribe_presence: %w", err)
+		}
+		return nil
+	})
 }
 
 // DirectoryUpdated appends a directory_updated Event, data {"peer_id",
