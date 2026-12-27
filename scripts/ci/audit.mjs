@@ -89,7 +89,7 @@ export function audit(run,jobs,{sha,now=new Date().toISOString(),preflight=false
   }
   const seenNode=new Set();
   for(const job of included){
-   if(!/^test-(?:node|e2e)\b/.test(job.name??''))continue;
+   if(!/^test-(?:node|e2e)/.test(job.name??''))continue;
    if(!Object.hasOwn(nodeJobGroups,job.name))violations.push(`unexpected Node job ${job.name}`);
    else if(seenNode.has(job.name))violations.push(`duplicate Node job ${job.name}`);
    else seenNode.add(job.name);
