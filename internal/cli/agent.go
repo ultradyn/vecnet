@@ -333,11 +333,12 @@ func shellQuoteFor(goos, s string) (string, bool) {
 	}
 	if goos == "windows" {
 		// PowerShell splits a bare -a.b, drops an empty word and takes typographic
-		// double quotes for plain ones.
+		// double quotes for plain ones. For npm's vecnet.cmd it leaves the quotes out,
+		// and cmd.exe then reads & | < > and ^ as its own.
 		if windowsBareWord.MatchString(s) {
 			return s, true
 		}
-		if s == "" || strings.ContainsAny(s, "\"%!$`\u201c\u201d\u201e") || strings.HasSuffix(s, `\`) {
+		if s == "" || strings.ContainsAny(s, "\"%!$`&|<>^\u201c\u201d\u201e") || strings.HasSuffix(s, `\`) {
 			return "", false
 		}
 		return `"` + s + `"`, true

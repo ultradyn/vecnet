@@ -652,11 +652,13 @@ func launcherRuntime(meta launcherManaged, snapshot string) launcherInstall {
 
 // launcherInstallCommand installs the launcher again with what was chosen for it.
 func launcherInstallCommand(meta launcherManaged, start bool) string {
+	said := ""
 	word := func(value, instead string) string {
-		if quoted, ok := shellQuote(value); ok {
-			return quoted
+		quoted, missing := commandWord(value, instead)
+		if shellOS == "windows" {
+			said += missing
 		}
-		return instead
+		return quoted
 	}
 	command := "vecnet --net " + word(meta.Profile, "PROFILE") + " launcher install --write"
 	if start {
@@ -670,6 +672,9 @@ func launcherInstallCommand(meta launcherManaged, start bool) string {
 	}
 	if !meta.PublicBinDefault {
 		command += " --vecnet-bin " + word(meta.PublicBin, "VECNET")
+	}
+	if said != "" {
+		command += " (" + strings.TrimPrefix(said, "; ") + ")"
 	}
 	return command
 }
