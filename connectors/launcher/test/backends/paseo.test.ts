@@ -15,6 +15,7 @@ import plugin from '../../src/backends/paseo/index.ts';
 import { validateSchema } from '../../src/contract/metadata.ts';
 import type { Schema } from '../../src/contract/metadata.ts';
 import type { PluginContext, SessionHooks, LaunchSpec, TurnEvent, SessionHandle, TurnCursor } from '../../src/backend.ts';
+import { harness as daemonHarness, launch as launchDelivery, message, settle as settleWait, until, REQUESTER } from '../daemon-harness.ts';
 const fixture = fileURLToPath(new URL('../fixtures/fake-paseo-bridge.mjs', import.meta.url));
 async function run(argv: string[], env?: Record<string, string>, signal?: AbortSignal, timeout = 10_000, cwd?: string) {
   return new Promise<{code:number; stdout:string; stderr:string}>((resolve, reject) => {
@@ -795,3 +796,60 @@ for (const kind of ['relative', 'PATH'] as const) test(`launch preserves real ${
   assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});
   await assert.rejects(access(workspace)); await assert.rejects(access(launch.messageFile!));
 });
+
+for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash', 'stop'] as const) {
+  test(`paseo launch ended by ${how} during paseo launch, then launcher ${stopKind === 'crash' ? 'crashes' : 'stops'}: restarted launcher settles late agent even after an empty look`, async t => {
+    const p = await harness(t);
+    const execOrig = p.ctx.exec;
+    let inLaunch!: () => void, releaseLaunch!: () => void, launchDone!: () => void;
+    const launchEntered = new Promise<void>(r => { inLaunch = r; });
+    const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+    const launchFinished = new Promise<void>(r => { launchDone = r; });
+    p.ctx.exec = async (argv, opts) => {
+      if (argv[0] === 'fake-paseo-bridge' && argv[2] === 'launch') {
+        inLaunch();
+        await launchRelease;
+        try { return await execOrig(argv, opts); } finally { launchDone(); }
+      }
+      return execOrig(argv, opts);
+    };
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 'paseo', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: p.repo, base_ref: 'main' } },
+      policies: { default: { backends: ['paseo'], permission_modes: ['full-access'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    p.ctx.now = () => new Date(h.clock.now());
+    p.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    const startWithPaseo = async () => h.restart({ backends: new Map([['paseo', await p.create()]]) });
+    await startWithPaseo();
+    const d = launchDelivery(h.clock.now(), { backend: 'paseo', preset: 'sol', permission_mode: 'full-access' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    await launchEntered;
+    const ctrl = message(thread, REQUESTER, how);
+    if (how === 'settle') ctrl.message.metadata = { 'launch.control': 'settle' };
+    else Object.assign(ctrl.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    await h.push('delivery', ctrl);
+    const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
+    await until(() => {
+      if (how === 'settle' && !h.statuses(jobId).some(s => s.state === wanted)) h.clock.advance(5000);
+      return h.statuses(jobId).some(s => s.state === wanted);
+    }, 'paseo job ended during paseo launch');
+    assert.equal(h.inspect(l => l.job(jobId)!.sessionRef), null);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true);
+    if (stopKind === 'stop') await h.daemon.stop();
+    // Restart before paseo launch finishes: first retryPending look finds no agent yet.
+    p.ctx.exec = execOrig;
+    const loadState = async () => JSON.parse(await readFile(join(p.root, 'state.json'), 'utf8')) as { agents: Array<{ id: string; archived: boolean }> };
+    await h.restart({ backends: new Map([['paseo', await plugin.create(p.config, p.ctx)]]) });
+    h.clock.advance(30_000); await settleWait(60);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'mark kept after first empty look');
+    // Now Paseo finishes creating the agent.
+    releaseLaunch();
+    await launchFinished;
+    assert.equal((await loadState()).agents.length, 1, 'paseo agent created');
+    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settleWait(80); }
+    assert.equal((await loadState()).agents[0]?.archived, true, 'paseo agent settled after restart');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
+  });
+}

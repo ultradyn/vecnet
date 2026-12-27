@@ -1911,3 +1911,66 @@ for (const by of ['a settle', 'a queued cancel'] as const) {
     await until(() => finals(h, by === 'a settle' ? settled : stop).length > 0, 'the receipt'); assert.deepEqual(finals(h, by === 'a settle' ? settled : stop), ['processed undefined']);
   });
 }
+
+for (const how of ['cancel', 'settle'] as const) {
+  test(`a job ended by ${how} while still accepted (never started launching) gets no pending mark`, async t => {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const capsOrig = backend.capabilities.bind(backend);
+    let gate!: () => void, holdCaps = false;
+    const entered = new Promise<void>(r => { gate = r; });
+    let release!: () => void;
+    const wait = new Promise<void>(r => { release = r; });
+    backend.capabilities = async () => {
+      if (!holdCaps) return capsOrig();
+      gate(); await wait; return capsOrig();
+    };
+    const h = await harness(t, { backend });
+    holdCaps = true;
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    await entered;
+    assert.equal(h.inspect(l => l.job(jobId)!.state), 'accepted');
+    await h.push('delivery', control(thread, jobId, how));
+    const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
+    await until(() => h.statuses(jobId).some(s => s.state === wanted), 'ended while accepted');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'accepted job gets no pending mark');
+    assert.equal(h.inspect(l => l.kv('reattach').get(jobId)), undefined);
+    release();
+    await settle(30);
+    assert.equal(h.launches(), 0, 'never launched');
+  });
+
+  test(`a job ended by ${how} while launching keeps its pending mark across empty looks until its session appears and is settled`, async t => {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const launchOrig = backend.launch.bind(backend);
+    let inLaunch!: () => void, releaseLaunch!: () => void;
+    const launchEntered = new Promise<void>(r => { inLaunch = r; });
+    const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+    backend.launch = async (...args) => {
+      inLaunch();
+      await launchRelease;
+      return launchOrig(...args);
+    };
+    const h = await harness(t, { backend });
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    await launchEntered;
+    assert.equal(h.inspect(l => l.job(jobId)!.state), 'launching');
+    await h.push('delivery', control(thread, jobId, how));
+    const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
+    await until(() => h.statuses(jobId).some(s => s.state === wanted), 'ended while launching');
+    // Neither the immediate onEnded wakeup nor a 30s timer tick may clear the mark while launch is running.
+    await tick(h, 30_000, 20);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'mark survives while launch is still running');
+    // Crash before launch returns, then hide the tag on the first look after restart.
+    await h.restart();
+    await tick(h, 30_000, 20);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'a single empty look behind the end must not clear the mark');
+    // Now the late session appears on the backend; the next retry settles it and clears the mark.
+    releaseLaunch();
+    await until(() => backend.sessions().length === 1, 'late session materialized');
+    for (let n = 0; n < 10 && backend.sessions()[0].settles === 0; n++) await tick(h, 30_000, 10);
+    assert.equal(backend.sessions()[0].settles, 1, 'late session settled after restart');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
+  });
+}

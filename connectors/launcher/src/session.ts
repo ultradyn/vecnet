@@ -50,8 +50,8 @@ export interface SessionLane {
   stop(): Promise<void>;
 }
 type Ended = EndReason | 'cancel' | 'session_exited';
-/** An end of the job that has begun. With a result the backend session is over. neverRan: the agent did not get its launch prompt. */
-interface Ending { mode: SettleMode; ended: Ended; extra: Record<string, unknown>; result?: SettleResult; pushed?: boolean; neverRan?: true }
+/** An end of the job that has begun. With a result the backend session is over. neverRan: the agent did not get its launch prompt. launching: ended without a handle while the launch was in flight. */
+interface Ending { mode: SettleMode; ended: Ended; extra: Record<string, unknown>; result?: SettleResult; pushed?: boolean; neverRan?: true; launching?: true }
 const laneStore = (ledger: Pick<Ledger, 'kv'>, jobId: string) => ledger.kv(`lane:${jobId}`);
 type ControlDecision = { command: 'interrupt' | 'settle' | 'extend'; state: 'claimed' | 'done'; turnSeq: number; turnId?: string };
 /** Whether the lane has taken the cancel of this job: it goes on until the job has ended, also after a restart. */
@@ -567,7 +567,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (jobOver) return; // Its deadline came meanwhile, and nothing opens it again.
     if (asked) { running(); return; }
     if (!e.result) {
-      ledger.tx(() => { ledger.updateJob(jobId, { state: 'settling' }); store.set('ending', JSON.stringify(e)); });
+      ledger.tx(() => {
+        if (!handle && job().state === 'launching') e.launching = true;
+        ledger.updateJob(jobId, { state: 'settling' });
+        store.set('ending', JSON.stringify(e));
+      });
       try { e.result = await handle?.settle(mode).catch(error => { if (error instanceof SessionKept) return { workspaceKept: true }; throw error; }); }
       catch (error) {
         // The session can be over all the same: a backend notes that in the ledger too, and its answer can be lost.
@@ -600,6 +604,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       for (const row of inputs) receipt(row.deliveryId, 'failed', e.neverRan && row.messageId === job().launchMessageId ? 'the launch instructions never ran' : 'session_ended');
       ledger.markInputs(inputs.map(r => r.deliveryId), { state: 'failed' });
       ledger.updateJob(jobId, { sessionKind: 'ended' });
+      // Its launch was already claimed; only this mark lets a later start of the launcher stop the agent.
+      if (!handle && !e.result && job().sessionRef === null && (e.launching || job().state === 'launching')) markPending(jobId, deps);
       if (ended === 'expired' || ended === 'session_exited') deps.jobs.report(jobId, 'failed', { ...extra, error: ended });
       else if (ended === 'requester_retired') deps.jobs.report(jobId, 'cancelled', { reason: ended });
       else if (ended === 'cancel') deps.jobs.report(jobId, 'cancelled', { branch: result.branch ?? job().branch, head_sha: result.headSha, workspace_kept: result.workspaceKept });

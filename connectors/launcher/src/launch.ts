@@ -19,6 +19,10 @@ export interface LaunchDeps {
   resumes?: (backend: string) => boolean;
   /** Whether no check of this backend has ended since the start. Until then only a session that it finds counts. */
   unanswered?: (backend: string) => boolean;
+  /** Marks a launch in flight in this process so retryPending does not race it or clear its mark early. */
+  beginLaunch?: (jobId: string) => { done(): void };
+  /** Whether a launch for this job is currently running in this process. */
+  launching?: (jobId: string) => boolean;
 }
 
 /** How often the daemon looks at the jobs that wait for their reattach. */
@@ -31,7 +35,10 @@ const LAST_TRIES_MS = 90_000;
 const LEAST_MARGIN_MS = 120_000;
 const unattachedEnd = (job: JobRow, deps: LaunchDeps) => job.deadlineAt - Math.max(deps.cfg.idle.deadline_margin_ms, LEAST_MARGIN_MS);
 
-interface Pending { since: number; nextAt: number; noted: boolean }
+// An ended job without a session ref can outrun a slow remote launch (Paseo launch waits up to 300 s).
+const ENDED_LAUNCH_MISS_MS = 300_000;
+
+interface Pending { since: number; nextAt: number; noted: boolean; misses?: number }
 export function markPending(jobId: string, deps: Pick<LaunchDeps, 'ledger' | 'clock'>): void {
   deps.ledger.tx(() => {
     const store = deps.ledger.kv('reattach');
@@ -40,6 +47,21 @@ export function markPending(jobId: string, deps: Pick<LaunchDeps, 'ledger' | 'cl
     pending.nextAt = deps.clock.now() + (deps.clock.now()-pending.since < 3600000 ? 30000 : 600000);
     store.set(jobId,JSON.stringify(pending));
     deps.ledger.updateJob(jobId,{reattachPending:true});
+  });
+}
+/** Records an empty tag lookup for an ended job with no session ref. True only once the launch window is over and at least two empty looks have agreed. */
+export function recordEndedLaunchMiss(jobId: string, deps: Pick<LaunchDeps, 'ledger' | 'clock'>): boolean {
+  return deps.ledger.tx(() => {
+    const store = deps.ledger.kv('reattach');
+    const old = store.get(jobId);
+    const now = deps.clock.now();
+    const pending: Pending = old ? JSON.parse(old) : {since:now,nextAt:0,noted:false};
+    pending.misses = (pending.misses ?? 0) + 1;
+    if (pending.misses >= 2 && now - pending.since >= ENDED_LAUNCH_MISS_MS) return true;
+    pending.nextAt = now + (now - pending.since < 3600000 ? 30000 : 600000);
+    store.set(jobId,JSON.stringify(pending));
+    deps.ledger.updateJob(jobId,{reattachPending:true});
+    return false;
   });
 }
 export function clearPending(jobId: string, deps: Pick<LaunchDeps, 'ledger'>): void {
@@ -155,6 +177,7 @@ export async function recoverFailedLaunch(job: JobRow, backend: Backend, deps: L
     if (!ref) {
       const found = retryLookup ? await findByTagWithRetry(backend,`vl-${job.jobId}`,deps) : await backend.findByTag(`vl-${job.jobId}`);
       if (found === 'unreachable') { markPending(job.jobId,deps); return 'unreachable'; }
+      if (!found && job.state === 'ended' && !job.sessionRef && !recordEndedLaunchMiss(job.jobId,deps)) return 'unreachable';
       ref = found;
     }
     let settled = false;
@@ -188,43 +211,46 @@ export async function recoverFailedLaunch(job: JobRow, backend: Backend, deps: L
 
 export async function startLaunch(job: JobRow, deps: LaunchDeps, signal?: AbortSignal): Promise<{ok:true; handle:SessionHandle} | {ok:false; error:string}> {
   if (deps.mayLaunch?.(job) === false) return {ok:false,error:'launcher_restarting'};
-  // Re-read under the intent transaction: stale deliveries and overlapping
-  // callers must never invoke launch a second time, even on an idempotent fake.
-  const claimed = deps.ledger.tx(() => {
-    const current = deps.ledger.job(job.jobId);
-    if (!current || current.terminal !== null || current.state !== 'accepted' || deps.ledger.kv(`lane:${job.jobId}`).get('cancel') !== undefined) return false;
-    deps.ledger.updateJob(job.jobId,{state:'launching'});
-    return true;
-  });
-  if (!claimed) return {ok:false,error:'outcome_unknown'};
-  const backend = deps.backends.get(job.backend);
-  if (!backend) {
-    deps.jobs.report(job.jobId,'failed',{error:'outcome_unknown',reason:'backend_missing'});
-    return {ok:false,error:'outcome_unknown'};
-  }
-  let handle: SessionHandle;
-  let branch: string | undefined;
+  const tracked = deps.beginLaunch?.(job.jobId);
   try {
-    const spec = buildLaunchSpec(job,deps.projects(job),await backend.capabilities(),
-      Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string,string] => entry[1] !== undefined)));
-    branch = spec.branch;
-    // Keep the requested branch across a kill before recording a ref, including
-    // plugins that cannot report the branch until their next backend read.
-    deps.ledger.updateJob(job.jobId,{branch:branch || null});
-    handle = await backend.launch(spec,deps.hooks(job),signal);
-  } catch (err) {
-    const reason = redactText(err instanceof Error ? err.message : 'backend launch failed').text.slice(0,512);
-    deps.log.warn('launch failed',{jobId:job.jobId,backend:job.backend});
-    deps.ledger.kv('launch-failure').set(job.jobId,JSON.stringify({reason,branch} satisfies FailureFence));
-    await recoverFailedLaunch(deps.ledger.job(job.jobId)!,backend,deps,true);
-    return {ok:false,error:'backend_error'};
-  }
-  // This seam represents process death, so it deliberately escapes the launch
-  // error handler. Restart adoption, rather than failure cleanup, owns the gap.
-  deps.beforeRecordRef?.(job.jobId);
-  if (!recordRunning(job,handle,deps,branch)) {
-    await settleLateHandle(deps.ledger.job(job.jobId)!,handle,deps);
-    return {ok:false,error:'outcome_unknown'};
-  }
-  return {ok:true,handle};
+    // Re-read under the intent transaction: stale deliveries and overlapping
+    // callers must never invoke launch a second time, even on an idempotent fake.
+    const claimed = deps.ledger.tx(() => {
+      const current = deps.ledger.job(job.jobId);
+      if (!current || current.terminal !== null || current.state !== 'accepted' || deps.ledger.kv(`lane:${job.jobId}`).get('cancel') !== undefined) return false;
+      deps.ledger.updateJob(job.jobId,{state:'launching'});
+      return true;
+    });
+    if (!claimed) return {ok:false,error:'outcome_unknown'};
+    const backend = deps.backends.get(job.backend);
+    if (!backend) {
+      deps.jobs.report(job.jobId,'failed',{error:'outcome_unknown',reason:'backend_missing'});
+      return {ok:false,error:'outcome_unknown'};
+    }
+    let handle: SessionHandle;
+    let branch: string | undefined;
+    try {
+      const spec = buildLaunchSpec(job,deps.projects(job),await backend.capabilities(),
+        Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string,string] => entry[1] !== undefined)));
+      branch = spec.branch;
+      // Keep the requested branch across a kill before recording a ref, including
+      // plugins that cannot report the branch until their next backend read.
+      deps.ledger.updateJob(job.jobId,{branch:branch || null});
+      handle = await backend.launch(spec,deps.hooks(job),signal);
+    } catch (err) {
+      const reason = redactText(err instanceof Error ? err.message : 'backend launch failed').text.slice(0,512);
+      deps.log.warn('launch failed',{jobId:job.jobId,backend:job.backend});
+      deps.ledger.kv('launch-failure').set(job.jobId,JSON.stringify({reason,branch} satisfies FailureFence));
+      await recoverFailedLaunch(deps.ledger.job(job.jobId)!,backend,deps,true);
+      return {ok:false,error:'backend_error'};
+    }
+    // This seam represents process death, so it deliberately escapes the launch
+    // error handler. Restart adoption, rather than failure cleanup, owns the gap.
+    deps.beforeRecordRef?.(job.jobId);
+    if (!recordRunning(job,handle,deps,branch)) {
+      await settleLateHandle(deps.ledger.job(job.jobId)!,handle,deps);
+      return {ok:false,error:'outcome_unknown'};
+    }
+    return {ok:true,handle};
+  } finally { tracked?.done(); }
 }

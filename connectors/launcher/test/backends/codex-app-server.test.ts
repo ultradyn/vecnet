@@ -3302,3 +3302,45 @@ test('takenBy re-verifies the connection on mid-lookup disconnects and concurren
     thread.effective = { ...origEffective };
   }
 });
+
+for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash', 'stop'] as const) {
+  test(`codex launch ended by ${how} while turn/start answer is out, then launcher ${stopKind === 'crash' ? 'crashes' : 'stops'}: restarted launcher stops the running turn and archives the thread`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('turn/start');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    const end = await askEnd(s, how, { jobId, thread });
+    await until(() => {
+      if (how === 'settle' && !h.statuses(jobId).some(x => x.state === end.state)) h.clock.advance(5000);
+      return h.statuses(jobId).some(x => x.state === end.state);
+    }, 'the recorded end during turn/start');
+    assert.equal(h.inspect(l => l.job(jobId)!.sessionRef), null, 'no session ref yet');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'marked pending in the same commit as the end');
+    assert.equal(s.thread().turns[0].status, 'inProgress', 'turn is running in Codex');
+    if (stopKind === 'stop') await h.daemon.stop();
+    await s.restart();
+    for (let n = 0; n < 20 && !s.thread().archived; n++) { h.clock.advance(10_000); await settle(10); }
+    assert.equal(s.thread().turns[0].status, 'interrupted', 'running turn was interrupted after restart');
+    assert.equal(s.thread().archived, true, 'thread was archived after restart');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
+  });
+}
+
+for (const how of ['cancel', 'settle'] as const) {
+  test(`codex launch ended by ${how} during thread/name/set, then launcher crashes: restarted launcher archives the thread`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('thread/name/set');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    const end = await askEnd(s, how, { jobId, thread });
+    await until(() => h.statuses(jobId).some(x => x.state === end.state), 'the recorded end during thread/name/set');
+    assert.equal(h.inspect(l => l.job(jobId)!.sessionRef), null);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true);
+    await s.restart();
+    for (let n = 0; n < 20 && !s.thread().archived; n++) { h.clock.advance(10_000); await settle(10); }
+    assert.equal(s.thread().archived, true, 'thread archived after restart');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
+  });
+}

@@ -3,7 +3,7 @@ import type { OwnedLaunchRefusal, SessionHandle } from './backend.ts';
 import type { JobRow } from './ledger.ts';
 import type { LaunchDeps } from './launch.ts';
 import { storedCancel, storedEnd } from './session.ts';
-import { clearPending, markPending, pendingDue, recordRunning, recoverFailedLaunch, settleLateHandle, startLaunch } from './launch.ts';
+import { clearPending, markPending, pendingDue, recordEndedLaunchMiss, recordRunning, recoverFailedLaunch, settleLateHandle, startLaunch } from './launch.ts';
 
 export type ReattachOutcome =
   | { job: JobRow; outcome: 'live' | 'parked' | 'adopted'; handle: SessionHandle }
@@ -69,7 +69,11 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
   }
   try {
     const ref = job.sessionRef ?? await backend.findByTag(`vl-${job.jobId}`);
-    if (!ref) return wait ? unreachable(job,deps) : lost(job,deps);
+    if (!ref) {
+      if (wait) return unreachable(job,deps);
+      if (job.state === 'ended' && !job.sessionRef && !recordEndedLaunchMiss(job.jobId,deps)) return {job:deps.ledger.job(job.jobId)!,outcome:'unreachable'};
+      return lost(job,deps);
+    }
     // Save a discovered ref before the next network call: if that call is
     // unreachable, subsequent retries address this exact session directly.
     if (!job.sessionRef) deps.ledger.updateJob(job.jobId,{sessionRef:ref});
@@ -125,7 +129,7 @@ export async function retryPending(deps: LaunchDeps, each?: (r: ReattachOutcome)
   }
   for (const {jobId} of jobs) {
     const job = deps.ledger.job(jobId)!; // It can have ended while the pass was at an earlier job.
-    if (!job.reattachPending || !(due?.has(job.backend) || pendingDue(job,deps))) continue;
+    if (!job.reattachPending || deps.launching?.(job.jobId) || !(due?.has(job.backend) || pendingDue(job,deps))) continue;
     const result = await reattach(job,deps);
     results.push(result); each?.(result);
   }

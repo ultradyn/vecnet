@@ -351,3 +351,37 @@ for (const why of ['session gone', 'no tag match', 'not launched yet'] as const)
     if (why === 'not launched yet') assert.equal(backend.sessions().length,0);
   });
 }
+
+test('an ended job without a session ref never clears its pending mark on a single empty look, and clears once the launch window and two empty looks agree', async t => {
+  const {deps,ledger,clock,job,backend} = setup(t);
+  ledger.updateJob(job().jobId,{state:'launching'});
+  deps.jobs.report(job().jobId,'cancelled');
+  ledger.kv('reattach').set(job().jobId,JSON.stringify({since:clock.now(),nextAt:clock.now()+30_000,noted:false}));
+  ledger.updateJob(job().jobId,{reattachPending:true});
+  assert.equal(job().sessionRef,null);
+  // First empty look at +30s does not clear the mark.
+  clock.advance(30_000);
+  assert.equal((await retryPending(deps))[0].outcome,'unreachable');
+  assert.equal(job().reattachPending,true);
+  // Still kept before 5 minutes even after several empty looks.
+  clock.advance(240_000);
+  assert.equal((await retryPending(deps))[0].outcome,'unreachable');
+  assert.equal(job().reattachPending,true);
+  // Once 5 minutes have elapsed with >= 2 empty looks, the mark clears.
+  clock.advance(30_000);
+  assert.equal((await retryPending(deps))[0].outcome,'lost');
+  assert.equal(job().reattachPending,false);
+
+  // Even if the launcher was down for 10 minutes before the first look, a single empty look does not clear it.
+  const late = {...job(),jobId:'job_late',threadId:'thr_late',state:'launching' as const,terminal:null,sessionRef:null,reattachPending:false};
+  ledger.createJob(late); deps.jobs.report(late.jobId,'cancelled');
+  ledger.kv('reattach').set(late.jobId,JSON.stringify({since:clock.now(),nextAt:clock.now()+30_000,noted:false}));
+  ledger.updateJob(late.jobId,{reattachPending:true});
+  clock.advance(600_000);
+  assert.equal((await retryPending(deps))[0].outcome,'unreachable');
+  assert.equal(ledger.job(late.jobId)!.reattachPending,true);
+  clock.advance(30_000);
+  assert.equal((await retryPending(deps))[0].outcome,'lost');
+  assert.equal(ledger.job(late.jobId)!.reattachPending,false);
+  assert.equal(backend.sessions().length,0);
+});

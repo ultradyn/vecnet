@@ -14,6 +14,7 @@ import { redactText } from '../../src/redact.ts';
 import { checkRoute } from '../../src/route-check.ts';
 import { fakeClock } from '../../../hub-client/testing/fixtures.ts';
 import { removeTree } from '../fixtures/platform.ts';
+import { harness as daemonHarness, launch as launchDelivery, message, settle, until, REQUESTER } from '../daemon-harness.ts';
 
 const time = '2026-11-05T00:00:00Z';
 function catalog() {
@@ -430,3 +431,60 @@ test('exec rejection cannot expose argv bodies in an exception',async t => {
   f.ctx.exec=async () => {throw new Error('Command failed: prompt-private-body Bearer raw-secret');};
   await assert.rejects(h.send(input(),'start'),{message:'t3-bridge execution_failed'});
 });
+
+for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash', 'stop'] as const) {
+  test(`t3 launch ended by ${how} during t3_thread_launch, then launcher ${stopKind === 'crash' ? 'crashes' : 'stops'}: restarted launcher settles late thread even after an empty look`, async t => {
+    const f = await fixture(t);
+    await f.update(s => { s.threads = []; });
+    const execOrig = f.ctx.exec;
+    let inLaunch!: () => void, releaseLaunch!: () => void, launchDone!: () => void;
+    const launchEntered = new Promise<void>(r => { inLaunch = r; });
+    const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+    const launchFinished = new Promise<void>(r => { launchDone = r; });
+    f.ctx.exec = async (argv, opts) => {
+      if (argv.includes('t3_thread_launch')) {
+        inLaunch();
+        await launchRelease;
+        try { return await execOrig(argv, opts); } finally { launchDone(); }
+      }
+      return execOrig(argv, opts);
+    };
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 't3', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+      policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    const startWithT3 = async () => h.restart({ backends: new Map([['t3', await f.backend()]]) });
+    await startWithT3();
+    const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    await launchEntered;
+    const ctrl = message(thread, REQUESTER, how);
+    if (how === 'settle') ctrl.message.metadata = { 'launch.control': 'settle' };
+    else Object.assign(ctrl.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    await h.push('delivery', ctrl);
+    const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
+    await until(() => {
+      if (how === 'settle' && !h.statuses(jobId).some(s => s.state === wanted)) h.clock.advance(5000);
+      return h.statuses(jobId).some(s => s.state === wanted);
+    }, 't3 job ended during t3_thread_launch');
+    assert.equal(h.inspect(l => l.job(jobId)!.sessionRef), null);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true);
+    if (stopKind === 'stop') await h.daemon.stop();
+    // Restart before t3_thread_launch finishes: first retryPending look finds no thread yet.
+    f.ctx.exec = execOrig;
+    await startWithT3();
+    h.clock.advance(30_000); await settle(60);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'mark kept after first empty look');
+    // Now T3 finishes creating the thread.
+    releaseLaunch();
+    await launchFinished;
+    assert.equal((await f.state()).threads.length, 1, 't3 thread created');
+    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settle(60); }
+    assert.equal((await f.state()).threads[0].thread.settled, true, 't3 thread settled after restart');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
+  });
+}
