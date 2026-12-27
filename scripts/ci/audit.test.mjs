@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { audit, acceptanceReserve, attemptStart, completeJobs, parseAttempt, runDeadline } from './audit.mjs';
 import { nodeGroups } from './node-schedule.mjs';
+import { nativeGoGroups, nativeGoLanes, releaseJobCount } from './schedule.mjs';
 const at = seconds => new Date(Date.UTC(2026,0,1)+seconds*1000).toISOString();
 // A first attempt: GitHub reports run_started_at equal to created_at.
 const run={head_sha:'abc',run_attempt:1,created_at:at(0),run_started_at:at(0),status:'completed',conclusion:'success'};
@@ -198,6 +199,80 @@ test('every system runs each Node group exactly once',()=>{
   assert.deepEqual(ran.map(([,group])=>Number(group)).sort(),Array.from({length:nodeGroups},(_,i)=>i),`${os} ${arch}`);
   for(const [name,group] of ran)assert.equal(name,`node complete group ${Number(group)+1} of ${nodeGroups}`);
  }
+});
+
+test('every system runs every scheduled Go lane and group exactly once and releaseJobCount matches release.yml',()=>{
+ const jobs=jobsOf(workflowText('release.yml'));
+ const shared=jobs.get('test-go-linux'),steps=stepsOf(shared);
+ assert.match(shared,/^    steps: &native-go-steps$/m);
+ assert.match(shared,/^    strategy: &go-strategy$/m);
+ const matrixLanes=text=>{
+  const m=text.match(/^ +lane: \[([^\]]+)\]/m);
+  return m?m[1].split(',').map(s=>Number(s.trim())):null;
+ };
+ const sharedLanes=matrixLanes(shared);
+ for(const [job,runner,platform,os] of [
+  ['test-go-linux','ubuntu-24.04','linux','Linux'],
+  ['test-go-windows-x64','windows-2025','win32','Windows'],
+  ['test-go-windows-arm','windows-11-arm','win32','Windows'],
+ ]){
+  const text=jobs.get(job),head=text.slice(0,text.indexOf('\n    steps:'));
+  assert.equal(field(head,'runs-on'),runner,job);
+  assert.equal(field(head,'if'),undefined,job);
+  const lanes=matrixLanes(head)??(field(head,'strategy')==='*go-strategy'?sharedLanes:null);
+  assert.deepEqual(lanes,Array.from({length:nativeGoLanes(platform)},(_,i)=>i),job);
+  if(job!=='test-go-linux')assert.equal(field(text,'steps'),'*native-go-steps',job);
+  const ran=steps.filter(step=>condition(field(step,'if')??'true',{runner:{os},always:()=>true}))
+   .map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs go \$\{\{ matrix\.lane \}\} (\d)$/)?.[1],field(step,'timeout-minutes'),field(step,'continue-on-error')])
+   .filter(([,group])=>group!==undefined);
+  assert.deepEqual(ran.map(([,group])=>Number(group)),Array.from({length:nativeGoGroups(platform)},(_,i)=>i),job);
+  for(const [name,group,timeout,cont] of ran){
+   assert.equal(name,`Complete Go roots group ${Number(group)+1}`);
+   assert.equal(timeout,'1');
+   assert.equal(cont,undefined);
+  }
+ }
+ // Verify accept waits for every non-accept job and expanded job count matches releaseJobCount().
+ const acceptNeeds=field(jobs.get('accept'),'needs').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).sort();
+ assert.deepEqual(acceptNeeds,[...jobs.keys()].filter(name=>name!=='accept').sort());
+ const expanded=[...jobs.entries()].reduce((sum,[name,text])=>{
+  const include=[...text.matchAll(/^ +- platform: /gm)].length;
+  if(include)return sum+include;
+  const list=text.match(/^ +(?:lane|runner): \[([^\]]+)\]/m);
+  if(list)return sum+list[1].split(',').length;
+  if(field(text,'strategy')==='*go-strategy')return sum+sharedLanes.length;
+  return sum+1;
+ },0);
+ assert.equal(expanded,releaseJobCount());
+});
+
+test('audit rejects a missing Go lane or a missing or skipped Go group step',()=>{
+ const goJob=(id,name,groups,skipped=[])=>({
+  id,name,run_attempt:1,status:'completed',conclusion:'success',completed_at:at(120),
+  steps:[
+   {name:'Expand native Go test bundle',conclusion:'success',started_at:at(10),completed_at:at(12)},
+   ...Array.from({length:groups},(_,i)=>({name:`Complete Go roots group ${i+1}`,conclusion:'success',started_at:at(20+i*10),completed_at:at(28+i*10)})),
+   ...skipped.map(g=>({name:`Complete Go roots group ${g}`,conclusion:'skipped',started_at:at(20),completed_at:at(20)})),
+  ],
+ });
+ const all=[];
+ let id=1;
+ for(let i=0;i<nativeGoLanes('linux');i++)all.push(goJob(id++,`test-go-linux (${i})`,nativeGoGroups('linux'),[3,4,5]));
+ for(const p of ['windows-x64','windows-arm'])for(let i=0;i<nativeGoLanes('win32');i++)all.push(goJob(id++,`test-go-${p} (${i})`,nativeGoGroups('win32')));
+ while(all.length<releaseJobCount()-1)all.push({...job,id:id++,name:`other-${id}`});
+ const full=[...all,{...job,id:id++,name:'accept',completed_at:at(130)}];
+ assert.equal(full.length,releaseJobCount());
+ assert.deepEqual(audit(run,full,{sha:'abc',expectedJobs:releaseJobCount()}).violations,[]);
+ // Dropping any single Go lane fails the audit.
+ for(const dropped of ['test-go-linux (4)','test-go-windows-x64 (4)','test-go-windows-arm (4)']){
+  const short=full.filter(j=>j.name!==dropped);
+  assert.ok(audit(run,short,{sha:'abc',expectedJobs:releaseJobCount()}).violations.some(v=>v.includes('missing/unexpected jobs')),dropped);
+ }
+ // Skipping or dropping a required Go group step fails the audit on both Linux and Windows.
+ const linSkipped=full.map(j=>j.name==='test-go-linux (0)'?{...j,steps:j.steps.map(s=>s.name==='Complete Go roots group 2'?{...s,conclusion:'skipped'}:s)}:j);
+ assert.ok(audit(run,linSkipped,{sha:'abc',expectedJobs:releaseJobCount()}).violations.some(v=>v.includes('test-go-linux (0)')&&v.includes('group 2')));
+ const winOmitted=full.map(j=>j.name==='test-go-windows-x64 (0)'?{...j,steps:j.steps.filter(s=>s.name!=='Complete Go roots group 5')}:j);
+ assert.ok(audit(run,winOmitted,{sha:'abc',expectedJobs:releaseJobCount()}).violations.some(v=>v.includes('test-go-windows-x64 (0)')&&v.includes('group 5')));
 });
 
 test('each test of the packed release has a step of its own on every system',()=>{

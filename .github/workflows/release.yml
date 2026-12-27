@@ -346,10 +346,10 @@ jobs:
   # imposing the slowest producer's tail on both already-ready Windows bundles.
   test-go-linux:
     needs: test-compile-linux
-    strategy:
+    strategy: &go-strategy
       fail-fast: false
       matrix:
-        lane: [0, 1]
+        lane: [0, 1, 2, 3, 4]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps: &native-go-steps
@@ -390,18 +390,24 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs prepare-launcher-node
-      - name: Complete Go roots group 1 of 4
+      - name: Complete Go roots group 1
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs go ${{ matrix.lane }} 0
-      - name: Complete Go roots group 2 of 4
+      - name: Complete Go roots group 2
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs go ${{ matrix.lane }} 1
-      - name: Complete Go roots group 3 of 4
+      - name: Complete Go roots group 3
+        if: runner.os == 'Windows'
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs go ${{ matrix.lane }} 2
-      - name: Complete Go roots group 4 of 4
+      - name: Complete Go roots group 4
+        if: runner.os == 'Windows'
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs go ${{ matrix.lane }} 3
+      - name: Complete Go roots group 5
+        if: runner.os == 'Windows'
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs go ${{ matrix.lane }} 4
       - name: Remove job-owned private launcher Node image
         if: always() && runner.os == 'Windows'
         timeout-minutes: 1
@@ -409,10 +415,7 @@ jobs:
 
   test-go-windows-x64:
     needs: test-compile-windows-x64
-    strategy: &windows-go-strategy
-      fail-fast: false
-      matrix:
-        lane: [0, 1, 2, 3, 4, 5]
+    strategy: *go-strategy
     runs-on: windows-2025
     timeout-minutes: 5
     env:
@@ -421,7 +424,7 @@ jobs:
 
   test-go-windows-arm:
     needs: test-compile-windows-arm
-    strategy: *windows-go-strategy
+    strategy: *go-strategy
     runs-on: windows-11-arm
     timeout-minutes: 5
     env:

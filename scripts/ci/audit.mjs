@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { appendFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { releaseJobCount } from './schedule.mjs';
+import { nativeGoGroups, releaseJobCount } from './schedule.mjs';
 // R5 acceptance audit took4s and post checkout rounded to0s; artifact
 // verification was skipped (failed preflight), so8s is headroom, not a
 // measured completion guarantee. Tags retain40s npm +14s GitHub caps plus7s
@@ -53,6 +53,14 @@ export function audit(run,jobs,{sha,now=new Date().toISOString(),preflight=false
    const seconds=(instant(s.completed_at)-instant(s.started_at))/1000;
    if(!Number.isFinite(seconds)||seconds<0||seconds>=60)violations.push(`${job.name}/${s.name}: ${seconds}s must be <60s`);
    if(s.conclusion!=='success')violations.push(`${job.name}/${s.name}: ${s.conclusion}`);
+  }
+  const goMatch=job.name?.match(/^test-go-(linux|windows-x64|windows-arm) \(\d+\)$/);
+  if(goMatch){
+   const required=nativeGoGroups(goMatch[1]==='linux'?'linux':'win32');
+   for(let g=1;g<=required;g++){
+    const pattern=new RegExp(`^Complete Go roots group ${g}(?: of \\d+)?$`);
+    if(!job.steps?.some(s=>s.conclusion==='success'&&pattern.test(s.name)))violations.push(`${job.name}: missing completed Go group ${g}`);
+   }
   }
  }
  return {pass:!violations.length,elapsed,violations};

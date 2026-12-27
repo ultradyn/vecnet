@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ownerFixture } from './windows-owner.test-fixture.mjs';
 import { consumeBundle } from './go-bundle.mjs';
-import { planGo, nativeGoLanes } from './schedule.mjs';
+import { planGo, nativeGoLanes, nativeGoGroups } from './schedule.mjs';
 const entry=fileURLToPath(new URL('./go-bundle.mjs',import.meta.url));
 test('real compiled bundle conserves platform packages and rejects wrong source/corruption',async t=>{
  const root=await mkdtemp(path.join(os.tmpdir(),'ci-bundle-'));t.after(()=>rm(root,{recursive:true,force:true}));
@@ -191,8 +191,9 @@ test('real compiled bundle conserves platform packages and rejects wrong source/
  // still exercises the same suite-to-child environment handoff as Windows.
  const helper=path.join(executed.temporary,'helper with spaces');
  await writeFile(helper,'fixture');await writeFile(path.join(root,'.ci/cli-fixture'),helper);
- const placement=planGo(consumed,{}, {lanes:nativeGoLanes(process.platform)}).findIndex(rows=>rows.some(row=>row.pkg===executed.pkg));
- const child=spawnSync(process.execPath,[fileURLToPath(new URL('./suite.mjs',import.meta.url)),'go',String(placement%nativeGoLanes(process.platform)),String(Math.floor(placement/nativeGoLanes(process.platform)))],{cwd:root,env:{...env,CI_EXPECT_CLI_FIXTURE:helper},encoding:'utf8',timeout:45000});
+ const lanes=nativeGoLanes(process.platform),groups=nativeGoGroups(process.platform);
+ const placement=planGo(consumed,{}, {lanes,groups}).findIndex(rows=>rows.some(row=>row.pkg===executed.pkg));
+ const child=spawnSync(process.execPath,[fileURLToPath(new URL('./suite.mjs',import.meta.url)),'go',String(placement%lanes),String(Math.floor(placement/lanes))],{cwd:root,env:{...env,CI_EXPECT_CLI_FIXTURE:helper},encoding:'utf8',timeout:45000});
  assert.equal(child.status,0,child.stdout+'\n'+child.stderr);
  assert.match(child.stdout,/"Action":"pass"/);
 });
