@@ -263,10 +263,12 @@ test('audit rejects a missing Go lane or a missing or skipped Go group step',()=
  const full=[...all,{...job,id:id++,name:'accept',completed_at:at(130)}];
  assert.equal(full.length,releaseJobCount());
  assert.deepEqual(audit(run,full,{sha:'abc',expectedJobs:releaseJobCount()}).violations,[]);
- // Dropping any single Go lane fails the audit.
+ // Dropping any single Go lane fails the audit, even if total job count stays 34.
  for(const dropped of ['test-go-linux (4)','test-go-windows-x64 (4)','test-go-windows-arm (4)']){
   const short=full.filter(j=>j.name!==dropped);
   assert.ok(audit(run,short,{sha:'abc',expectedJobs:releaseJobCount()}).violations.some(v=>v.includes('missing/unexpected jobs')),dropped);
+  const replaced=[...short,{...job,id:999,name:'extra-job'}];
+  assert.ok(audit(run,replaced,{sha:'abc',expectedJobs:releaseJobCount()}).violations.includes(`missing Go lane ${dropped}`),dropped);
  }
  // Skipping or dropping a required Go group step fails the audit on both Linux and Windows.
  const linSkipped=full.map(j=>j.name==='test-go-linux (0)'?{...j,steps:j.steps.map(s=>s.name==='Complete Go roots group 2'?{...s,conclusion:'skipped'}:s)}:j);
