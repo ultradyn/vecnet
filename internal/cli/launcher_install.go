@@ -58,12 +58,15 @@ func launcherFindExecutable(raw, searchPath string, pin func(string) (func(), er
 			}
 		}
 	}
+	var refused error
 	for _, candidate := range candidates {
 		p, err := filepath.Abs(candidate)
 		if err != nil {
 			continue
 		}
-		p, err = filepath.EvalSymlinks(p)
+		// Not EvalSymlinks, which on Windows stops at a junction. The checks of pin
+		// refuse links and other computers, so they get the real path.
+		p, err = platform.Canonical(p)
 		if err != nil {
 			continue
 		}
@@ -71,11 +74,18 @@ func launcherFindExecutable(raw, searchPath string, pin func(string) (func(), er
 		if err == nil && launcherExecutableInfo(p, st) {
 			release, e := pin(p)
 			if e != nil {
-				return "", fmt.Errorf("unsafe launcher executable %s: %w", p, e)
+				refused = fmt.Errorf("unsafe launcher executable %s: %w", p, e)
+				if runtime.GOOS == "windows" {
+					continue // as managed delivery looks for its Node
+				}
+				return "", refused
 			}
 			release()
 			return p, nil
 		}
+	}
+	if refused != nil {
+		return "", refused
 	}
 	return "", usageErr("cannot find executable " + filepath.Base(raw) + "; pass an absolute --node or --vecnet-bin path")
 }
@@ -520,10 +530,16 @@ func (a *app) launcherHintRestart(root *launcherRoot) {
 	if launcherDecode(raw, &meta) != nil {
 		return
 	}
-	if state, err := a.launcherManagerInspect(meta, true); err == nil && state.Active == "active" {
+	state, err := a.launcherManagerInspect(meta, true)
+	// On Windows also one that is about to be started again keeps its old definition.
+	if err == nil && (state.Active == "active" || runtime.GOOS == "windows" && state.Active == "activating") {
 		a.warn("launcher %s is still running what it was started with; to restart it, which ends its ACP sessions, run %s", meta.Profile, launcherInstallCommand(meta, true))
 	}
 }
+
+// launcherNodeLimit is for node --version. The first start of a node.exe that Windows
+// has not seen before has taken over 5 s.
+var launcherNodeLimit = 15 * time.Second
 
 func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
@@ -611,7 +627,7 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 		}
 		defer releaseBin()
 	}
-	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(a.ctx, launcherNodeLimit)
 	defer cancel()
 	probeStart := time.Now()
 	version, err := launcherNodeOutput(ctx, node)
@@ -620,13 +636,13 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	// context first: CommandContext commonly reports a killed process instead
 	// of the deadline that killed it. Never include arbitrary command output.
 	if cause := ctx.Err(); cause != nil {
-		reason := "timed out"
+		reason, again := "timed out", "; the first start of a new Node can be slow, so run the same command again"
 		if errors.Is(a.ctx.Err(), context.Canceled) {
-			reason = "canceled"
+			reason, again = "canceled", ""
 		} else if errors.Is(a.ctx.Err(), context.DeadlineExceeded) {
-			reason = "caller deadline exceeded"
+			reason, again = "caller deadline exceeded", ""
 		}
-		return fmt.Errorf("launcher Node --version probe %s after %s: %w", reason, probeElapsed, cause)
+		return fmt.Errorf("launcher Node --version probe %s after %s: %w%s", reason, probeElapsed, cause, again)
 	}
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -653,6 +669,18 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	snapshot := filepath.Join(p.Data, "snapshots", hash)
 	m := launcherInstall{node, filepath.Join(snapshot, "connectors", "launcher", "src", "main.ts"), bin, source, snapshot}
 	unit, err := launcherUnit(files["connectors/launcher/systemd/vecnet-launcher-profile.service.in"], m, p.Config, vecnetConfig, platform.Home(a.getenv), searchPath)
+	if err == nil {
+		err = launcherTaskFits(unit)
+	}
+	if err == nil && runtime.GOOS == "windows" {
+		// The next upgrade registers the path of its private copy, which can be longer. It
+		// contains a digest, and here only the length of that matters.
+		later := launcherRuntime(launcherManaged{Node: node, DataPath: p.Data, BinarySHA256: hash}, snapshot)
+		upgraded, e := launcherUnit(files["connectors/launcher/systemd/vecnet-launcher-profile.service.in"], later, p.Config, vecnetConfig, platform.Home(a.getenv), searchPath)
+		if err = e; err == nil {
+			err = launcherTaskFits(upgraded)
+		}
+	}
 	if err != nil {
 		return err
 	}

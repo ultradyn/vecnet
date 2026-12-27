@@ -152,7 +152,7 @@ copies the source, checks private ownership and independent source-matching
 bytes, and runs the original real `--version` preparation with its 12s context.
 Only success publishes a path. Read-only packet fixtures validate and borrow
 that job image; they never remove it or fall back after an invalid path. Real
-installation admission and its 5s version probe still run. Cold admission keeps
+installation admission and its 15s version probe still run. Cold admission keeps
 an independent never-executed copy. Security mutation cases prepare their own
 independent mutable copy before valid setup; they never modify the job image.
 An `always()` step
