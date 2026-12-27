@@ -65,6 +65,7 @@ class AcpBackend implements Backend {
   private readonly root: string;
   private readonly handles = new Map<string, AcpSession>();
   private readonly launching = new Map<string, Promise<SessionHandle>>();
+  private readonly loggedUnconfirmed = new Set<string>();
   constructor(config: AcpConfig, ctx: PluginContext) {
     this.config = config; this.ctx = ctx; this.root = workspaceRoot(config.workspace_root);
     if (!Object.keys(config.presets).length) throw new Error('acp_presets_required');
@@ -122,13 +123,14 @@ class AcpBackend implements Backend {
     if (signal?.aborted) throw new Error('acp_launch_aborted');
     const owned: Owned = { tag: spec.tag, jobId: spec.jobId, preset: spec.preset, host: this.ctx.host, owner: this.owner, phase: 'intent', fingerprint: hash(spec) };
     this.save(owned); // Crash fence is durable BEFORE allocation, spawn or session/new.
-    let rpc: AcpRpc | undefined, spawnAttempted = false;
+    let rpc: AcpRpc | undefined, processStarted = false;
     try {
       owned.workspace = await allocate(spec, this.root, this.ctx, signal, ws => { owned.workspace = ws; this.save(owned); }); this.save(owned);
       const preset = this.config.presets[spec.preset];
       if (signal?.aborted) throw new Error('acp_launch_aborted');
-      spawnAttempted = true;
       rpc = new AcpRpc(preset.argv, owned.workspace.path, agentEnv({ ...process.env, ...spec.env }), this.ctx);
+      if (!rpc.started) throw new Error('acp_spawn_failed');
+      processStarted = true;
       const h = new AcpSession(owned, rpc, hooks, this);
       this.handles.set(spec.tag, h);
       const timeout = this.config.request_timeout_ms ?? 15000;
@@ -147,10 +149,22 @@ class AcpBackend implements Backend {
       return h;
     } catch {
       owned.phase = 'lost';
-      if (!spawnAttempted) owned.noProcessConfirmed = true;
+      if (!processStarted) owned.noProcessConfirmed = true;
       // Teardown is mandatory even when a ledger write fails.
-      try { this.save(owned); } finally { if (rpc) await rpc.stop(); }
-      throw new Error('acp_launch_failed: workspace retained; launch fence forbids respawn');
+      try { this.save(owned); } finally {
+        if (rpc) {
+          await rpc.stop();
+          if (rpc.started && rpc.exited) {
+            if (!owned.exitConfirmed) {
+              owned.exitConfirmed = true;
+              try { this.save(owned); } catch { /* Journal failure must not lose teardown. */ }
+            }
+            this.forget(owned.tag);
+          }
+        }
+      }
+      throw new Error(!processStarted ? 'acp_launch_failed: agent process did not start; workspace retained'
+        : 'acp_launch_failed: workspace retained; launch fence forbids respawn');
     }
   }
   async reattach(ref: SessionRef, hooks: SessionHooks) {
@@ -174,6 +188,16 @@ class AcpBackend implements Backend {
     const live: SessionRef[] = [];
     for (const o of this.records()) {
       if (o.host !== this.ctx.host || o.phase === 'settled' || o.phase === 'lost' && (o.exitConfirmed || o.noProcessConfirmed)) continue;
+      if (o.phase === 'lost') {
+        // Leave an unconfirmed lost record (e.g. from an older launcher) out of
+        // the sweep list and name it once; per-tag lookups, fences and
+        // cleanupWorkspace still refuse it individually.
+        if (!this.loggedUnconfirmed.has(o.tag)) {
+          this.loggedUnconfirmed.add(o.tag);
+          this.ctx.log.warn('acp_lost_record_unconfirmed', { tag: o.tag, jobId: o.jobId });
+        }
+        continue;
+      }
       const h = this.handles.get(o.tag);
       if (o.owner !== this.owner || !h?.live || o.phase !== 'live') throw new Error('acp_ownership_unknown');
       live.push(h.ref);

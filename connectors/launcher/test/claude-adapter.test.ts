@@ -1164,10 +1164,262 @@ test('a send that could not check its binding is sent later, but not for a messa
   assert.equal(claim(2)!.disposition, 'attempted'); assert.notEqual(claim(1)?.disposition, 'attempted'); assert.equal(count(f, 'claude_delivery_disposition'), 1);
 });
 
-test('a binding that cannot be read does not stop another one', async t => {
-  const { f, wake, s } = shortage(t); f.adapter.start(); await settle();
-  f.setSnapshot([admittedRow(), { ...unreadRow(), binding_key: 'cd'.repeat(32) }]); await seconds(f, 30);
-  assert.equal(f.adapter.admitted().get(KEY), GEN); await wake(); assert.deepEqual(s.sent, [1], 'at once, without a delay');
+test('stageScope skips the ack check while starts are backing off, keeps staging in order, and keeps the pause until recoverScope checks', async t => {
+  let ready = false;
+  const sent: number[] = [];
+  const { h, fetchAckWindow } = ackedHub();
+  const { f, s, wake } = shortage(t, {
+    fetchAckWindow,
+    transport: async frame => {
+      if (!ready) return { notStarted: true, reason: 'config', unread: true };
+      sent.push(Number(frame.messageId.slice(4)));
+      return 0;
+    },
+  });
+  f.adapter.start(); await settle();
+  // Fail d5 four times so paused is set and starts backoff reaches 8 s.
+  h.unacked = [5, 3, 4, 2];
+  await wake(5);
+  await seconds(f, 7); // failures at 0s (1s), 1s (2s), 3s (4s), 7s (8s backoff -> waiting until 15s)
+  // During the 8s backoff, d5 and d4 are acked and the ack endpoint fails.
+  h.unacked = [3, 2];
+  h.fails = true;
+  const readsBefore = h.reads;
+  // New wakes with falling delivery IDs arrive across multiple passes while starts.waiting() is true.
+  await wake(3);
+  await wake(4);
+  await wake(2);
+  assert.equal(h.reads, readsBefore, 'stageScope must not query ack window while starts.waiting()');
+  assert.deepEqual(givenUp(f), [], 'pause must not be given up while starts.waiting()');
+  assert.deepEqual(
+    [5, 3, 4, 2].map(n => f.kv.claim('dly_' + ulid(n))?.state),
+    ['reserved', 'reserved', 'reserved', 'reserved'],
+    'new wakes are still staged while starts.waiting()',
+  );
+  // Transport and ack endpoint recover before the 8s backoff ends.
+  ready = true; h.fails = false;
+  await seconds(f, 9);
+  assert.deepEqual(sent, [3, 2], 'acked wakes stay unsent; unacked ones go out in arrival order');
+  assert.deepEqual(givenUp(f), []);
+  assert.equal(f.kv.claim('dly_' + ulid(5)), undefined);
+  assert.equal(f.kv.claim('dly_' + ulid(4)), undefined);
+});
+
+test('pause stays when starts are backing off even if observeAcks retired the earlier waiting claim', async t => {
+  let ready = false;
+  const sent: number[] = [];
+  const { h, fetchAckWindow } = ackedHub();
+  const { f, wake } = shortage(t, {
+    fetchAckWindow,
+    transport: async frame => {
+      if (!ready) return { notStarted: true, reason: 'config', unread: true };
+      sent.push(Number(frame.messageId.slice(4)));
+      return 0;
+    },
+  });
+  f.adapter.start(); await settle();
+  // Fail d1 6 times (delays 1+2+4+8+15+30 = 60s) so starts enters a 60s wait right after 60s.
+  h.unacked = [1, 2, 3];
+  await wake(1);
+  await seconds(f, 61);
+  // Now starts.waiting() is true (60s wait) and >=60s elapsed since first observeAcks.
+  // Ack d1 so observeAcks retires d1 on the next pass, leaving earlier=false while starts.waiting() is still true.
+  h.unacked = [2, 3];
+  await wake(2);
+  assert.equal(f.kv.claim('dly_' + ulid(1)), undefined, 'observeAcks retired d1 while starts.waiting()');
+  assert.equal(f.kv.claim('dly_' + ulid(2))?.state, 'reserved', 'd2 staged while starts.waiting()');
+  assert.deepEqual(sent, []);
+  // d2 is acked during the remaining starts backoff; d3 arrives too.
+  h.unacked = [3];
+  await wake(3);
+  assert.deepEqual(sent, []);
+  ready = true;
+  await seconds(f, 65);
+  assert.deepEqual(sent, [3], 'd2 staged while starts.waiting() with earlier=false must still be checked by recoverScope');
+});
+
+test('dly_1 unread-fails and is acked, dly_2 is staged during the wait and acked before its end: nothing is sent', async t => {
+  let ready = false;
+  const sent: number[] = [];
+  const { h, fetchAckWindow } = ackedHub();
+  const { f, wake } = shortage(t, {
+    fetchAckWindow,
+    transport: async frame => {
+      if (!ready) return { notStarted: true, reason: 'config', unread: true };
+      sent.push(Number(frame.messageId.slice(4)));
+      return 0;
+    },
+  });
+  f.adapter.start(); await settle();
+  // Fail d1 into the 60s starts wait (>=60s elapsed so observeAcks runs on the next pass).
+  h.unacked = [1, 2];
+  await wake(1);
+  await seconds(f, 61);
+  // d1 is acked and retired by observeAcks; d2 is staged during the wait with no further wakes.
+  h.unacked = [2];
+  await wake(2);
+  assert.equal(f.kv.claim('dly_' + ulid(1)), undefined, 'd1 retired while starts.waiting()');
+  assert.equal(f.kv.claim('dly_' + ulid(2))?.state, 'reserved', 'd2 staged during the wait');
+  assert.deepEqual(sent, []);
+  // d2 is acked before the wait ends; nothing may be sent once starts recovers.
+  h.unacked = [];
+  ready = true;
+  await seconds(f, 65);
+  assert.deepEqual(sent, [], 'nothing is sent when d2 was acked before the wait ended');
+  assert.equal(f.kv.claim('dly_' + ulid(2)), undefined, 'd2 retired after recoverScope observed its absence');
+});
+
+test('stageScope ack check ignores non-message wake deliveries', async t => {
+  const { h, fetchAckWindow } = ackedHub();
+  const { f, s } = shortage(t, { fetchAckWindow });
+  f.adapter.start(); await settle();
+  // Enter a pause via an unread snapshot.
+  f.setSnapshot([unreadRow()]);
+  await seconds(f, 11);
+  // Hub holds >5 pages (1100 events) of older unacked deliveries, NOT including the non-message wake below.
+  h.unacked = Array.from({ length: 1100 }, (_, i) => 200 + i);
+  const readsBefore = h.reads;
+  // Page has only non-message deliveries with priority 'wake' (e.g. approval_request, job_status).
+  s.events.push(
+    deliveryEvent('e1.1', 1, { kind: 'approval_request', priority: 'wake' }),
+    deliveryEvent('e1.2', 2, { kind: 'job_status', priority: 'wake' }),
+  );
+  f.setSnapshot([admittedRow()]);
+  await seconds(f, 11);
+  assert.equal(h.reads, readsBefore, 'non-message wake deliveries must trigger zero ack window reads');
+  assert.deepEqual(givenUp(f), [], 'non-message wake deliveries must never cause too_long giveUp');
+  assert.deepEqual(s.sent, []);
+
+  // Now mix an already-acked non-message wake with an unacked message wake on page 1 of the ack window.
+  f.setSnapshot([unreadRow()]);
+  await seconds(f, 11);
+  h.unacked = [3, ...Array.from({ length: 1100 }, (_, i) => 200 + i)];
+  const reads2 = h.reads;
+  s.events.push(
+    deliveryEvent('e1.3', 3, { kind: 'message', priority: 'wake' }),
+    deliveryEvent('e1.4', 4, { kind: 'approval_request', priority: 'wake' }),
+  );
+  f.setSnapshot([admittedRow()]);
+  for (let i = 0; i < 20 && !s.sent.length; i++) await seconds(f, 1);
+  assert.equal(h.reads - reads2, 1, 'stops after finding the message wake on page 1 without scanning for the non-message delivery');
+  assert.deepEqual(givenUp(f), []);
+  assert.deepEqual(s.sent, [3]);
+});
+
+test('a non-canary binding that cannot be read does not stop an admitted canary binding', async t => {
+  const other = 'cd'.repeat(32);
+  for (const [name, second] of [
+    ['canary false', { ...unreadRow('config', { canary: false }), binding_key: other }],
+    ['policy false', { ...unreadRow('config', { policy: false }), binding_key: other }],
+    ['version unqualified', { ...unreadRow('config', { version_qualified: false }), binding_key: other }],
+    ['delegated as', { ...unreadRow(), binding_key: other, scope: { ...admittedRow().scope, as: 'peer_B' } }],
+    ['different recipient', { ...unreadRow(), binding_key: other, scope: { ...admittedRow().scope, recipient: 'peer_B' } }],
+    ['opted out state', { ...unreadRow(), binding_key: other, state: 'opted_out' }],
+  ] as const) {
+    const { f, wake, s } = shortage(t); f.adapter.start(); await settle();
+    f.setSnapshot([admittedRow(), second]); await seconds(f, 30);
+    assert.equal(f.adapter.admitted().get(KEY), GEN, name);
+    assert.equal(count(f, 'claude_delivery_canary_ambiguous'), 0, name);
+    await wake(); assert.deepEqual(s.sent, [1], `${name}: at once, without a delay`);
+  }
+});
+
+test('two canary-qualifying rows admit none when one or both are unread, log once, and repeat soon', async t => {
+  const other = 'cd'.repeat(32);
+  const ambigMetas = (f: Fixture) => f.log.entries.filter(e => e.msg === 'claude_delivery_canary_ambiguous').map(e => e.meta);
+
+  // One admitted + one unread canary row, and both unread canary rows: admit none,
+  // warn once with count 2, and back off like an unread row without reconcile_failed.
+  for (const [name, rows] of [
+    ['one admitted and one unread', [admittedRow(), { ...unreadRow('config'), binding_key: other, generation: OTHER_GEN }]],
+    ['both unread', [unreadRow('config'), { ...unreadRow('session'), binding_key: other, generation: OTHER_GEN }]],
+  ] as const) {
+    const at: number[] = [];
+    const { f, s, wake } = shortage(t, {
+      fetchSnapshot: async () => { at.push(f.clock.now()); return { version: 1, bindings: [...rows] } as never; },
+    });
+    f.adapter.start(); await settle();
+    await seconds(f, 16);
+    assert.equal(f.adapter.admitted().size, 0, `${name}: none admitted`);
+    assert.equal(f.pool.recording.requests.length, 0, `${name}: no watches opened`);
+    await wake();
+    assert.deepEqual(s.sent, [], `${name}: nothing delivered`);
+    assert.deepEqual(ambigMetas(f), [{ count: 2 }], `${name}: logged once with total qualifying count`);
+    assert.equal(count(f, 'claude_delivery_reconcile_failed'), 0, `${name}: no reconcile_failed`);
+    assert.deepEqual(at.map(x => x - at[0]), [0, 1000, 3000, 7000, 15_000], `${name}: repeats soon on backoff`);
+  }
+
+  // Two admitted rows, then one flips to unread: stays unadmitted, warning still once,
+  // and immediately enters unread backoff.
+  {
+    const at: number[] = [];
+    let rows: unknown[] = [admittedRow(), admittedRow({ binding_key: other, generation: OTHER_GEN })];
+    const { f, s, wake } = shortage(t, {
+      fetchSnapshot: async () => { at.push(f.clock.now()); return { version: 1, bindings: rows } as never; },
+    });
+    f.adapter.start(); await settle();
+    assert.equal(f.adapter.admitted().size, 0, 'both admitted: none admitted');
+    assert.deepEqual(ambigMetas(f), [{ count: 2 }], 'both admitted: logged once with count 2');
+    rows = [admittedRow(), { ...unreadRow('config'), binding_key: other, generation: OTHER_GEN }];
+    await seconds(f, 10); // reload at +10s sees 1 admitted + 1 unread
+    assert.equal(f.adapter.admitted().size, 0, 'still none admitted when second row becomes unread');
+    assert.deepEqual(ambigMetas(f), [{ count: 2 }], 'warning still logged only once');
+    const callsBeforeBackoff = at.length;
+    await seconds(f, 1); // backoff retries 1s later
+    assert.ok(at.length > callsBeforeBackoff, 'repeats soon after second row becomes unread');
+    await wake();
+    assert.deepEqual(s.sent, [], 'nothing delivered while ambiguous');
+    assert.equal(count(f, 'claude_delivery_reconcile_failed'), 0);
+  }
+});
+
+test('a previously admitted scope with open claims neither loses them nor sends them twice across an ambiguous pass', async t => {
+  const other = 'cd'.repeat(32);
+  for (const [name, ambiguousRows] of [
+    ['one unread', [admittedRow(), { ...unreadRow('config'), binding_key: other, generation: OTHER_GEN }]],
+    ['both admitted', [admittedRow(), admittedRow({ binding_key: other, generation: OTHER_GEN })]],
+  ] as const) {
+    const { h, fetchAckWindow } = ackedHub();
+    const { f, s, wake } = shortage(t, { fetchAckWindow });
+    f.adapter.start(); await settle();
+    h.unacked = [1, 2, 3, 4, 5];
+    await wake(1);
+    assert.deepEqual(s.sent, [1], `${name}: initial wake sent`);
+
+    // Stage two open claims that cannot start yet.
+    s.starts = () => false;
+    await wake(2);
+    await wake(3);
+    assert.equal(f.kv.claim('dly_' + ulid(2))?.state, 'reserved', `${name}: d2 open`);
+    assert.equal(f.kv.claim('dly_' + ulid(3))?.state, 'reserved', `${name}: d3 open`);
+
+    // Ambiguous pass: nothing admitted or delivered, open claims stay reserved (not fenced).
+    s.starts = () => true;
+    f.setSnapshot([...ambiguousRows]);
+    await seconds(f, 11);
+    assert.equal(f.adapter.admitted().size, 0, `${name}: unadmitted during ambiguity`);
+    assert.deepEqual(s.sent, [1], `${name}: nothing sent during ambiguity`);
+    assert.equal(f.kv.claim('dly_' + ulid(2))?.state, 'reserved', `${name}: d2 not lost`);
+    assert.equal(f.kv.claim('dly_' + ulid(3))?.state, 'reserved', `${name}: d3 not lost`);
+    assert.deepEqual(
+      f.log.entries.filter(e => e.msg === 'claude_delivery_canary_ambiguous').map(e => e.meta),
+      [{ count: 2 }],
+      `${name}: ambiguity warned once with count 2`,
+    );
+
+    // During ambiguity, d3 is acked on hub; d4 (unacked) and d5 (acked) arrive.
+    s.events.push(deliveryEvent('e1.4', 4), deliveryEvent('e1.5', 5));
+    h.unacked = [2, 4];
+
+    // Ambiguity clears: single scope recovers without losing d2 or resending d1/d3/d5.
+    f.setSnapshot([admittedRow()]);
+    await seconds(f, 16);
+    assert.deepEqual(s.sent, [1, 2, 4], `${name}: unacked claims sent once in order; acked ones skipped`);
+    assert.equal(count(f, 'claude_delivery_scope_baselined'), 1, `${name}: no rebaseline`);
+    assert.equal(count(f, 'claude_delivery_claim_fenced'), 0, `${name}: no claim fenced`);
+    await seconds(f, 11);
+    assert.deepEqual(s.sent, [1, 2, 4], `${name}: no duplicate send on later pass`);
+  }
 });
 
 test('a pause that ends with a refusal ends the claims as before', async t => {
@@ -1762,6 +2014,77 @@ test('the inbox child reports a purged or malformed cursor as rejected, anything
   assert.equal(await run('note: ' + CURSOR_ERRORS.purged, 2), undefined, 'the code must start the line');
   assert.equal(await run(CURSOR_ERRORS.purged, 2, 'head'), undefined, 'a head read is never a cursor refusal');
   assert.equal(await run(CURSOR_ERRORS.purged, 2, ''), undefined, 'nor is a read from the acked cursor (no --since)');
+});
+
+test('spawnClaudeInbox resolves undefined on real EMFILE or missing pipes and leaves no timer', async () => {
+  const coordinates = { profile: 'p', config: BIND_CONFIG, hubEndpoint: 'https://hub.example', caller: 'peer_A', recipient: 'peer_A' };
+  const countingClock = () => {
+    let activeTimers = 0;
+    const base = fakeClock(1000);
+    return {
+      active: () => activeTimers,
+      clock: {
+        ...base,
+        timer(ms: number, fn: () => void) {
+          activeTimers++;
+          let live = true;
+          const handle = base.timer(ms, () => { if (live) { live = false; activeTimers--; } fn(); });
+          return { cancel() { if (live) { live = false; activeTimers--; } handle.cancel(); } };
+        },
+      },
+    };
+  };
+  for (const [label, makeChild] of [
+    ['EMFILE', () => refusedStart('EMFILE')],
+    ['ENOMEM', () => refusedStart('ENOMEM')],
+    ['missing-stderr', () => Object.assign(new EventEmitter(), { pid: undefined, stdin: undefined, stdout: new PassThrough(), stderr: undefined, exitCode: null, signalCode: null }) as unknown as ChildProcess],
+    ['missing-stdout', () => Object.assign(new EventEmitter(), { pid: undefined, stdin: undefined, stdout: undefined, stderr: new PassThrough(), exitCode: null, signalCode: null }) as unknown as ChildProcess],
+  ] as const) {
+    const tracked = countingClock();
+    const got = await spawnClaudeInbox({ HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: process.execPath }, tracked.clock,
+      (() => makeChild()) as unknown as typeof spawn)(coordinates, undefined);
+    assert.equal(got, undefined, label);
+    assert.equal(tracked.active(), 0, `${label}: no timer left behind`);
+  }
+  if (process.platform === 'win32') return;
+  const { spawnSync } = await import('node:child_process');
+  const adapterUrl = new URL('../src/delivery/claude-adapter.ts', import.meta.url).href;
+  const script = `
+    import { openSync, closeSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import { spawnClaudeInbox } from ${JSON.stringify(adapterUrl)};
+    const uncaught = [];
+    process.on('uncaughtException', e => uncaught.push(String(e)));
+    process.on('unhandledRejection', e => uncaught.push(String(e)));
+    let activeTimers = 0;
+    const clock = {
+      now: () => 1000,
+      timer(ms, fn) {
+        activeTimers++;
+        let live = true;
+        const id = setTimeout(() => { if (live) { live = false; activeTimers--; } fn(); }, ms);
+        return { cancel() { if (live) { live = false; activeTimers--; clearTimeout(id); } } };
+      },
+      sleep: () => Promise.resolve(),
+    };
+    const fds = [];
+    try { while (true) fds.push(openSync('/dev/null', 'r')); } catch {}
+    let got, err = null;
+    try {
+      got = await spawnClaudeInbox({ HOME: tmpdir(), PATH: process.env.PATH, VECNET_BIN: process.execPath }, clock)(
+        { profile: 'p', config: ${JSON.stringify(BIND_CONFIG)}, hubEndpoint: 'https://hub.example', caller: 'peer_A', recipient: 'peer_A' }, undefined);
+    } catch (e) { err = String(e); }
+    for (const fd of fds) closeSync(fd);
+    await new Promise(r => setImmediate(r));
+    const activeTimeouts = process.getActiveResourcesInfo().filter(r => r === 'Timeout').length;
+    await new Promise(r => setTimeout(r, 50));
+    process.stdout.write(JSON.stringify({ got: got === undefined ? 'undefined' : got, err, activeTimers, activeTimeouts, uncaught }));
+  `;
+  const res = spawnSync('bash', ['-c', 'ulimit -n 64 && exec "$@"', '_',
+    process.execPath, '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script],
+    { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(JSON.parse(res.stdout), { got: 'undefined', err: null, activeTimers: 0, activeTimeouts: 0, uncaught: [] });
 });
 
 // Task 6 fix round: an operator resolution racing the ack read must never be

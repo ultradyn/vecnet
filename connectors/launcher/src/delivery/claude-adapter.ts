@@ -303,15 +303,17 @@ export function spawnClaudeInbox(env: NodeJS.ProcessEnv, clock: Clock, spawnChil
   return (coordinates, cursor, limit) => new Promise(resolve => {
     if (!claudeConfigPathValid(coordinates.config)) { resolve(undefined); return; } // Never the daemon default.
     const childEnv = claudeScopeEnv(baseEnv, coordinates);
-    let command;
-    try { command = commandInvocation([bin, ...claudeInboxArgs(coordinates, cursor, limit)], childEnv); }
-    catch { resolve(undefined); return; }
-    const child = spawnChild(command.file, command.args, { ...command, windowsHide: true, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    let command, child: ChildProcess;
+    try {
+      command = commandInvocation([bin, ...claudeInboxArgs(coordinates, cursor, limit)], childEnv);
+      child = spawnChild(command.file, command.args, { ...command, windowsHide: true, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch { resolve(undefined); return; }
     // stderr is read only to classify a cursor refusal; it is never logged.
     let out = '', err = '', settled = false;
     const finish = (value: ClaudeCandidatePage | undefined) => { if (!settled) { settled = true; timer.cancel(); resolve(value); } };
     const timer = clock.timer(FETCH_TIMEOUT, () => terminateProcess(child));
     child.once('error', () => finish(undefined));
+    if (!child.stdout || !child.stderr) { terminateProcess(child); finish(undefined); return; }
     closeAfterExit(child);
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => { if (out.length < 2_097_152) out += chunk; });
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { if (err.length < 4096) err += chunk; });
@@ -529,32 +531,39 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       if (!snapshot || !Array.isArray(snapshot.bindings)) throw new Error('snapshot_unavailable');
       let admitted = snapshot.bindings.filter(admittedRow);
       unread = snapshot.bindings.filter(unreadRow);
-      if (admitted.length > 1) {
+      const qualifying = [...admitted, ...unread];
+      const ambiguous = qualifying.length > 1;
+      if (ambiguous) {
         // The first canary is a single scope. More than one qualifying row
-        // means the record cannot be trusted: admit none (fail closed).
+        // (admitted or unread) means the record cannot be trusted: admit none,
+        // and hold already-established scopes paused instead of fencing open
+        // claims on an ambiguous pass.
         if (!ambiguousLogged) {
           ambiguousLogged = true;
-          log.warn('claude_delivery_canary_ambiguous', { count: admitted.length });
+          log.warn('claude_delivery_canary_ambiguous', { count: qualifying.length });
         }
         admitted = [];
       } else ambiguousLogged = false;
       admissions = new Map(admitted.map(row => [row.binding_key, row.generation]));
       const unknown = new Set(unread.map(row => row.binding_key));
       tellUnread(unread, unknown);
+      const held = ambiguous ? qualifying : unread;
+      const heldKeys = new Set(held.map(row => row.binding_key));
       // A proven snapshot ends any previous admission that it refuses: the
       // next pass that admits the key again re-baselines. A binding that could
-      // not be checked is only left alone in this pass.
+      // not be checked, or could not be chosen because more than one qualified,
+      // is only left alone in this pass.
       for (const key of [...established]) {
-        if (unknown.has(key)) pause(key);
+        if (heldKeys.has(key)) pause(key);
         else if (!admissions.has(key)) { established.delete(key); paused.delete(key); }
       }
-      subscribeWatches(admitted, unread);
+      subscribeWatches(admitted, held);
       // The snapshot is proven, so the admitted set is known (possibly
       // empty): one scan builds this pass's index, then the fence sweep
       // drains every claim of a scope that is no longer admitted, in its
       // own lane, even when nothing is admitted at all.
       index = buildIndex(claimRows());
-      const keep = new Set([...admitted, ...unread].map(row => row.binding_key));
+      const keep = new Set([...admitted, ...held].map(row => row.binding_key));
       await enqueue(FENCE_LANE, async () => fenceSweep(keep));
       if (admitted.length) {
         await Promise.all(admitted.map(row => enqueue(row.binding_key, () =>
@@ -903,8 +912,12 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
       return;
     }
     if (!page || !Array.isArray(page.events)) throw new Error('candidates_unavailable');
-    const unacked = paused.has(row.binding_key) ? await unackedOf(row, page.events.slice(0, STAGE_BATCH).map(obj)
-      .filter(({ type, priority, deliveryId }) => type === 'delivery' && priority === 'wake' && DELIVERY.test(deliveryId ?? '') && !index.ids.has(deliveryId))
+    // Same condition as recoverScope(): skip the ack check while nothing can be
+    // started, and only ask about kind "message" wakes that staging will consider.
+    const checkAcks = paused.has(row.binding_key) && !starts.waiting();
+    const unacked = checkAcks ? await unackedOf(row, page.events.slice(0, STAGE_BATCH).map(obj)
+      .filter(({ type, kind, priority, deliveryId }) =>
+        type === 'delivery' && kind === 'message' && priority === 'wake' && DELIVERY.test(deliveryId ?? '') && !index.ids.has(deliveryId))
       .map(event => event.deliveryId)) : undefined;
     const existing = index.ids;
     // The delay of an earlier claim can end during that read. The pass that its end
@@ -968,11 +981,12 @@ export function createClaudeDeliveryAdapter(deps: ClaudeDeliveryAdapterDeps): Cl
     }
     progress.cursor = cursor;
     kv.set(scopeKey, JSON.stringify(progress));
-    // Not while an earlier claim waits: that one is checked again before it goes out.
-    if (!earlier && page.events.length < STAGE_BATCH && cursor === (page.events.at(-1)?.cursor ?? cursor)) paused.delete(row.binding_key);
+    // Not while nothing can be started or an earlier claim waits: those are
+    // checked again by recoverScope() before anything goes out.
+    if (checkAcks && !earlier && !starts.waiting() && page.events.length < STAGE_BATCH && cursor === (page.events.at(-1)?.cursor ?? cursor)) paused.delete(row.binding_key);
     // Fully staged work is attempted even when later staging stalled: the
     // stall stops the window, it does not strand already-reserved claims.
-    if (!earlier) for (const { claim, raw } of staged) await attempt(row, claim, raw);
+    if (!earlier && !starts.waiting()) for (const { claim, raw } of staged) await attempt(row, claim, raw);
     if (stalled) throw new Error('stalled_unknown_event');
   }
 
