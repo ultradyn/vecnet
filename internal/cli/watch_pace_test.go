@@ -9,14 +9,18 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf16"
 
 	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/testhub"
 )
 
 // monitorSim models Claude Code's Monitor notification coalescer and rate
@@ -1376,4 +1380,164 @@ func TestWatchMonitorPaceWaitAbortsOnCancelOrMoveBeforeOutput(t *testing.T) {
 			})
 		}
 	})
+}
+
+// systemLine must not consume w.moveC while waiting to pace a line; it waits
+// only for the pacing delay and context cancellation so the stream loop still
+// receives the due move.
+func TestWatchMonitorSystemLinePreservesMoveChannel(t *testing.T) {
+	out := new(hookWatchOutput)
+	moveC := make(chan time.Time, 1)
+	w := &watcher{
+		identityOff: true,
+		a:           &app{ctx: context.Background(), stdout: out, stderr: io.Discard},
+		forMonitor:  true,
+		seen:        newDedupe(dedupeWindow),
+		names:       map[string]string{},
+		moveC:       moveC,
+	}
+	ev1 := hookEvent(1, strings.Repeat("a", 2000))
+	if err := w.handle(ev1.Type, mustMarshalEvent(t, ev1), false); err != nil {
+		t.Fatal(err)
+	}
+	moveC <- time.Now()
+	w.systemLine("relocation_unverified", strings.Repeat("b", 1200))
+	if !strings.Contains(out.String(), "relocation_unverified") {
+		t.Fatalf("systemLine did not print its line: %q", out.String())
+	}
+	select {
+	case <-moveC:
+	default:
+		t.Fatal("systemLine consumed w.moveC instead of leaving it for the event loop")
+	}
+}
+
+// A scheduled hub move that falls due while systemLine waits in paceWait must
+// still be carried out once systemLine returns to the stream loop.
+func TestWatchMonitorMoveDueDuringSystemLineWaitCarriedOut(t *testing.T) {
+	noMoveJitter(t)
+	a := testhub.Start(t)
+	b := a.CloneDB(t)
+	targetURL, err := url.Parse(a.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(targetURL)
+
+	var (
+		noticeCalls atomic.Int32
+		mu          sync.Mutex
+		validNotice envelope.HubNotice
+	)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/hub/notices" {
+			n := noticeCalls.Add(1)
+			if n == 1 {
+				// Forward to Hub A so watch gets the signed moving notice and arms w.moveTimer.
+				rec := httptest.NewRecorder()
+				rp.ServeHTTP(rec, r)
+				var body struct {
+					Notices []envelope.HubNotice `json:"notices"`
+				}
+				if json.Unmarshal(rec.Body.Bytes(), &body) == nil && len(body.Notices) > 0 {
+					mu.Lock()
+					validNotice = body.Notices[0]
+					mu.Unlock()
+				}
+				for k, vs := range rec.Header() {
+					w.Header()[k] = vs
+				}
+				w.WriteHeader(rec.Code)
+				_, _ = w.Write(rec.Body.Bytes())
+				return
+			}
+			// Second /v1/hub/notices call (from refreshMoving on hub_notice) returns
+			// an invalid notice, triggering w.systemLine("relocation_unverified", ...).
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"notices":[{"notice_id":"ntc_bad","kind":"moving","hub":"not a url","message":"bad"}]}`)
+			return
+		}
+		if r.URL.Path == "/v1/events" && r.Header.Get("Accept") != "text/event-stream" {
+			// Empty replay so stream() opens immediately while the move timer is still pending.
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"events":[],"next_cursor":"e0.0"}`)
+			return
+		}
+		if r.URL.Path == "/v1/events" && r.Header.Get("Accept") == "text/event-stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			// Frame 1: oversized delivery fills the Monitor batch so the next line must wait 2.05 s.
+			ev1 := hookEvent(1, strings.Repeat("a", 3000))
+			raw1, _ := json.Marshal(ev1)
+			fmt.Fprintf(w, "id: %s\nevent: delivery\ndata: %s\n\n", ev1.Cursor, raw1)
+			// Frame 2: moving hub_notice triggers refreshMoving -> systemLine pace wait.
+			mu.Lock()
+			notice := validNotice
+			mu.Unlock()
+			noticeData, _ := json.Marshal(envelope.HubNoticeEvent{Notice: notice})
+			ev2 := envelope.Event{Cursor: "e1.2", Type: "hub_notice", Data: noticeData}
+			raw2, _ := json.Marshal(ev2)
+			fmt.Fprintf(w, "id: %s\nevent: hub_notice\ndata: %s\n\n", ev2.Cursor, raw2)
+			if fl != nil {
+				fl.Flush()
+			}
+			// Keep stream alive with heartbeats so only w.moveC can trigger the move.
+			tick := time.NewTicker(100 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-tick.C:
+					fmt.Fprint(w, ": hb\n\n")
+					if fl != nil {
+						fl.Flush()
+					}
+				}
+			}
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	a.Hub.Cfg.PublicURL = srv.URL
+
+	// Schedule the move ~1 s ahead so w.moveTimer fires during systemLine's 2.05 s wait.
+	at := envelope.FormatTime(time.Now().Add(1200 * time.Millisecond))
+	resp, raw := a.Do(a.OperatorSecret, "POST", "/v1/admin/notices", map[string]any{
+		"kind": "moving", "message": "Move now", "at": at, "new_url": b.URL,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("post moving notice: %d %s", resp.StatusCode, raw)
+	}
+
+	path, env := pinTestEnv(t, fmt.Sprintf("[profiles.p]\nhub = %q\nhub_pubkey = %q\nsecret = %q\n",
+		srv.URL, a.Hub.IdentityKey().Pubkey(), a.OperatorSecret))
+	ctx, cancel := context.WithCancel(context.Background())
+	out, errs := new(hookWatchOutput), new(hookWatchOutput)
+	done := make(chan int, 1)
+	go func() {
+		done <- RunContext(ctx, []string{"watch", "--for-monitor", "--deliveries-only"}, strings.NewReader(""), out, errs, env)
+	}()
+	stop := func() {
+		cancel()
+		select {
+		case code := <-done:
+			if code != 0 {
+				t.Errorf("watch exit %d: %s", code, errs.String())
+			}
+		case <-time.After(4 * time.Second):
+			t.Error("watch did not stop")
+		}
+	}
+	t.Cleanup(stop)
+
+	awaitNotice(t, func() bool { return strings.Contains(out.String(), "- hub_moved - hub hub:") }, 7*time.Second)
+	if !strings.Contains(out.String(), "relocation_unverified") {
+		t.Fatalf("expected relocation_unverified systemLine before move, got:\n%s", out.String())
+	}
+	cfg, err := loadConfig(path)
+	if err != nil || cfg.Profiles["p"].Hub != b.URL {
+		t.Fatalf("move not carried out: cfg=%+v err=%v", cfg, err)
+	}
 }

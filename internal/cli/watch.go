@@ -884,7 +884,7 @@ func (w *watcher) systemLine(kind, text string) {
 	case w.forMonitor:
 		line := monitorLine(ev, nil)
 		units := utf16LineUnits(line)
-		joined, err := w.paceWait(units)
+		joined, err := w.paceWait(units, false)
 		if err != nil {
 			return
 		}
@@ -1848,7 +1848,7 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 		for {
 			// Pace outside the state lock so a concurrent hook never waits on it.
 			var err error
-			paceJoined, err = w.paceWait(monUnits)
+			paceJoined, err = w.paceWait(monUnits, true)
 			if err != nil {
 				return err
 			}
@@ -1895,7 +1895,7 @@ func (w *watcher) handleEvent(evType, data string, replay, cached bool) error {
 	} else if !w.deliveriesOnly {
 		for {
 			var err error
-			paceJoined, err = w.paceWait(monUnits)
+			paceJoined, err = w.paceWait(monUnits, true)
 			if err != nil {
 				return err
 			}
@@ -1965,17 +1965,21 @@ func (w *watcher) paceWaitDuration(now time.Time) time.Duration {
 	return wait
 }
 
-// paceAborted reports whether context cancellation or a due hub move stops a
-// paced line from going out. Context cancellation takes precedence so a due
-// move is not consumed after Ctrl-C.
-func (w *watcher) paceAborted() error {
+// paceAborted reports whether context cancellation or (when honorMove is true)
+// a due hub move stops a paced line from going out. Context cancellation takes
+// precedence so a due move is not consumed after Ctrl-C. Callers that cannot
+// propagate errMoveDue (systemLine) pass honorMove=false so the loop owning
+// w.moveC still receives the one-shot timer signal.
+func (w *watcher) paceAborted(honorMove bool) error {
 	if err := w.a.ctx.Err(); err != nil {
 		return err
 	}
-	select {
-	case <-w.moveC:
-		return errMoveDue
-	default:
+	if honorMove {
+		select {
+		case <-w.moveC:
+			return errMoveDue
+		default:
+		}
 	}
 	return nil
 }
@@ -1984,11 +1988,11 @@ func (w *watcher) paceAborted() error {
 // code units fits within Claude Code's Monitor batching and rate limits. It
 // reports whether the line is joining the open batch (true) or beginning a
 // new batch (false).
-func (w *watcher) paceWait(units int) (bool, error) {
+func (w *watcher) paceWait(units int, honorMove bool) (bool, error) {
 	if !w.pacing() {
 		return false, nil
 	}
-	if err := w.paceAborted(); err != nil {
+	if err := w.paceAborted(honorMove); err != nil {
 		return false, err
 	}
 	if w.paceNextAt.IsZero() {
@@ -2006,7 +2010,7 @@ func (w *watcher) paceWait(units int) (bool, error) {
 	// queued yet, so nothing is acknowledged before it is printed.
 	if w.pendingAck != "" && w.c != nil {
 		w.flushAck()
-		if err := w.paceAborted(); err != nil {
+		if err := w.paceAborted(honorMove); err != nil {
 			return false, err
 		}
 		now = w.clock()
@@ -2022,21 +2026,29 @@ func (w *watcher) paceWait(units int) (bool, error) {
 			}
 			return false, context.Canceled
 		}
-		if err := w.paceAborted(); err != nil {
+		if err := w.paceAborted(honorMove); err != nil {
 			return false, err
 		}
 		return false, nil
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
-	select {
-	case <-w.a.ctx.Done():
-		return false, w.a.ctx.Err()
-	case <-w.moveC:
-		return false, errMoveDue
-	case <-timer.C:
+	if honorMove {
+		select {
+		case <-w.a.ctx.Done():
+			return false, w.a.ctx.Err()
+		case <-w.moveC:
+			return false, errMoveDue
+		case <-timer.C:
+		}
+	} else {
+		select {
+		case <-w.a.ctx.Done():
+			return false, w.a.ctx.Err()
+		case <-timer.C:
+		}
 	}
-	if err := w.paceAborted(); err != nil {
+	if err := w.paceAborted(honorMove); err != nil {
 		return false, err
 	}
 	return false, nil
