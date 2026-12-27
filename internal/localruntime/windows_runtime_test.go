@@ -633,14 +633,16 @@ func TestWindowsScheduledTaskStartsDeliveryAgain(t *testing.T) {
 		}
 		t.Fatalf("%v: %s", e, said)
 	}
-	for limit := time.Now().Add(25 * time.Second); len(runs()) < 2; time.Sleep(100 * time.Millisecond) {
+	for limit := time.Now().Add(20 * time.Second); len(runs()) < 2; time.Sleep(100 * time.Millisecond) {
 		if time.Now().Before(limit) {
 			continue
 		}
-		if state, e = inspectTask(ctx, o, d); len(runs()) == 0 && state.State != 4 {
-			t.Skipf("the scheduler does not run a task of this user, who may have no interactive session: state %d %v", state.State, e)
+		script := `$s=New-Object -ComObject Schedule.Service;$s.Connect();[Console]::Out.Write($s.GetFolder('\').GetTask('` + d.Name + `').LastTaskResult)`
+		result, e := native(ctx, d.Command, "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShell(script))
+		if e == nil && string(result) == "267011" { // SCHED_S_TASK_HAS_NOT_RUN
+			t.Skip("the scheduler does not run a task of this user, who may have no interactive session")
 		}
-		t.Fatalf("%d runs, state %d: %v %s", len(runs()), state.State, e, said)
+		t.Fatalf("%d runs; the last result of the task is %s %v; %s", len(runs()), result, e, said)
 	}
 	if state, e = inspectTask(ctx, o, d); e != nil || state.State != 4 {
 		t.Fatalf("state %d after the second start: %v %s", state.State, e, said)

@@ -1104,6 +1104,48 @@ appendFileSync(join(dirname(fileURLToPath(import.meta.url)),'runs.txt'),'run\n')
 	}
 }
 
+// An installer that replaces Node can end the launcher first and put the new Node there
+// a moment later. Without a launcher that ran before, a missing Node is an error.
+func TestLauncherWindowsHostWaitsForANodeThatIsReplaced(t *testing.T) {
+	launcherTestNeedsPowerShell(t)
+	def, dir := launcherTestHost(t, `import {appendFileSync,readFileSync,renameSync} from 'node:fs';import {join,dirname} from 'node:path';import {fileURLToPath} from 'node:url';
+const log=join(dirname(fileURLToPath(import.meta.url)),'runs.txt');appendFileSync(log,'run\n');const first=readFileSync(log,'utf8')==='run\n';
+setTimeout(()=>{if(first)renameSync(process.execPath,process.execPath+'.away');process.exit(first?1:0);},100);`)
+	node, err := launcherFixtureNode(def.Directory, preparedMutableLauncherNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	def.Executable = node
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	cmd := launcherTestScript(t, ctx, launcherTestQuickHost(t, def))
+	var said bytes.Buffer
+	cmd.Stderr = &said
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waits := []string{}
+	for lines := bufio.NewScanner(out); lines.Scan(); {
+		if waits = append(waits, lines.Text()); len(waits) == 3 { // after the run, and twice without a Node
+			if err := os.Rename(node+".away", node); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	err = cmd.Wait()
+	if runs := string(launcherTestRead(t, filepath.Join(dir, "runs.txt"))); err != nil || runs != "run\nrun\n" || len(waits) != 3 {
+		t.Fatalf("%v after %q, %q: %s", err, runs, waits, &said)
+	}
+	def.Executable = node + ".gone.exe"
+	if out, err := launcherTestScript(t, ctx, launcherTestQuickHost(t, def)).Output(); err == nil || len(out) != 0 {
+		t.Fatalf("without a launcher that ran: %v %s", err, out)
+	}
+}
+
 // The scheduler shows a task as running also while its script waits. And whoever ends
 // the script, as the scheduler does, ends its launcher.
 func TestLauncherWindowsHostBetweenTwoRuns(t *testing.T) {
@@ -1220,6 +1262,16 @@ const dir=dirname(fileURLToPath(import.meta.url)),first=!existsSync(join(dir,'ru
 		t.Fatalf("registered as %+v", state)
 	}
 	state = call("restart", state)
+	asked := time.Now()
+	lastResult := func() string {
+		t.Helper()
+		script := fmt.Sprintf("$s=New-Object -ComObject Schedule.Service;$s.Connect();[Console]::Out.Write($s.GetFolder('\\').GetTask('%s').LastTaskResult)", task.Name)
+		out, err := launcherTestScript(t, ctx, script).Output()
+		if err != nil {
+			t.Fatalf("the last result of the task: %v %s", err, out)
+		}
+		return string(out)
+	}
 	runs := func(n int) (last uint32) {
 		t.Helper()
 		for {
@@ -1228,12 +1280,16 @@ const dir=dirname(fileURLToPath(import.meta.url)),first=!existsSync(join(dir,'ru
 				fmt.Sscan(lines[n-1], &last)
 				return last
 			}
-			if time.Since(began) > 32*time.Second || !sleepCtx(ctx, 100*time.Millisecond) {
-				state := call("inspect", launcherSchedulerReply{})
-				if n == 1 && state.State != 4 {
-					t.Skipf("the scheduler does not run a task of this user, who may have no interactive session: state %d", state.State)
+			late := time.Since(began) > 32*time.Second || !sleepCtx(ctx, 100*time.Millisecond)
+			if n == 1 && (late || time.Since(asked) > 5*time.Second) {
+				asked = time.Now()
+				if result := lastResult(); result == "267011" { // SCHED_S_TASK_HAS_NOT_RUN
+					t.Skip("the scheduler does not run a task of this user, who may have no interactive session")
+				} else if late {
+					t.Fatalf("the task did not start the launcher; its last result is %s", result)
 				}
-				t.Fatalf("no run %d; state %d", n, state.State)
+			} else if late {
+				t.Fatalf("no run %d; state %d", n, call("inspect", launcherSchedulerReply{}).State)
 			}
 		}
 	}
