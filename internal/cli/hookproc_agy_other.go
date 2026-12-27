@@ -10,3 +10,9 @@ func agyHookProc() hookProc { return hookProc{} }
 
 // procParent is unknown outside Linux.
 func procParent(pid int) int { return 0 }
+
+// agyHidden is unknown without /proc, and unknown means not hidden.
+func agyHidden(string) bool { return false }
+
+// agyHeadless is unknown without /proc.
+func agyHeadless() bool { return false }
