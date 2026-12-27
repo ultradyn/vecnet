@@ -192,6 +192,7 @@ test('every system runs each Node group exactly once',()=>{
   assert.equal(field(head,'runs-on'),runner,job);assert.equal(field(text,'steps'),steps,job);assert.equal(field(head,'if'),undefined,job);
  }
  assert.equal(field(jobs.get('test-e2e'),'runner'),'[ubuntu-24.04, windows-2025, windows-11-arm]');
+ assert.deepEqual(e2e.map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs e2e 0 (\d+)$/)?.[1],field(step,'if')]).filter(([,group])=>group!==undefined),[0,1,2,3].map(g=>[`e2e complete group ${g+1} of 4`,String(g),undefined]));
  for(const step of [...shared,...e2e])assert.equal(field(step,'continue-on-error'),undefined);
  for(const [os,arch] of [['Linux','X64'],['Windows','X64'],['Windows','ARM64']]){
   const ran=[...shared,...e2e].filter(step=>condition(field(step,'if')??'true',{runner:{os,arch}}))
@@ -211,19 +212,23 @@ test('every system runs every scheduled Go lane and group exactly once and relea
   return m?m[1].split(',').map(s=>Number(s.trim())):null;
  };
  const sharedLanes=matrixLanes(shared);
- for(const [job,runner,platform,os] of [
-  ['test-go-linux','ubuntu-24.04','linux','Linux'],
-  ['test-go-windows-x64','windows-2025','win32','Windows'],
-  ['test-go-windows-arm','windows-11-arm','win32','Windows'],
+ const sharedFailFast=field(shared.slice(0,shared.indexOf('\n    steps:')),'fail-fast');
+ for(const [job,compile,runner,platform,os] of [
+  ['test-go-linux','test-compile-linux','ubuntu-24.04','linux','Linux'],
+  ['test-go-windows-x64','test-compile-windows-x64','windows-2025','win32','Windows'],
+  ['test-go-windows-arm','test-compile-windows-arm','windows-11-arm','win32','Windows'],
  ]){
   const text=jobs.get(job),head=text.slice(0,text.indexOf('\n    steps:'));
+  assert.equal(field(head,'needs'),compile,job);
+  assert.equal(field(head,'name'),undefined,job);
   assert.equal(field(head,'runs-on'),runner,job);
   assert.equal(field(head,'if'),undefined,job);
+  assert.equal(field(head,'strategy')==='*go-strategy'?sharedFailFast:field(head,'fail-fast'),'false',job);
   const lanes=matrixLanes(head)??(field(head,'strategy')==='*go-strategy'?sharedLanes:null);
   assert.deepEqual(lanes,Array.from({length:nativeGoLanes(platform)},(_,i)=>i),job);
   if(job!=='test-go-linux')assert.equal(field(text,'steps'),'*native-go-steps',job);
   const ran=steps.filter(step=>condition(field(step,'if')??'true',{runner:{os},always:()=>true}))
-   .map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs go \$\{\{ matrix\.lane \}\} (\d)$/)?.[1],field(step,'timeout-minutes'),field(step,'continue-on-error')])
+   .map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs go \$\{\{ matrix\.lane \}\} (\d+)$/)?.[1],field(step,'timeout-minutes'),field(step,'continue-on-error')])
    .filter(([,group])=>group!==undefined);
   assert.deepEqual(ran.map(([,group])=>Number(group)),Array.from({length:nativeGoGroups(platform)},(_,i)=>i),job);
   for(const [name,group,timeout,cont] of ran){
@@ -232,8 +237,10 @@ test('every system runs every scheduled Go lane and group exactly once and relea
    assert.equal(cont,undefined);
   }
  }
- // Verify accept waits for every non-accept job and expanded job count matches releaseJobCount().
- const acceptNeeds=field(jobs.get('accept'),'needs').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).sort();
+ // Verify accept always runs, waits for every non-accept job and expanded job count matches releaseJobCount().
+ const accept=jobs.get('accept'),acceptHead=accept.slice(0,accept.indexOf('\n    steps:'));
+ assert.equal(field(acceptHead,'if'),'always()');
+ const acceptNeeds=field(acceptHead,'needs').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).sort();
  assert.deepEqual(acceptNeeds,[...jobs.keys()].filter(name=>name!=='accept').sort());
  const expanded=[...jobs.entries()].reduce((sum,[name,text])=>{
   const include=[...text.matchAll(/^ +- platform: /gm)].length;
@@ -322,6 +329,10 @@ test('each test of the packed release has a step of its own on every system',()=
 test('package tests do not delay the Go test wave',()=>{
  const jobs=jobsOf(workflowText('release.yml'));
  const needs=name=>field(jobs.get(name),'needs').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).filter(Boolean).sort();
+ for(const name of ['test-artifact-linux','test-artifact-windows']){
+  const text=jobs.get(name),head=text.slice(0,text.indexOf('\n    steps:'));
+  assert.equal(field(head,'if'),undefined,name);
+ }
  // Linux package tests run right after build while runners are idle before Go compiles finish.
  assert.deepEqual(needs('test-artifact-linux'),['build']);
  // Windows package tests wait until every Go producer and the x64 Node milestone have finished.
