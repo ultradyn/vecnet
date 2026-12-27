@@ -124,7 +124,7 @@ func TestCallbackHostKeepsOrdinaryLetters(t *testing.T) {
 }
 
 func TestStableSubscriptionFailureReasonsPreserved(t *testing.T) {
-	for _, reason := range []string{"not_linked", "not_your_peer", "peer_required", "peer_disabled", "too_many"} {
+	for _, reason := range []string{"not_linked", "not_your_peer", "peer_required", "peer_disabled", "too_many", "subscription_removed", "replay_unavailable"} {
 		fields := sanitize(map[string]any{"reason": reason})
 		if fields["reason"] != reason {
 			t.Errorf("reason %q scrubbed to %v", reason, fields["reason"])
