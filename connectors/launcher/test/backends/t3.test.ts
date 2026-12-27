@@ -287,7 +287,7 @@ test('capabilities presets exclude a disabled instance, a hidden model, a stale 
   f.config.presets={good,disabled:{...good,instance:'disabled'},hidden:{...good,model:'hidden'},stale:{...good,instance:'stale'},mode:{...good,instance:'limited',runtime_modes:['full-access']},option:{...good,options:[{id:'effort',value:'impossible'}]},missing:{...good,model:'absent'},readonly:{...good,runtime_modes:['read-only']}};
   await f.update(s => {const p=s.models[0];p.models.push({...p.models[0],id:'hidden',hidden:true});s.models.push({...p,providerInstanceId:'disabled',enabled:false},{...p,providerInstanceId:'stale',stale:true},{...p,providerInstanceId:'limited',runtimeModes:['auto']});});
   const b=await f.backend(); const c=await b.capabilities();
-  assert.deepEqual(c,{steer:true,queue:'native',interrupt:true,approvals:'ui-only',questions:'text-only',resume:'transcript',backgroundTasks:'opaque',attachments:false,workspace:'backend-worktree',branchName:'settable',maxInputBytes:process.platform === 'win32' ? 5_000 : 60_000,permissionModes:['ask','auto','full-access'],presets:[{id:'good',provider:'provider',model:'model'}]});
+  assert.deepEqual(c,{steer:true,queue:'native',interrupt:true,approvals:'ui-only',questions:'text-only',resume:'transcript',backgroundTasks:'opaque',attachments:false,workspace:'backend-worktree',branchName:'settable',maxInputBytes:process.platform === 'win32' ? 4_000 : 60_000,permissionModes:['ask','auto','full-access'],presets:[{id:'good',provider:'provider',model:'model'}]});
   await assert.rejects(b.launch(spec({preset:'option'}),f.hooks),/preset/);
   await assert.rejects(b.launch(spec({permissionMode:'read-only'}),f.hooks),/permission_mode/);
 });
@@ -456,11 +456,17 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
     return originalExec([fileURLToPath(new URL('../fixtures/fake-t3-bridge.mjs',import.meta.url)),...argv.slice(1)],opts);
   };
   const b=await f.backend();
+  const winPlatform=Object.getOwnPropertyDescriptor(process,'platform')!;
+  Object.defineProperty(process,'platform',{...winPlatform,value:'win32'});
+  let winCaps;
+  try { winCaps=await b.capabilities(); }
+  finally { Object.defineProperty(process,'platform',winPlatform); }
+  assert.equal(winCaps.maxInputBytes,4_000);
   const h=await f.live();
   const beforeSend=spawned;
-  // Under 5,000 bytes (within win32 maxInputBytes and 12,000 JSON chars), but over 8,000 chars after cmd.exe double-quoting of spaces/quotes.
-  const prose='secret "a" '.repeat(450); // 4,950 bytes
-  assert.ok(Buffer.byteLength(prose,'utf8') < 5_000);
+  // Under 4,000 bytes (within win32 maxInputBytes and 12,000 JSON chars), but over 8,000 chars after cmd.exe double-quoting of spaces/quotes.
+  const prose='secret "a" '.repeat(300); // 3,300 bytes
+  assert.ok(Buffer.byteLength(prose,'utf8') < 4_000);
   await assert.rejects(h.send(input(prose),'start'), (err: unknown) => {
     assert.ok(err instanceof Error);
     assert.equal(err.message,'input_too_large');
@@ -471,8 +477,8 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   });
   assert.equal(spawned,beforeSend,'no process may start on a refused send');
 
-  // Through a real SessionLane: an oversized 4,950-byte input fails once with the fixed text in receipt and log and is never retried,
-  // while a batch of two smaller inputs that together exceed 8,000 quoted chars is split and sent.
+  // Through a real SessionLane: an oversized 3,300-byte heavily quoted input fails once with the fixed text in receipt and log and is never retried,
+  // a 5,000-byte ordinary prose message chunks at 4,000 bytes and dispatches part 1 cleanly, and a batch of two smaller inputs that together exceed 8,000 quoted chars is split and sent.
   const ledger=openLedger(':memory:',f.clock); t.after(() => ledger.close());
   const log=memoryLog();
   const outbox=createOutbox({
@@ -492,7 +498,7 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   });
   const lane=createLane(ledger.job('job_t3win')!,{
     ledger, outbox, jobs, clock:f.clock, log, self:'launcher',
-    caps:{...(await b.capabilities()), maxInputBytes:5_000},
+    caps:winCaps,
     dir:{name:id => id, isOperator:() => false, operatorPeerId:() => undefined},
     hub:{fetchBlob:async () => new Uint8Array(), putBlob:async () => { throw new Error('no blob'); }},
     uploads:createUploadGate(),
@@ -517,13 +523,17 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   f.clock.advance(120_000);
   await new Promise(r => setImmediate(r));
   assert.equal(spawned,sendsBeforeLane);
-  // A short follow-up still goes through cleanly.
-  await lane.handleMessage(threadDelivery('thr_1','req','short ok','wake'));
+  // A 5,000-byte ordinary prose message chunks under the 4,000-byte win32 cap and dispatches part 1 cleanly instead of hitting the 8,000-char .cmd limit.
+  const ordinary='The launcher forwards messages from the requester to the running session and waits for the turn to finish. '.repeat(50);
+  assert.ok(Buffer.byteLength(ordinary,'utf8') > 5_000);
+  const longOk=threadDelivery('thr_1','req',ordinary,'wake');
+  await lane.handleMessage(longOk);
   assert.ok(spawned > sendsBeforeLane);
+  assert.equal(receipts().some(r => r.delivery_id===longOk.delivery_id && r.state==='failed'),false);
 
-  // Two smaller messages (< 5,000 bytes together, so flushed as one batch) that exceed 8,000 quoted chars together are split and sent individually.
+  // Two smaller messages (< 4,000 bytes together, so flushed as one batch) that exceed 8,000 quoted chars together are split and sent individually.
   const half='a "b" '.repeat(220); // 1,320 bytes (~4,400 quoted chars each; ~8,800 together > 8,000)
-  assert.ok(Buffer.byteLength(half,'utf8') * 2 < 5_000);
+  assert.ok(Buffer.byteLength(half,'utf8') * 2 < 4_000);
   await f.update(s => { s.threads[0].thread.status='running'; s.threads[0].thread.activeRunId='run-2'; });
   await h.activity(); // updates handle state to turn_running
   ledger.updateJob('job_t3win',{sessionKind:'turn_running'});
@@ -539,7 +549,7 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   await lane.stop();
   const lane2=createLane(ledger.job('job_t3win')!,{
     ledger, outbox, jobs, clock:f.clock, log, self:'launcher',
-    caps:{...(await b.capabilities()), maxInputBytes:5_000},
+    caps:winCaps,
     dir:{name:id => id, isOperator:() => false, operatorPeerId:() => undefined},
     hub:{fetchBlob:async () => new Uint8Array(), putBlob:async () => { throw new Error('no blob'); }},
     uploads:createUploadGate(),

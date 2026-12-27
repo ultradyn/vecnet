@@ -195,7 +195,8 @@ class T3Backend implements Backend {
     const catalog=await this.catalog();
     const valid=Object.entries(this.config.presets).filter(([,p]) => this.modes(p,catalog).length > 0);
     return {steer:true,queue:'native',interrupt:true,approvals:'ui-only',questions:'text-only',resume:'transcript',backgroundTasks:'opaque',
-      attachments:false,workspace:'backend-worktree',branchName:'settable',maxInputBytes:process.platform === 'win32' ? 5_000 : 60_000,
+      // Measured through t3-bridge.cmd: 5,000 B of ordinary relayed prose crosses 8,000 quoted chars in 3 of 4 texts, while 4,000 B fits at ~6,400–6,700.
+      attachments:false,workspace:'backend-worktree',branchName:'settable',maxInputBytes:process.platform === 'win32' ? 4_000 : 60_000,
       permissionModes:offeredModes.filter(mode => valid.some(([,p]) => this.modes(p,catalog).includes(mode))),
       presets:valid.map(([id,p]) => ({id,provider:p.instance,model:p.model}))};
   }
