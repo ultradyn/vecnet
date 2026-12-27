@@ -1974,3 +1974,41 @@ for (const how of ['cancel', 'settle'] as const) {
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
   });
 }
+
+test('a cancel arriving while handle.settle is in flight stops deliver push and ends the job as cancelled', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'launcher-158-'));
+  t.after(() => removeTree(root));
+  const repo = join(root, 'repo'), origin = join(root, 'origin.git');
+  const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...a],
+    { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }).trim();
+  git('init', '-q', '--bare', origin); git('init', '-q', '-b', 'master', repo);
+  git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'base'); git('-C', repo, 'remote', 'add', 'origin', origin);
+  const backend = createFakeBackend({ clock: fakeClock(T0), caps: { backgroundTasks: 'opaque' } });
+  let inSettle!: () => void, releaseSettle!: () => void;
+  const settleStarted = new Promise<void>(r => { inSettle = r; });
+  const settleHold = new Promise<void>(r => { releaseSettle = r; });
+  const origLaunch = backend.launch.bind(backend);
+  backend.launch = async (...a) => {
+    const x = await origLaunch(...a);
+    const origSettle = x.settle.bind(x);
+    x.settle = async m => { inSettle(); await settleHold; return origSettle(m); };
+    return x;
+  };
+  const h = await harness(t, { backend, cfg: { projects: { repo: { repo_root: repo, base_ref: 'master' } },
+    idle: { park_after_ms: '10h', settle_opaque_ms: '1h', settle_observable_ms: '1h', check_every_ms: '60s', deadline_margin_ms: '5m' } } });
+  const { jobId, thread } = await launched(h, { deliver: { push_branch: true } });
+  git('-C', repo, 'branch', 'launch/' + jobId);
+  backend.finishTurn(jobId, 'the result');
+  await until(() => h.replies(thread).length === 1, 'first result');
+  for (let k = 0; k < 65; k++) { h.clock.advance(60_000); await settle(2); if (h.inspect(l => l.job(jobId)!.state === 'settling')) break; }
+  await settleStarted;
+  const stop = control(thread, jobId, 'cancel');
+  await h.push('delivery', stop);
+  await settle(30);
+  releaseSettle();
+  const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+  await until(() => over().length > 0 && finals(h, stop).length > 0, 'terminal status and cancel receipt');
+  assert.deepEqual(over().map(s => s.state), ['cancelled']);
+  assert.deepEqual(finals(h, stop), ['processed undefined']);
+  assert.equal(git('-C', origin, 'for-each-ref', '--format=%(refname:short)'), '', 'branch must not be pushed');
+});

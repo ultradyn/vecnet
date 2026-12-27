@@ -574,7 +574,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); if (!wrapupSure) scheduleRecovery(); };
     if (w?.state === 'sent' && handle) { running(); return; } // the wrap-up turn is still running
     const cut = await endWait(again);
-    const asked = !jobOver && asks && !w && await startWrapup(extra);
+    const asked = !jobOver && asks && !w && !hasCancel() && await startWrapup(extra);
     if (jobOver) return; // Its deadline came meanwhile, and nothing opens it again.
     if (asked) { running(); return; }
     if (!e.result) {
@@ -604,8 +604,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       await endWait(true);
     }
     const result = e.result ?? { workspaceKept: true };
-    e.pushed ??= !!job().input.deliver?.push_branch && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(ended) && (await deps.deliver(job(), result)).pushed;
-    if (!jobOver) recordEnd(e, result);
+    // Look again directly before deliver() so a cancel that arrived during settle() stops the push and ends as cancelled.
+    const final = hasCancel() && e.ended !== 'cancel' ? (ending = { ...e, mode: 'cancel', ended: 'cancel', extra: {} }) : e;
+    final.pushed ??= !!job().input.deliver?.push_branch && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(final.ended) && (await deps.deliver(job(), result)).pushed;
+    if (!jobOver) recordEnd(final, result);
   }
   /** The end of the job, its result and its receipts, in one commit. */
   function recordEnd(e: Ending, result: SettleResult) {
