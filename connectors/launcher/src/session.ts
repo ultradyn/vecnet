@@ -3,7 +3,7 @@ import { HubError } from '../../hub-client/src/errors.ts';
 import { retryHub } from '../../hub-client/src/retry.ts';
 import type { Clock, HubApi, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, SendRequest } from '../../hub-client/src/wire.ts';
-import { MAX_TURN_INPUT_BYTES, SessionRefused, SettleUnfinished } from './backend.ts';
+import { MAX_TURN_INPUT_BYTES, SessionKept, SessionRefused, SettleUnfinished } from './backend.ts';
 import type { ActivityReport, BackendCapabilities, SessionHandle, SettleMode, SettleResult, SendMode, SendResult, TurnEvent, TurnInput } from './backend.ts';
 import type { Directory } from './directory.ts';
 import type { Ledger, JobRow, InputRow } from './ledger.ts';
@@ -30,8 +30,9 @@ export interface LaneDeps {
 export interface SessionLane {
   readonly jobId: string;
   attach(handle: SessionHandle): void;
-  /** The backend does not give the session back with the permissions of the job. Until it does, messages are refused. An end that is stored goes on. */
-  refuse(reason: string): Promise<void>;
+  /** The backend has answered, and does not give the session back: an end that is stored goes on, and a later one waits for nothing.
+   * With a reason, the session has other permissions than its job, and messages are refused until that changes. */
+  refuse(reason?: string): Promise<void>;
   handleMessage(d: Delivery): Promise<'relayed' | 'buffered' | 'not_relayed' | 'refused'>;
   control(c: 'interrupt' | 'settle' | 'extend', from: string): Promise<void>;
   cancel(by: string): Promise<void>;
@@ -158,7 +159,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   let promptOpen = false, promptHere = false;
   // The lane has read what the job was doing when its session came. Nothing is sent before that.
   let adopted = false, jobOver = false; // And: this lane has recorded the end of the job.
-  let refused: string | undefined; // Why there is no session yet.
+  let kept = false, refused: string | undefined; // The backend does not give the session back. And: why messages for it are refused.
   // The text of a finished turn on its way to the hub. One signal ends its wait
   // for a place and the upload itself: a stop, a cancel, the deadline. The wait is
   // not part of the serial chain, so messages and controls go on; whatever runs in
@@ -426,7 +427,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (unrecorded) return false;
     const orderly = ended === 'settled' || ended === 'deadline' || ended === 'idle_wrapup';
     // Until its session is back nobody can say whether the last turn has ended. A cancel does not wait for that.
-    if (!handle) return orderly && refused === undefined && deps.caps.resume !== 'none' && job().sessionRef !== null && store.get('awaitingTurn') === '1';
+    if (!handle) return orderly && !kept && deps.caps.resume !== 'none' && job().sessionRef !== null && store.get('awaitingTurn') === '1';
     if (promptOpen) {
       // The turn of a launch prompt whose answer was lost. The stream would send the prompt again, so it stays off until this is known.
       if (!orderly || !handle.promptTaken || unreadUntil !== undefined && clock.now() >= unreadUntil) return false;
@@ -480,7 +481,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (asks && !w && !store.get('cancel') && await startWrapup(extra)) { running(); return; }
     if (!e.result) {
       ledger.tx(() => { ledger.updateJob(jobId, { state: 'settling' }); store.set('ending', JSON.stringify(e)); });
-      try { e.result = await handle?.settle(mode); }
+      try { e.result = await handle?.settle(mode).catch(error => { if (error instanceof SessionKept) return { workspaceKept: true }; throw error; }); }
       catch (error) {
         // The session can be over all the same: a backend notes that in the ledger too, and its answer can be lost.
         const state = handle!.state();
@@ -919,7 +920,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     // A cancel ahead of this in the queue ended the job without the handle.
     if (jobOver || current?.state === 'ended') { await settleUnattached(jobId, next, deps); return; }
     if (stopped) return;
-    handle = next; refused = undefined;
+    handle = next; kept = false; refused = undefined;
     controller = new AbortController();
     if (!current) throw new Error('job not read');
     adopt();
@@ -945,7 +946,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     },
     refuse: reason => serial(async () => {
       if (handle || stopped || job().state === 'ended') return;
-      refused = reason; refuseInputs(reason);
+      kept = true; refused = reason;
+      if (reason !== undefined) refuseInputs(reason);
       if (closing()) await endNow(); // An end that was stored has nothing to wait for.
     }),
     handleMessage(d) {

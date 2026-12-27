@@ -1,4 +1,5 @@
 import type { Clock, Log } from '../../hub-client/src/ports.ts';
+import { SessionKept } from './backend.ts';
 import type { Backend, ResolvedProject, SessionHandle, SessionHooks, SessionRef } from './backend.ts';
 import type { LauncherConfig } from './config.ts';
 import type { JobReporter } from './jobs.ts';
@@ -129,7 +130,7 @@ export function recordRunning(job: JobRow, handle: SessionHandle, deps: LaunchDe
 
 export async function settleLateHandle(job: JobRow, handle: SessionHandle, deps: Pick<LaunchDeps, 'ledger' | 'log'>): Promise<void> {
   try {
-    await handle.settle(job.terminal === 'cancelled' ? 'cancel' : 'lost');
+    await handle.settle(job.terminal === 'cancelled' ? 'cancel' : 'lost').catch(error => { if (!(error instanceof SessionKept)) throw error; });
     clearPending(job.jobId,deps);
   } catch {
     // recordRunning saved the ref and retry schedule atomically. An ended job

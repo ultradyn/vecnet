@@ -10,10 +10,10 @@ import { openLedger } from '../src/ledger.ts';
 import { createJobReporter } from '../src/jobs.ts';
 import { createOutbox } from '../src/outbox.ts';
 import { parseConfig } from '../src/config.ts';
-import { startLaunch } from '../src/launch.ts';
+import { settleUnattached,startLaunch } from '../src/launch.ts';
 import type { LaunchDeps } from '../src/launch.ts';
-import { OWNED_LAUNCH_REFUSAL } from '../src/backend.ts';
-import type { SessionHooks } from '../src/backend.ts';
+import { OWNED_LAUNCH_REFUSAL,SessionKept } from '../src/backend.ts';
+import type { SessionHandle,SessionHooks } from '../src/backend.ts';
 
 const hooks: SessionHooks = { onEvent() {}, async onPermissionRequest(r) { return {optionId:r.defaultOnExpiry,decidedBy:'expired'}; }, async onQuestion() { return {answers:{},answeredBy:'timeout'}; } };
 function deferred() {
@@ -291,6 +291,18 @@ test('a refusal by Codex of a launch that got no input ends its job only after t
   checked = true; clock.advance(30000);
   assert.equal((await retryPending(deps))[0].outcome,'lost'); assert.deepEqual(settled,[ref.id]);
   assert.equal((reports().at(-1)!.output as Record<string,unknown>).error,'backend_error');
+});
+
+test('a session that its backend will not give back is told from one that cannot be reached, and nobody asks for it once its job has ended', async t => {
+  const {deps,clock,job,backend} = setup(t); await startLaunch(job(),deps); let error: Error = new SessionKept('archived'), checked = false, asked = 0;
+  backend.reattach = async () => { asked++; throw error; }; deps.unanswered = () => !checked; const next = async () => { clock.advance(30000); const [r] = await retryPending(deps); assert.equal(r.outcome,'unreachable'); return 'kept' in r && r.kept; };
+  assert.equal((await reattachAll(deps))[0].outcome,'unreachable'); assert.equal(await next(),false,'before the first check'); checked = true;
+  assert.equal(await next(),true); error = new Error('archived'); assert.equal(await next(),false); assert.equal(job().terminal,null); error = new SessionKept('archived');
+  deps.jobs.report(job().jobId,'cancelled'); clock.advance(30000); assert.equal((await retryPending(deps))[0].outcome,'lost'); assert.equal(job().reattachPending,false);
+  const before = asked; clock.advance(3600000); assert.deepEqual(await retryPending(deps),[]); assert.equal(asked,before);
+  // The same answer to the settle of a session that came back late.
+  await settleUnattached(job().jobId,{...backend.sessions()[0],settle:async () => { throw error; }} as unknown as SessionHandle,deps); assert.equal(job().reattachPending,false);
+  await settleUnattached(job().jobId,{...backend.sessions()[0],settle:async () => { throw new Error('busy'); }} as unknown as SessionHandle,deps); assert.equal(job().reattachPending,true);
 });
 
 test('an answer that was asked for before the first check ended is not taken as final either', async t => {
