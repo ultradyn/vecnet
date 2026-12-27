@@ -4,6 +4,7 @@ package cli
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -180,4 +181,50 @@ func procHoldsFlockWrite(root string, pid int, fd string) bool {
 		}
 	}
 	return false
+}
+
+// agyCmdlineCap bounds /proc/<pid>/cmdline reads so an oversized prompt does
+// not allocate unboundedly while still capturing leading flags.
+const agyCmdlineCap = 64 << 10
+
+// agyHeadless reports whether the agy ancestor that started this process was
+// launched non-interactively (-p/--print/--prompt, --input-format stream-json,
+// or `agy acp`). Unknown (no agy ancestor, or unreadable/overwritten cmdline)
+// returns false.
+func agyHeadless() bool {
+	return agyHeadlessIn(agyProcFS, agyHookProc().PID)
+}
+
+func agyHeadlessIn(root string, pid int) bool {
+	args, ok := procCmdline(root, pid)
+	return ok && agyHeadlessArgs(args)
+}
+
+// procCmdline reads pid's NUL-separated arguments from <root>/<pid>/cmdline.
+func procCmdline(root string, pid int) ([]string, bool) {
+	if pid <= 0 {
+		return nil, false
+	}
+	f, err := os.Open(root + "/" + strconv.Itoa(pid) + "/cmdline")
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, agyCmdlineCap+1))
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	if len(raw) > agyCmdlineCap {
+		i := bytes.LastIndexByte(raw[:agyCmdlineCap], 0)
+		if i < 0 {
+			return nil, false
+		}
+		raw = raw[:i+1]
+	}
+	args := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+	// A process that overwrote its title leaves empty NUL-separated arguments.
+	if len(args) > 2 && strings.Join(args[1:], "") == "" {
+		return nil, false
+	}
+	return args, true
 }

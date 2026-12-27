@@ -420,3 +420,49 @@ func TestAgyHiddenInProcCases(t *testing.T) {
 		t.Fatal("unknown pid or unreadable /proc must not be hidden")
 	}
 }
+
+func TestAgyHeadlessInProc(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("cmdline inspection reads Linux /proc")
+	}
+	writeCmdline := func(t *testing.T, raw string) string {
+		t.Helper()
+		root := t.TempDir()
+		dir := filepath.Join(root, "100")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"interactive", "agy\x00", false},
+		{"print flag", "agy\x00-p\x00hello\x00", true},
+		{"print flag without trailing NUL", "agy\x00-p", true},
+		{"stream-json", "agy\x00--input-format\x00stream-json\x00--output-format\x00stream-json\x00", true},
+		{"acp subcommand", "agy\x00acp\x00", true},
+		{"oversized prompt after -p", "agy\x00-p\x00" + strings.Repeat("x", 70<<10) + "\x00", true},
+		{"overwritten process title", "agy\x00\x00\x00\x00", false},
+		{"empty cmdline", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := writeCmdline(t, tc.raw)
+			if got := agyHeadlessIn(root, 100); got != tc.want {
+				t.Fatalf("agyHeadlessIn = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if agyHeadlessIn("/nonexistent-proc", 100) || agyHeadlessIn(t.TempDir(), 0) {
+		t.Fatal("missing process must not report headless")
+	}
+	// Verify procCmdline reads the real Linux /proc/<pid>/cmdline.
+	if args, ok := procCmdline("/proc", os.Getpid()); !ok || len(args) == 0 || args[0] == "" {
+		t.Fatalf("procCmdline(self) = %q, %v", args, ok)
+	}
+}
