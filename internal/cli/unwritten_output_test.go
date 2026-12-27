@@ -391,3 +391,207 @@ func parseShellWords(t *testing.T, cmd string) []string {
 	}
 	return words
 }
+
+// Every command printed by agentAddWriteErr carries the active profile
+// selection and POSIX shell quoting, so copying it into a shell without
+// VECNET_PROFILE set works as printed.
+func TestAgentAddWriteErrCommandsWorkAsPrinted(t *testing.T) {
+	env := testhub.Start(t)
+	_, otherSec := env.NewPeer("session", "other")
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	profileName := "op's"
+	cfgBody := "[profiles.other]\nhub = \"" + env.URL + "\"\nsecret = \"" + otherSec + "\"\n\n" +
+		"[profiles.\"op's\"]\nhub = \"" + env.URL + "\"\nsecret = \"" + env.OperatorSecret + "\"\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseEnv := map[string]string{
+		"VECNET_CONFIG":              cfgPath,
+		"VECNET_ALLOW_INSECURE_HTTP": "1",
+		"VECNET_HOME":                dir,
+	}
+	getenv := func(k string) string { return baseEnv[k] }
+
+	keyFile := filepath.Join(dir, "key")
+	if err := os.WriteFile(keyFile, []byte("crsr_secretkey\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runCopy := func(t *testing.T, cmd string, envFn func(string) string) string {
+		t.Helper()
+		argv := parseShellWords(t, cmd)
+		if len(argv) < 2 || argv[0] != "vecnet" {
+			t.Fatalf("unexpected printed command %q -> %v", cmd, argv)
+		}
+		var out, errb bytes.Buffer
+		if code := cli.Run(argv[1:], strings.NewReader(""), &out, &errb, envFn); code != 0 {
+			t.Fatalf("printed command %q failed: exit=%d out=%q err=%q", cmd, code, out.String(), errb.String())
+		}
+		return out.String()
+	}
+
+	wantNetFlag := "--net 'op'\"'\"'s'"
+	cases := []struct {
+		name      string
+		kind      string
+		extra     []string
+		wantSub   []string // expected subcommand keywords across printed commands
+		checkOut  func(t *testing.T, cmd, out string)
+	}{
+		{
+			name:    "session",
+			kind:    "session",
+			wantSub: []string{"agent status", "peer invite"},
+			checkOut: func(t *testing.T, cmd, out string) {
+				if strings.Contains(cmd, "peer invite") && !enrolTokRE.MatchString(out) {
+					t.Errorf("printed %q output missing enrol token: %q", cmd, out)
+				}
+			},
+		},
+		{
+			name:    "dot",
+			kind:    "dot",
+			wantSub: []string{"agent status", "peer link"},
+			checkOut: func(t *testing.T, cmd, out string) {
+				if strings.Contains(cmd, "peer link") && !linkCodeRE.MatchString(out) {
+					t.Errorf("printed %q output missing link code: %q", cmd, out)
+				}
+			},
+		},
+		{
+			name: "grokbot",
+			kind: "grokbot",
+			extra: []string{
+				"--url", "https://api2.cursor.sh/automations/webhook/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+				"--key-file", keyFile,
+			},
+			wantSub: []string{"agent status", "peer link"},
+			checkOut: func(t *testing.T, cmd, out string) {
+				if strings.Contains(cmd, "peer link") && !linkCodeRE.MatchString(out) {
+					t.Errorf("printed %q output missing link code: %q", cmd, out)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, form := range []struct{ name, flag string }{{"text", ""}, {"json", "--json"}} {
+			t.Run(tc.name+"/"+form.name, func(t *testing.T) {
+				reqID := "req-copy-" + tc.name + "-" + form.name
+				args := []string{"--net", profileName, "agent", "add", "--kind", tc.kind, "--name", "Copy-" + tc.name + "-" + form.name, "--request-id", reqID}
+				args = append(args, tc.extra...)
+				if tc.kind == "grokbot" {
+					args = append(args, "--connector-name", "vecnet-copy-"+form.name)
+				}
+				if form.flag != "" {
+					args = append([]string{form.flag}, args...)
+				}
+				var disk fullDisk
+				var errb bytes.Buffer
+				code := cli.Run(args, strings.NewReader(""), &disk, &errb, getenv)
+				errs := errb.String()
+				if code != 1 {
+					t.Fatalf("exit = %d, want 1 (stderr=%q)", code, errs)
+				}
+				cmds := backtickVecnetCommands(errs)
+				if len(cmds) < len(tc.wantSub) {
+					t.Fatalf("expected at least %d printed commands in stderr %q, got %v", len(tc.wantSub), errs, cmds)
+				}
+				for _, want := range tc.wantSub {
+					found := false
+					for _, cmd := range cmds {
+						if strings.Contains(cmd, want) {
+							found = true
+							if !strings.Contains(cmd, wantNetFlag) {
+								t.Errorf("command %q missing %q", cmd, wantNetFlag)
+							}
+						}
+					}
+					if !found {
+						t.Errorf("stderr %q missing printed %q command", errs, want)
+					}
+				}
+				// Execute every printed command verbatim with VECNET_PROFILE unset.
+				for _, cmd := range cmds {
+					out := runCopy(t, cmd, getenv)
+					if strings.Contains(cmd, "agent status") && !strings.Contains(out, reqID) {
+						t.Errorf("printed %q output missing %s: %q", cmd, reqID, out)
+					}
+					tc.checkOut(t, cmd, out)
+				}
+			})
+		}
+	}
+
+	t.Run("replay_and_env_profile", func(t *testing.T) {
+		envWithProfile := map[string]string{
+			"VECNET_CONFIG":              cfgPath,
+			"VECNET_ALLOW_INSECURE_HTTP": "1",
+			"VECNET_HOME":                dir,
+			"VECNET_PROFILE":             profileName,
+		}
+		getenvProf := func(k string) string { return envWithProfile[k] }
+		reqID := "req-copy-replay"
+		// First call commits the agent; second call replays with unwritable stdout.
+		var out1, err1 bytes.Buffer
+		if code := cli.Run([]string{"agent", "add", "--kind", "session", "--name", "ReplayCopy", "--request-id", reqID}, strings.NewReader(""), &out1, &err1, getenvProf); code != 0 {
+			t.Fatalf("initial add: exit=%d err=%q", code, err1.String())
+		}
+		var disk fullDisk
+		var err2 bytes.Buffer
+		code := cli.Run([]string{"agent", "add", "--kind", "session", "--name", "ReplayCopy", "--request-id", reqID}, strings.NewReader(""), &disk, &err2, getenvProf)
+		errs := err2.String()
+		if code != 1 {
+			t.Fatalf("replay exit = %d, want 1 (stderr=%q)", code, errs)
+		}
+		cmds := backtickVecnetCommands(errs)
+		if len(cmds) < 2 {
+			t.Fatalf("expected replay and status commands in stderr %q, got %v", errs, cmds)
+		}
+		for _, cmd := range cmds {
+			if !strings.Contains(cmd, wantNetFlag) {
+				t.Errorf("command %q missing %q", cmd, wantNetFlag)
+			}
+			// Run WITHOUT VECNET_PROFILE set in env to confirm the printed command is self-contained.
+			runCopy(t, cmd, getenv)
+		}
+	})
+
+	t.Run("bare_operator_profile", func(t *testing.T) {
+		bareDir := t.TempDir()
+		bareCfg := filepath.Join(bareDir, "config.toml")
+		bareBody := "operator_profile = \"op\"\n\n[profiles.op]\nhub = \"" + env.URL + "\"\nsecret = \"" + env.OperatorSecret + "\"\n"
+		if err := os.WriteFile(bareCfg, []byte(bareBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bareEnvMap := map[string]string{
+			"VECNET_CONFIG":              bareCfg,
+			"VECNET_ALLOW_INSECURE_HTTP": "1",
+			"VECNET_HOME":                bareDir,
+			"VECNET_HUMAN":               "1",
+		}
+		bareGetenv := func(k string) string { return bareEnvMap[k] }
+		reqID := "req-copy-bare"
+		var disk fullDisk
+		var errb bytes.Buffer
+		code := cli.Run([]string{"agent", "add", "--kind", "dot", "--name", "BareDot", "--request-id", reqID}, strings.NewReader(""), &disk, &errb, bareGetenv)
+		errs := errb.String()
+		if code != 1 {
+			t.Fatalf("bare exit = %d, want 1 (stderr=%q)", code, errs)
+		}
+		cmds := backtickVecnetCommands(errs)
+		if len(cmds) != 2 {
+			t.Fatalf("expected 2 commands in stderr %q, got %v", errs, cmds)
+		}
+		for _, cmd := range cmds {
+			if strings.Contains(cmd, "--net") {
+				t.Errorf("bare run should not add --net in %q", cmd)
+			}
+			if strings.Contains(cmd, "agent status") && !strings.Contains(cmd, "'"+reqID+"'") {
+				t.Errorf("bare status command not quoted: %q", cmd)
+			}
+			runCopy(t, cmd, bareGetenv)
+		}
+	})
+}
