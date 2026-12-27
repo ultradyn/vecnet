@@ -2644,6 +2644,7 @@ func TestHookAutoAckBacklogVerification(t *testing.T) {
 
 	t.Run("1d_purged_acked_cursor_with_new_cut", func(t *testing.T) {
 		cutEv := hookEvent(3, strings.Repeat("P", 350))
+		var looks, polls atomic.Int32
 		env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/v1/ack" {
 				t.Errorf("unexpected auto-ack")
@@ -2652,9 +2653,11 @@ func TestHookAutoAckBacklogVerification(t *testing.T) {
 			}
 			switch r.URL.Query().Get("after") {
 			case "":
+				looks.Add(1)
 				w.WriteHeader(http.StatusConflict)
 				fmt.Fprint(w, `{"error":{"code":"cursor_purged","message":"gone","details":{"oldest_cursor":"e1.2"}}}`)
 			case "e1.2":
+				polls.Add(1)
 				hookPage(w, []envelope.Event{cutEv}, cutEv.Cursor)
 			default:
 				t.Errorf("unexpected after=%q", r.URL.Query().Get("after"))
@@ -2668,6 +2671,9 @@ func TestHookAutoAckBacklogVerification(t *testing.T) {
 		}
 		if strings.Count(errs, "\n") != 1 || !strings.Contains(errs, "dly_3") || !strings.Contains(errs, "ack e1.3") {
 			t.Fatalf("stderr=%q, want dly_3 / ack e1.3 after oldest_cursor retry", errs)
+		}
+		if looks.Load() != 1 || polls.Load() != 2 { // e1.2 is asked for by the poll and by the retry
+			t.Fatalf("polls from the acked cursor: %d, from e1.2: %d; want 1 and 2", looks.Load(), polls.Load())
 		}
 	})
 
