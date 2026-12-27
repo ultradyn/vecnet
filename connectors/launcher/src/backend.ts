@@ -151,6 +151,8 @@ export interface SessionHooks {
   onPermissionRequest(req: PermissionRequest, signal: AbortSignal): Promise<PermissionDecision>;
   onQuestion(q: AgentQuestion, signal: AbortSignal): Promise<QuestionAnswer>;
   onEvent(ev: TurnEvent): void;                // the daemon persists and acts; must not throw
+  /** Called synchronously right before the launch prompt goes out to the backend. */
+  onPromptDispatched?(): void;
 }
 
 export interface BackendHealth {

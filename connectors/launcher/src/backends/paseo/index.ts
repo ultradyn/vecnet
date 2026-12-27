@@ -107,6 +107,7 @@ class PaseoBackend implements Backend {
       // cut off the bridge process: its answer is what names the agent to settle.
       if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
       dispatched = true;
+      hooks.onPromptDispatched?.();
       const result = await this.bridge.json<{ agent_id: string | null; preset: string; mode: string | null }>([
         'launch', '--preset', preset.preset, ...(preset.service_tier ? ['--service-tier', preset.service_tier] : []),
         '--title', `${spec.tag} ${this.ctx.redact(spec.title)}`, '--message-file', prompt, '--cwd', workspace, '--no-worktree',

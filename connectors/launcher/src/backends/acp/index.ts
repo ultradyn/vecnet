@@ -147,6 +147,7 @@ class AcpBackend implements Backend {
       // Nothing awaits between this check and session/prompt.
       if (signal?.aborted) throw new LaunchAborted('acp_launch_aborted');
       h.ready(); owned.phase = 'live'; this.save(owned);
+      hooks.onPromptDispatched?.();
       h.initial(spec.prompt); // session/prompt returns at TURN END, not acceptance.
       return h;
     } catch {

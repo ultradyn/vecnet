@@ -290,6 +290,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const parkable = new Map<string, boolean>();
     const attached = new Set<string>();
     const launches = new Map<string, AbortController>();
+    const launchPrompted = new Set<string>();
     const background = new Set<Promise<unknown>>();
     function detach<T>(p: Promise<T>, what: string, jobId?: string): void {
       const tracked = p.then(() => {}, () => { if (!dead) log.warn(`${what} failed`, jobId ? { jobId } : undefined); });
@@ -331,10 +332,13 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       // The session's own workspace, read per prompt from the ledger: the
       // worktree is recorded only after launch returns. Until then no path is
       // claimed to be inside it (a placeholder that contains nothing real).
-      hooks: job => bridge.hooksFor(job, () => ledger.job(job.jobId)?.workspace ?? join(cfg.state_dir, 'workspace-pending', job.jobId), ev => {
-        if (ev.type === 'state' || ev.type === 'process_exited') changed();
-        // An approval only the backend UI can answer gets a note to the requester.
-        if (ev.type === 'progress') { const lane = lanes.get(job.jobId); if (lane) void lane.notice(ev).catch(() => {}); }
+      hooks: job => ({
+        ...bridge.hooksFor(job, () => ledger.job(job.jobId)?.workspace ?? join(cfg.state_dir, 'workspace-pending', job.jobId), ev => {
+          if (ev.type === 'state' || ev.type === 'process_exited') changed();
+          // An approval only the backend UI can answer gets a note to the requester.
+          if (ev.type === 'progress') { const lane = lanes.get(job.jobId); if (lane) void lane.notice(ev).catch(() => {}); }
+        }),
+        onPromptDispatched: () => { launchPrompted.add(job.jobId); },
       }),
     };
     const exec = pluginContext({ host: cfg.host, log, ledger, id: 'daemon', clock }).exec;
@@ -409,6 +413,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     }
     function ended(jobId: string) {
       launches.get(jobId)?.abort();
+      launchPrompted.delete(jobId);
       lastCalls.get(jobId)?.cancel(); lastCalls.delete(jobId);
       const lane = lanes.get(jobId);
       lanes.delete(jobId); attached.delete(jobId); parkable.delete(jobId); started.delete(jobId);
@@ -424,6 +429,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
         ledger, outbox, jobs, dir, hub, uploads, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms, stopping: signal,
+        launchPrompted: () => launchPrompted.has(jobId),
         onActivity: id => idle.touch(id),
         onEnded(id) {
           ended(id);
@@ -446,6 +452,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         return;
       }
       try { lane.attach(handle); } catch { log.warn('session lane attach failed', { jobId }); return; }
+      launchPrompted.delete(jobId);
       attached.add(jobId); parkable.set(jobId, typeof handle.park === 'function');
       // A turn that ended while nobody listened is read first. The idle clock
       // could settle the session at once, and its reply would be lost.

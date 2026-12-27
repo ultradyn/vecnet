@@ -239,6 +239,7 @@ class T3Backend implements Backend {
     if (signal?.aborted) throw new LaunchAborted('t3_launch_aborted');
     this.ctx.store.set(`resolved-project:${spec.project.alias}`,projectId);
     this.resolvedProjects.add(projectId);
+    hooks.onPromptDispatched?.();
     const launched=await this.bridge.call<{threadId: string}>('t3_thread_launch',{
       projectId,title:spec.title,message:spec.prompt,runtimeMode:runtimeMode(spec.permissionMode),
       modelSelection:{instanceId:preset.instance,model:preset.model,options:preset.options},

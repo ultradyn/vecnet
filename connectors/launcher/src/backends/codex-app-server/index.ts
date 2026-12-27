@@ -564,6 +564,7 @@ export default definePlugin<CodexConfig>({
         const again = this.o.initialSending;
         this.o.initialSending = true;
         try { save(this.o); } catch (e) { this.o.initialSending = again; throw e; } // Nothing was sent.
+        this.hooks.onPromptDispatched?.();
         const result = await this.sendInput(r, 'turn/start', clientId, { input: [{ type: 'text', text: this.o.prompt }] },
           () => { this.o.initialSending = false; save(this.o); });
         unanswered.delete(clientId); this.notice('turn/started', { turn: result.turn });

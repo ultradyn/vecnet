@@ -3423,3 +3423,101 @@ test('an accepted job launched by retryPending after a slow backend check also a
   await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'mark cleared');
   assert.equal(f.methods('turn/start').length, 0, 'no turn/start behind recorded cancel');
 });
+
+test('settle while turn/start answer is out waits for the launch and posts the finished first turn text', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s;
+  const hold = f.daemon.holdNextResponse('turn/start');
+  const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+  await h.push('delivery', first);
+  await hold.received;
+  // Turn finishes right away while turn/start answer is still out.
+  f.daemon.complete(s.thread().turns[0].id, [final('first turn finished before settle')]);
+  const end = await askEnd(s, 'settle', { jobId, thread });
+  await settle(40);
+  // Must wait for launch (up to 20s) instead of ending immediately with turns: 0.
+  assert.equal(h.statuses(jobId).some(x => x.state === end.state), false, 'settle waits once turn/start went out');
+  h.clock.advance(5000); await settle(20);
+  assert.equal(h.statuses(jobId).some(x => x.state === end.state), false, 'still waiting at 5s');
+  // Simulate turn/start answer lost on disconnect (same ambiguous && initialSending path as 15s timeout).
+  f.daemon.disconnect();
+  for (let n = 0; n < 20 && !h.statuses(jobId).some(x => x.state === end.state); n++) { h.clock.advance(1000); await settle(20); }
+  const terminal = h.statuses(jobId).find(x => x.state === end.state);
+  assert.ok(terminal, 'job ended as succeeded');
+  assert.equal((terminal.output as Record<string, unknown>).ended, 'settled');
+  assert.equal((terminal.output as Record<string, unknown>).turns, 1, 'first turn counted');
+  assert.deepEqual(h.replies(thread).map(r => r.content.text), ['first turn finished before settle']);
+  await until(() => s.receipts(first.delivery_id).length > 0 && s.receipts(end.d!.delivery_id).length > 0, 'receipts');
+  assert.deepEqual(s.receipts(first.delivery_id), [{ delivery_id: first.delivery_id, state: 'processed' }]);
+  assert.deepEqual(s.receipts(end.d!.delivery_id), [{ delivery_id: end.d!.delivery_id, state: 'processed' }]);
+  assert.equal(s.thread().archived, true);
+});
+
+test('settle during turn/start gives up after 20s and marks pending, while a cancel during that wait ends at once', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  // 1. No answer in 20s -> ends at 20s with pending mark.
+  {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('turn/start');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    await askEnd(s, 'settle', { jobId, thread });
+    h.clock.advance(19_000); await settle(30);
+    assert.equal(h.statuses(jobId).some(x => x.state === 'succeeded'), false, 'still waiting before 20s');
+    h.clock.advance(1_000);
+    await until(() => h.statuses(jobId).some(x => x.state === 'succeeded'), 'settle gave up at 20s');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'mark set when settle timed out at 20s');
+    hold.release();
+    await until(() => s.thread().archived === true, 'late handle settled');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'mark cleared');
+  }
+  // 2. Cancel arrives while settle is waiting -> ends at once without waiting 20s.
+  {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('turn/start');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    await askEnd(s, 'settle', { jobId, thread });
+    await settle(30);
+    assert.equal(h.statuses(jobId).length, 1, 'settle is waiting');
+    await askEnd(s, 'cancel', { jobId, thread });
+    await until(() => h.statuses(jobId).some(x => x.state === 'cancelled'), 'cancel ended immediately without clock advance');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true);
+    hold.release();
+    await until(() => s.thread().archived === true, 'late handle archived');
+  }
+});
+
+test('settle 300ms after a 60ms ledger outage at turn/start still posts the finished first turn text', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s;
+  const hold = f.daemon.holdNextResponse('turn/start');
+  const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+  await h.push('delivery', first);
+  await hold.received;
+  // Simulate a 60ms full ledger outage while turn/start answers at 40ms: initialDone save and recordRunning both fail,
+  // startJob rejects, and startAgain schedules recovery for +1s.
+  const origPrepare = DatabaseSync.prototype.prepare, origExec = DatabaseSync.prototype.exec;
+  let ledgerDown = true;
+  DatabaseSync.prototype.prepare = function (sql: string) { if (ledgerDown) throw Object.assign(new Error('ledger down'), { errcode: 5 }); return origPrepare.call(this, sql); };
+  DatabaseSync.prototype.exec = function (sql: string) { if (ledgerDown && !/^(?:ROLLBACK|RELEASE)/.test(sql)) throw Object.assign(new Error('ledger down'), { errcode: 5 }); return origExec.call(this, sql); };
+  t.after(() => { DatabaseSync.prototype.prepare = origPrepare; DatabaseSync.prototype.exec = origExec; });
+  hold.release();
+  await until(() => h.log.entries.some(e => e.msg === 'launch failed'), 'startJob caught recordRunning failure');
+  await settle(20);
+  // Ledger recovers at 60ms and the first turn finishes.
+  ledgerDown = false;
+  DatabaseSync.prototype.prepare = origPrepare; DatabaseSync.prototype.exec = origExec;
+  f.daemon.complete(s.thread().turns[0].id, [final('text after ledger outage')]);
+  h.clock.advance(300);
+  const end = await askEnd(s, 'settle', { jobId, thread });
+  // Advance past startAgain's 1s retry and the 1s unread check.
+  for (let n = 0; n < 20 && !h.statuses(jobId).some(x => x.state === end.state); n++) { h.clock.advance(1000); await settle(25); }
+  const terminal = h.statuses(jobId).find(x => x.state === end.state);
+  assert.ok(terminal, 'job ended as succeeded');
+  assert.equal((terminal.output as Record<string, unknown>).turns, 1, 'first turn counted');
+  assert.deepEqual(h.replies(thread).map(r => r.content.text), ['text after ledger outage']);
+  await until(() => s.receipts(first.delivery_id).length > 0 && s.receipts(end.d!.delivery_id).length > 0, 'receipts');
+  assert.deepEqual(s.receipts(first.delivery_id), [{ delivery_id: first.delivery_id, state: 'processed' }]);
+  assert.deepEqual(s.receipts(end.d!.delivery_id), [{ delivery_id: end.d!.delivery_id, state: 'processed' }]);
+  assert.equal(s.thread().archived, true);
+});

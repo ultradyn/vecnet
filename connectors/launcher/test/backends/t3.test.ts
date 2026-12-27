@@ -579,3 +579,52 @@ for (const how of ['cancel', 'settle'] as const) {
     assert.equal((await f.state()).threads[0].thread.settled, true, 't3 thread settled with returned threadId');
   });
 }
+
+test('settle while t3_thread_launch is in flight waits up to 20s and posts a first turn that finished before read', async t => {
+  const f = await fixture(t);
+  await f.update(s => { s.threads = []; });
+  const execOrig = f.ctx.exec;
+  let inLaunch!: () => void, releaseLaunch!: () => void;
+  const launchEntered = new Promise<void>(r => { inLaunch = r; });
+  const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+  f.ctx.exec = async (argv, opts) => {
+    if (argv.includes('t3_thread_launch')) {
+      inLaunch();
+      await launchRelease;
+      const res = await execOrig(argv, opts);
+      // Mark the first run completed with final text before t3_thread_read runs.
+      await f.update(s => {
+        const e = s.threads[0];
+        e.thread.status = 'completed'; e.thread.activeRunId = null;
+        e.recentRuns[0].status = 'completed'; e.recentRuns[0].completedAt = time;
+        e.items.push({ itemId: 'item-1', position: 1, runId: 'run-1', createdBy: 'agent', type: 'assistant_message', text: 't3 first turn reply' });
+      });
+      return res;
+    }
+    return execOrig(argv, opts);
+  };
+  const h = await daemonHarness(t, { cfg: {
+    backends: [{ id: 't3', module: 'unused', config: {} }],
+    projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+    policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+  } });
+  f.ctx.now = () => new Date(h.clock.now());
+  f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+  await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+  const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+  const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+  await h.push('delivery', d);
+  await launchEntered;
+  const ctrl = message(thread, REQUESTER, 'settle');
+  ctrl.message.metadata = { 'launch.control': 'settle' };
+  await h.push('delivery', ctrl);
+  await settle(40);
+  assert.equal(h.statuses(jobId).some(s => s.state === 'succeeded'), false, 'settle waits while t3_thread_launch is in flight');
+  releaseLaunch();
+  for (let n = 0; n < 20 && !h.statuses(jobId).some(s => s.state === 'succeeded'); n++) { h.clock.advance(1000); await settle(40); }
+  const terminal = h.statuses(jobId).find(s => s.state === 'succeeded');
+  assert.ok(terminal, 't3 job ended as succeeded');
+  assert.equal((terminal.output as Record<string, unknown>).turns, 1, 'first turn posted');
+  assert.deepEqual(h.replies(thread).map(r => r.content.text), ['t3 first turn reply']);
+  assert.equal((await f.state()).threads[0].thread.settled, true);
+});

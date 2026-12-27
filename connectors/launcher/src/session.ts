@@ -24,6 +24,8 @@ export interface LaneDeps {
   deadlineMarginMs?: number;
   /** The daemon stops. It waits for the work in its lanes before it stops them, and an upload can hold that work. */
   stopping?: AbortSignal;
+  /** Whether the launch prompt has already gone out to the backend for this job. */
+  launchPrompted?: () => boolean;
   deliver(job: JobRow, r: SettleResult): Promise<{ pushed: boolean }>;
   onActivity(jobId: string): void; onEnded(jobId: string): void;
 }
@@ -87,6 +89,8 @@ const UPLOAD_SPARE_MS = 5000, UPLOAD_LEAST_MS = 3000;
 const UPLOAD_LIFE_MS = 86_400_000;
 /** The end of a job waits this long at most for the text of a turn that has ended, once the backend answers. */
 const UNREAD_MS = 10_000;
+/** A settle waits this long at most for an open launch call once the launch prompt has gone out. */
+const LAUNCH_SETTLE_WAIT_MS = 20_000;
 /** A turn text over this size waits for its place among the uploads. */
 const LONG_TEXT_BYTES = 1024 * 1024;
 type Finished = Extract<TurnEvent, { type: 'turn_finished' }>;
@@ -176,7 +180,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   let fence: { promise: Promise<void>; release(): void } | undefined;
   // The finished turn that the stream gave last, until it is recorded. A backend does not give it again once its session is over.
   let unrecorded: { ev: Finished; cursor: string } | undefined, missed = false; // Missed: the stream has to give it again.
-  let ending: Ending | undefined, unreadUntil: number | undefined, expiries = 0;
+  let ending: Ending | undefined, unreadUntil: number | undefined, launchWaitUntil: number | undefined, expiries = 0;
   let recovery: ReturnType<Clock['timer']> | undefined, recoveryAttempts = 0;
   let streamRetry: ReturnType<Clock['timer']> | undefined, streamAttempts = 0, streamBroken = false;
   // The finished upload of a turn that is not recorded yet, for the next reading of that turn.
@@ -498,7 +502,14 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (unrecorded) return false;
     const orderly = ended === 'settled' || ended === 'deadline' || ended === 'idle_wrapup';
     // Until its session is back nobody can say whether the last turn has ended. A cancel does not wait for that.
-    if (!handle) return orderly && !kept && deps.caps.resume !== 'none' && job().sessionRef !== null && store.get('awaitingTurn') === '1';
+    if (!handle) {
+      if (!orderly || kept) return false;
+      if (job().state === 'launching' && deps.launchPrompted?.()) {
+        launchWaitUntil ??= clock.now() + LAUNCH_SETTLE_WAIT_MS;
+        return clock.now() < launchWaitUntil;
+      }
+      return deps.caps.resume !== 'none' && job().sessionRef !== null && store.get('awaitingTurn') === '1';
+    }
     if (ended === 'idle_wrapup' && wrapup()?.state === 'sent') return false; // That end gives way to the wrap-up turn.
     if (promptOpen) {
       // The turn of a launch prompt whose answer was lost. The stream would send the prompt again, so it stays off until this is known.
@@ -951,7 +962,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   /** The end waits for a turn. When the session comes back it goes on at once, so until then it is not looked at every second. */
   function waitUnread() {
     if (ending) store.set('ending', JSON.stringify(ending));
-    tryAgain(handle ? 1000 : 30_000);
+    tryAgain(handle ? 1000 : launchWaitUntil !== undefined ? Math.max(1, launchWaitUntil - clock.now()) : 30_000);
   }
   function tryAgain(ms: number) {
     if (!stopped) cancelRetry ??= clock.timer(ms, () => { cancelRetry = undefined; void serial(endNow).catch(() => {}); });
@@ -995,7 +1006,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       // A stored cursor says that the prompt arrived or was given up.
       const arrival = current.turnCursor || promptOpen ? undefined : handle.promptArrival?.();
       // A backend that can tell says that the prompt is no longer open: its turn is there, and nobody has read it.
-      if (awaitingTurn || handle.promptTaken && !arrival && !promptOpen && !current.turnCursor) store.set('awaitingTurn', '1');
+      if (awaitingTurn || !arrival && !promptOpen && !current.turnCursor && (handle.promptTaken || launchWaitUntil !== undefined)) store.set('awaitingTurn', '1');
+      launchWaitUntil = undefined;
       if (arrival) {
         promptOpen = true;
         void arrival.then(() => { promptHere = true; return serial(promptArrived); }).catch(scheduleRecovery);
