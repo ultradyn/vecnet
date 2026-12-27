@@ -104,10 +104,11 @@ class PaseoBackend implements Backend {
       }
       return new PaseoSession(this, ref, hooks);
     } catch (error) {
-      if (error instanceof CommandRefusedError) {
+      const refusedBeforeStart = !ref.id && error instanceof CommandRefusedError;
+      if (refusedBeforeStart) {
         this.ctx.log.warn('launch refused by batch command limit', { jobId: spec.jobId, detail: error.message });
       }
-      if (!settled && !(error instanceof CommandRefusedError)) {
+      if (!settled && !refusedBeforeStart) {
         // A failed save must not strand an agent whose ID we already know.
         // The local ref retains workspace provenance even if the store is full.
         const found = ref.id ? ref : await this.findByTag(spec.tag);

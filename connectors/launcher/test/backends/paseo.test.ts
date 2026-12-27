@@ -915,3 +915,24 @@ test('Paseo send rollback is atomic in a real SQLite ledger via pluginContext, w
   await assert.rejects(att2.handle.send(failInput,'start'),{message:'paseo_bridge_unreachable'});
   assert.equal(ctx.store.keys('delivery:vl-job_sql:d_fail').length,1,'non-CommandRefusedError keeps dedupe keys');
 });
+
+test('Paseo launch treats CommandRefusedError after agent_id is returned as post-start, not a pre-start refusal', async t => {
+  const h=await harness(t);
+  h.state.launch={agent_id:'a1',preset:'other-preset',mode:'full-access'};
+  const warns: string[]=[];
+  h.ctx.log={...h.ctx.log, warn(msg) { warns.push(msg); }};
+  const b=await h.create(), original=h.ctx.exec;
+  let settleAttempts=0;
+  h.ctx.exec=async(argv,opts)=>{
+    if(argv.includes('settle')) {
+      settleAttempts++;
+      if(settleAttempts===1) throw new CommandRefusedError('too_long','The command with its quoting is too long for the batch file paseo-bridge.cmd. Use a native .exe, or node.exe with the path of the script.');
+    }
+    return original(argv,opts);
+  };
+  await assert.rejects(b.launch(h.spec,h.hooks),CommandRefusedError);
+  assert.equal(warns.some(m=>m.includes('launch refused by batch command limit')),false,'must not log pre-start refusal after agent started');
+  assert.equal(settleAttempts,2,'catch block must still settle the started agent by ref.id');
+  const state=JSON.parse(await readFile(join(h.root,'state.json'),'utf8'));
+  assert.equal(state.agents[0].archived,true,'started agent was settled during cleanup');
+});

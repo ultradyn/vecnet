@@ -171,8 +171,12 @@ test('every commandInvocation caller preserves command.env for batch shims', () 
     'launcher/src/private-files.ts',
   ]);
   // No caller (nor spawnWatchChild) may override command.env by placing an `env` property after `...command` / `...invocation`.
+  const envAfterSpread=/\.\.\.(?:command|invocation|spec\.command)\b[^}]*\benv\s*[:,}]/;
+  assert.match('{ windowsHide: true, ...command, env }',envAfterSpread);
+  assert.match('{ cwd: dir, ...invocation, env: childEnv }',envAfterSpread);
+  assert.doesNotMatch('{ env, ...command, windowsHide: true }',envAfterSpread);
   for (const rel of [...callers,'launcher/src/delivery/watch-pool.ts']) {
     const src=readFileSync(resolve(connectors,rel),'utf8');
-    assert.doesNotMatch(src,/\{\s*\.\.\.(?:command|invocation|spec\.command)\b[^}]*\benv\s*[:,}]/,`${rel} overrides command.env after spread`);
+    assert.doesNotMatch(src,envAfterSpread,`${rel} overrides command.env after spread`);
   }
 });
