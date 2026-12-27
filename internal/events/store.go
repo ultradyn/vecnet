@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -144,19 +145,56 @@ type subscriberKey struct{}
 // WithSubscriber ties the writes of an events/subscribe or events/unsubscribe to the
 // credential that asked for it: with this context Upsert, SetCursor, MarkVerifiedAt
 // and Delete write nothing and return auth.ErrUnauthenticated once that credential has
-// ended. The callback decides how long either waits after its authentication, and what
-// ended the credential has paused its subscriptions by then.
+// ended. For a principal or operator caller, Upsert, SetCursor and MarkVerifiedAt also
+// require the subscription's peer to still exist, be enabled and belong to that
+// principal, returning the same error as Hub.StreamOwners; Delete leaves that check
+// off so a principal can still remove subscriptions for a stopped or moved peer.
 func WithSubscriber(ctx context.Context, c auth.Caller) context.Context {
 	return context.WithValue(ctx, subscriberKey{}, c)
 }
 
 // subscriberStands is the check of WithSubscriber, in the transaction that writes.
-func (st *Store) subscriberStands(ctx context.Context, tx *sql.Tx) error {
+func (st *Store) subscriberStands(ctx context.Context, tx *sql.Tx, peerID string) error {
 	c, ok := ctx.Value(subscriberKey{}).(auth.Caller)
 	if !ok {
 		return nil
 	}
-	return st.hub.Auth.Recheck(ctx, tx, c)
+	if err := st.hub.Auth.Recheck(ctx, tx, c); err != nil {
+		return err
+	}
+	if peerID == "" || (c.Kind != "principal" && c.Kind != "operator") {
+		return nil
+	}
+	var prn string
+	var disabled int
+	err := tx.QueryRowContext(ctx, `SELECT prn_id, disabled FROM peers WHERE peer_id = ?`, peerID).Scan(&prn, &disabled)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && prn != c.PrincipalID) {
+		e := hub.E(http.StatusForbidden, "not_your_peer", "peer names a peer the credential does not own")
+		e.Details["peer"] = peerID
+		return e
+	}
+	if err != nil {
+		return fmt.Errorf("events: recheck peer: %w", err)
+	}
+	if disabled != 0 {
+		return hub.ErrPeerDisabled
+	}
+	return nil
+}
+
+func (st *Store) subscriberStandsForSub(ctx context.Context, tx *sql.Tx, subID string) error {
+	c, ok := ctx.Value(subscriberKey{}).(auth.Caller)
+	if !ok {
+		return nil
+	}
+	var peerID string
+	if c.Kind == "principal" || c.Kind == "operator" {
+		err := tx.QueryRowContext(ctx, `SELECT peer_id FROM event_subscriptions WHERE sub_id = ?`, subID).Scan(&peerID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("events: subscription peer: %w", err)
+		}
+	}
+	return st.subscriberStands(ctx, tx, peerID)
 }
 
 // canonicalArgs is the stored and compared form of arguments: encoding/json
@@ -236,7 +274,7 @@ func (st *Store) Upsert(ctx context.Context, s Subscription, secret string, ttl 
 	var created bool
 	err = st.DB.Tx(ctx, func(tx *sql.Tx) error {
 		id, created = "", false
-		if err := st.subscriberStands(ctx, tx); err != nil {
+		if err := st.subscriberStands(ctx, tx, s.PeerID); err != nil {
 			return err
 		}
 		interval := RefreshInterval
@@ -339,7 +377,7 @@ func (st *Store) Delete(ctx context.Context, principalKind, principalID, url, na
 		return err
 	}
 	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
-		if err := st.subscriberStands(ctx, tx); err != nil {
+		if err := st.subscriberStands(ctx, tx, ""); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -489,7 +527,7 @@ func (st *Store) MarkVerified(ctx context.Context, id string) error {
 func (st *Store) MarkVerifiedAt(ctx context.Context, id string, verified time.Time) error {
 	now := envelope.FormatTime(st.now())
 	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
-		if err := st.subscriberStands(ctx, tx); err != nil {
+		if err := st.subscriberStandsForSub(ctx, tx, id); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -516,7 +554,7 @@ func (st *Store) MarkVerifiedAt(ctx context.Context, id string, verified time.Ti
 // cursor is replaced, undelivered rows stay queued.
 func (st *Store) SetCursor(ctx context.Context, id string, cur eventlog.Cursor, clientHas bool) error {
 	return st.DB.Tx(ctx, func(tx *sql.Tx) error {
-		if err := st.subscriberStands(ctx, tx); err != nil {
+		if err := st.subscriberStandsForSub(ctx, tx, id); err != nil {
 			return err
 		}
 		if err := checkReplayAvailable(ctx, tx, id); err != nil {

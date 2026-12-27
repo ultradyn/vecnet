@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1457,5 +1459,245 @@ func TestSubscribeCapAnswersTooMany(t *testing.T) {
 	r := rpc2026(t, env, secret, "events/subscribe", subParams(cb.URL+"/over", webhook.NewSecret(), nil))
 	if r.Error == nil || r.Error.Code != mcpserver.ErrInvalidParams || errReason(t, r) != "too_many" {
 		t.Fatalf("over the cap = %+v / %s", r.Error, r.Result)
+	}
+}
+
+// letInRPC posts one 2026-07-28 MCP JSON-RPC request and waits until the hub
+// sends 100 Continue (meaning authentication passed and the handler is running)
+// before returning a channel for the decoded reply.
+func letInRPC(t *testing.T, env *testhub.Env, bearer, method string, params any) <-chan rpcResp {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := make(chan struct{})
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{Got100Continue: func() { close(in) }})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, env.URL+"/mcp", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("MCP-Protocol-Version", mcpserver.ProtoCurrent)
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	req.Header.Set("Expect", "100-continue")
+	client := &http.Client{Transport: &http.Transport{ExpectContinueTimeout: time.Minute, DisableKeepAlives: true}}
+	out := make(chan rpcResp, 1)
+	go func() {
+		defer close(out)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Errorf("%s: %v", method, err)
+			return
+		}
+		defer resp.Body.Close()
+		var reply rpcResp
+		if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
+			t.Errorf("%s: status %d decode: %v", method, resp.StatusCode, err)
+			return
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("%s: status = %d, want 200", method, resp.StatusCode)
+		}
+		out <- reply
+	}()
+	select {
+	case <-in:
+	case <-time.After(time.Minute):
+		t.Fatalf("hub did not accept %s", method)
+	}
+	return out
+}
+
+// A principal's in-flight events/subscribe must not outlive disabling,
+// archiving or moving its target peer while the callback challenge runs or
+// while another subscribe waits behind it. The answer matches a new request
+// for that peer, a newly created row is dropped, and events/unsubscribe stays
+// allowed for the principal.
+func TestPrincipalSubscribeInFlightPeerStop(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		stop func(*testing.T, *testhub.Env, string)
+	}{
+		{
+			name: "disabled",
+			stop: func(t *testing.T, env *testhub.Env, peer string) {
+				if err := env.Hub.SetPeerDisabled(ctx, peer, true); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "archived",
+			stop: func(t *testing.T, env *testhub.Env, peer string) {
+				if err := env.Hub.SetPeerArchived(ctx, peer, true); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "moved",
+			stop: func(t *testing.T, env *testhub.Env, peer string) {
+				other, _ := env.NewPrincipal("other-owner")
+				if err := env.Hub.MovePeer(ctx, peer, other); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, refresh := range []bool{false, true} {
+			mode := "new"
+			if refresh {
+				mode = "refresh"
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				env := testhub.Start(t)
+				st := events.NewStore(env.Hub)
+				prn, secret := env.NewPrincipal("owner")
+				peer, _, err := env.Hub.AddPeer(ctx, "grokbot", "my-dot", prn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, sender := env.NewPeer("session", "sender")
+				cb := testhub.NewCallback(t)
+
+				oneArgs := map[string]any{"peer_id": peer}
+				twoArgs := map[string]any{"peer_id": peer, "types": []string{"delivery"}}
+				threeArgs := map[string]any{"peer_id": peer, "types": []string{"receipt"}}
+				initSecret := webhook.NewSecret()
+				var cursor any
+				if refresh {
+					subscribeOK(t, env, secret, subParams(cb.URL, initSecret, map[string]any{"arguments": oneArgs}))
+					subscribeOK(t, env, secret, subParams(cb.URL, initSecret, map[string]any{"arguments": twoArgs}))
+					subscribeOK(t, env, secret, subParams(cb.URL, initSecret, map[string]any{"arguments": threeArgs}))
+					cursor = "head"
+				}
+
+				beforeSubs, err := st.Active(ctx, env.Now.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				beforeCursors := map[string]eventlog.Cursor{}
+				for _, s := range beforeSubs {
+					beforeCursors[s.ID] = s.Cursor
+				}
+				var beforeAudits int
+				if err := env.Hub.DB.QueryRow(`SELECT count(*) FROM audit WHERE action = 'event_subscribe'`).Scan(&beforeAudits); err != nil {
+					t.Fatal(err)
+				}
+
+				// Advance the peer's log past the existing cursor so cursor="head" would move it.
+				sendPriority(t, env, sender, peer, "unread", "wake")
+
+				held, release := make(chan struct{}), make(chan struct{})
+				var first, last sync.Once
+				answerAll := func() { last.Do(func() { close(release) }) }
+				t.Cleanup(answerAll)
+				cb.OnChallenge(func(challenge string, w http.ResponseWriter, _ *http.Request) {
+					first.Do(func() { close(held) })
+					<-release
+					_ = json.NewEncoder(w).Encode(map[string]string{"challenge": challenge})
+				})
+
+				firstExtra := map[string]any{"arguments": oneArgs}
+				if cursor != nil {
+					firstExtra["cursor"] = cursor
+				}
+				challenged := letInRPC(t, env, secret, "events/subscribe", subParams(cb.URL, webhook.NewSecret(), firstExtra))
+				select {
+				case <-held:
+				case <-time.After(time.Minute):
+					t.Fatal("callback did not receive challenge")
+				}
+				// Queued behind the challenged subscribe on LockCallback, so it already
+				// passed s.subscriber before the stop and hits Upsert after.
+				queued := letInRPC(t, env, secret, "events/subscribe", subParams(cb.URL, initSecret, map[string]any{"arguments": twoArgs}))
+				var queuedUnsub <-chan rpcResp
+				if refresh {
+					queuedUnsub = letInRPC(t, env, secret, "events/unsubscribe", map[string]any{
+						"name":      events.Name,
+						"arguments": threeArgs,
+						"delivery":  map[string]any{"mode": "webhook", "url": cb.URL},
+					})
+				}
+
+				tc.stop(t, env, peer)
+
+				// Reference answer from a brand-new subscribe right now.
+				fresh := rpc2026(t, env, secret, "events/subscribe", subParams(cb.URL+"/fresh", webhook.NewSecret(), map[string]any{"arguments": oneArgs}))
+				if fresh.Error == nil {
+					t.Fatalf("fresh subscribe after %s unexpectedly succeeded: %s", tc.name, fresh.Result)
+				}
+
+				answerAll()
+				for label, ch := range map[string]<-chan rpcResp{"challenged": challenged, "queued": queued} {
+					got, ok := <-ch
+					if !ok {
+						continue
+					}
+					if got.Error == nil {
+						t.Errorf("%s subscribe succeeded after %s: %s", label, tc.name, got.Result)
+						continue
+					}
+					if got.Error.Code != fresh.Error.Code || got.Error.Message != fresh.Error.Message || errReason(t, got) != errReason(t, fresh) {
+						t.Errorf("%s error = (%d, %q, reason=%q), want fresh (%d, %q, reason=%q)",
+							label, got.Error.Code, got.Error.Message, errReason(t, got),
+							fresh.Error.Code, fresh.Error.Message, errReason(t, fresh))
+					}
+				}
+				if queuedUnsub != nil {
+					got, ok := <-queuedUnsub
+					if ok && got.Error != nil {
+						t.Errorf("queued events/unsubscribe after %s failed: %+v (data %s)", tc.name, got.Error, got.Error.Data)
+					}
+				}
+
+				subs, err := st.Active(ctx, env.Now.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantCount := len(beforeSubs)
+				if refresh {
+					wantCount-- // threeArgs was deleted by queuedUnsub
+				}
+				if len(subs) != wantCount {
+					t.Fatalf("active subscriptions = %d, want %d", len(subs), wantCount)
+				}
+				for _, s := range subs {
+					if s.Cursor != beforeCursors[s.ID] {
+						t.Errorf("subscription %s cursor moved to %s, want %s", s.ID, s.Cursor, beforeCursors[s.ID])
+					}
+					if s.Arguments["types"] == nil && s.Verified {
+						t.Errorf("challenged subscription %s is still verified after %s", s.ID, tc.name)
+					}
+				}
+				var afterAudits int
+				if err := env.Hub.DB.QueryRow(`SELECT count(*) FROM audit WHERE action = 'event_subscribe'`).Scan(&afterAudits); err != nil {
+					t.Fatal(err)
+				}
+				if afterAudits != beforeAudits {
+					t.Errorf("event_subscribe audits = %d, want %d", afterAudits, beforeAudits)
+				}
+
+				// Principal can still unsubscribe its subscription for the stopped/moved peer.
+				if refresh {
+					unsub := rpc2026(t, env, secret, "events/unsubscribe", map[string]any{
+						"name":      events.Name,
+						"arguments": oneArgs,
+						"delivery":  map[string]any{"mode": "webhook", "url": cb.URL},
+					})
+					if unsub.Error != nil {
+						t.Fatalf("events/unsubscribe after %s failed: %+v (data %s)", tc.name, unsub.Error, unsub.Error.Data)
+					}
+					if _, err := st.Find(ctx, events.KindVecnet, prn, cb.URL, events.Name, oneArgs); !errors.Is(err, events.ErrNotFound) {
+						t.Fatalf("subscription still present after unsubscribe: %v", err)
+					}
+				}
+			})
+		}
 	}
 }

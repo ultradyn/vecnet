@@ -129,6 +129,17 @@ func subscriptionReplayError(err error) error {
 	return err
 }
 
+func peerStreamError(err error) error {
+	var api *hub.APIError
+	switch {
+	case errors.Is(err, hub.ErrPeerDisabled):
+		return invalidReason("peer_disabled", "the peer is disabled")
+	case errors.As(err, &api):
+		return invalidReason(api.Code, api.Message)
+	}
+	return err
+}
+
 // eventArguments validates arguments against the inputSchema and returns
 // them decoded, with arguments absent or null meaning {}.
 func eventArguments(raw json.RawMessage) (map[string]any, error) {
@@ -193,14 +204,7 @@ func (s *Server) subscriber(ctx context.Context, p Principal, argPeer string) (k
 		return "", "", "", invalidReason("peer_required", "a principal credential must name arguments.peer_id")
 	}
 	if _, _, _, err := s.Hub.StreamOwners(ctx, c, peer); err != nil {
-		var api *hub.APIError
-		switch {
-		case errors.Is(err, hub.ErrPeerDisabled):
-			return "", "", "", invalidReason("peer_disabled", "the peer is disabled")
-		case errors.As(err, &api):
-			return "", "", "", invalidReason(api.Code, api.Message)
-		}
-		return "", "", "", err
+		return "", "", "", peerStreamError(err)
 	}
 	id = c.PrincipalID
 	if c.Kind == "peer" {
@@ -348,15 +352,24 @@ func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) 
 			Data: map[string]any{"reason": "too_many", "limit": events.MaxPerPrincipal}}
 	}
 	if err != nil {
-		return nil, err
+		return nil, peerStreamError(err)
 	}
+	dropped := false
 	drop := func() {
-		if !created {
+		if !created || dropped {
 			return
 		}
+		dropped = true
 		if err := s.Events.Delete(cleanup, kind, id, p.Delivery.URL, p.Name, args); err != nil {
 			slog.Error("mcp: drop unverified subscription", "subscription", sub.ID, "err", err)
 		}
+	}
+	failWrite := func(err error) error {
+		var api *hub.APIError
+		if errors.Is(err, auth.ErrUnauthenticated) || errors.Is(err, hub.ErrPeerDisabled) || errors.As(err, &api) {
+			drop()
+		}
+		return peerStreamError(subscriptionReplayError(err))
 	}
 	defer func() {
 		if errors.Is(err, auth.ErrUnauthenticated) {
@@ -411,15 +424,16 @@ func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) 
 	}
 	if move {
 		if err := s.Events.SetCursor(ctx, sub.ID, cur, clientHas); err != nil {
-			return nil, subscriptionReplayError(err)
-		}
-	} else if sub.Truncated {
-		if err := s.Events.ClearTruncated(ctx, sub.ID); err != nil {
-			return nil, err
+			return nil, failWrite(err)
 		}
 	}
 	if verify {
 		if err := s.Events.MarkVerifiedAt(ctx, sub.ID, verifiedAt); err != nil {
+			return nil, failWrite(err)
+		}
+	}
+	if !move && sub.Truncated {
+		if err := s.Events.ClearTruncated(ctx, sub.ID); err != nil {
 			return nil, err
 		}
 	}
@@ -441,7 +455,7 @@ func (s *Server) eventsSubscribe(ctx context.Context, _ *Session, req *Request) 
 	if replay.Seq > cur.Seq {
 		truncated = true
 		if err := s.Events.SetCursor(ctx, sub.ID, replay, false); err != nil {
-			return nil, subscriptionReplayError(err)
+			return nil, failWrite(err)
 		}
 	}
 	// The live events.refresh_interval preference sets the advice; only this
