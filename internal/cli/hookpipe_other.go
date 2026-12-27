@@ -11,7 +11,7 @@ import (
 
 var errHookPipeNotAtomic = errors.New("hook output: this platform has no all-or-nothing pipe write")
 
-// hookAtomicPipe: here (Windows included) nothing reports a pipe's free
+// hookAtomicPipe: here nothing reports a pipe's free
 // space or makes a large write atomic, so a write could leave a truncated
 // JSON prefix on a reader that stopped. A native pipe therefore receives no
 // output at all; the deliveries stay unclaimed for `vecnet inbox` and the

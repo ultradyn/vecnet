@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// hookPipeInfo is FILE_PIPE_LOCAL_INFORMATION (MS-FSCC 2.4.37). It has the write
+// hookPipeInfo is FILE_PIPE_LOCAL_INFORMATION (MS-FSCC 2.4.38). It has the write
 // quota that remains on this handle; GetNamedPipeInfo has only the capacity.
 type hookPipeInfo struct {
 	Type, Configuration, MaximumInstances, CurrentInstances    uint32
@@ -19,7 +19,7 @@ type hookPipeInfo struct {
 	State, End                                                 uint32
 }
 
-// hookPipeMode is FILE_PIPE_INFORMATION (MS-FSCC 2.4.35).
+// hookPipeMode is FILE_PIPE_INFORMATION (MS-FSCC 2.4.37).
 type hookPipeMode struct{ Read, Completion uint32 }
 
 const (
@@ -61,16 +61,18 @@ func hookSetWindowsPipeMode(file *os.File, mode hookPipeMode) error {
 // so a write that fits after this check never stalls halfway.
 //
 // While a read waits on an empty pipe, Windows takes the size of that read off
-// the quota, down to 0, although the whole buffer is free. Go and Python parents
-// always have such a read waiting. When need does not fit, the two cases are
-// told apart as Cygwin does it (select.cc, pipe_data_available): Windows
-// refuses to make a pipe nonblocking while it holds unread bytes.
+// the quota, down to 0, although the whole buffer is free. A Go or Python parent
+// that collects the output while the hook runs has such a read waiting. When need
+// does not fit, the two cases are told apart as Cygwin does it (select.cc,
+// pipe_data_available): Windows refuses to make a pipe nonblocking while it holds
+// unread bytes. A pipe that is too small for need is not asked: that would change
+// its mode again and again for nothing.
 func hookWindowsPipeRoom(file *os.File, need int) (int, error) {
 	info, e := hookWindowsPipeInfo(file)
 	if e != nil {
 		return 0, e
 	}
-	if int(info.WriteAvailable) >= need || info.WriteAvailable >= info.capacity() {
+	if int(info.WriteAvailable) >= need || int(info.capacity()) < need {
 		return int(info.WriteAvailable), nil
 	}
 	mode, e := hookWindowsPipeMode(file)
