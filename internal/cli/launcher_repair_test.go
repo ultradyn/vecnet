@@ -2794,3 +2794,55 @@ func TestLauncherRepairPrunesStaleTempFiles(t *testing.T) {
 	}
 }
 
+// When the unit or manifest was edited outside repair, the refusal names the exact
+// install command for the installation's saved choices, quoted for the target shell.
+func TestLauncherRepairRefusesChangedUnitOrManifestWithCommand(t *testing.T) {
+	for _, goos := range []string{"linux", "windows"} {
+		for _, target := range []string{"unit", "manifest"} {
+			t.Run(goos+"/"+target, func(t *testing.T) {
+				setShellOS(t, goos)
+				f, a, project, art, _ := launcherUpgradeFixture(t, false)
+				meta := launcherTestMetaAt(t, art.Path)
+				// Add a choice with spaces so shellQuote differences between POSIX and Windows are exercised.
+				meta.PublicBinDefault = false
+				meta.PublicBin = filepath.Join(filepath.Dir(art.Path), "my vecnet")
+				meta.Runtime.VecnetBin = meta.PublicBin
+				rawMeta := launcherManagedJSON(meta)
+				if err := os.WriteFile(art.Path, rawMeta, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				art.Hash = launcherHash(rawMeta)
+
+				if target == "unit" {
+					unit := append(launcherTestRead(t, f.paths.Unit), []byte("# custom edit\n")...)
+					if err := os.WriteFile(f.paths.Unit, unit, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					manifest := append(launcherTestRead(t, f.paths.Manifest), []byte(" \n")...)
+					if err := os.WriteFile(f.paths.Manifest, manifest, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				wantCmd := launcherInstallCommand(meta, false)
+				if goos == "linux" && !strings.Contains(wantCmd, "'"+meta.PublicBin+"'") {
+					t.Fatalf("expected POSIX quotes in %s", wantCmd)
+				}
+				if goos == "windows" && !strings.Contains(wantCmd, `"`+meta.PublicBin+`"`) {
+					t.Fatalf("expected Windows quotes in %s", wantCmd)
+				}
+				_, err := a.repairLauncherArtifactFor(project, art, true)
+				if err == nil {
+					t.Fatal("changed unit/manifest was not refused")
+				}
+				got := err.Error()
+				want := "launcher unit or manifest changed; preserve custom installation; review the launcher, then run " + wantCmd
+				if !strings.Contains(got, want) {
+					t.Fatalf("got %q, want substring %q", got, want)
+				}
+			})
+		}
+	}
+}
+

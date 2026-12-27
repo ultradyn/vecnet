@@ -1086,7 +1086,7 @@ func (a *app) repairLauncherArtifactFor(projectRoot string, artifact localArtifa
 	var metaLegacyNodeDollar, oldLegacyNodeDollar bool
 	if intent == nil {
 		if launcherHash(unit) != meta.UnitSHA256 || launcherHash(manifest) != meta.ManifestSHA256 {
-			return done, errors.New("launcher unit or manifest changed; preserve custom installation")
+			return done, fmt.Errorf("launcher unit or manifest changed; preserve custom installation; review the launcher, then run %s", launcherInstallCommand(installed, false))
 		}
 		var runtime launcherInstall
 		if err = launcherDecode(manifest, &runtime); err != nil {
