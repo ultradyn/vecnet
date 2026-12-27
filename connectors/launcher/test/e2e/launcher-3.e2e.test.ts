@@ -53,14 +53,14 @@ test('10b. restart: a session lost while the daemon was down ends failed outcome
 
 test('10c. restart: a crash between launch and recording the ref yields exactly one session', async t => {
   const env = await setup(t, { noStart: true });
-  await env.start({ beforeRecordRef: () => { throw new Error('process died'); } });
+  // A launcher that lives on would adopt the session itself.
+  await env.start({ beforeRecordRef: () => { env.daemon.crash(); throw new Error('process died'); } });
   const l = await launch(env);
-  await status(env, l.jobId, 'accepted');
   await until(() => env.fake().sessions().length === 1, 'session launched');
   await sleep(200);
   assert.equal(env.inspect(ledger => ledger.job(l.jobId)!.sessionRef), null);
-  env.daemon.crash();
   await env.start();
+  await status(env, l.jobId, 'accepted');
   await status(env, l.jobId, 'running');
   await sleep(500);
   assert.equal(env.fake().sessions().length, 1);

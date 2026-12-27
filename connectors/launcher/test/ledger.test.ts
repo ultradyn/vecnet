@@ -201,9 +201,53 @@ for (const [why, before] of [
   l = openLedger(d.path, clock, log); l.close(); assert.equal(indexes(), 3); assert.equal(log.entries.length, 1);
 });
 
+test('a ledger that holds deliveries which SQLite cannot read opens without them, keeps them, and tells their senders once', t => {
+  const d = disk(), clock = fakeClock(100), log = memoryLog(); let l = openLedger(d.path, clock); t.after(() => { l.close(); d.cleanup(); });
+  const row = (id: string, state = 'queued') => JSON.stringify({ deliveryId: id, cursor: 'e1.1', threadId: 'thr_one', messageId: `msg_${id}`, sender: 'peer_one', delivery: delivery(), receivedAt: 100, state, note: null });
+  const deep = (id: string, levels: number, state?: string) => row(id, state).replace(/}$/, `,"x":${'['.repeat(levels - 1)}${']'.repeat(levels - 1)}}`);
+  const before: Record<string, string> = { dly_fine: row('dly_fine'), dly_deep: deep('dly_deep', 1001), dly_edge: deep('dly_edge', 1000), dly_deeper: deep('dly_deeper', 100_000), dly_done: deep('dly_done', 1001, 'done'), dly_torn: '{"state":' };
+  l.close(); const db = new DatabaseSync(d.path); db.exec('DROP INDEX ingress_state');
+  for (const [id, data] of Object.entries(before)) db.prepare('INSERT INTO ingress VALUES (?, ?)').run(id, data);
+  db.close(); l = openLedger(d.path, clock, log);
+  assert.deepEqual(l.queued(10).map(r => r.deliveryId), ['dly_fine', 'dly_edge']);
+  const out = ['dly_deep', 'dly_deeper', 'dly_done', 'dly_torn'], kept = l.kv('ingress:unreadable');
+  assert.deepEqual(kept.keys(), out); for (const id of out) assert.ok(kept.get(id) === before[id]);
+  assert.deepEqual(l.pendingOutbox(10, 100).map(r => [r.kind, r.key, r.payload]), [['dly_deep', 'nested too deep'], ['dly_deeper', 'nested too deep'], ['dly_torn', 'not readable']]
+    .map(([id, note]) => ['receipt', `vl.rc.${id}.failed`, { delivery_id: id, state: 'failed', note }]));
+  assert.deepEqual(log.entries.map(e => [e.level, e.meta]), out.map(deliveryId => ['warn', { deliveryId }]));
+  l.close(); const again = new DatabaseSync(d.path); assert.equal(again.prepare('PRAGMA user_version').get()!.user_version, 1);
+  assert.equal(again.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'ingress_state'").get()!.n, 1); again.close();
+  l = openLedger(d.path, clock, log); assert.equal(l.pendingOutbox(10, 100).length, 3); assert.equal(log.entries.length, 4);
+});
+
+test('a ledger that could not set an unreadable delivery aside when it was opened does it at a look at the queue, once a minute at most', t => {
+  const d = disk(), clock = fakeClock(100), log = memoryLog(); openLedger(d.path, clock).close(); const db = new DatabaseSync(d.path), looks: number[] = [];
+  db.exec("DROP INDEX ingress_state; INSERT INTO ingress VALUES ('dly_torn', '{\"state\":')");
+  const row = { deliveryId: 'dly_fine', cursor: 'e1.1', threadId: 'thr_one', messageId: 'msg_one', sender: 'peer_one', delivery: delivery(), receivedAt: 100 };
+  // The disk is full, or another process writes, as SQLite says it: at the opening and at the next look.
+  const exec = DatabaseSync.prototype.exec, prepare = DatabaseSync.prototype.prepare; let away = true;
+  DatabaseSync.prototype.exec = function (sql) { if (away && /^BEGIN IMMEDIATE$/.test(sql) && this !== db) throw Object.assign(new Error('database is locked'), { errcode: 5 }); exec.call(this, sql); };
+  DatabaseSync.prototype.prepare = function (sql, ...rest) { if (/NOT json_valid/.test(sql) && !/LIMIT/.test(sql)) looks.push(clock.now()); return prepare.call(this, sql, ...rest); };
+  t.after(() => { DatabaseSync.prototype.exec = exec; DatabaseSync.prototype.prepare = prepare; l.close(); db.close(); d.cleanup(); });
+  const l = openLedger(d.path, clock, log); assert.deepEqual(log.entries.map(e => e.meta), [{ reason: 'busy' }]);
+  assert.throws(() => l.queued(10), /malformed JSON/); away = false; looks.length = 0; l.admit(row);
+  clock.advance(59_999); assert.throws(() => l.queued(10), /malformed JSON/); assert.deepEqual(looks, []);
+  clock.advance(1); assert.deepEqual(l.queued(10).map(r => r.deliveryId), ['dly_fine']); assert.equal(looks.length, 1);
+  assert.deepEqual(l.kv('ingress:unreadable').keys(), ['dly_torn']); assert.deepEqual(log.entries.slice(1).map(e => e.meta), [{ deliveryId: 'dly_torn' }]);
+  assert.deepEqual(l.pendingOutbox(10, clock.now()).map(r => r.key), ['vl.rc.dly_torn.failed']);
+});
+
+test('a delivery that SQLite cannot read stays where it is when it cannot be moved whole', t => {
+  const d = disk(), clock = fakeClock(100); openLedger(d.path, clock).close(); t.after(d.cleanup);
+  const db = new DatabaseSync(d.path), count = (table: string) => Number(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()!.n);
+  db.exec("DROP INDEX ingress_state; INSERT INTO ingress VALUES ('dly_one', '{'); CREATE TRIGGER no_receipt BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'refused'); END");
+  try { assert.throws(() => openLedger(d.path, clock), /refused/); assert.deepEqual([count('ingress'), count('kv'), count('outbox')], [1, 0, 0]);
+    db.exec('DROP TRIGGER no_receipt'); openLedger(d.path, clock).close(); assert.deepEqual([count('ingress'), count('kv'), count('outbox')], [0, 1, 1]); } finally { db.close(); }
+});
+
 test('any other error while the indexes are made still stops the opening', t => {
   const d = disk(), log = memoryLog(); t.after(d.cleanup); openLedger(d.path, fakeClock()).close();
-  const db = new DatabaseSync(d.path); db.exec("DROP INDEX ingress_state; INSERT INTO ingress VALUES ('dly_one', 'not json')"); db.close();
+  const db = new DatabaseSync(d.path); db.exec("DROP INDEX inputs_job_state; INSERT INTO inputs VALUES ('dly_one', 'not json')"); db.close();
   assert.throws(() => openLedger(d.path, fakeClock(), log), /malformed JSON/); assert.deepEqual(log.entries, []);
 });
 

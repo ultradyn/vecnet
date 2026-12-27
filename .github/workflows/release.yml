@@ -493,13 +493,13 @@ jobs:
         timeout-minutes: 1
         if: runner.os == 'Windows'
         run: node scripts/ci/budget.mjs 53000 pwsh -NoProfile -File scripts/windows/Get-ArtifactEvidence.Tests.ps1
-      - name: node complete group 1 of 5
+      - name: node complete group 1 of 6
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 0
-      - name: node complete group 2 of 5
+      - name: node complete group 2 of 6
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 1
-      - name: node complete group 3 of 5
+      - name: node complete group 3 of 6
         if: runner.os != 'Windows' || runner.arch == 'ARM64'
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 2
@@ -582,17 +582,20 @@ jobs:
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs e2e 0 3
 
       # Balance the x64 Node milestone and E2E tail while package validation
-      # overlaps the last three Node groups.
-      - name: node complete group 3 of 5
+      # overlaps the last four Node groups.
+      - name: node complete group 3 of 6
         if: runner.os == 'Windows' && runner.arch == 'X64'
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 2
-      - name: node complete group 4 of 5
+      - name: node complete group 4 of 6
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 3
-      - name: node complete group 5 of 5
+      - name: node complete group 5 of 6
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 4
+      - name: node complete group 6 of 6
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 5
 
   # Let every Go lane become runnable before Windows package tests claim slots.
   # Windows packages additionally wait for the x64 Node completion milestone.

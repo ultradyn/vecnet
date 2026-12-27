@@ -61,16 +61,48 @@ export interface Ledger {
   putQuestion(r: QuestionRow): void; question(id: string): QuestionRow | undefined;
   questionByMessage(messageId: string): QuestionRow | undefined; updateQuestion(id: string, patch: Partial<QuestionRow>): void;
   openQuestions(jobId?: string): QuestionRow[];
+  questionPostedAt(jobId: string): number | undefined;                      // when the newest one, open or closed, that the hub has not answered went out, or will again
   escalationThread(jobId: string): string | null; setEscalationThread(jobId: string, threadId: string): void;
   counts(): { unparked: number; open: number; byKey: Record<string, { unparked: number; open: number }> }; // over openJobs; parked = sessionKind "parked"
   noteLaunch(policyKey: string, at: number): void; launchesSince(policyKey: string, since: number): number;
   enqueue(kind: OutboxKind, key: string, payload: SendRequest | ReceiptBody, tag: string): number; // unique key: a second enqueue of a key is a no-op returning the first id
   enqueued(key: string): boolean;                                           // in any state: sent rows stay
+  posted(messageId: string): boolean;                                       // the hub's id of a post that was sent
   pendingOutbox(limit: number, now: number): OutboxRow[];                   // state pending and notBefore <= now, in id order
   markOutbox(id: number, state: "sent" | "failed", result?: unknown): void; deferOutbox(id: number, notBefore: number): void;
   replaceOutbox(id: number, key: string, payload: SendRequest): void;       // re-sequencing
   kv(ns: string): KeyValue;
 }
+/**
+ * SQLite reads JSON of at most 1000 levels. Launchers before the index stored
+ * deliveries with more, from hubs up to v0.2.8. One of them fails each look at
+ * the queue, and the index. So they go to a kv namespace, whose values nothing
+ * reads as JSON, and the sender of one that still waited gets a failed receipt.
+ */
+function setUnreadableAside(db: DatabaseSync, clock: Clock, log?: Pick<Log, 'warn'>): void {
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'ingress_state'").get()) return; // It holds every row, so all can be read.
+  const unreadable = "SELECT id, data FROM ingress WHERE NOT json_valid(data) ORDER BY rowid";
+  if (!db.prepare(`${unreadable} LIMIT 1`).get()) return;
+  const ids: string[] = [];
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const row of db.prepare(unreadable).all()) {
+      const id = row.id as string; let state = 'queued', note = 'not readable';
+      try { state = JSON.parse(row.data as string).state; note = 'nested too deep'; } catch { /* Damaged. */ }
+      db.prepare("INSERT INTO kv VALUES ('ingress:unreadable', ?, ?) ON CONFLICT(ns, key) DO UPDATE SET value=excluded.value").run(id, row.data);
+      db.prepare('DELETE FROM ingress WHERE id = ?').run(id);
+      if (state === 'queued') db.prepare("INSERT INTO outbox(kind, key, payload, tag, not_before, created_at) VALUES ('receipt', ?, ?, 'ingress', ?, ?) ON CONFLICT(key) DO NOTHING")
+        .run(`vl.rc.${id}.failed`, JSON.stringify({ delivery_id: id, state: 'failed', note }), clock.now(), clock.now());
+      ids.push(id);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* SQLite has done it already, for example when the disk is full. */ }
+    throw err;
+  }
+  for (const deliveryId of ids) log?.warn('took a delivery that cannot be read out of the queue; the ledger keeps it under kv ingress:unreadable', { deliveryId });
+}
+
 export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>): Ledger {
   const db = new DatabaseSync(path);
   try {
@@ -100,6 +132,7 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
     // Here, so that ledgers from before get them too. The version stays 1: older builds refuse any other, and can use these.
     // The first holds the state itself: SQLite does not use an index on the ids of the queued rows for this lookup.
     try {
+      setUnreadableAside(db, clock, log);
       db.exec(`CREATE INDEX IF NOT EXISTS ingress_state ON ingress(json_extract(data, '$.state'));
         CREATE INDEX IF NOT EXISTS inputs_job_state ON inputs(json_extract(data, '$.jobId'), json_extract(data, '$.state'));
         CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(id) WHERE state = 'pending';`);
@@ -141,7 +174,7 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
       result: r.result === null ? undefined : JSON.parse(r.result as string), createdAt: Number(r.created_at),
     }));
   }
-  let depth = 0;
+  let depth = 0, setAsideAt = -Infinity;
   const ledger: Ledger = {
     tx(fn) {
       const level = depth;
@@ -161,7 +194,17 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
     cursor: () => ledger.kv('ledger').get('cursor') ?? null,
     setCursor(c) { ledger.kv('ledger').set('cursor', c); },
     admit: row => insert('ingress', row.deliveryId, { ...row, state: 'queued', note: null }),
-    queued: limit => rows<IngressRow>('ingress', "json_extract(data, '$.state') = 'queued'", [], limit),
+    queued(limit) {
+      const look = () => rows<IngressRow>('ingress', "json_extract(data, '$.state') = 'queued'", [], limit);
+      try { return look(); }
+      catch (err) {
+        // A row that cannot be read stayed there when the opening could not write. The look for it reads the whole table.
+        if (depth > 0 || clock.now() - setAsideAt < 60_000) throw err;
+        setAsideAt = clock.now();
+        try { setUnreadableAside(db, clock, log); } catch { throw err; }
+        return look();
+      }
+    },
     finishIngress(id, state, note) { patch<IngressRow>('ingress', id, { state, note: note ?? null }); },
     deliveryThread: id => db.prepare("SELECT json_extract(data, '$.threadId') AS thread FROM ingress WHERE id = ?").get(id)?.thread as string | undefined,
     createJob: row => insert('jobs', row.jobId, { ...row, statusSeq: 0, terminal: null, turns: 0, updatedAt: clock.now(), reattachPending: false, endedAt: null }),
@@ -199,6 +242,8 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
     questionByMessage: id => rows<QuestionRow>('questions', "json_extract(data, '$.messageId') = ?", [id])[0],
     updateQuestion(id, changes) { patch<QuestionRow>('questions', id, changes); },
     openQuestions: job => rows<QuestionRow>('questions', "json_extract(data, '$.state') = 'open'" + (job === undefined ? '' : " AND json_extract(data, '$.jobId') = ?"), job === undefined ? [] : [job]),
+    questionPostedAt: job => db.prepare(`SELECT max(o.not_before) AS at FROM questions q JOIN outbox o ON o.key = 'vl.' || q.id WHERE o.state = 'pending' AND json_extract(q.data, '$.jobId') = ?
+      AND json_extract(q.data, '$.messageId') IS NULL`).get(job)!.at as number | null ?? undefined,
     escalationThread: job => db.prepare('SELECT thread FROM escalation WHERE job = ?').get(job)?.thread as string ?? null,
     setEscalationThread(job, thread) { db.prepare('INSERT INTO escalation VALUES (?, ?) ON CONFLICT(job) DO UPDATE SET thread=excluded.thread').run(job, thread); },
     counts() {
@@ -219,6 +264,7 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
       return Number(db.prepare('SELECT id FROM outbox WHERE key = ?').get(key)!.id);
     },
     enqueued: key => db.prepare('SELECT 1 FROM outbox WHERE key = ?').get(key) !== undefined,
+    posted: id => db.prepare("SELECT 1 FROM outbox WHERE json_extract(result, '$.message_id') = ? LIMIT 1").get(id) !== undefined,
     pendingOutbox: (limit, now) => outboxRows("state = 'pending' AND not_before <= ?", [now], limit),
     // attempts counts completed dispatch cycles (retryHub's internal retries share a cycle).
     markOutbox(id, state, result) { db.prepare('UPDATE outbox SET state = ?, result = ?, attempts = attempts + 1 WHERE id = ?').run(state, JSON.stringify(result) ?? null, id); },
