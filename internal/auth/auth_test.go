@@ -326,6 +326,7 @@ func TestRecheckFollowsResolve(t *testing.T) {
 		"principal, revoked":          {kind: "principal", change: `UPDATE credentials SET revoked_at='2026-11-01T00:00:00.000Z' WHERE subject_id=?1`},
 		"principal, its peer stopped": {kind: "principal", change: `UPDATE peers SET disabled=1 WHERE prn_id=?1`, stands: true},
 		"operator":                    {kind: "operator", stands: true},
+		"operator, revoked":           {kind: "operator", change: `UPDATE credentials SET revoked_at='2026-11-01T00:00:00.000Z' WHERE subject_id=?1`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			db := openTemp(t)
@@ -345,13 +346,64 @@ func TestRecheckFollowsResolve(t *testing.T) {
 				mustExec(t, db, tc.change, subject)
 			}
 			_, next := r.Resolve(ctx, bearer)
-			err = db.Tx(ctx, func(tx *sql.Tx) error { return r.Recheck(ctx, tx, c) })
-			if (err == nil) != tc.stands || (next == nil) != tc.stands {
-				t.Fatalf("recheck = %v, resolve = %v; stands = %v", err, next, tc.stands)
-			}
-			if err != nil && !errors.Is(err, auth.ErrUnauthenticated) {
-				t.Fatalf("recheck = %v, want ErrUnauthenticated", err)
+			txErr := db.Tx(ctx, func(tx *sql.Tx) error { return r.Recheck(ctx, tx, c) })
+			dbErr := r.Recheck(ctx, nil, c)
+			for mode, err := range map[string]error{"tx": txErr, "db": dbErr} {
+				if (err == nil) != tc.stands || (next == nil) != tc.stands {
+					t.Fatalf("recheck(%s) = %v, resolve = %v; stands = %v", mode, err, next, tc.stands)
+				}
+				if err != nil && !errors.Is(err, auth.ErrUnauthenticated) {
+					t.Fatalf("recheck(%s) = %v, want ErrUnauthenticated", mode, err)
+				}
 			}
 		})
+	}
+}
+
+// A standalone Recheck hitting SQLITE_BUSY returns store.ErrBusy, not
+// ErrUnauthenticated.
+func TestRecheckBusyIsErrBusy(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "hub.db")
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	r := &auth.Resolver{DB: db}
+	prn := addPrincipal(t, db)
+	bearer := addCred(t, db, "operator", prn)
+	c, err := r.Resolve(ctx, bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close the writer handle and switch to rollback journal mode with a single
+	// short-timeout connection so another handle's BEGIN EXCLUSIVE blocks reads
+	// with SQLITE_BUSY.
+	if err := db.Writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db.Writer = nil
+	db.SetMaxOpenConns(1)
+	if _, err := db.DB.Exec(`PRAGMA journal_mode=DELETE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec(`PRAGMA busy_timeout=50`); err != nil {
+		t.Fatal(err)
+	}
+	other, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=busy_timeout(50)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { other.Close() })
+	other.SetMaxOpenConns(1)
+	if _, err := other.Exec(`BEGIN EXCLUSIVE`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = other.Exec(`ROLLBACK`) })
+
+	err = r.Recheck(ctx, nil, c)
+	if !errors.Is(err, store.ErrBusy) || errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatalf("Recheck on exclusively locked db = %v, want store.ErrBusy (not ErrUnauthenticated)", err)
 	}
 }

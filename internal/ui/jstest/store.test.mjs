@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { APIError, createApi } from '../static/api.js';
 import { createStore, tagsFor } from '../static/store.js';
+import { fakeTab } from './tab-fixture.mjs';
 
 const fixture = JSON.parse(await readFile(new URL('../../opapi/testdata/tags.json', import.meta.url), 'utf8'));
 const api401 = () => new APIError(401, 'unauthenticated', 'no');
@@ -10,23 +11,32 @@ const api401 = () => new APIError(401, 'unauthenticated', 'no');
 // A fake hub. `script` holds one entry per /v1/events call: a value is
 // returned, an Error is thrown, a function is called. When the script runs out
 // the pump is aborted, so a run ends without the test having to stop it.
-function hub(script, { onAck = () => {}, random = () => 0.5 } = {}) {
+// By default a held empty poll advances the fake clock by query.wait seconds,
+// as a real long-poll would; pass `hold` to simulate a proxy that answers early.
+function hub(script, {
+  onAck = () => {},
+  random = () => 0.5,
+  hold = (query, value) => (query.wait && !(value && value.events && value.events.length) && !(value && value.hub_restarting) ? query.wait * 1000 : 0),
+} = {}) {
   const calls = [], acks = [], sleeps = [];
   const controller = new AbortController();
+  let clock = 0;
+  const advance = ms => { clock += ms; };
   const api = {
     events: async args => {
       const { signal, ...query } = args;
       calls.push(query);
       if (!script.length) { controller.abort(); return { events: [], next_cursor: query.after }; }
       const step = script.shift();
-      const value = typeof step === 'function' ? await step() : step;
+      const value = typeof step === 'function' ? await step(query, advance) : step;
       if (value instanceof Error) throw value;
+      clock += hold(query, value);
       return value;
     },
     ack: async cursor => { await onAck(cursor); acks.push(cursor); return null; },
   };
-  const store = createStore({ api, random, sleep: async ms => { sleeps.push(ms); } });
-  return { api, store, calls, acks, sleeps, controller, run: () => store.pump(controller.signal) };
+  const store = createStore({ api, now: () => clock, random, sleep: async ms => { sleeps.push(ms); clock += ms; } });
+  return { api, store, calls, acks, sleeps, controller, advance, run: () => store.pump(controller.signal) };
 }
 
 const delivery = thread => ({ type: 'delivery', data: { message: { thread_id: thread } } });
@@ -994,4 +1004,136 @@ test('after receipts alone the next poll waits, so a burst shares a reload; othe
     ['250', 'poll 0,ack 0,poll 1'], ['250', 'poll 0,ack 0,poll 1'],
     ['', 'poll 0,ack 0,poll 0'], ['', 'poll 0,ack 0,poll 0'],
   ]);
+});
+
+// ---------- Immediate empty long-poll replies ----------
+
+test('an empty wait poll that answers in under a second pauses before the next, growing to a few seconds while staying live', async () => {
+  const quiet = { events: [], next_cursor: 'e1.1' };
+  const h = hub(Array(7).fill(quiet), { hold: () => 5 });
+  const conns = [];
+  h.store.onConn(state => conns.push(state));
+  await h.run();
+  // First poll has wait=0 (no pause); the six wait=25 fast-empty polls grow and cap.
+  assert.deepEqual(h.calls[0], { wait: 0 });
+  assert.ok(h.calls.slice(1).every(c => c.wait === 25 && c.after === 'e1.1'));
+  assert.deepEqual(h.sleeps, [500, 1000, 2000, 4000, 4000, 4000]);
+  assert.deepEqual(conns, ['live', 'stopped']);
+});
+
+test('the empty-poll pause resets to none after events or a poll that took at least a second', async () => {
+  const quiet = { events: [], next_cursor: 'e1.1' };
+  const afterMs = ms => (_, advance) => { advance(ms); return quiet; };
+
+  // Events clear the pause immediately and start the ramp over on later fast-empty polls.
+  const ev = hub([
+    afterMs(5), afterMs(5), afterMs(5), afterMs(5),
+    (_, advance) => { advance(5); return { events: [delivery('thr_1')], next_cursor: 'e1.2' }; },
+    afterMs(5), afterMs(5),
+  ], { hold: () => 0 });
+  await ev.run();
+  assert.deepEqual(ev.acks, ['e1.2']);
+  assert.deepEqual(ev.sleeps, [500, 1000, 2000, 500, 1000]);
+
+  // A wait poll that took >= 1000 ms clears the pause too; 999 ms still counts as fast.
+  const slow = hub([
+    afterMs(5), // wait=0
+    afterMs(999), afterMs(5), afterMs(5),
+    afterMs(1000), // took its time: no pause, resets
+    afterMs(5), afterMs(5),
+  ], { hold: () => 0 });
+  await slow.run();
+  assert.deepEqual(slow.sleeps, [500, 1000, 2000, 500, 1000]);
+
+  // A wall clock stepped backwards during a held poll does not trigger a false pause.
+  const back = hub([afterMs(5), afterMs(-5000), afterMs(25000)], { hold: () => 0 });
+  await back.run();
+  assert.deepEqual(back.sleeps, []);
+});
+
+test('wait=0 polls and a normal hub never pause on empty replies or fast events', async () => {
+  const quiet = { events: [], next_cursor: 'e1.1' };
+  const h = hub([
+    quiet, // wait=0, 0 ms
+    (_, advance) => { advance(25000); return quiet; }, // normal held empty poll
+    (_, advance) => { advance(5); return { events: [delivery('thr_1')], next_cursor: 'e1.2' }; }, // fast event
+    new APIError(503, 'unavailable', 'restarting'),
+    quiet, // wait=0 after outage, 0 ms
+    (_, advance) => { advance(25000); return quiet; }, // normal held empty poll
+  ], { hold: () => 0 });
+  await h.run();
+  assert.deepEqual(h.acks, ['e1.2']);
+  // Only the single outage backoff sleep; zero extra pauses.
+  assert.deepEqual(h.sleeps, [1000]);
+});
+
+test('an announced restart during fast-empty replies keeps the restart wait and resets the pause', async () => {
+  const quiet = { events: [], next_cursor: 'e1.1' };
+  const h = hub([
+    quiet, // wait=0
+    quiet, // wait=25 fast empty -> 500
+    quiet, // wait=25 fast empty -> 1000
+    { events: [], next_cursor: 'e1.1', hub_restarting: { retry_after_ms: 5000 } }, // hint -> 5000
+    quiet, // wait=0 after hint
+    quiet, // wait=25 fast empty -> starts back at 500
+  ], { hold: () => 5 });
+  await h.run();
+  assert.deepEqual(h.sleeps, [500, 1000, 5000, 500]);
+});
+
+test('hiding the tab or aborting during an empty-poll pause wakes at once and leaves no listeners', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const controller = new AbortController(), tab = fakeTab(false);
+  t.after(() => controller.abort());
+  const polls = [], conns = [];
+  const store = createStore({
+    tab, random: () => 0.5,
+    api: {
+      async events({ signal, ...query }) {
+        polls.push(query);
+        if (polls.length > 50) { controller.abort(); return null; }
+        return { events: [], next_cursor: 'e1.1' };
+      },
+    },
+  });
+  store.onConn(state => conns.push(state));
+  const pass = async ms => { t.mock.timers.tick(ms); for (let i = 0; i < 20; i++) await turn(); };
+  const running = store.pump(controller.signal);
+
+  // wait=0 returns immediately, then wait=25 returns immediately and parks in a 500 ms pause.
+  await pass(0);
+  assert.deepEqual(polls, [{ wait: 0 }, { after: 'e1.1', wait: 25 }]);
+  assert.deepEqual(conns, ['live']);
+
+  await pass(499);
+  assert.equal(polls.length, 2, 'still paused before 500 ms');
+  await pass(1);
+  assert.equal(polls.length, 3, 'resumes at 500 ms');
+  assert.deepEqual(conns, ['live']);
+
+  // Now parked in the 1000 ms pause: hiding the tab switches to the 45 s hidden cadence at once.
+  tab.set(true);
+  await pass(0);
+  await pass(44999);
+  assert.equal(polls.length, 3);
+  await pass(1);
+  assert.deepEqual(polls.slice(3), [{ after: 'e1.1', wait: 0 }]);
+
+  // Showing the tab polls again immediately, enters the next pause, and abort stops cleanly.
+  tab.set(false);
+  await pass(0);
+  assert.equal(polls.length, 5);
+  assert.deepEqual(polls[4], { after: 'e1.1', wait: 25 });
+  assert.deepEqual(conns, ['live']);
+
+  // The time as a hidden tab ends the ramp: this pause is the first one again.
+  await pass(499);
+  assert.equal(polls.length, 5);
+  await pass(1);
+  assert.equal(polls.length, 6);
+
+  controller.abort();
+  await running;
+  assert.equal(store.conn(), 'stopped');
+  assert.equal(tab.watchers(), 0);
 });
