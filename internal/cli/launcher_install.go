@@ -672,6 +672,15 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	if err == nil {
 		err = launcherTaskFits(unit)
 	}
+	if err == nil && runtime.GOOS == "windows" {
+		// The next upgrade registers the path of its private copy, which can be longer. It
+		// contains a digest, and here only the length of that matters.
+		later := launcherRuntime(launcherManaged{Node: node, DataPath: p.Data, BinarySHA256: hash}, snapshot)
+		upgraded, e := launcherUnit(files["connectors/launcher/systemd/vecnet-launcher-profile.service.in"], later, p.Config, vecnetConfig, platform.Home(a.getenv), searchPath)
+		if err = e; err == nil {
+			err = launcherTaskFits(upgraded)
+		}
+	}
 	if err != nil {
 		return err
 	}

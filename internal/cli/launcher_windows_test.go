@@ -1909,6 +1909,25 @@ func TestLauncherWindowsPathThatIsTooLongForTheTask(t *testing.T) {
 	if over, err := length(n + 1); err == nil || over <= 32767 {
 		t.Errorf("a PATH of %d characters makes %d: %v", n+1, over, err)
 	}
+	// It fits with the program of this installation. The first upgrade registers a
+	// private copy, whose path is longer.
+	if private := launcherPrivateBinary(meta.DataPath, meta.BinarySHA256); len(private) <= len(meta.Runtime.VecnetBin) {
+		t.Fatalf("%s is not longer than %s", private, meta.Runtime.VecnetBin)
+	}
+	f.env["PATH"] = strings.Repeat("p", n)
+	for _, more := range [][]string{nil, {"--write", "--start"}} {
+		if code, _, errs := f.run(t, append(slices.Clone(args), more...)...); code == 0 || !strings.Contains(errs, "shorter PATH") {
+			t.Errorf("an installation with %q that the next upgrade would refuse: exit %d: %s", more, code, errs)
+		}
+	}
+	for _, path := range files {
+		if !bytes.Equal(before[path], launcherTestRead(t, path)) {
+			t.Errorf("%s was replaced", filepath.Base(path))
+		}
+	}
+	if len(manager.calls) != 0 {
+		t.Errorf("task calls: %v", manager.calls)
+	}
 }
 
 // Each drift case is an independent root so native whole-root scheduling can
