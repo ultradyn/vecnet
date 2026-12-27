@@ -1207,6 +1207,10 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			ackStopDelivery, ackStopCursor = delivery, cursor
 		}
 	}
+	// displayedCut records that this run passed a cut or hub-spilled delivery
+	// already in s.Displayed (from an earlier command), whose hub ack state
+	// must be checked before acking or emitting a stop note.
+	displayedCut := false
 	noteAutoAckStop := func(delivery, cursor string) {
 		cur := "<cursor>"
 		if hookID.MatchString(cursor) {
@@ -1239,9 +1243,10 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		})
 		// Capture whether the backlog before this run was already proved clear,
 		// then clear the flag if this run advanced PollCursor past a cut message
-		// so later runs cannot cumulatively ack over it.
-		backlogClear = s.BacklogClear
-		if ackStopped {
+		// (shown now or only recorded as displayed earlier) so later runs cannot
+		// cumulatively ack over it without checking the hub first.
+		backlogClear = s.BacklogClear && !displayedCut
+		if ackStopped || displayedCut {
 			s.BacklogClear = false
 		}
 		return ctx.Err()
@@ -1405,11 +1410,21 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 					return unconfirmed()
 				}
 				id := page.ids[i]
-				if slices.Contains(shown, id) || slices.Contains(s.Displayed, id) {
+				if slices.Contains(shown, id) {
 					processed = ev.Cursor
 					if hookEventCut(ev) {
 						stopAutoAck(id, ev.Cursor)
 					} else if !ackStopped {
+						ackCursor = ev.Cursor
+					}
+					continue
+				}
+				if slices.Contains(s.Displayed, id) {
+					processed = ev.Cursor
+					if hookEventCut(ev) {
+						displayedCut = true
+					}
+					if !ackStopped {
 						ackCursor = ev.Cursor
 					}
 					continue
@@ -1525,12 +1540,13 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	// docs/connectors/pi.md; the installer refuses --auto-ack for both). A
 	// hand-written integration passing the flag gets delivery without the ack.
 	autoAck := func() bool { return o.has("auto-ack") && !agy && !pi && ackSafe }
-	acks := func() bool { return autoAck() && ackCursor != "" }
+	needsBacklog := func() bool { return autoAck() && !backlogClear && (ackCursor != "" || ackStopped) }
+	postCommit := func() bool { return autoAck() && ackCursor != "" || needsBacklog() }
 	e = f.update(ctx, func(s *hookState) error {
 		if err := claim(s); err != nil {
 			return err
 		}
-		if !acks() { // else the run goes on
+		if !postCommit() { // else the run goes on
 			return inTime(s)
 		}
 		return nil
@@ -1539,7 +1555,9 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		endInTime()
 		return hookResult{}
 	}
-	if !acks() {
+	if !postCommit() {
+		// Cut delivery shown in this run with BacklogClear already proved true:
+		// no backlog look is needed.
 		if autoAck() && ackStopped && ctx.Err() == nil {
 			noteAutoAckStop(ackStopDelivery, ackStopCursor)
 		}
@@ -1550,20 +1568,23 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 	}
 	defer endInTime()
 	// Check the backlog only now: the messages are printed and committed, so a
-	// slow or failed check can withhold the ack but never the messages.
-	if !backlogClear {
+	// slow or failed check can withhold the ack and stop line, never a message.
+	verifyBacklog := func(through string) bool {
 		page, e := poll("")
 		if oldest, _ := oldestCursor(e); oldest != "" {
 			page, e = poll(oldest)
 		}
 		if e != nil {
-			return hookResult{}
+			return false
 		}
 		// Every later run meets the same full page, so --auto-ack stays off until
 		// someone acks.
 		if page.more {
 			fmt.Fprintf(a.stderr, "vecnet: hook: --auto-ack acked nothing for profile %s: %d or more events follow the last ack, too many to check that every delivery was displayed; read them with `%s inbox`, then run `%s ack <the last cursor printed>`.%s\n", hint.profile, hookPageLimit, hint.cmd, hint.cmd, hint.config)
-			return hookResult{}
+			return false
+		}
+		if ackStopped && !slices.Contains(page.ids, ackStopDelivery) {
+			ackStopped = false
 		}
 		var backlogCutDelivery, backlogCutCursor string
 		e = f.update(ctx, func(s *hookState) error {
@@ -1571,7 +1592,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			if s.PollCursor != processed {
 				return errDisplayDeferred
 			}
-			ok, cutID, cutCur := backlogCheck(page, ackCursor, s.Displayed)
+			ok, cutID, cutCur := backlogCheck(page, through, s.Displayed)
 			if !ok {
 				backlogCutDelivery, backlogCutCursor = cutID, cutCur
 				return errDisplayDeferred
@@ -1585,10 +1606,22 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			if backlogCutDelivery != "" && ctx.Err() == nil {
 				noteAutoAckStop(backlogCutDelivery, backlogCutCursor)
 			}
+			return false
+		}
+		return true
+	}
+	if needsBacklog() {
+		through := ackCursor
+		if through == "" {
+			through = ackStopCursor
+		}
+		if !verifyBacklog(through) {
 			return hookResult{}
 		}
 	}
-	_ = a.ack(c, ackCursor)
+	if ackCursor != "" {
+		_ = a.ack(c, ackCursor)
+	}
 	if ackStopped && ctx.Err() == nil {
 		noteAutoAckStop(ackStopDelivery, ackStopCursor)
 	}
