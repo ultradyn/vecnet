@@ -349,6 +349,9 @@ func TestMain(m *testing.M) {
 	if hookInstallOS == "windows" {
 		hookInstallOS = "linux" // Most tests write a bare vecnet; those of the rule for Windows choose it.
 	}
+	if shellOS == "windows" {
+		shellOS = "linux" // Most tests expect the quotes of a POSIX shell; those of the rule for Windows choose it.
+	}
 	code := m.Run()
 	if home != "" { // Not in a copy that a test starts, in a directory of its choice.
 		if err := strayHooks("."); err != nil {

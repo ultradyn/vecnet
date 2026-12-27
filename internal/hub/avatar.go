@@ -138,7 +138,13 @@ func (h *Hub) AdminSetAvatarURL(ctx context.Context, c auth.Caller, peerID, rawU
 	if err != nil {
 		return "", err
 	}
-	return h.setAvatar(ctx, operatorTarget(peerID), h.fetched(ctx, c, u))
+	target := func(ctx context.Context, tx *sql.Tx) (avatarTarget, error) {
+		if err := h.Auth.Recheck(ctx, tx, c); err != nil {
+			return avatarTarget{}, err
+		}
+		return operatorTarget(peerID)(ctx, tx)
+	}
+	return h.setAvatar(ctx, target, h.fetched(ctx, c, u))
 }
 
 // AdminClearAvatar removes peerID's avatar for the operator.

@@ -174,33 +174,48 @@ func (r *Resolver) Resolve(ctx context.Context, bearer string) (Caller, error) {
 	return Caller{}, ErrUnauthenticated
 }
 
-// Recheck repeats in tx the authentication that c came from, for a request that
-// waited since: nil while its credential still lets a request in, and
-// ErrUnauthenticated once it does not. Every Caller of a request from outside
-// carries a credential; for one that does not there is nothing to repeat.
+// Recheck repeats in tx (or on r.DB when tx is nil) the authentication that c
+// came from, for a request that waited since: nil while its credential still
+// lets a request in, and ErrUnauthenticated once it does not. Every Caller of
+// a request from outside carries a credential; for one that does not there is
+// nothing to repeat.
 func (r *Resolver) Recheck(ctx context.Context, tx *sql.Tx, c Caller) error {
+	var q querier = r.DB
+	if tx != nil {
+		q = tx
+	}
 	switch {
 	case c.OAuth != (OAuthCredential{}):
-		_, err := store.ReadOAuthAccessToken(ctx, tx, c.OAuth.TokenHash)
+		_, err := store.ReadOAuthAccessToken(ctx, q, c.OAuth.TokenHash)
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && !r.now().Before(c.OAuth.ExpiresAt)) {
 			return ErrUnauthenticated
 		}
 		if err != nil {
-			return fmt.Errorf("auth: recheck: %w", err)
+			return recheckErr(err)
 		}
 	case c.CredentialID != "":
 		var stands bool
-		if err := tx.QueryRowContext(ctx,
+		if err := q.QueryRowContext(ctx,
 			`SELECT EXISTS (SELECT 1 FROM credentials c WHERE c.cred_id = ? AND c.revoked_at IS NULL
 			   AND (c.kind != 'peer' OR EXISTS (SELECT 1 FROM peers p WHERE p.peer_id = c.subject_id AND p.disabled = 0)))`,
 			c.CredentialID).Scan(&stands); err != nil {
-			return fmt.Errorf("auth: recheck: %w", err)
+			return recheckErr(err)
 		}
 		if !stands {
 			return ErrUnauthenticated
 		}
 	}
 	return nil
+}
+
+// recheckErr maps SQLite busy codes on a standalone read to store.ErrBusy so
+// callers answer 503 rather than 500 or 401.
+func recheckErr(err error) error {
+	var code interface{ Code() int }
+	if errors.As(err, &code) && code.Code()&255 == 5 {
+		return fmt.Errorf("auth: recheck: %w: %w", store.ErrBusy, err)
+	}
+	return fmt.Errorf("auth: recheck: %w", err)
 }
 
 // IssueEnrolToken stores a one-time enrolment token for peerID inside tx and

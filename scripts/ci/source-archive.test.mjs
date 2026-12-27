@@ -3,7 +3,7 @@ import {execFileSync} from 'node:child_process';
 import {mkdtemp, mkdir, readFile, writeFile, access, rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import test from 'node:test';
 import {stageSource, restoreSource} from './source-archive.mjs';
 
@@ -78,6 +78,31 @@ test('package source includes the release manifest and runtime comparison inputs
   }
   for(const name of ['.git','internal/cli/fixture.txt','futurecoverage/new_test.go','docs/protocol/schema.json'])await assert.rejects(access(path.join(destination,name)));
   await assert.rejects(stageSource(root,path.join(temp,'invalid'),'typo'),/scope/);
+});
+
+test('the archive of a partial checkout needs nothing from the remote', async t => {
+  const temp=await mkdtemp(path.join(os.tmpdir(),'ci partial source '));
+  t.after(()=>rm(temp,{recursive:true,force:true}));
+  const origin=path.join(temp,'origin'), root=path.join(temp,'producer'), bundle=path.join(temp,'bundle'), destination=path.join(temp,'native');
+  await mkdir(destination);
+  const files={'go.mod':'module fixture\n','internal/cli/source_test.go':'package cli\n','docs/design/large.png':'left out of the checkout\n'};
+  for(const [name,bytes] of Object.entries(files)){
+    await mkdir(path.dirname(path.join(origin,name)),{recursive:true});
+    await writeFile(path.join(origin,name),bytes);
+  }
+  const git=(cwd,args)=>execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+  git(origin,['init','-q']); git(origin,['config','uploadpack.allowFilter','true']); git(origin,['add','.']);
+  git(origin,['-c','core.hooksPath=/dev/null','-c','commit.gpgsign=false','-c','user.name=CI','-c','user.email=ci@example.invalid','commit','-qm','fixture']);
+  // As actions/checkout does it: no blobs, then only those of the sparse folders.
+  git(temp,['clone','-q','--no-checkout','--filter=blob:none',pathToFileURL(origin).href,root]);
+  git(root,['sparse-checkout','set','--cone','internal']); git(root,['checkout','-q']);
+  const sha=git(root,['rev-parse','HEAD']);
+  assert.match(git(root,['rev-list','--objects','--all','--missing=print']),/^\?/m,'the checkout is partial');
+  await rm(origin,{recursive:true,force:true});
+  await stageSource(root,bundle);
+  await restoreSource(bundle,sha,destination);
+  assert.equal(await readFile(path.join(destination,'internal/cli/source_test.go'),'utf8'),files['internal/cli/source_test.go']);
+  await assert.rejects(access(path.join(destination,'docs/design/large.png')));
 });
 
 for(const scenario of [

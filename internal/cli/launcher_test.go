@@ -564,3 +564,54 @@ func launcherTestPrivateFile(path string, info os.FileInfo) error {
 	}
 	return nil
 }
+
+// Bare names looked up by launcherExecutable skip relative PATH entries, so a
+// workspace binary is never chosen ahead of an installed one.
+func TestLauncherExecutableSkipsRelativePathEntries(t *testing.T) {
+	ws := t.TempDir()
+	realDir := t.TempDir()
+	binDir := filepath.Join(ws, "bin")
+	nmDir := filepath.Join(ws, "node_modules", ".bin")
+	for _, d := range []string{ws, binDir, nmDir, realDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := platform.Exe("node")
+	for _, d := range []string{ws, binDir, nmDir, realDir} {
+		if err := os.WriteFile(filepath.Join(d, name), []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realPath, err := platform.Canonical(filepath.Join(realDir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(ws)
+	sep := string(os.PathListSeparator)
+	relatives := []string{".", "./", "bin", filepath.Join("node_modules", ".bin")}
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(ws)
+		relatives = append(relatives, `\tools`, `/tools`, `C:tools`, strings.TrimPrefix(ws, vol), strings.ReplaceAll(strings.TrimPrefix(ws, vol), `\`, "/"), vol+"bin")
+	}
+	for _, rel := range relatives {
+		got, err := launcherExecutable("node", rel+sep+realDir)
+		if err != nil || got != realPath {
+			t.Fatalf("PATH=%q: got %q err=%v, want %q", rel+sep+realDir, got, err, realPath)
+		}
+		_, err = launcherExecutable("node", rel)
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "relative") {
+			t.Fatalf("PATH=%q: expected error noting relative PATH entries are not searched, got %v", rel, err)
+		}
+	}
+	// Without a relative PATH entry, the error does not mention relative entries.
+	if _, err := launcherExecutable("node", t.TempDir()+sep); err == nil || strings.Contains(strings.ToLower(err.Error()), "relative") {
+		t.Fatalf("without relative entry, got %v", err)
+	}
+	// An explicit relative path stays allowed.
+	explicit, err := launcherExecutable(filepath.Join("bin", name), "")
+	wantExplicit, _ := platform.Canonical(filepath.Join(binDir, name))
+	if err != nil || explicit != wantExplicit {
+		t.Fatalf("explicit path: got %q err=%v, want %q", explicit, err, wantExplicit)
+	}
+}
