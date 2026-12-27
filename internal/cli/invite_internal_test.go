@@ -318,7 +318,8 @@ func TestCopyClipboardSkipsRelativePathEntries(t *testing.T) {
 	sep := string(os.PathListSeparator)
 	relatives := []string{".", "bin"}
 	if runtime.GOOS == "windows" {
-		relatives = append(relatives, `\tools`, `C:tools`)
+		vol := filepath.VolumeName(ws)
+		relatives = append(relatives, `\tools`, `C:tools`, strings.TrimPrefix(ws, vol), strings.ReplaceAll(strings.TrimPrefix(ws, vol), `\`, "/"), vol+"bin")
 	}
 	for _, rel := range relatives {
 		got, err := copyClipboard(t.Context(), func(k string) string {

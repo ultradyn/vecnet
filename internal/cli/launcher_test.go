@@ -591,7 +591,8 @@ func TestLauncherExecutableSkipsRelativePathEntries(t *testing.T) {
 	sep := string(os.PathListSeparator)
 	relatives := []string{".", "./", "bin", filepath.Join("node_modules", ".bin")}
 	if runtime.GOOS == "windows" {
-		relatives = append(relatives, `\tools`, `/tools`, `C:tools`)
+		vol := filepath.VolumeName(ws)
+		relatives = append(relatives, `\tools`, `/tools`, `C:tools`, strings.TrimPrefix(ws, vol), strings.ReplaceAll(strings.TrimPrefix(ws, vol), `\`, "/"), vol+"bin")
 	}
 	for _, rel := range relatives {
 		got, err := launcherExecutable("node", rel+sep+realDir)
