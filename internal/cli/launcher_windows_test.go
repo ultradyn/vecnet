@@ -1619,6 +1619,89 @@ func TestLauncherWindowsInstallAgainAfterAFailedRegistration(t *testing.T) {
 	}
 }
 
+// Two upgrades that did not finish can leave a task that only the note of the first one
+// knows. That is still vecnet's own task, also when setup has changed the configuration
+// since or no repair is possible any more.
+func TestLauncherWindowsInstallAfterUpgradesThatDidNotFinish(t *testing.T) {
+	launcherWindowsInstallAfterUpgrades(t, "")
+}
+func TestLauncherWindowsInstallAfterUpgradesAndSetup(t *testing.T) {
+	launcherWindowsInstallAfterUpgrades(t, "setup ran again")
+}
+func TestLauncherWindowsInstallAfterUpgradesWithAnotherPath(t *testing.T) {
+	launcherWindowsInstallAfterUpgrades(t, "another PATH")
+}
+func launcherWindowsInstallAfterUpgrades(t *testing.T, then string) {
+	t.Helper()
+	localPolicyVersion(t, "0.3.1")
+	f, a, manager, project, art := launcherWindowsRepairFixture(t, true, true)
+	upgrade := func(version string) {
+		t.Helper()
+		localVersion = version
+		launcherTestBinary(t, []byte("the program of "+version))
+		if _, err := a.repairLauncherArtifact(project, art); err == nil {
+			t.Fatalf("the upgrade to %s was not interrupted", version)
+		}
+	}
+	manager.unanswered = true
+	upgrade("0.3.2")
+	registered := manager.state.Definition
+	manager.unanswered, manager.failRegister = false, true
+	upgrade("0.3.3")
+	manager.failRegister = false
+	if !reflect.DeepEqual(manager.state.Definition, registered) {
+		t.Fatal("the scheduler does not have the task of the first upgrade")
+	}
+	switch then {
+	case "setup ran again":
+		if code, _, errs := f.run(t, append(slices.Clone(f.setup), "--force", "--model", "another/model", "--write")...); code != 0 {
+			t.Fatal(errs)
+		}
+		upgrade("0.3.3")
+	case "another PATH":
+		f.env["PATH"] += `;C:\another`
+	}
+	var meta launcherManaged
+	if err := json.Unmarshal(launcherTestRead(t, art.Path), &meta); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"install", "--node", meta.Node, "--vecnet-bin", meta.PublicBin, "--source", launcherTestSource(t), "--write", "--start"}
+
+	// The note has to be whole, and the task one of its two.
+	pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+	raw := launcherTestRead(t, pending)
+	for what, change := range map[string]func(){
+		"another task": func() {
+			manager.state.Definition.Environment = maps.Clone(registered.Environment)
+			manager.state.Definition.Environment["PATH"] = `C:\custom`
+		},
+		"a changed note": func() {
+			if err := os.WriteFile(pending, bytes.Replace(raw, []byte(`"was_active": true`), []byte(`"was_active": false`), 1), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		change()
+		if code, _, errs := f.run(t, args...); code == 0 || !strings.Contains(errs, "preserve custom task") {
+			t.Errorf("%s: exit %d: %s", what, code, errs)
+		}
+		manager.state.Definition = registered
+		if err := os.WriteFile(pending, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code, _, errs := f.run(t, args...); code != 0 {
+		t.Fatal(errs)
+	}
+	want, err := launcherDecodeTask(launcherTestRead(t, f.paths.Unit))
+	if err != nil || !reflect.DeepEqual(manager.state.Definition, want) || want.Environment["PATH"] != f.env["PATH"] || !manager.state.Active {
+		t.Fatalf("not installed: %+v %v", manager.state, err)
+	}
+	if _, err := os.Stat(pending); !os.IsNotExist(err) {
+		t.Fatalf("the upgrade is still pending: %v", err)
+	}
+}
+
 // The files take time to write, and the task may start or end meanwhile.
 func TestLauncherWindowsInstallBesideATaskThatStartsOrEnds(t *testing.T) {
 	f, _, manager, args := launcherWindowsFixture(t, preparedLauncherNode)

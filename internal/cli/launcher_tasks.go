@@ -175,8 +175,8 @@ type launcherInstallPending struct {
 const launcherInstallPendingFile = "install-pending.json"
 
 // launcherTaskIsOurs reports whether vecnet wrote this definition for the profile.
-// After an installation that failed, the unit file can be ahead of the task: then
-// managed.json or the note of that installation still has it.
+// After an installation or an upgrade that failed, the unit file can be ahead of the
+// task or behind it: then managed.json or the note of either still has the definition.
 func launcherTaskIsOurs(root *launcherRoot, p launcherPaths, live launcherTaskDefinition) bool {
 	if raw, err := launcherManagedRead(root, filepath.Base(p.Unit)); err == nil {
 		if def, err := launcherDecodeTask(raw); err == nil && reflect.DeepEqual(def, live) {
@@ -188,6 +188,16 @@ func launcherTaskIsOurs(root *launcherRoot, p launcherPaths, live launcherTaskDe
 		if launcherDecode(raw, &meta) == nil && launcherValidateMetadata(meta, filepath.Join(filepath.Dir(p.Manifest), "managed.json")) == nil {
 			if def, err := launcherExpectedTask(meta); err == nil && reflect.DeepEqual(def, live) {
 				return true
+			}
+		}
+	}
+	if raw, err := launcherManagedRead(root, "repair-pending.json"); err == nil {
+		var intent launcherRepairIntent
+		if launcherDecode(raw, &intent) == nil && intent.Checksum == intent.checksum() {
+			for _, unit := range [][]byte{intent.OldUnit, intent.NewUnit} {
+				if def, err := launcherDecodeTask(unit); err == nil && reflect.DeepEqual(def, live) {
+					return true
+				}
 			}
 		}
 	}
