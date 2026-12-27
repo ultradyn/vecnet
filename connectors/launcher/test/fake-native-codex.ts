@@ -187,10 +187,11 @@ export async function startFakeNativeCodex(dir: string) {
     }
     if (method === 'turn/interrupt') {
       const turn = t.turns.find(turn => turn.id === params.turnId);
-      if (turn) turn.status = 'interrupted';
+      if (turn?.status !== 'inProgress') { error(-32600, 'no active turn to interrupt'); return; }
+      turn.status = 'interrupted';
       t.status = { type: 'idle' };
       respond({});
-      if (turn) notice('turn/completed', { threadId: t.id, turn });
+      notice('turn/completed', { threadId: t.id, turn });
       return;
     }
     if (method === 'thread/unsubscribe') { t.status = { type: 'notLoaded' }; respond({ status: 'unsubscribed' }); return; }

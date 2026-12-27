@@ -1316,6 +1316,34 @@ for (const how of ['settle', 'cancel'] as const) for (const seconds of [14, 40])
   });
 }
 
+/** Asks for `what` while a turn runs. The turn ends by itself behind the nth look at the turns that this makes, before Codex gets the next request. */
+async function turnEndsMeanwhile(t: TestContext, what: 'settle' | 'cancel' | 'interrupt', nth: number) {
+  const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input), d = message(job.thread, REQUESTER, what), looks = Array.from({ length: nth }, () => f.daemon.holdNextResponse('thread/turns/list'));
+  if (what === 'cancel') Object.assign(d.message, { kind: 'job_status', job_status: { job_id: job.jobId, sequence: 1, state: 'cancelled' } }); else d.message.metadata = { 'launch.control': what };
+  const pushed = h.push('delivery', d); for (const look of looks.slice(0, -1)) { await look.received; look.release(); }
+  await looks.at(-1)!.received; f.daemon.complete(s.thread().turns[0].id, [final('the result')]); await settle(20); looks.at(-1)!.release(); await pushed;
+  const ends = () => h.statuses(job.jobId).slice(2).map(x => x.state); for (let n = 0; n < 6 && !(ends().length && what !== 'interrupt'); n++) { h.clock.advance(1000); await settle(10); }
+  await until(() => s.receipts(d.delivery_id).length > 0 && h.replies(job.thread).length > 0, 'the receipt and the reply'); for (let n = 0; n < 3; n++) { h.clock.advance(60_000); await settle(5); }
+  return { refused: f.methods('turn/interrupt').length, ends: ends(), texts: h.replies(job.thread).map(r => r.content.text), receipts: [d, job.d].map(x => s.receipts(x.delivery_id).map(r => r.state)) };
+}
+for (const [what, nth, ends] of [['settle', 2, ['succeeded']], ['cancel', 1, ['cancelled']], ['interrupt', 1, []]] as const) {
+  test(`${what === 'interrupt' ? 'an interrupt' : `a ${what}`} of a turn that ends by itself before Codex gets the request has one receipt, and the result of the turn is posted once`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    assert.deepEqual(await turnEndsMeanwhile(t, what, nth), { refused: 1, ends, texts: ['the result'], receipts: [['processed'], ['processed']] });
+  });
+}
+test('a turn that ends by itself between the last look at it and the archive of a settle is posted', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  assert.deepEqual(await turnEndsMeanwhile(t, 'settle', 1), { refused: 0, ends: ['succeeded'], texts: ['the result'], receipts: [['processed'], ['processed']] });
+});
+test('only the refusal of Codex for a turn that is over counts as an interrupt that is done', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), backend = await f.create(), handle = await backend.launch(f.spec(), f.hooks);
+  for (const error of [{ code: -32600, message: 'no active turn' }, { code: -32603, message: 'no active turn to interrupt' }, { code: -32600, message: 'cannot interrupt' }]) {
+    f.daemon.failNext('turn/interrupt', error); await assert.rejects(handle.interrupt('requested'), { message: error.message }); f.daemon.failNext('turn/interrupt', error); await assert.rejects(handle.settle('requested'), e => !(e instanceof SettleUnfinished));
+  }
+  f.daemon.failNext('turn/interrupt', 'drop'); await assert.rejects(handle.settle('requested'), SettleUnfinished); const over = { code: -32600, message: 'no active turn to interrupt' };
+  f.daemon.failNext('turn/interrupt', over); await handle.interrupt('requested'); assert.equal(f.methods('thread/archive').length, 0);
+  // Nobody reads the turns of a session that is ended by its id.
+  f.daemon.failNext('turn/interrupt', over); await backend.settleOwned!(handle.ref, 'lost'); assert.equal(f.owned().settled, true);
+});
 test('a second settle while the first waits for Codex joins it, and each has one receipt', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input); f.daemon.complete(s.thread().turns[0].id, [final('initial')]); await until(() => h.replies(job.thread).length === 1, 'the reply');
   let away = true; const cut = () => { if (away) f.daemon.failNext('initialize', 'drop'); }; for (let n = 0; n < 40; n++) cut(); f.daemon.disconnect(); await settle(20);

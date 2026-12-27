@@ -172,6 +172,11 @@ export default definePlugin<CodexConfig>({
       try { return (await recentTurns(id)).turns.find(t => t.status === 'inProgress'); }
       catch (e) { if (!(e instanceof CodexRpcError) || !e.message.startsWith(`thread ${id} is not materialized yet`)) throw e; } // No turn yet.
     };
+    /** False: the turn had ended by itself before Codex got the request. */
+    async function stopTurn(threadId: string, turnId: string): Promise<boolean> {
+      try { await call('turn/interrupt', { threadId, turnId }); return true; }
+      catch (e) { if (e instanceof CodexRpcError && !e.ambiguous && e.code === -32600 && e.message === 'no active turn to interrupt') return false; throw e; }
+    }
     /** What pick keeps of every whole turn, newest first. A turn that cannot be
      * read whole comes as unread: one over the limit, and with slowTries one that
      * ran into the time limit that often. It comes in the summary view, or
@@ -312,6 +317,8 @@ export default definePlugin<CodexConfig>({
       private activeTurn?: string;
       /** The last turn that this session interrupted, or that Codex announced as interrupted. */
       private interrupted?: string;
+      /** The turn that ran at the last look, until its result is handed on or it is interrupted. */
+      private looked?: string;
       /** The turn that may not be over, and when that was first seen. */
       private doubt?: { id: string; since: number };
       private lastActivity = ctx.now().toISOString();
@@ -598,7 +605,10 @@ export default definePlugin<CodexConfig>({
             const finished = await finishedTurns(this.ref.id, stop, holds, last).catch(e => { if (stop.aborted) return; throw e; });
             if (!finished) return;
             // Not a for loop: its variable would keep the last text in memory until the next result.
-            while (finished.turns.length) yield row(finished.turns.shift()!);
+            while (finished.turns.length) {
+              yield row(finished.turns.shift()!);
+              if (this.looked === last) this.looked = undefined; // The launcher has recorded it.
+            }
             if (finished.more) continue;
             const looked = ctx.now().getTime();
             // The notice can come before the history shows its turn: look again soon.
@@ -613,22 +623,27 @@ export default definePlugin<CodexConfig>({
           }
         } finally { this.wakes.delete(wake); stop.removeEventListener('abort', end); }
       }
-      async interrupt(_reason: string) {
+      async interrupt(reason: string) {
         const active = await activeTurn(this.ref.id);
-        if (!active) return;
+        if (!active) { if (reason !== 'settle') this.looked = undefined; return; } // A cancel does not wait for a result.
         this.interrupted = active.id;
-        await call('turn/interrupt', { threadId: this.ref.id, turnId: active.id });
+        this.looked = await stopTurn(this.ref.id, active.id) ? undefined : active.id;
       }
       async activity() {
         await this.refresh(); const active = await activeTurn(this.ref.id);
-        this.activeTurn = active?.id;
+        this.activeTurn = this.looked = active?.id;
         return { turnRunning: !!active, openApprovals: this.pending.size || (this.current.kind === 'waiting_approval' ? 1 : 0), queuedInputs: 0,
           backgroundTasks: { known: 0, observable: false }, lastActivityAt: this.lastActivity };
       }
       async park() { await this.ensure(); await call('thread/unsubscribe', { threadId: this.ref.id }); this.subscribedTo = undefined; this.o.parked = true; save(this.o); this.current = { kind: 'parked', since: ctx.now().toISOString() }; }
-      async settle(_mode: string) {
+      async settle(mode: string) {
         if (!this.o.settled) await whileEnding(this.ref.id, async () => {
-          try { await this.interrupt('settle'); await archive(this.o); }
+          try {
+            await this.interrupt('settle');
+            // A turn that ended by itself meanwhile has a result. The launcher reads it and tries again.
+            if (this.looked && mode !== 'lost') { this.looked = undefined; throw new SettleUnfinished('turn_ended'); }
+            await archive(this.o);
+          }
           catch (e) {
             // Codex says the same of a thread that somebody else archived and of one that it lost. The answer to a resume tells.
             if (noRollout(e, this.ref.id)) await rpc().then(r => this.subscribe(r)).catch(why => { if (keeps(why, this.o)) throw new SessionKept((e as Error).message); });
@@ -743,7 +758,7 @@ export default definePlugin<CodexConfig>({
           // dispatch instead requires history and interruption before archiving.
           if (o.initialSent || o.initialSending) {
             const active = await activeTurn(o.id);
-            if (active) await call('turn/interrupt', { threadId: o.id, turnId: active.id });
+            if (active) await stopTurn(o.id, active.id);
           }
           try { await archive(o); }
           // A Codex that starts again forgets a thread that never got an input: nothing is left to archive.
