@@ -1661,7 +1661,7 @@ func TestHookMarksCutRespacedAndSpilled(t *testing.T) {
 	if len(slines) != 5 || !strings.Contains(slines[2], " cut=true spill="+sha+` text="preview text"`) {
 		t.Fatalf("spilled item=%q", sctx)
 	}
-	if !strings.Contains(slines[4], "vecnet --net p thread <thread> --json") || !strings.Contains(slines[4], "blob get <sha> --out FILE") {
+	if !strings.Contains(slines[4], "vecnet --net p thread <thread> --json") || !strings.Contains(slines[4], "vecnet --net p blob get <sha> --out FILE") || strings.Contains(slines[4], "same prefix +") {
 		t.Fatalf("spilled footer=%q", slines[4])
 	}
 	smctx := hookContext(mcpHint, []hookItem{spilledItem}, 0, false)
@@ -1677,7 +1677,7 @@ func TestHookMarksCutRespacedAndSpilled(t *testing.T) {
 	if len(nsLines) != 5 || !strings.Contains(nsLines[2], ` cut=true spilled=true text="preview"`) || strings.Contains(nsCtx, "bad") {
 		t.Fatalf("spilled without valid sha=%q", nsCtx)
 	}
-	if !strings.Contains(nsLines[4], "for spilled text") || !strings.Contains(nsLines[4], "blob get <sha> --out FILE") {
+	if !strings.Contains(nsLines[4], "for spilled text") || !strings.Contains(nsLines[4], "vecnet --net p blob get <sha> --out FILE") {
 		t.Fatalf("spilled without sha footer=%q", nsLines[4])
 	}
 
@@ -1718,23 +1718,275 @@ func TestHookMarksCutRespacedAndSpilled(t *testing.T) {
 		t.Fatal(err)
 	}
 	maxSpilled.Attachments = 1 << 30
-	for _, hint := range []hookHint{
-		newHookHint(strings.Repeat("p", 64), strings.Repeat("a", 80), "/x/"+long(`"`)),
-		newHookHintMCP(strings.Repeat("p", 24), "", "/x/"+long(`"`), "vecnet-"+strings.Repeat("p", 24)),
+	// Worst-case spilled maximal item fits hookPipeAtomicBytes and hookMaxUnits
+	// via hookFitFirst across all worst-case hint combinations (including exact
+	// 300/32/64 quotes and the mixed 64-quote profile + 80-char --as cross-term).
+	exactSpilled := maxSpilled
+	exactSpilled.Name = strings.Repeat(`"`, 32)
+	exactSpilled.Text = strings.Repeat(`"`, 300)
+	for _, tc := range []struct {
+		name string
+		hint hookHint
+		item hookItem
+	}{
+		{"plain_64p_80a_long", newHookHint(strings.Repeat("p", 64), strings.Repeat("a", 80), "/x/"+long(`"`)), maxSpilled},
+		{"mixed_64q_80a_exact300", newHookHint(strings.Repeat(`"`, 64), strings.Repeat("a", 80), "/x/"+strings.Repeat(`"`, 32)), exactSpilled},
+		{"mcp_24p_exact300", newHookHintMCP(strings.Repeat("p", 24), "", "/x/"+strings.Repeat(`"`, 32), "vecnet-"+strings.Repeat("p", 24)), exactSpilled},
 	} {
-		wctx := hookContext(hint, []hookItem{maxSpilled}, hookPageLimit, true)
-		if u := utf16Len(wctx); u > hookMaxUnits {
-			t.Fatalf("max spilled utf16=%d > %d", u, hookMaxUnits)
-		}
-		for label, raw := range map[string][]byte{
-			"claude": hookOutput("user-prompt", wctx),
-			"agy":    agyHookOutput(wctx),
-			"pi":     piHookOutput(wctx, true),
+		for label, enc := range map[string]func(string) []byte{
+			"claude": func(c string) []byte { return hookOutput("user-prompt", c) },
+			"agy":    agyHookOutput,
+			"pi":     func(c string) []byte { return piHookOutput(c, true) },
 		} {
-			if len(raw) > hookPipeAtomicBytes {
-				t.Fatalf("max spilled %s=%d > %d", label, len(raw), hookPipeAtomicBytes)
+			fits := func(c string) bool {
+				return utf16Len(c) <= hookMaxUnits && len(enc(c)) <= hookPipeAtomicBytes
+			}
+			n := hookFitFirst(tc.hint, tc.item, hookPageLimit, true, fits)
+			wctx := hookContextN(tc.hint, []hookItem{tc.item}, hookPageLimit, true, false, n)
+			if !fits(wctx) {
+				t.Fatalf("%s/%s: n=%d utf16=%d bytes=%d exceeds cap", tc.name, label, n, utf16Len(wctx), len(enc(wctx)))
 			}
 		}
+	}
+}
+
+// TestHookMixedWorstCaseSpilledPipe verifies that the mixed worst case
+// (64-quote profile, 80-char --as, 32-quote VECNET_CONFIG basename, and a
+// hub-spilled delivery with 300-quote/350-quote text plus a waiting delivery)
+// fits within PIPE_BUF on a real OS pipe for Claude, agy, and pi by stepping
+// down the single item's excerpt length rather than wedging the hook.
+func TestHookMixedWorstCaseSpilledPipe(t *testing.T) {
+	sha := strings.Repeat("a", 64)
+	id := strings.Repeat("x", 80)
+	profile := strings.Repeat(`"`, 64)
+	asPeer := strings.Repeat("a", 80)
+	cfgBase := strings.Repeat(`"`, 32)
+	if runtime.GOOS == "windows" {
+		cfgBase = strings.Repeat("&", 32)
+	}
+
+	makeSpilled := func(textRunes int) envelope.Event {
+		raw, _ := json.Marshal(map[string]any{
+			"delivery_id": id,
+			"message": map[string]any{
+				"message_id": id, "thread_id": id, "sender": id,
+				"sender_info": map[string]any{"name": strings.Repeat(`"`, 32)},
+				"kind":        strings.Repeat("x", 32),
+				"content":     map[string]any{"text": strings.Repeat(`"`, textRunes), "truncated": true},
+				"attachments": []map[string]any{{"name": "message.md", "media_type": "text/markdown", "size": 10000, "sha256": sha}},
+			},
+		})
+		return envelope.Event{Cursor: id, Type: "delivery", Data: raw}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		textN int
+		args  []string
+		stdin string
+		parse func(*testing.T, string) string
+		bind  string
+	}{
+		{
+			name:  "claude_350q",
+			textN: 350,
+			args:  []string{"--as", asPeer, "hook", "--profile", profile, "--event", "user-prompt", "--auto-ack"},
+			parse: contextOf,
+		},
+		{
+			name:  "claude_300q",
+			textN: 300,
+			args:  []string{"--as", asPeer, "hook", "--profile", profile, "--event", "user-prompt", "--auto-ack"},
+			parse: contextOf,
+		},
+		{
+			name:  "agy_350q",
+			textN: 350,
+			args:  []string{"--as", asPeer, "hook", "--client", "agy", "--profile", profile, "--event", "pre-invocation"},
+			stdin: agyStdin("PreInvocation", "c1-worst", 0, "hi"),
+			parse: agyContextOf,
+			bind:  "c1-worst",
+		},
+		{
+			name:  "pi_350q",
+			textN: 350,
+			args:  []string{"--as", asPeer, "hook", "--client", "pi", "--profile", profile, "--event", "user-prompt"},
+			stdin: piStdin("user-prompt", "p1-worst", "tui", 0),
+			parse: piContextOf,
+			bind:  "p1-worst",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev1 := makeSpilled(tc.textN)
+			ev2 := hookEvent(2, "second-"+strings.Repeat("b", 243))
+			var acks atomic.Int32
+			env, _ := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/ack" {
+					acks.Add(1)
+					fmt.Fprint(w, `{}`)
+					return
+				}
+				if r.URL.Query().Get("after") == id {
+					hookPage(w, []envelope.Event{ev2}, "e1.2")
+					return
+				}
+				hookPage(w, []envelope.Event{ev1, ev2}, "e1.2")
+			})
+			cfgDir := filepath.Dir(env["VECNET_CONFIG"])
+			oldCfg, err := os.ReadFile(env["VECNET_CONFIG"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var hubURL string
+			for _, ln := range strings.Split(string(oldCfg), "\n") {
+				if strings.HasPrefix(ln, "hub = ") {
+					_ = json.Unmarshal([]byte(strings.TrimPrefix(ln, "hub = ")), &hubURL)
+					break
+				}
+			}
+			newCfgPath := filepath.Join(cfgDir, cfgBase)
+			profKey, _ := json.Marshal(profile)
+			conf := fmt.Sprintf("[profiles.%s]\nhub = %q\nsecret = \"vn_peer_test\"\n", string(profKey), hubURL)
+			if err := cliFixtureWriteFile(newCfgPath, []byte(conf), 0600); err != nil {
+				t.Fatal(err)
+			}
+			env["VECNET_CONFIG"] = newCfgPath
+			delete(env, "VECNET_PROFILE")
+			path, err := statePath(func(k string) string { return env[k] }, profile, asPeer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.bind != "" {
+				seedSession(t, path, boundTo(tc.bind))
+			} else {
+				seedHook(t, path, "e1.0")
+			}
+
+			runOnPipe := func() (int, []byte, string) {
+				pr, pw, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var errs bytes.Buffer
+				done := make(chan []byte, 1)
+				go func() {
+					b, _ := io.ReadAll(pr)
+					pr.Close()
+					done <- b
+				}()
+				code := RunContext(context.Background(), tc.args, strings.NewReader(tc.stdin), pw, &errs, func(k string) string { return env[k] })
+				pw.Close()
+				return code, <-done, errs.String()
+			}
+
+			// Turn 1: worst-case spilled item must fit in PIPE_BUF, advance cursor, and not auto-ack.
+			code, out, errs := runOnPipe()
+			if code != 0 || len(out) == 0 || len(out) > hookPipeAtomicBytes {
+				t.Fatalf("turn 1: exit=%d stdout=%d bytes (cap %d) stderr=%q", code, len(out), hookPipeAtomicBytes, errs)
+			}
+			ctx := tc.parse(t, string(out))
+			if !strings.Contains(ctx, " cut=true spill="+sha) || !strings.Contains(ctx, "blob get <sha> --out FILE") {
+				t.Fatalf("turn 1 missing cut/spill/blob-get: %q", ctx)
+			}
+			if !strings.Contains(ctx, "(+1 more not shown yet:") {
+				t.Fatalf("turn 1 should defer ev2 to next turn: %q", ctx)
+			}
+			s := readHookState(t, path)
+			if s.PollCursor != id || len(s.Shown) != 1 || s.Shown[0] != id {
+				t.Fatalf("turn 1 state=%+v, want PollCursor=%q Shown=[%q]", s, id, id)
+			}
+			if acks.Load() != 0 {
+				t.Fatalf("turn 1 acks=%d, want 0", acks.Load())
+			}
+
+			// Turn 2: ev2 arrives unblocked on the next turn.
+			code, out, errs = runOnPipe()
+			if code != 0 || len(out) == 0 || len(out) > hookPipeAtomicBytes {
+				t.Fatalf("turn 2: exit=%d stdout=%d bytes (cap %d) stderr=%q", code, len(out), hookPipeAtomicBytes, errs)
+			}
+			if ctx2 := tc.parse(t, string(out)); !strings.Contains(ctx2, "second-bbb") {
+				t.Fatalf("turn 2 missed ev2: %q", ctx2)
+			}
+			if s2 := readHookState(t, path); s2.PollCursor != "e1.2" {
+				t.Fatalf("turn 2 PollCursor=%q, want e1.2", s2.PollCursor)
+			}
+		})
+	}
+}
+
+// TestHookSteppedDownSingleItemMarksCutAndStopsAutoAck verifies that when a
+// single non-spilled item shorter than 300 runes must step down its excerpt
+// length to fit the output cap, the effective rune limit really used decides
+// both cut=true and stopping --auto-ack.
+func TestHookSteppedDownSingleItemMarksCutAndStopsAutoAck(t *testing.T) {
+	var acks []string
+	events := []envelope.Event{
+		hookEvent(1, strings.Repeat(`"`, 250)),
+		hookEvent(2, "short next"),
+	}
+	env, path := hookFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/ack" {
+			var b struct {
+				Cursor string `json:"cursor"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			acks = append(acks, b.Cursor)
+			fmt.Fprint(w, `{}`)
+			return
+		}
+		hookPage(w, events, "e1.2")
+	})
+	if err := (stateFile{path}).update(context.Background(), func(s *hookState) error {
+		s.PollCursor = "e1.0"
+		s.BacklogClear = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var out, errs bytes.Buffer
+	a := &app{
+		ctx:    context.Background(),
+		stdin:  strings.NewReader(""),
+		stdout: &out,
+		stderr: &errs,
+		getenv: func(k string) string { return env[k] },
+	}
+	// Compute a tight limit between n=200 and n=300 for the 250-rune item so
+	// the single item must step down to 200 runes.
+	hint := newHookHint("p", "", env["VECNET_CONFIG"])
+	item, err := hookItemOf(events[0], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at300 := len(hookOutput("user-prompt", hookContextN(hint, []hookItem{item}, 1, false, false, 300)))
+	at200 := len(hookOutput("user-prompt", hookContextN(hint, []hookItem{item}, 1, false, false, 200)))
+	if at200 >= at300 {
+		t.Fatalf("expected stepped-down output to shrink: at200=%d at300=%d", at200, at300)
+	}
+	tightLimit := at200 + 2
+	if tightLimit >= at300 {
+		tightLimit = at200
+	}
+	var published []byte
+	a.hookRun([]string{"--event", "user-prompt", "--auto-ack"}, time.Now, func() {}, func(b []byte) error {
+		if len(b) > tightLimit {
+			return errHookOutputTooLarge
+		}
+		published = append([]byte(nil), b...)
+		return nil
+	}, tightLimit)
+	if len(published) == 0 || len(published) > tightLimit {
+		t.Fatalf("published=%d bytes, limit=%d", len(published), tightLimit)
+	}
+	ctx := contextOf(t, string(published))
+	if !strings.Contains(ctx, " cut=true text=") || !strings.Contains(ctx, "thread <thread> --json") {
+		t.Fatalf("stepped-down 250-rune item must be marked cut=true: %q", ctx)
+	}
+	if len(acks) != 0 {
+		t.Fatalf("stepped-down cut item must not be auto-acked: acks=%q", acks)
+	}
+	if s := readHookState(t, path); s.PollCursor != "e1.1" || s.BacklogClear {
+		t.Fatalf("state=%+v, want PollCursor=e1.1 BacklogClear=false", s)
 	}
 }
 

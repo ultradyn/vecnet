@@ -889,3 +889,42 @@ func TestHookAgyAutoAckIgnored(t *testing.T) {
 		t.Fatalf("agy run acknowledged %d times", acks.Load())
 	}
 }
+
+type agyRejectLargeWriter struct {
+	max int
+	buf bytes.Buffer
+}
+
+func (w *agyRejectLargeWriter) Write(p []byte) (int, error) {
+	if len(p) > w.max {
+		return 0, errHookOutputTooLarge
+	}
+	return w.buf.Write(p)
+}
+
+// When the worker's publish fails before any bytes reach stdout (for example
+// errHookOutputTooLarge), cmdHook must still emit {} so agy receives valid
+// JSON on exit 0 and leaves the unprinted delivery unclaimed.
+func TestHookAgyPublishErrorFallsBackToEmptyJSON(t *testing.T) {
+	env, path, _ := agyHub(t)
+	seedSession(t, path, boundTo("c1-root"))
+	w := &agyRejectLargeWriter{max: 16}
+	var errs bytes.Buffer
+	code := RunContext(
+		context.Background(),
+		[]string{"hook", "--client", "agy", "--profile", "p", "--event", "pre-invocation"},
+		strings.NewReader(agyStdin("PreInvocation", "c1-root", 0, "hi")),
+		w,
+		&errs,
+		func(k string) string { return env[k] },
+	)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%q", code, errs.String())
+	}
+	if got := w.buf.String(); got != "{}\n" {
+		t.Fatalf("agy stdout=%q, want valid empty JSON \"{}\\n\"", got)
+	}
+	if s := readHookState(t, path); s.PollCursor != "e1.0" || len(s.Shown) != 0 {
+		t.Fatalf("failed publish must not advance cursor or claim delivery: %+v", s)
+	}
+}

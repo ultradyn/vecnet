@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf16"
@@ -159,9 +160,7 @@ func hookNoticeFooter(h hookHint, anyCut, anyRespaced, anySpilled, anySpillSHA b
 	}
 	if h.mcp == "" {
 		if anySpilled {
-			// Reuse h.cmd once so worst-case long profile+--as hints still fit
-			// within Linux PIPE_BUF (4096 B) alongside a spill=<sha> attribute.
-			return fmt.Sprintf("(%s: original with %s thread <thread> --json; for %s, same prefix + blob get <sha> --out FILE)", label, h.cmd, spillRef)
+			return fmt.Sprintf("(%s: original with %s thread <thread> --json; for %s: %s blob get <sha> --out FILE)", label, h.cmd, spillRef, h.cmd)
 		}
 		return fmt.Sprintf("(%s: original with %s thread <thread> --json)", label, h.cmd)
 	}
@@ -262,6 +261,17 @@ func hookInboxTool(h hookHint) string {
 // wait behind them; with lowerBound there may be others.
 func hookContext(h hookHint, items []hookItem, more int, lowerBound bool) string {
 	return hookContextN(h, items, more, lowerBound, false, hookTextRunes)
+}
+
+// hookFitFirst returns the largest excerpt length from {hookTextRunes, 200,
+// 120, 60, 0} at which a single item satisfies fits, or 0 if none does.
+func hookFitFirst(h hookHint, item hookItem, footer int, lowerBound bool, fits func(string) bool) int {
+	for _, n := range []int{hookTextRunes, 200, 120, 60, 0} {
+		if fits(hookContextN(h, []hookItem{item}, footer, lowerBound, false, n)) {
+			return n
+		}
+	}
+	return 0
 }
 
 // hookContextN is hookContext with textRunes of each text. In a paused profile the
@@ -750,39 +760,59 @@ func (a *app) cmdHook(args []string) (err error) {
 	worker := *a
 	stdout, stderr := a.stdout, a.stderr
 	nowTime, afterPoll := hookNow, hookAfterPoll
-	write := func(ctx context.Context, data []byte) error { return hookWrite(ctx, stdout, data) }
+	write := func(ctx context.Context, data []byte) (bool, error) { return hookWriteTrack(ctx, stdout, data) }
 	limit := 0
 	// A native pipe gets an all-or-nothing write, so the output is capped at
 	// the atomic write size; an expired deadline then emits nothing at all.
 	if pipe, ok := hookAtomicPipe(stdout); ok {
-		write, limit = pipe, hookPipeAtomicBytes
+		write = func(ctx context.Context, data []byte) (bool, error) {
+			err := pipe(ctx, data)
+			return err == nil || errors.Is(err, io.ErrShortWrite), err
+		}
+		limit = hookPipeAtomicBytes
 	}
-	publish := func(data []byte) error { return write(ctx, data) }
+	publish := func(data []byte) error {
+		_, err := write(ctx, data)
+		return err
+	}
 	done := make(chan hookResult, 1)
 	// agy requires JSON on stdout whenever the hook exits 0, so a silent agy
-	// run still answers {} (hook_agy.go), also when the budget ran out. The
-	// Claude and Codex paths print nothing.
+	// run still answers {} (hook_agy.go), also when the budget ran out or a
+	// publish failed before any bytes were written. The Claude and Codex paths
+	// print nothing.
 	run, answer := publish, func() {}
 	if hookAgyClient(args) {
 		// Exactly one of the worker and the fallback may write. A worker that
-		// lost must fail, or it would record deliveries it never printed.
-		var answered atomic.Bool
+		// lost must fail, or it would record deliveries it never printed. When
+		// write fails with dirty==false (zero bytes emitted, e.g.
+		// errHookOutputTooLarge), wrote stays false so answer still emits {}.
+		var writeMu sync.Mutex
+		var wrote bool
 		run = func(data []byte) error {
+			writeMu.Lock()
+			defer writeMu.Unlock()
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if !answered.CompareAndSwap(false, true) {
+			if wrote {
 				return errHookAnswered
 			}
-			return publish(data)
+			dirty, err := write(ctx, data)
+			if err == nil || dirty {
+				wrote = true
+			}
+			return err
 		}
 		answer = func() {
-			if !answered.CompareAndSwap(false, true) {
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			if wrote {
 				return
 			}
+			wrote = true
 			grace, cancel := context.WithTimeout(context.Background(), hookAnswerGrace)
 			defer cancel()
-			_ = write(grace, agyHookOutput(""))
+			_, _ = write(grace, agyHookOutput(""))
 		}
 	}
 	// Local filesystem reads cannot take a context. Supervise the complete
@@ -821,32 +851,43 @@ func (a *app) cmdHook(args []string) (err error) {
 // that stopped. Callers record deliveries as shown only after a nil result,
 // so a failed or timed-out write repeats them next turn (at-least-once).
 func hookWrite(ctx context.Context, w io.Writer, data []byte) error {
+	_, err := hookWriteTrack(ctx, w, data)
+	return err
+}
+
+// hookWriteTrack writes data bounded by ctx and reports whether any bytes
+// may have been written to w (including when a write timed out still in flight).
+func hookWriteTrack(ctx context.Context, w io.Writer, data []byte) (bool, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
-	done := make(chan error, 1)
+	type writeResult struct {
+		n   int
+		err error
+	}
+	done := make(chan writeResult, 1)
 	go func() {
 		defer func() {
 			if recover() != nil {
-				done <- errHookWritePanic
+				done <- writeResult{n: 1, err: errHookWritePanic}
 			}
 		}()
 		n, err := w.Write(data)
 		if err == nil && n != len(data) {
 			err = io.ErrShortWrite
 		}
-		done <- err
+		done <- writeResult{n: n, err: err}
 	}()
 	select {
-	case err := <-done:
-		return err
+	case r := <-done:
+		return r.n > 0, r.err
 	case <-ctx.Done():
 		// Prefer a write that completed as the deadline expired.
 		select {
-		case err := <-done:
-			return err
+		case r := <-done:
+			return r.n > 0, r.err
 		default:
-			return ctx.Err()
+			return true, ctx.Err()
 		}
 	}
 }
@@ -1325,6 +1366,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 		}
 		claimed := []envelope.Event{}
 		more, paused := 0, false
+		textRunes := hookTextRunes
 		for {
 			cut := false
 			waiting, waitingByID := page.unread(s)
@@ -1375,12 +1417,16 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				remaining := waiting - waitingByID[id]
 				footer := remaining
 				if page.more {
-					footer = hookPageLimit
+					footer = max(remaining, hookPageLimit)
 				}
-				// The first item always fits: one maximal item is far below
-				// hookMaxUnits and hookPipeAtomicBytes (TestHookMaxItemAlwaysFits).
+				// The first item must always fit: if 300 runes would overflow
+				// hookMaxUnits or the pipe cap, step textRunes down toward 0 and
+				// send the single item on its own; the effective textRunes then
+				// decides cut=true and --auto-ack.
 				candidate := append(append([]hookItem(nil), items...), item)
-				if len(items) > 0 && (len(items) == hookMaxItems || !fits(hookContext(hint, candidate, footer, page.more))) {
+				if len(items) == 0 {
+					textRunes = hookFitFirst(hint, item, footer, page.more, fits)
+				} else if textRunes < hookTextRunes || len(items) == hookMaxItems || !fits(hookContextN(hint, candidate, footer, page.more, false, textRunes)) {
 					cut, more = true, waiting
 					break
 				}
@@ -1390,7 +1436,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				claimed = append(claimed, ev)
 				shown = append(shown, id)
 				processed = ev.Cursor
-				if hookItemCut(item, hookTextRunes) {
+				if hookItemCut(item, textRunes) {
 					ackStopped = true
 				} else if !ackStopped {
 					ackCursor = ev.Cursor
@@ -1406,7 +1452,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 				s.PollShort, s.PollSmall = false, false
 				break
 			}
-			if cut {
+			if cut || textRunes < hookTextRunes {
 				break // what is left comes first in the next run
 			}
 			// A full page says nothing about what follows it: receipts can lie between
@@ -1433,7 +1479,7 @@ func (a *app) hookRun(args []string, nowTime func() time.Time, afterPoll func(),
 			s.PollCursor = processed
 		}
 		if len(items) > 0 {
-			output = hookContextN(hint, items, more, page.more, paused, hookTextRunes)
+			output = hookContextN(hint, items, more, page.more, paused, textRunes)
 		}
 		// Cache preparation can block on local I/O. Keep it inside the
 		// transaction, so an expired worker cannot commit shown ids/cursor.
