@@ -821,20 +821,26 @@ func TestLauncherRepairLeavesALauncherThatWasStartedAndStopped(t *testing.T) {
 func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 	const said = "had not said for 24 hours how many it has"
 	for name, tc := range map[string]struct {
-		fails     string // what the restart does at first
-		cut       bool   // the repair ended with it, before it could say anything
-		stop      string // if non-empty, state the launcher is down in before the next pass
-		runs      bool   // the new version runs then, without a restart by the next repair
-		failLines int    // lines after the failed pass(es)
-		want      int
+		fails        string // what the restart does at first
+		cut          bool   // the repair ended with it, before it could say anything
+		stop         string // if non-empty, state the launcher is down in before the next pass
+		runs         bool   // the new version runs then, without a restart by the next repair
+		duringReload bool   // the new version comes up during daemon-reload on the next pass
+		later        bool   // a later version (0.3.1) supersedes the failed/cut-off 0.3.0 upgrade
+		failLines    int    // lines after the failed pass(es)
+		want         int
 	}{
-		"it did not happen":                      {"exit 1", false, "", false, 0, 1},
-		"it did not happen, its user does":       {"exit 1", false, "", true, 0, 0},
-		"it ended the launcher":                  {`printf failed > "$state/active"; exit 1`, false, "", false, 1, 1},
-		"it was cut off before it":               {"exit 1", true, "", false, 0, 1},
-		"it was cut off after the start":         {"exit 1", true, "", true, 0, 1},
-		"it was cut off before it, then stopped": {"exit 1", true, "inactive", false, 0, 0},
-		"it was cut off before it, then failed":  {"exit 1", true, "failed", false, 0, 0},
+		"it did not happen":                                  {"exit 1", false, "", false, false, false, 0, 1},
+		"it did not happen, its user does":                   {"exit 1", false, "", true, false, false, 0, 0},
+		"it ended the launcher":                              {`printf failed > "$state/active"; exit 1`, false, "", false, false, false, 1, 1},
+		"it ended the launcher, later version":               {`printf failed > "$state/active"; exit 1`, false, "", false, false, true, 1, 0},
+		"it ended the launcher, came up during reload":       {`printf failed > "$state/active"; exit 1`, false, "", false, true, false, 1, 1},
+		"it was cut off before it":                           {"exit 1", true, "", false, false, false, 0, 1},
+		"it was cut off after the start":                     {"exit 1", true, "", true, false, false, 0, 1},
+		"it was cut off before it, then stopped":             {"exit 1", true, "inactive", false, false, false, 0, 0},
+		"it was cut off before it, then failed":              {"exit 1", true, "failed", false, false, false, 0, 0},
+		"it was cut off before it, then stopped, later":      {"exit 1", true, "inactive", false, false, true, 0, 0},
+		"it was cut off before it, failed, came up on reload": {"exit 1", true, "failed", false, true, false, 0, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			localPolicyBudget(t)
@@ -892,6 +898,13 @@ func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 				launcherTestSessions(t, f, 0)
 				launcherTestStatus(t, f, func(s *launcherSessions) { s.PID, s.ProcessStart = child, procStart(child) })
 			}
+			if tc.duringReload {
+				child := launcherTestProcess(t, f)
+				launcherTestOnRestart(t, state, "on-reload", fmt.Sprintf(`umask 077; printf active > "$state/active"; echo %d > "$state/pid"; printf '{"schema":1,"pid":%d,"process_start":%q,"started_at":1,"written_at":%%s,"sessions":0}\n' "$(/bin/date +%%s%%3N)" > "$status"`, child, child, procStart(child)))
+			}
+			if tc.later {
+				localVersion = "0.3.1"
+			}
 			// The line is on the disk before the repair waits for the new process.
 			dir, err := a.localRegistryDirectory(false)
 			if err != nil {
@@ -903,13 +916,19 @@ func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 			before := strings.Count(launcherTestCommands(t, state), "--user restart ")
 			for pass := range 3 {
 				if code, _ := run("--background"); code != 0 || lines() != tc.want {
-					t.Fatalf("pass %d: exit %d, %d lines", pass, code, lines())
+					t.Fatalf("pass %d: exit %d, %d lines (want %d)", pass, code, lines(), tc.want)
 				}
-				if n := strings.Count(string(launcherTestRead(t, filepath.Join(state, "report"))), said); n != tc.want {
-					t.Fatalf("pass %d: %d lines while it waited", pass, n)
+				wantWait := tc.want
+				if pass == 0 && tc.later && tc.failLines > 0 {
+					// The earlier version's notice stays on disk until 0.3.1 finishes and retires it.
+					wantWait = tc.failLines
+				}
+				if n := strings.Count(string(launcherTestRead(t, filepath.Join(state, "report"))), said); n != wantWait {
+					t.Fatalf("pass %d: %d lines while it waited (want %d)", pass, n, wantWait)
 				}
 			}
-			if n := strings.Count(launcherTestCommands(t, state), "--user restart ") - before; (n == 0) != tc.runs || n > 1 {
+			noRestart := tc.runs || tc.duringReload
+			if n := strings.Count(launcherTestCommands(t, state), "--user restart ") - before; (n == 0) != noRestart || n > 1 {
 				t.Fatalf("%d restarts", n)
 			}
 		})
