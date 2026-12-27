@@ -37,7 +37,8 @@ type launcherFakeTasks struct {
 	ends                      bool // the launcher ends right after its start
 	waits                     bool // and its task goes on
 	restartErr                error
-	earlier, seen             bool // for launcherWindowsRepairOfAStopped
+	inspectErr                error // an inspection answers with the state and this error
+	earlier, seen             bool  // for launcherWindowsRepairOfAStopped
 }
 
 func (m *launcherFakeTasks) Inspect(ctx context.Context, name string) (launcherTaskState, error) {
@@ -50,7 +51,7 @@ func (m *launcherFakeTasks) Inspect(ctx context.Context, name string) (launcherT
 			m.state.Active = !m.state.Active
 		}
 	}
-	return m.state, nil
+	return m.state, m.inspectErr
 }
 func (m *launcherFakeTasks) Register(ctx context.Context, def launcherTaskDefinition, enabled bool) error {
 	if err := ctx.Err(); err != nil {
@@ -2381,4 +2382,916 @@ func TestLauncherWindowsLiveStartupAcknowledgementFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+// launcherLateTasks applies a lost registration right before the Nth Inspect call.
+type launcherLateTasks struct {
+	*launcherFakeTasks
+	lose        bool
+	late        *launcherTaskDefinition
+	lateEnabled bool
+	at          int
+}
+
+func (l *launcherLateTasks) Inspect(ctx context.Context, name string) (launcherTaskState, error) {
+	if l.late != nil {
+		if l.at--; l.at == 0 {
+			l.state.Exists, l.state.Definition, l.state.Enabled, l.late = true, *l.late, l.lateEnabled, nil
+		}
+	}
+	return l.launcherFakeTasks.Inspect(ctx, name)
+}
+
+func (l *launcherLateTasks) Register(ctx context.Context, def launcherTaskDefinition, enabled bool) error {
+	if l.lose {
+		d := def
+		l.late, l.lateEnabled = &d, enabled
+		return errors.New("injected: no answer after 20 s")
+	}
+	return l.launcherFakeTasks.Register(ctx, def, enabled)
+}
+
+// A lost registration applied late during the next installation must not lock out
+// later installations, whether or not a task existed before, while foreign tasks
+// remain refused.
+func TestLauncherWindowsInstallSurvivesLateRegistration(t *testing.T) {
+	const id = "p-0123456789abcdef"
+	makePaths := func(t *testing.T) (launcherPaths, *app, string) {
+		t.Helper()
+		home := filepath.Join(t.TempDir(), "home")
+		dir := filepath.Join(home, ".config", "vecnet", "launcher", id)
+		if err := platform.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := launcherPaths{
+			Name:     "launch",
+			Config:   filepath.Join(dir, "config.json"),
+			Manifest: filepath.Join(dir, "install.json"),
+			Unit:     filepath.Join(dir, "vecnet-launcher-"+id+".task.json"),
+			Data:     filepath.Join(home, ".local", "share", "vecnet-launcher"),
+		}
+		a := &app{ctx: context.Background(), getenv: func(string) string { return "" }, stdout: io.Discard, stderr: io.Discard}
+		return p, a, home
+	}
+	unitFor := func(t *testing.T, p launcherPaths, home, tag string) ([]byte, launcherTaskDefinition) {
+		t.Helper()
+		m := launcherInstall{
+			Node:      filepath.Join(home, "node.exe"),
+			Entry:     filepath.Join(p.Data, "snapshots", strings.Repeat("a", 64), "connectors", "launcher", "src", "main.ts"),
+			VecnetBin: filepath.Join(home, "vecnet.exe"),
+			Source:    "embedded",
+			Snapshot:  filepath.Join(p.Data, "snapshots", strings.Repeat("a", 64)),
+		}
+		raw, err := launcherWindowsUnit(m, p.Config, filepath.Join(home, ".config", "vecnet", "config.toml"), home, `C:\tools;C:\`+tag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		def, err := launcherDecodeTask([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []byte(raw), def
+	}
+	installStep := func(t *testing.T, a *app, p launcherPaths, raw []byte) error {
+		t.Helper()
+		apply, err := a.launcherWindowsPrepareInstall(p, raw, true, false)
+		if err != nil {
+			return err
+		}
+		root, err := launcherOpenDir(filepath.Dir(p.Unit), filepath.Dir(p.Unit), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = launcherAtomicWrite(root, filepath.Base(p.Unit), raw)
+		root.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return apply()
+	}
+
+	for _, exists := range []bool{false, true} {
+		for _, at := range []int{1, 2, 3} {
+			for _, nextSame := range []bool{true, false} {
+				name := fmt.Sprintf("exists=%t/at=%d/same=%t", exists, at, nextSame)
+				t.Run(name, func(t *testing.T) {
+					p, a, home := makePaths(t)
+					mgr := &launcherFakeTasks{}
+					late := &launcherLateTasks{launcherFakeTasks: mgr}
+					orig := newLauncherTaskController
+					newLauncherTaskController = func(*app) (launcherTaskController, error) { return late, nil }
+					t.Cleanup(func() { newLauncherTaskController = orig })
+
+					if exists {
+						raw0, _ := unitFor(t, p, home, "zero")
+						if err := installStep(t, a, p, raw0); err != nil {
+							t.Fatalf("initial install: %v", err)
+						}
+					}
+
+					raw1, _ := unitFor(t, p, home, "one")
+					raw2, def2 := unitFor(t, p, home, "two")
+					raw3, def3 := unitFor(t, p, home, "three")
+
+					late.lose, late.at = true, at
+					if err := installStep(t, a, p, raw1); err == nil {
+						t.Fatal("lost registration reported success")
+					}
+					late.lose = false
+					err2 := installStep(t, a, p, raw2)
+					if at == 1 && err2 != nil {
+						t.Fatalf("at=1 install two failed: %v", err2)
+					}
+					if at > 1 && err2 == nil {
+						t.Fatalf("at=%d install two did not notice late registration", at)
+					}
+
+					followRaw, followDef := raw2, def2
+					if !nextSame {
+						followRaw, followDef = raw3, def3
+					}
+					if err := installStep(t, a, p, followRaw); err != nil {
+						t.Fatalf("follow-up install refused: %v", err)
+					}
+					if !mgr.state.Exists || !reflect.DeepEqual(mgr.state.Definition, followDef) {
+						t.Fatalf("task not updated to follow-up: %+v", mgr.state.Definition)
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("refuses custom task never written by vecnet", func(t *testing.T) {
+		p, a, home := makePaths(t)
+		mgr := launcherUseFakeTasks(t)
+		raw1, _ := unitFor(t, p, home, "one")
+		if err := installStep(t, a, p, raw1); err != nil {
+			t.Fatal(err)
+		}
+		raw2, _ := unitFor(t, p, home, "two")
+		mgr.failRegister = true
+		if err := installStep(t, a, p, raw2); err == nil {
+			t.Fatal("expected failure")
+		}
+		// Replace the live task with a definition vecnet never wrote.
+		_, foreign := unitFor(t, p, home, "custom-never-written")
+		mgr.state.Definition = foreign
+		mgr.failRegister = false
+		mgr.calls = nil
+		raw3, _ := unitFor(t, p, home, "three")
+		if err := installStep(t, a, p, raw3); err == nil || !strings.Contains(err.Error(), "preserve custom task") {
+			t.Fatalf("foreign task not refused: %v", err)
+		}
+		if strings.Contains(strings.Join(mgr.calls, "\n"), "register ") {
+			t.Fatalf("foreign task overwritten: %v", mgr.calls)
+		}
+	})
+
+	t.Run("known holds only carried-over definitions, never live or new", func(t *testing.T) {
+		for _, exists := range []bool{false, true} {
+			t.Run(fmt.Sprintf("exists=%t", exists), func(t *testing.T) {
+				p, a, home := makePaths(t)
+				mgr := launcherUseFakeTasks(t)
+				var def0 launcherTaskDefinition
+				if exists {
+					var raw0 []byte
+					raw0, def0 = unitFor(t, p, home, "zero")
+					if err := installStep(t, a, p, raw0); err != nil {
+						t.Fatalf("initial install: %v", err)
+					}
+				}
+				mgr.failRegister = true
+				raw1, def1 := unitFor(t, p, home, "one")
+				if err := installStep(t, a, p, raw1); err == nil {
+					t.Fatal("first failed install unexpectedly succeeded")
+				}
+				pendingPath := filepath.Join(filepath.Dir(p.Unit), launcherInstallPendingFile)
+				rawPending1 := launcherTestRead(t, pendingPath)
+				if strings.Contains(string(rawPending1), `"known"`) {
+					t.Fatalf("single failed install wrote \"known\":\n%s", rawPending1)
+				}
+				var p1 launcherInstallPending
+				if err := json.Unmarshal(rawPending1, &p1); err != nil {
+					t.Fatal(err)
+				}
+				if len(p1.Known) != 0 || !reflect.DeepEqual(p1.New, def1) || (exists && !reflect.DeepEqual(p1.Live, def0)) {
+					t.Fatalf("unexpected first pending note: known=%d", len(p1.Known))
+				}
+
+				// Second failed install carries over def1 in Known without duplicating Live or New.
+				raw2, def2 := unitFor(t, p, home, "two")
+				if err := installStep(t, a, p, raw2); err == nil {
+					t.Fatal("second failed install unexpectedly succeeded")
+				}
+				var p2 launcherInstallPending
+				if err := json.Unmarshal(launcherTestRead(t, pendingPath), &p2); err != nil {
+					t.Fatal(err)
+				}
+				if len(p2.Known) != 1 || !reflect.DeepEqual(p2.Known[0], def1) {
+					t.Fatalf("expected only def1 carried over in Known, got %d entries", len(p2.Known))
+				}
+				if slices.ContainsFunc(p2.Known, func(d launcherTaskDefinition) bool {
+					return reflect.DeepEqual(d, p2.New) || (exists && reflect.DeepEqual(d, p2.Live))
+				}) {
+					t.Fatal("pending.Known duplicated Live or New")
+				}
+				if !reflect.DeepEqual(p2.New, def2) {
+					t.Fatal("pending.New was not updated to def2")
+				}
+			})
+		}
+	})
+
+	t.Run("bounds carried-over definitions", func(t *testing.T) {
+		p, a, home := makePaths(t)
+		mgr := launcherUseFakeTasks(t)
+		mgr.failRegister = true
+		var defs []launcherTaskDefinition
+		for i := range launcherInstallPendingMax + 4 {
+			raw, def := unitFor(t, p, home, fmt.Sprintf("try-%d", i))
+			defs = append(defs, def)
+			if err := installStep(t, a, p, raw); err == nil {
+				t.Fatalf("try %d unexpectedly succeeded", i)
+			}
+		}
+		pendingPath := filepath.Join(filepath.Dir(p.Unit), launcherInstallPendingFile)
+		var pending launcherInstallPending
+		if err := json.Unmarshal(launcherTestRead(t, pendingPath), &pending); err != nil {
+			t.Fatal(err)
+		}
+		all := pending.definitions(defs[0].Name)
+		if len(all) != launcherInstallPendingMax {
+			t.Fatalf("total definitions=%d, want bound %d", len(all), launcherInstallPendingMax)
+		}
+		if len(pending.Known) != launcherInstallPendingMax-1 {
+			t.Fatalf("pending.Known has %d entries, want %d (carried-over only)", len(pending.Known), launcherInstallPendingMax-1)
+		}
+		if slices.ContainsFunc(pending.Known, func(d launcherTaskDefinition) bool { return reflect.DeepEqual(d, pending.New) }) {
+			t.Fatal("pending.Known duplicated pending.New")
+		}
+		// Newest definition is pending.New and recognized; the oldest evicted one is no longer carried.
+		if !reflect.DeepEqual(pending.New, defs[len(defs)-1]) || !slices.ContainsFunc(all, func(d launcherTaskDefinition) bool { return reflect.DeepEqual(d, defs[len(defs)-1]) }) {
+			t.Fatal("newest definition missing from pending note")
+		}
+		if slices.ContainsFunc(all, func(d launcherTaskDefinition) bool { return reflect.DeepEqual(d, defs[0]) }) {
+			t.Fatal("oldest definition was not evicted past bound")
+		}
+	})
+
+	t.Run("reads legacy install-pending.json without known", func(t *testing.T) {
+		for _, pickNew := range []bool{false, true} {
+			p, a, home := makePaths(t)
+			mgr := launcherUseFakeTasks(t)
+			_, defLive := unitFor(t, p, home, "legacy-live")
+			_, defNew := unitFor(t, p, home, "legacy-new")
+			legacy := struct {
+				Schema int                    `json:"schema"`
+				Live   launcherTaskDefinition `json:"live"`
+				New    launcherTaskDefinition `json:"new"`
+			}{1, defLive, defNew}
+			root, err := launcherOpenDir(filepath.Dir(p.Unit), filepath.Dir(p.Unit), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = launcherDurableWrite(root, launcherInstallPendingFile, launcherManagedJSON(legacy), 0o600)
+			root.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			live := defLive
+			if pickNew {
+				live = defNew
+			}
+			mgr.state = launcherTaskState{Exists: true, Enabled: true, Definition: live}
+			rawNext, defNext := unitFor(t, p, home, "after-legacy")
+			if err := installStep(t, a, p, rawNext); err != nil {
+				t.Fatalf("pickNew=%t: install after legacy pending note failed: %v", pickNew, err)
+			}
+			if !reflect.DeepEqual(mgr.state.Definition, defNext) {
+				t.Fatalf("pickNew=%t: task not updated: %+v", pickNew, mgr.state.Definition)
+			}
+		}
+	})
+}
+
+// launcherTestStandInScheduler creates a native launcherScheduler backed by a
+// stand-in command function and private copies of the current executable so
+// executable pinning works without touching Task Scheduler or Node.
+func launcherTestStandInScheduler(t *testing.T) (*launcherScheduler, launcherTaskDefinition, string) {
+	t.Helper()
+	const id = "p-0123456789abcdef"
+	controller, err := launcherNativeTaskController(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := controller.(*launcherScheduler)
+	home := filepath.Join(t.TempDir(), "home")
+	dir := filepath.Join(home, ".config", "vecnet", "launcher", id)
+	if err := platform.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyPrivate := func(name string) string {
+		dst := filepath.Join(home, name)
+		f, err := platform.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, err := os.Open(exe)
+		if err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		_, err = copyFixtureImage(f, src)
+		src.Close()
+		if err2 := f.Close(); err == nil {
+			err = err2
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dst
+	}
+	nodeExe := copyPrivate("node.exe")
+	vecnetExe := copyPrivate("vecnet.exe")
+	m := launcherInstall{
+		Node:      nodeExe,
+		Entry:     filepath.Join(home, ".local", "share", "vecnet-launcher", "snapshots", strings.Repeat("a", 64), "connectors", "launcher", "src", "main.ts"),
+		VecnetBin: vecnetExe,
+		Source:    "embedded",
+		Snapshot:  filepath.Join(home, ".local", "share", "vecnet-launcher", "snapshots", strings.Repeat("a", 64)),
+	}
+	raw, err := launcherWindowsUnit(m, filepath.Join(dir, "config.json"), filepath.Join(home, ".config", "vecnet", "config.toml"), home, `C:\tools`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	def, err := launcherDecodeTask([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return scheduler, def, dir
+}
+
+// Register and Restart must tolerate a task starting or ending between two looks
+// when the task XML is unchanged, while still refusing a changed XML/definition.
+func TestLauncherWindowsSchedulerComparesXMLNotState(t *testing.T) {
+	ctx := context.Background()
+	errRestartReached := errors.New("stand-in restart reached")
+
+	for _, tc := range []struct {
+		name               string
+		firstState, second int
+		changeXML          bool
+		tamperTask         bool
+	}{
+		{"ends between looks (4->3)", 4, 3, false, false},
+		{"starts between looks (3->4)", 3, 4, false, false},
+		{"XML changed with same state", 4, 4, true, false},
+		{"definition tampered with same XML", 4, 4, false, true},
+	} {
+		t.Run("Register/"+tc.name, func(t *testing.T) {
+			scheduler, def, _ := launcherTestStandInScheduler(t)
+			task := scheduler.definition(def)
+			reply := launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: tc.firstState, XML: "<task>v1</task>", Task: task}
+			var ops []string
+			scheduler.run = func(_ context.Context, op string, got launcherSchedulerTask, expected string, enabled bool) (launcherSchedulerReply, error) {
+				ops = append(ops, op)
+				switch op {
+				case "inspect":
+					return reply, nil
+				case "register":
+					if expected != reply.XML {
+						return launcherSchedulerReply{}, fmt.Errorf("expected XML %q, got %q", reply.XML, expected)
+					}
+					return launcherSchedulerReply{Exists: true, Safe: true, Enabled: enabled, State: reply.State, XML: "<task>v2</task>", Task: got}, nil
+				default:
+					return launcherSchedulerReply{}, fmt.Errorf("unexpected op %s", op)
+				}
+			}
+
+			if _, err := scheduler.Inspect(ctx, def.Name); err != nil {
+				t.Fatalf("Inspect: %v", err)
+			}
+			reply.State = tc.second
+			if tc.changeXML {
+				reply.XML = "<task>edited</task>"
+			}
+			if tc.tamperTask {
+				reply.Task.Description = "edited by somebody else"
+			}
+			err := scheduler.Register(ctx, def, true)
+			if tc.changeXML || tc.tamperTask {
+				if err == nil {
+					t.Fatal("Register accepted changed/tampered task")
+				}
+				if slices.Contains(ops, "register") {
+					t.Fatalf("Register overwrote changed/tampered task: %v", ops)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Register refused state change %d->%d with unchanged XML: %v", tc.firstState, tc.second, err)
+			}
+			if !slices.Contains(ops, "register") {
+				t.Fatalf("Register did not invoke scheduler register: %v", ops)
+			}
+		})
+
+		t.Run("Restart/"+tc.name, func(t *testing.T) {
+			scheduler, def, _ := launcherTestStandInScheduler(t)
+			task := scheduler.definition(def)
+			reply := launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: tc.firstState, XML: "<task>v1</task>", Task: task}
+			var ops []string
+			scheduler.run = func(_ context.Context, op string, _ launcherSchedulerTask, expected string, _ bool) (launcherSchedulerReply, error) {
+				ops = append(ops, op)
+				switch op {
+				case "inspect":
+					return reply, nil
+				case "restart":
+					if expected != reply.XML {
+						return launcherSchedulerReply{}, fmt.Errorf("expected XML %q, got %q", reply.XML, expected)
+					}
+					return launcherSchedulerReply{}, errRestartReached
+				default:
+					return launcherSchedulerReply{}, fmt.Errorf("unexpected op %s", op)
+				}
+			}
+
+			if _, err := scheduler.Inspect(ctx, def.Name); err != nil {
+				t.Fatalf("Inspect: %v", err)
+			}
+			reply.State = tc.second
+			if tc.changeXML {
+				reply.XML = "<task>edited</task>"
+			}
+			if tc.tamperTask {
+				reply.Task.Description = "edited by somebody else"
+			}
+			err := scheduler.Restart(ctx, def.Name)
+			if tc.changeXML || tc.tamperTask {
+				if err == nil || errors.Is(err, errRestartReached) {
+					t.Fatalf("Restart accepted changed/tampered task: %v", err)
+				}
+				if slices.Contains(ops, "restart") {
+					t.Fatalf("Restart called scheduler restart on changed/tampered task: %v", ops)
+				}
+				return
+			}
+			if !errors.Is(err, errRestartReached) {
+				t.Fatalf("Restart refused state change %d->%d with unchanged XML: %v", tc.firstState, tc.second, err)
+			}
+		})
+	}
+}
+
+// Inspect must report Waiting when the scheduled task is running its host script
+// while the last acknowledged launcher child has ended, and not otherwise.
+func TestLauncherWindowsSchedulerInspectReportsWaiting(t *testing.T) {
+	ctx := context.Background()
+	scheduler, def, dir := launcherTestStandInScheduler(t)
+	hostPID := uint32(os.Getpid())
+	hostCreated := procStart(int(hostPID))
+	if hostCreated == "" {
+		t.Fatal("could not read current process start time")
+	}
+
+	// Start and reap a short-lived child so we have a real exited PID.
+	child := exec.Command("cmd.exe", "/c", "exit", "0")
+	platform.Background(child)
+	if err := child.Run(); err != nil {
+		t.Fatalf("spawn exited child: %v", err)
+	}
+	deadPID := uint32(child.Process.Pid)
+
+	writeAck := func(ack launcherStartAck) {
+		t.Helper()
+		root, err := launcherOpenDir(dir, dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = launcherDurableWrite(root, "launcher-active.json", launcherManagedJSON(ack), 0o600)
+		root.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	task := scheduler.definition(def)
+	var reply launcherSchedulerReply
+	scheduler.run = func(_ context.Context, op string, _ launcherSchedulerTask, _ string, _ bool) (launcherSchedulerReply, error) {
+		if op != "inspect" {
+			return launcherSchedulerReply{}, fmt.Errorf("unexpected op %s", op)
+		}
+		return reply, nil
+	}
+
+	baseAck := launcherStartAck{
+		launcherStartRequest: launcherTaskStartRequest(def),
+		HostPID:              hostPID,
+		HostCreated:          hostCreated,
+		Node:                 def.Executable,
+		Entry:                def.Args[1],
+		Config:               def.Args[4],
+	}
+
+	t.Run("waiting after acknowledged child ended", func(t *testing.T) {
+		ack := baseAck
+		ack.PID = deadPID
+		writeAck(ack)
+		reply = launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: 4, XML: "<task/>", Task: task, EnginePID: hostPID, Instance: "{1}"}
+		state, err := scheduler.Inspect(ctx, def.Name)
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if !state.Exists || !state.Active || !state.Waiting {
+			t.Fatalf("expected Exists=true Active=true Waiting=true, got %+v", state)
+		}
+	})
+
+	t.Run("not waiting while acknowledged child runs", func(t *testing.T) {
+		ack := baseAck
+		ack.PID = hostPID
+		writeAck(ack)
+		reply = launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: 4, XML: "<task/>", Task: task, EnginePID: hostPID, Instance: "{1}"}
+		state, err := scheduler.Inspect(ctx, def.Name)
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if !state.Exists || !state.Active || state.Waiting {
+			t.Fatalf("expected Exists=true Active=true Waiting=false, got %+v", state)
+		}
+	})
+
+	t.Run("not waiting when task is not running", func(t *testing.T) {
+		ack := baseAck
+		ack.PID = deadPID
+		writeAck(ack)
+		reply = launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: 3, XML: "<task/>", Task: task, EnginePID: 0}
+		state, err := scheduler.Inspect(ctx, def.Name)
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if !state.Exists || state.Active || state.Waiting {
+			t.Fatalf("expected Exists=true Active=false Waiting=false, got %+v", state)
+		}
+	})
+
+	t.Run("not waiting when engine PID differs from ack host", func(t *testing.T) {
+		ack := baseAck
+		ack.PID = deadPID
+		writeAck(ack)
+		reply = launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: 4, XML: "<task/>", Task: task, EnginePID: deadPID, Instance: "{1}"}
+		state, err := scheduler.Inspect(ctx, def.Name)
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if !state.Exists || !state.Active || state.Waiting {
+			t.Fatalf("expected Exists=true Active=true Waiting=false, got %+v", state)
+		}
+	})
+}
+
+// On Windows, Task Scheduler does not report a PID (PID == 0). When Restart fails
+// while the task is still active (e.g. startup acknowledgement timed out), repair
+// must keep Restarting=true so the next repair brings the launcher back if the task
+// then exits, and must drop Unasked without emitting a notice since it cannot tell
+// whether the old task stopped. When the task is no longer active after the error,
+// an overdue unasked notice is emitted once.
+func TestLauncherWindowsFailedRestartWhileActiveKeepsRestarting(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		overdue         bool
+		ends, waits     bool
+		laterVersion    bool
+		wantUnaskedPass int
+	}{
+		{"plain active then exits, same version", false, false, false, false, 0},
+		{"plain active then exits, later version", false, false, false, true, 0},
+		{"overdue active drops unasked silently", true, false, false, true, 0},
+		{"overdue stopped reports unasked once", true, true, false, true, 1},
+		{"overdue waiting reports unasked once", true, false, true, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			localPolicyVersion(t, "0.2.8")
+			f, a, mgr, project, art := launcherWindowsRepairFixture(t, true, true)
+			localVersion = "0.3.0"
+
+			var unasked []launcherUnasked
+			a.repairUnasked = func(u launcherUnasked) { unasked = append(unasked, u) }
+
+			if tc.overdue {
+				root, err := launcherOpenDir(filepath.Dir(art.Path), filepath.Dir(art.Path), false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				oldDefer := launcherDeferred{
+					Schema:   1,
+					At:       time.Now().Add(-launcherDeferral - time.Minute),
+					Sessions: -1,
+					Why:      "this version does not say how many",
+					Since:    time.Now().Add(-launcherUnknownLimit - time.Hour),
+				}
+				err = launcherDurableWrite(root, launcherDeferredFile, launcherManagedJSON(oldDefer), 0o600)
+				root.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				oldSpeak := launcherSpeakLimit
+				launcherSpeakLimit = 0
+				t.Cleanup(func() { launcherSpeakLimit = oldSpeak })
+			} else {
+				if err := platform.MkdirAll(f.paths.State, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				sroot, err := launcherOpenDir(f.paths.State, f.paths.State, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				st := launcherSessions{
+					Schema:       1,
+					PID:          os.Getpid(),
+					ProcessStart: procStart(os.Getpid()),
+					StartedAt:    time.Now().UnixMilli(),
+					WrittenAt:    time.Now().UnixMilli(),
+					Sessions:     0,
+				}
+				err = launcherDurableWrite(sroot, launcherStatusFile, launcherManagedJSON(st), 0o600)
+				sroot.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			mgr.ends = tc.ends
+			mgr.waits = tc.waits
+			mgr.restartErr = errors.New("launcher startup acknowledgement pending: context deadline exceeded")
+			if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+				t.Fatal("pass 1 unexpectedly succeeded")
+			}
+
+			var intent launcherRepairIntent
+			if err := json.Unmarshal(launcherTestRead(t, filepath.Join(filepath.Dir(art.Path), "repair-pending.json")), &intent); err != nil {
+				t.Fatal(err)
+			}
+			if !intent.Restarting {
+				t.Fatalf("pass 1 cleared Restarting with PID=0: Restarting=%t Unasked=%q", intent.Restarting, intent.Unasked)
+			}
+			if intent.Unasked != "" {
+				t.Fatalf("pass 1 kept Unasked=%q", intent.Unasked)
+			}
+			if len(unasked) != tc.wantUnaskedPass {
+				t.Fatalf("pass 1 emitted %d unasked notices, want %d: %+v", len(unasked), tc.wantUnaskedPass, unasked)
+			}
+
+			// The new task now exits before acknowledging (State=3: Active=false, Waiting=false).
+			mgr.restartErr = nil
+			mgr.ends, mgr.waits = false, false
+			mgr.state.Active, mgr.state.Waiting = false, false
+
+			wantVer := "0.3.0"
+			if tc.laterVersion {
+				wantVer = "0.3.1"
+				launcherTestBinary(t, []byte("the program of 0.3.1"))
+				localVersion = wantVer
+			}
+			done, err := a.repairLauncherArtifactFor(project, art, true)
+			if err != nil || done.Version != wantVer {
+				t.Fatalf("pass 2 failed: %+v %v", done, err)
+			}
+			if !mgr.state.Active || !mgr.state.Enabled {
+				t.Fatalf("pass 2 did not bring launcher back: active=%t enabled=%t", mgr.state.Active, mgr.state.Enabled)
+			}
+			if len(unasked) != tc.wantUnaskedPass {
+				t.Fatalf("pass 2 emitted extra unasked notice: got %d, want %d: %+v", len(unasked), tc.wantUnaskedPass, unasked)
+			}
+		})
+	}
+}
+
+// On Windows, launcherPruneTempFiles checks file ownership, DACL, and hard links
+// through platform.CheckPath. Verify that stale vecnet temp files are removed on
+// both upgrade and steady-state repairs while recent, unrelated, hard-linked, and
+// non-private files are left alone.
+func TestLauncherWindowsRepairPrunesStaleTempFiles(t *testing.T) {
+	localPolicyVersion(t, "0.2.8")
+	_, a, _, project, art := launcherWindowsRepairFixture(t, false, false)
+	localVersion = "0.3.0"
+
+	managedDir := filepath.Dir(art.Path)
+	historyDir := filepath.Join(managedDir, "repair-history")
+	if err := platform.MkdirAll(historyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	recentTime := time.Now().Add(-30 * time.Minute)
+	writePrivate := func(dir, name string, when time.Time) string {
+		t.Helper()
+		root, err := launcherOpenDir(dir, dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = launcherDurableWrite(root, name, []byte("tmp"), 0o600)
+		root.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, name)
+		if err := os.Chtimes(p, when, when); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	staleManaged := writePrivate(managedDir, ".vecnet-managed-0123456789abcdef01234567", oldTime)
+	staleLegacy := writePrivate(managedDir, ".managed-fedcba9876543210fedcba98", oldTime)
+	staleHist := writePrivate(historyDir, ".vecnet-immutable-0123456789abcdef01234567", oldTime)
+	staleHistLegacy := writePrivate(historyDir, ".immutable-fedcba9876543210fedcba98", oldTime)
+
+	recent := writePrivate(managedDir, ".vecnet-managed-111111111111111111111111", recentTime)
+	userDot := writePrivate(managedDir, ".user-note", oldTime)
+	badHex := writePrivate(managedDir, ".vecnet-managed-short", oldTime)
+
+	hardSrc := writePrivate(managedDir, "hard-target.txt", oldTime)
+	hardLink := filepath.Join(managedDir, ".vecnet-managed-777777777777777777777777")
+	if err := os.Link(hardSrc, hardLink); err != nil {
+		t.Fatalf("os.Link: %v", err)
+	}
+	if err := os.Chtimes(hardLink, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	openFile := writePrivate(managedDir, ".vecnet-managed-888888888888888888888888", oldTime)
+	launcherTestOpenToAll(t, openFile)
+	if err := os.Chtimes(openFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	done, err := a.repairLauncherArtifactFor(project, art, true)
+	if err != nil || done.Version != "0.3.0" {
+		t.Fatalf("upgrade repair failed: %+v %v", done, err)
+	}
+	for _, p := range []string{staleManaged, staleLegacy, staleHist, staleHistLegacy} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Errorf("stale temp not removed on upgrade: %s (%v)", p, err)
+		}
+	}
+	for _, p := range []string{recent, userDot, badHex, hardSrc, hardLink, openFile} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("protected file was removed on Windows: %s (%v)", p, err)
+		}
+	}
+
+	// Steady-state repair (current == target) also prunes stale vecnet temp files.
+	staleSteady := writePrivate(managedDir, ".vecnet-managed-999999999999999999999999", oldTime)
+	if _, err := a.repairLauncherArtifactFor(project, done, true); err != nil {
+		t.Fatalf("steady-state repair failed: %v", err)
+	}
+	if _, err := os.Lstat(staleSteady); !os.IsNotExist(err) {
+		t.Fatalf("stale temp not removed on steady-state repair: %s (%v)", staleSteady, err)
+	}
+}
+
+// On Windows, repair --status (text and --json) drops stopped-launcher notes
+// (both enabled-not-running and stopped-while-pending) once the task is active
+// and not waiting to retry, keeps them while waiting or when Inspect fails, and
+// leaves legacy 0.3.1 reports without the structured field unchanged.
+func TestLauncherWindowsRepairStatusOmitsActiveLauncherNotes(t *testing.T) {
+	statusRun := func(t *testing.T, a *app, asJSON bool) (string, error) {
+		t.Helper()
+		var out, errs bytes.Buffer
+		w := *a
+		w.stdout, w.stderr, w.json = &out, &errs, asJSON
+		err := w.cmdLocalRepair([]string{"--status"})
+		return out.String(), err
+	}
+
+	for _, tc := range []struct {
+		name      string
+		wasActive bool
+		wantNote  string
+	}{
+		{"enabled_not_running", false, "is enabled but not running; it starts at the next logon"},
+		{"stopped_while_pending", true, "stays stopped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			localPolicyVersion(t, "0.2.8")
+			_, a, manager, _, _ := launcherWindowsRepairFixture(t, tc.wasActive, true)
+			a.localLauncherTasks = func(context.Context) ([]string, error) {
+				return []string{manager.state.Definition.Name}, nil
+			}
+			localVersion = "0.2.9"
+			if tc.wasActive {
+				manager.failRegister = true
+				if err := a.cmdLocalRepair([]string{"--yes"}); err == nil || !strings.Contains(err.Error(), "injected registration failure") {
+					t.Fatalf("expected failRegister to leave pending repair, got: %v", err)
+				}
+				manager.failRegister, manager.state.Active = false, false
+			}
+			if err := a.cmdLocalRepair([]string{"--background"}); err != nil {
+				t.Fatalf("repair failed: %v", err)
+			}
+			savedBefore, err := a.readLocalState("repair-status.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// While inactive, both text and JSON --status show the note.
+			for _, asJSON := range []bool{false, true} {
+				out, err := statusRun(t, a, asJSON)
+				if err != nil || !strings.Contains(out, tc.wantNote) || !strings.Contains(out, "launcher install --write --start") {
+					t.Fatalf("inactive json=%t err=%v:\n%s", asJSON, err, out)
+				}
+			}
+
+			// While active but Waiting (retrying after an error -> activating), keep the note.
+			manager.state.Active, manager.state.Waiting = true, true
+			for _, asJSON := range []bool{false, true} {
+				out, err := statusRun(t, a, asJSON)
+				if err != nil || !strings.Contains(out, tc.wantNote) {
+					t.Fatalf("waiting json=%t dropped note (err=%v):\n%s", asJSON, err, out)
+				}
+			}
+
+			// When looking at the task fails, keep the note.
+			prevCtl := newLauncherTaskController
+			newLauncherTaskController = func(*app) (launcherTaskController, error) {
+				return nil, errors.New("task scheduler unavailable")
+			}
+			for _, asJSON := range []bool{false, true} {
+				out, err := statusRun(t, a, asJSON)
+				if err != nil || !strings.Contains(out, tc.wantNote) {
+					t.Fatalf("inspect error json=%t dropped note (err=%v):\n%s", asJSON, err, out)
+				}
+			}
+			newLauncherTaskController = prevCtl
+
+			// The same when the inspection itself fails, whatever state comes with the error.
+			manager.state.Active, manager.state.Waiting, manager.inspectErr = true, false, errors.New("inspection failed")
+			for _, asJSON := range []bool{false, true} {
+				manager.calls = nil
+				out, err := statusRun(t, a, asJSON)
+				if err != nil || !strings.Contains(out, tc.wantNote) {
+					t.Fatalf("failed inspection json=%t dropped note (err=%v):\n%s", asJSON, err, out)
+				}
+				if len(manager.calls) == 0 {
+					t.Fatalf("failed inspection json=%t: --status did not look at the task", asJSON)
+				}
+			}
+			manager.inspectErr = nil
+
+			// Once the task is active and not waiting, drop the note without modifying
+			// repair-status.json or calling Register/Restart.
+			manager.state.Active, manager.state.Waiting, manager.calls = true, false, nil
+			for _, asJSON := range []bool{false, true} {
+				out, err := statusRun(t, a, asJSON)
+				if err != nil || strings.Contains(out, tc.wantNote) || strings.Contains(out, "launcher install --write --start") {
+					t.Fatalf("active json=%t kept stale note (err=%v):\n%s", asJSON, err, out)
+				}
+				if asJSON {
+					var got localRepairReport
+					if err := json.Unmarshal([]byte(out), &got); err != nil {
+						t.Fatalf("decode json: %v\n%s", err, out)
+					}
+					if got.State != "ready" {
+						t.Fatalf("state=%q, want ready", got.State)
+					}
+				}
+			}
+			savedAfter, err := a.readLocalState("repair-status.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(savedBefore, savedAfter) {
+				t.Fatalf("--status modified repair-status.json:\nbefore: %s\nafter:  %s", savedBefore, savedAfter)
+			}
+			for _, call := range manager.calls {
+				if !strings.HasPrefix(call, "inspect ") {
+					t.Fatalf("--status invoked non-read-only task call: %q", call)
+				}
+			}
+		})
+	}
+
+	t.Run("legacy_031_report_without_field_kept_when_active", func(t *testing.T) {
+		localPolicyVersion(t, "0.2.8")
+		_, a, manager, _, _ := launcherWindowsRepairFixture(t, true, true)
+		legacyReason := "launcher launcher is enabled but not running; it starts at the next logon; to start it now, run vecnet --net launcher launcher install --write --start"
+		legacy := fmt.Sprintf(`{"state":"ready","reason":%q,"version":"0.2.8","attempted_at":%q}`, legacyReason, time.Now().UTC().Format(time.RFC3339Nano))
+		if err := a.writeLocalState("repair-status.json", []byte(legacy)); err != nil {
+			t.Fatal(err)
+		}
+		manager.calls = nil
+		for _, asJSON := range []bool{false, true} {
+			out, err := statusRun(t, a, asJSON)
+			if err != nil || !strings.Contains(out, legacyReason) {
+				t.Fatalf("legacy json=%t dropped note (err=%v):\n%s", asJSON, err, out)
+			}
+		}
+		if len(manager.calls) != 0 {
+			t.Fatalf("legacy report without field invoked task scheduler: %v", manager.calls)
+		}
+	})
 }

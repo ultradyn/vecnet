@@ -161,7 +161,8 @@ if (kind === 'prepare-go') {
   }else{
     partition([],group,nodeGroups);
     const timings=JSON.parse(await readFile(new URL('./node-timings.json',import.meta.url),'utf8'));
-    const tasks=planNode(all,timings.profiles[process.platform==='win32'?'windows':'linux'])[group];
+    const platform=process.platform==='win32'?'windows':'linux';
+    const tasks=planNode(all,timings.profiles[platform],{platform})[group];
     console.log(`node group=${group}/${nodeGroups} tasks=${tasks.length} discoveredFiles=${all.length}`);
     await bounded(tasks,async task=>{
       const started=performance.now();

@@ -32,8 +32,13 @@ const (
 	// which must not find it a few seconds too young.
 	launcherDeferredFile = "repair-deferred.json"
 	launcherDeferral     = 9 * time.Minute
-	// A launcher that never says how many sessions it has is not waited for longer.
+	// A launcher that never says how many sessions it has is not waited for longer
+	// within one process, nor longer than launcherUnknownCap across restarts.
 	launcherUnknownLimit = 24 * time.Hour
+	launcherUnknownCap   = 72 * time.Hour
+	// launcherUnaskedCapPrefix marks intent.Unasked when the 72-hour cross-restart
+	// cap forced the restart, without adding a new JSON field to repair-pending.json.
+	launcherUnaskedCapPrefix = "72 hours across restarts: "
 )
 
 var (
@@ -389,8 +394,28 @@ type launcherDeferred struct {
 	Target   string    `json:"target"` // hash of the record that the upgrade makes
 	Sessions int       `json:"sessions"`
 	Why      string    `json:"why,omitempty"` // the number is not known
-	// Since is when the number was first not known, through all versions since then.
+	// Since is when the number was first not known for this process.
 	Since time.Time `json:"since,omitzero"`
+	// FirstSince is when this upgrade first waited for an unknown number, across
+	// restarts of the launcher. Records without it count from Since.
+	FirstSince time.Time `json:"first_since,omitzero"`
+	// PID and ProcessStart identify the launcher process this deferral belongs to.
+	// Records from earlier versions (and Windows, where the manager does not report
+	// a PID) omit these fields and count as before. Only a build of master without
+	// this lane reads a file with these fields as absent (DisallowUnknownFields),
+	// and then it starts a new waiting time.
+	PID          int    `json:"pid,omitempty"`
+	ProcessStart string `json:"process_start,omitempty"`
+}
+
+func (d launcherDeferred) deadline() time.Time {
+	until := d.Since.Add(launcherUnknownLimit)
+	if !d.FirstSince.IsZero() {
+		if cap := d.FirstSince.Add(launcherUnknownCap); cap.Before(until) {
+			until = cap
+		}
+	}
+	return until
 }
 
 func launcherReadDeferral(root *launcherRoot) (d launcherDeferred, ok bool) {
@@ -398,41 +423,75 @@ func launcherReadDeferral(root *launcherRoot) (d launcherDeferred, ok bool) {
 	return d, err == nil && launcherDecode(raw, &d) == nil && d.Schema == 1
 }
 
-func launcherStillDeferred(root *launcherRoot, target []byte) error {
+func launcherDeferralMatchesProcess(d launcherDeferred, pid int, start string) bool {
+	// Legacy records without a PID (and Windows, where the manager does not report
+	// a PID) apply without process matching.
+	if d.PID == 0 || pid == 0 {
+		return true
+	}
+	return d.PID == pid && d.ProcessStart == start
+}
+
+func launcherStillDeferred(root *launcherRoot, target []byte, pid int, start string) error {
 	d, ok := launcherReadDeferral(root)
-	if !ok || d.Target != launcherHash(target) {
+	if !ok || d.Target != launcherHash(target) || !launcherDeferralMatchesProcess(d, pid, start) {
 		return nil
 	}
-	if age := time.Since(d.At); age < 0 || age >= launcherDeferral {
+	now := time.Now()
+	if age := now.Sub(d.At); age < 0 || age >= launcherDeferral {
 		return nil
 	}
-	return &launcherDeferredError{d.Sessions, d.Why, d.Since.Add(launcherUnknownLimit)}
+	if d.Since.After(now) || d.FirstSince.After(now) {
+		return nil
+	}
+	return &launcherDeferredError{d.Sessions, d.Why, d.deadline()}
 }
 
 // launcherDefer puts an automatic upgrade off, unless the launcher says that a
-// restart ends nothing. overdue is set when it has not said anything of use for so
-// long that the upgrade goes on. No pass may have looked in between, so an old
-// number counts too: the launcher was not silent before that.
-func launcherDefer(root *launcherRoot, target []byte, says launcherSays) (overdue bool, err error) {
+// restart ends nothing. overdue is launcherUnknownLimit or launcherUnknownCap when
+// it has not said anything of use for so long that the upgrade goes on. No pass
+// may have looked in between, so an old number counts too: the launcher was not
+// silent before that.
+func launcherDefer(root *launcherRoot, target []byte, says launcherSays, pid int, start string) (overdue time.Duration, err error) {
 	if says.sessions == 0 && says.why == "" {
-		return false, nil
+		return 0, nil
 	}
 	now := time.Now().UTC()
-	d := launcherDeferred{Schema: 1, At: now, Target: launcherHash(target), Sessions: says.sessions}
+	d := launcherDeferred{Schema: 1, At: now, Target: launcherHash(target), Sessions: says.sessions, PID: pid, ProcessStart: start}
 	if says.sessions < 0 || says.age > 0 || says.sessions == 0 {
-		d.Sessions, d.Why, d.Since = -1, says.why, now
-		if last, ok := launcherReadDeferral(root); ok && !last.Since.IsZero() && !last.Since.After(now) {
-			d.Since = last.Since
-			if spoke := now.Add(-says.age); says.age > 0 && spoke.After(d.Since) {
+		d.Sessions, d.Why, d.Since, d.FirstSince = -1, says.why, now, now
+		if last, ok := launcherReadDeferral(root); ok {
+			first := last.FirstSince
+			if first.IsZero() {
+				first = last.Since
+			}
+			if !first.IsZero() && !first.After(now) {
+				d.FirstSince = first
+			}
+			if !last.Since.IsZero() && !last.Since.After(now) && launcherDeferralMatchesProcess(last, pid, start) {
+				d.Since = last.Since
+			}
+			if d.Since.Before(d.FirstSince) {
+				d.FirstSince = d.Since
+			}
+		}
+		if spoke := now.Add(-says.age); says.age > 0 {
+			if spoke.After(d.Since) {
 				d.Since = spoke
+			}
+			if spoke.After(d.FirstSince) {
+				d.FirstSince = spoke
 			}
 		}
 		if now.Sub(d.Since) >= launcherUnknownLimit {
-			return true, nil
+			return launcherUnknownLimit, nil
+		}
+		if now.Sub(d.FirstSince) >= launcherUnknownCap {
+			return launcherUnknownCap, nil
 		}
 	}
 	if err := launcherAtomicWrite(root, launcherDeferredFile, launcherManagedJSON(d)); err != nil {
-		return false, err
+		return 0, err
 	}
-	return false, &launcherDeferredError{d.Sessions, d.Why, d.Since.Add(launcherUnknownLimit)}
+	return 0, &launcherDeferredError{d.Sessions, d.Why, d.deadline()}
 }

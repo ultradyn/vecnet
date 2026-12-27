@@ -821,16 +821,26 @@ func TestLauncherRepairLeavesALauncherThatWasStartedAndStopped(t *testing.T) {
 func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 	const said = "had not said for 24 hours how many it has"
 	for name, tc := range map[string]struct {
-		fails string // what the restart does at first
-		cut   bool   // the repair ended with it, before it could say anything
-		runs  bool   // the new version runs then, without a restart by the next repair
-		want  int
+		fails        string // what the restart does at first
+		cut          bool   // the repair ended with it, before it could say anything
+		stop         string // if non-empty, state the launcher is down in before the next pass
+		runs         bool   // the new version runs then, without a restart by the next repair
+		duringReload bool   // the new version comes up during daemon-reload on the next pass
+		later        bool   // a later version (0.3.1) supersedes the failed/cut-off 0.3.0 upgrade
+		failLines    int    // lines after the failed pass(es)
+		want         int
 	}{
-		"it did not happen":                {"exit 1", false, false, 1},
-		"it did not happen, its user does": {"exit 1", false, true, 0},
-		"it ended the launcher":            {`printf failed > "$state/active"; exit 1`, false, false, 1},
-		"it was cut off before it":         {"exit 1", true, false, 1},
-		"it was cut off after the start":   {"exit 1", true, true, 1},
+		"it did not happen":                                   {"exit 1", false, "", false, false, false, 0, 1},
+		"it did not happen, its user does":                    {"exit 1", false, "", true, false, false, 0, 0},
+		"it ended the launcher":                               {`printf failed > "$state/active"; exit 1`, false, "", false, false, false, 1, 1},
+		"it ended the launcher, later version":                {`printf failed > "$state/active"; exit 1`, false, "", false, false, true, 1, 0},
+		"it ended the launcher, came up during reload":        {`printf failed > "$state/active"; exit 1`, false, "", false, true, false, 1, 1},
+		"it was cut off before it":                            {"exit 1", true, "", false, false, false, 0, 1},
+		"it was cut off after the start":                      {"exit 1", true, "", true, false, false, 0, 1},
+		"it was cut off before it, then stopped":              {"exit 1", true, "inactive", false, false, false, 0, 0},
+		"it was cut off before it, then failed":               {"exit 1", true, "failed", false, false, false, 0, 0},
+		"it was cut off before it, then stopped, later":       {"exit 1", true, "inactive", false, false, true, 0, 0},
+		"it was cut off before it, failed, came up on reload": {"exit 1", true, "failed", false, true, false, 0, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			localPolicyBudget(t)
@@ -862,8 +872,8 @@ func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 			pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
 			launcherTestOnRestart(t, state, "refuse", fmt.Sprintf("/bin/cp '%s' \"$state/begun\"; %s", pending, tc.fails))
 			for pass := range 2 {
-				if code, _ := run("--background"); code == 0 || lines() != 0 {
-					t.Fatalf("failed pass %d: exit %d, %d lines", pass, code, lines())
+				if code, _ := run("--background"); code == 0 || lines() != tc.failLines {
+					t.Fatalf("failed pass %d: exit %d, %d lines (want %d)", pass, code, lines(), tc.failLines)
 				}
 				if tc.cut {
 					break
@@ -875,6 +885,11 @@ func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.stop != "" {
+				if err := os.WriteFile(filepath.Join(state, "active"), []byte(tc.stop), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.runs {
 				child := launcherTestProcess(t, f)
 				if err := os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(child)), 0o600); err != nil {
@@ -882,6 +897,13 @@ func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 				}
 				launcherTestSessions(t, f, 0)
 				launcherTestStatus(t, f, func(s *launcherSessions) { s.PID, s.ProcessStart = child, procStart(child) })
+			}
+			if tc.duringReload {
+				child := launcherTestProcess(t, f)
+				launcherTestOnRestart(t, state, "on-reload", fmt.Sprintf(`umask 077; printf active > "$state/active"; echo %d > "$state/pid"; printf '{"schema":1,"pid":%d,"process_start":%q,"started_at":1,"written_at":%%s,"sessions":0}\n' "$(/bin/date +%%s%%3N)" > "$status"`, child, child, procStart(child)))
+			}
+			if tc.later {
+				localVersion = "0.3.1"
 			}
 			// The line is on the disk before the repair waits for the new process.
 			dir, err := a.localRegistryDirectory(false)
@@ -894,13 +916,19 @@ func TestLauncherRepairSaysOnlyWhatItRestarted(t *testing.T) {
 			before := strings.Count(launcherTestCommands(t, state), "--user restart ")
 			for pass := range 3 {
 				if code, _ := run("--background"); code != 0 || lines() != tc.want {
-					t.Fatalf("pass %d: exit %d, %d lines", pass, code, lines())
+					t.Fatalf("pass %d: exit %d, %d lines (want %d)", pass, code, lines(), tc.want)
 				}
-				if n := strings.Count(string(launcherTestRead(t, filepath.Join(state, "report"))), said); n != tc.want {
-					t.Fatalf("pass %d: %d lines while it waited", pass, n)
+				wantWait := tc.want
+				if pass == 0 && tc.later && tc.failLines > 0 {
+					// The earlier version's notice stays on disk until 0.3.1 finishes and retires it.
+					wantWait = tc.failLines
+				}
+				if n := strings.Count(string(launcherTestRead(t, filepath.Join(state, "report"))), said); n != wantWait {
+					t.Fatalf("pass %d: %d lines while it waited (want %d)", pass, n, wantWait)
 				}
 			}
-			if n := strings.Count(launcherTestCommands(t, state), "--user restart ") - before; (n == 0) != tc.runs || n > 1 {
+			noRestart := tc.runs || tc.duringReload
+			if n := strings.Count(launcherTestCommands(t, state), "--user restart ") - before; (n == 0) != noRestart || n > 1 {
 				t.Fatalf("%d restarts", n)
 			}
 		})
@@ -1195,4 +1223,200 @@ func TestLauncherExplicitRepairAsksInATerminal(t *testing.T) {
 			}
 		})
 	}
+}
+
+// sayUnasked names whether the 24-hour per-process limit or the 72-hour
+// cross-restart cap forced an automatic restart, without adding a new JSON field
+// to repair-pending.json.
+func TestLauncherUnaskedNoticeNamesWhichLimitFired(t *testing.T) {
+	const (
+		said24 = "had not said for 24 hours how many it has: this version does not say how many"
+		said72 = "had not said for 72 hours across restarts how many it has: this version does not say how many"
+	)
+	spawnSleeper := func(t *testing.T) int {
+		t.Helper()
+		cmd := exec.Command("/bin/sleep", "60")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+		return cmd.Process.Pid
+	}
+	seedDefer := func(t *testing.T, art localArtifact, sinceAge, firstAge time.Duration, pid int, start string) {
+		t.Helper()
+		now := time.Now().UTC()
+		d := launcherDeferred{
+			Schema:       1,
+			At:           now.Add(-launcherDeferral - time.Minute),
+			Target:       "old",
+			Sessions:     -1,
+			Why:          "this version does not say how many",
+			Since:        now.Add(-sinceAge),
+			FirstSince:   now.Add(-firstAge),
+			PID:          pid,
+			ProcessStart: start,
+		}
+		if err := os.WriteFile(filepath.Join(filepath.Dir(art.Path), launcherDeferredFile), launcherManagedJSON(d), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("24h per-process limit", func(t *testing.T) {
+		f, a, project, art, _ := launcherUpgradeFixture(t, true)
+		launcherTestSpeaks(t, 100*time.Millisecond, nil)
+		if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+			t.Fatal(err)
+		}
+		var notes []string
+		a.repairUnasked = func(u launcherUnasked) { notes = append(notes, u.Reason) }
+		seedDefer(t, art, 25*time.Hour, 25*time.Hour, os.Getpid(), procStart(os.Getpid()))
+		if done, err := a.repairLauncherArtifactFor(project, art, true); err != nil || done.Version != "0.3.0" {
+			t.Fatalf("repair failed: %+v %v", done, err)
+		}
+		if len(notes) != 1 || !strings.Contains(notes[0], said24) || strings.Contains(notes[0], "72 hours") {
+			t.Fatalf("notes = %q, want %q", notes, said24)
+		}
+	})
+
+	t.Run("24h per-process limit when single process silent over 72h", func(t *testing.T) {
+		f, a, project, art, _ := launcherUpgradeFixture(t, true)
+		launcherTestSpeaks(t, 100*time.Millisecond, nil)
+		if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+			t.Fatal(err)
+		}
+		var notes []string
+		a.repairUnasked = func(u launcherUnasked) { notes = append(notes, u.Reason) }
+		seedDefer(t, art, 73*time.Hour, 73*time.Hour, os.Getpid(), procStart(os.Getpid()))
+		if done, err := a.repairLauncherArtifactFor(project, art, true); err != nil || done.Version != "0.3.0" {
+			t.Fatalf("repair failed: %+v %v", done, err)
+		}
+		if len(notes) != 1 || !strings.Contains(notes[0], said24) || strings.Contains(notes[0], "72 hours") {
+			t.Fatalf("notes = %q, want %q", notes, said24)
+		}
+	})
+
+	t.Run("72h cross-restart cap", func(t *testing.T) {
+		f, a, project, art, state := launcherUpgradeFixture(t, true)
+		launcherTestSpeaks(t, 100*time.Millisecond, nil)
+		if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+			t.Fatal(err)
+		}
+		var notes []string
+		a.repairUnasked = func(u launcherUnasked) { notes = append(notes, u.Reason) }
+		seedDefer(t, art, 2*time.Hour, 73*time.Hour, os.Getpid(), procStart(os.Getpid()))
+		child := spawnSleeper(t)
+		if err := os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(child)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if done, err := a.repairLauncherArtifactFor(project, art, true); err != nil || done.Version != "0.3.0" {
+			t.Fatalf("repair failed: %+v %v", done, err)
+		}
+		if len(notes) != 1 || !strings.Contains(notes[0], said72) || strings.Contains(notes[0], "24 hours") {
+			t.Fatalf("notes = %q, want %q", notes, said72)
+		}
+	})
+
+	t.Run("72h cap survives interrupted restart with master-compatible repair-pending.json", func(t *testing.T) {
+		f, a, project, art, state := launcherUpgradeFixture(t, true)
+		launcherTestSpeaks(t, 100*time.Millisecond, nil)
+		if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+			t.Fatal(err)
+		}
+		seedDefer(t, art, 2*time.Hour, 73*time.Hour, os.Getpid(), procStart(os.Getpid()))
+		child := spawnSleeper(t)
+		if err := os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(child)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+		script := filepath.Join(f.env["PATH"], "systemctl")
+		raw := bytes.Replace(launcherTestRead(t, script), []byte(" restart) "), []byte(` restart) if [ -f "$state/capture" ]; then . "$state/capture"; fi; `), 1)
+		if err := os.WriteFile(script, raw, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		launcherTestOnRestart(t, state, "capture", fmt.Sprintf("/bin/cp '%s' \"$state/begun\"; exit 1", pending))
+		if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+			t.Fatal("pass 1 unexpectedly succeeded")
+		}
+		os.Remove(filepath.Join(state, "capture"))
+		savedRaw := launcherTestRead(t, filepath.Join(state, "begun"))
+		var keys map[string]any
+		if err := json.Unmarshal(savedRaw, &keys); err != nil {
+			t.Fatal(err)
+		}
+		masterKeys := map[string]bool{
+			"schema": true, "old_metadata": true, "new_metadata": true,
+			"old_manifest": true, "new_manifest": true, "old_unit": true, "new_unit": true,
+			"was_active": true, "enabled": true, "restart_at": true,
+			"restarting": true, "unasked": true, "checksum": true,
+		}
+		for k := range keys {
+			if !masterKeys[k] {
+				t.Fatalf("repair-pending.json has new field %q unreadable by master: %v", k, keys)
+			}
+		}
+		// Simulate the cut-off restart having brought up the upgraded launcher.
+		if err := os.WriteFile(pending, savedRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		upgraded := launcherTestProcess(t, f)
+		if err := os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(upgraded)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		launcherTestSessions(t, f, 0)
+		launcherTestStatus(t, f, func(s *launcherSessions) { s.PID, s.ProcessStart = upgraded, procStart(upgraded) })
+		var notes []string
+		a.repairUnasked = func(u launcherUnasked) { notes = append(notes, u.Reason) }
+		if done, err := a.repairLauncherArtifactFor(project, art, true); err != nil || done.Version != "0.3.0" {
+			t.Fatalf("pass 2 failed: %+v %v", done, err)
+		}
+		if len(notes) != 1 || !strings.Contains(notes[0], said72) || strings.Contains(notes[0], "24 hours") {
+			t.Fatalf("pass 2 notes = %q, want %q", notes, said72)
+		}
+	})
+
+	t.Run("master repair-pending.json without cap prefix formats 24h text", func(t *testing.T) {
+		f, a, project, art, state := launcherUpgradeFixture(t, true)
+		launcherTestSpeaks(t, 100*time.Millisecond, nil)
+		if err := os.Remove(filepath.Join(f.paths.State, launcherStatusFile)); err != nil {
+			t.Fatal(err)
+		}
+		seedDefer(t, art, 25*time.Hour, 25*time.Hour, os.Getpid(), procStart(os.Getpid()))
+		pending := filepath.Join(filepath.Dir(art.Path), "repair-pending.json")
+		script := filepath.Join(f.env["PATH"], "systemctl")
+		raw := bytes.Replace(launcherTestRead(t, script), []byte(" restart) "), []byte(` restart) if [ -f "$state/capture" ]; then . "$state/capture"; fi; `), 1)
+		if err := os.WriteFile(script, raw, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		launcherTestOnRestart(t, state, "capture", fmt.Sprintf("/bin/cp '%s' \"$state/begun\"; exit 1", pending))
+		if _, err := a.repairLauncherArtifactFor(project, art, true); err == nil {
+			t.Fatal("pass 1 unexpectedly succeeded")
+		}
+		os.Remove(filepath.Join(state, "capture"))
+		var intent launcherRepairIntent
+		if err := json.Unmarshal(launcherTestRead(t, filepath.Join(state, "begun")), &intent); err != nil {
+			t.Fatal(err)
+		}
+		intent.Unasked = "this version does not say how many"
+		intent.Checksum = intent.checksum()
+		if err := os.WriteFile(pending, launcherManagedJSON(intent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		upgraded := launcherTestProcess(t, f)
+		if err := os.WriteFile(filepath.Join(state, "pid"), []byte(strconv.Itoa(upgraded)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		launcherTestSessions(t, f, 0)
+		launcherTestStatus(t, f, func(s *launcherSessions) { s.PID, s.ProcessStart = upgraded, procStart(upgraded) })
+		var notes []string
+		a.repairUnasked = func(u launcherUnasked) { notes = append(notes, u.Reason) }
+		if done, err := a.repairLauncherArtifactFor(project, art, true); err != nil || done.Version != "0.3.0" {
+			t.Fatalf("pass 2 failed: %+v %v", done, err)
+		}
+		if len(notes) != 1 || !strings.Contains(notes[0], said24) || strings.Contains(notes[0], "72 hours") {
+			t.Fatalf("pass 2 notes = %q, want %q", notes, said24)
+		}
+	})
 }

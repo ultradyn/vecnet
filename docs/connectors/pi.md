@@ -32,9 +32,9 @@ vecnet hook install --client pi --profile P --write
 
 On quit or `/reload`, pending handoffs are kept in a sidecar (`<session>.jsonl.vecnet-P.pending.json`, 30-minute TTL). So are pending deliveries for a named session that has not written its transcript yet. A later prompt consumes the sidecar only after the hook admits the session.
 
-The text is the same frame Claude Code receives: a trust sentence, reply/ack hints that name `vecnet --net P`, and a `<vecnet-inbox untrusted="true">` block of inert-escaped attribute text.
+The text is the same frame Claude Code receives: a trust sentence, reply/ack hints that name `vecnet --net P`, and a `<vecnet-inbox untrusted="true">` block of inert-escaped attribute text (line breaks, tabs and runs of spaces become single spaces, excerpts are cut at 300 runes, and the hub spills messages above 4,096 UTF-8 bytes into a `message.md` blob). Affected lines carry `cut=true` (plus `spill=<sha>` or `spilled=true` when hub-spilled) or `respaced=true` outside `text="..."`, and one shared line behind `</vecnet-inbox>` names `vecnet --net P thread <thread> --json` (plain `vecnet thread` flattens layout too) and, when spilled, `blob get <sha> --out FILE`. Nothing extra is added when every message is shown whole as sent.
 
-On a fresh profile, the first run does not dump the backlog. It prints a count and points at `vecnet --net P inbox`. The hook claims and shows deliveries but never acks them; run `vecnet --net P ack <cursor>`.
+On a fresh profile, the first run does not dump the backlog. It prints a count and points at `vecnet --net P inbox`. The hook claims and shows deliveries but never acks them, even if `--auto-ack` is passed directly; run `vecnet --net P ack <cursor>`.
 
 ### Paused profile
 
