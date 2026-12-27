@@ -327,6 +327,7 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
           if (aborted()) break;
         }
         if (!first && !batch.size && tab.hidden()) {
+          emptyGap = 0;
           await sleep(HIDDEN_MS, signal, tab);
           if (aborted()) break;
         }
@@ -373,8 +374,9 @@ export function createStore({ api, now = Date.now, sleep = waitFor, random = Mat
           if (query.wait) {
             const took = now() - started;
             if (took >= 0 && took < FAST_EMPTY_MS) {
+              if (tab.hidden()) continue;
               emptyGap = emptyGap ? Math.min(emptyGap * 2, EMPTY_MAX_MS) : EMPTY_FIRST_MS;
-              if (!tab.hidden()) await sleep(emptyGap, signal, tab);
+              await sleep(emptyGap, signal, tab);
               continue;
             }
             if (took >= FAST_EMPTY_MS) emptyGap = 0;

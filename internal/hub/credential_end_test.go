@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -405,6 +406,46 @@ func TestAdminWritesEndWithTheirCredential(t *testing.T) {
 			// refused self-rotate case).
 			if r, raw := env.Do(sec, http.MethodGet, "/v1/admin/principals", nil); r.StatusCode != http.StatusOK {
 				t.Fatalf("GET /v1/admin/principals with fresh operator secret = %d %s", r.StatusCode, raw)
+			}
+		})
+	}
+
+	// An avatar from a URL is fetched between the body and the write, which takes a
+	// while: the credential must hold before the fetch and again after it.
+	fetches := 0
+	var duringFetch func() error
+	img := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches++
+		if duringFetch != nil {
+			if err := duringFetch(); err != nil {
+				t.Error(err)
+			}
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(tinyPNG(t))
+	}))
+	defer img.Close()
+	for _, tc := range []struct {
+		name                  string
+		duringBody, duringGet func() error
+		fetches               int
+	}{
+		{"avatar from a URL, rotated during the body", rotateOp, nil, 0},
+		{"avatar from a URL, rotated during the fetch", nil, rotateOp, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fetches, duringFetch = 0, tc.duringGet
+			status, code, body, _ := doMeanwhileRaw(t, env, sec, "PUT", "/v1/admin/peers/"+b+"/avatar", "application/json", nil,
+				[]byte(`{"url":"`+img.URL+`/a.png"}`), tc.duringBody)
+			if status != http.StatusUnauthorized || code != "unauthenticated" {
+				t.Errorf("status = %d %s, want 401 unauthenticated", status, body)
+			}
+			if fetches != tc.fetches {
+				t.Errorf("%d fetches, want %d", fetches, tc.fetches)
+			}
+			if n := count(t, env, stateQuery); n != before {
+				t.Errorf("mutated state: %d != %d", n, before)
+				before = n
 			}
 		})
 	}

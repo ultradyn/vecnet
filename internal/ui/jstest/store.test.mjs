@@ -1126,6 +1126,12 @@ test('hiding the tab or aborting during an empty-poll pause wakes at once and le
   assert.deepEqual(polls[4], { after: 'e1.1', wait: 25 });
   assert.deepEqual(conns, ['live']);
 
+  // The time as a hidden tab ends the ramp: this pause is the first one again.
+  await pass(499);
+  assert.equal(polls.length, 5);
+  await pass(1);
+  assert.equal(polls.length, 6);
+
   controller.abort();
   await running;
   assert.equal(store.conn(), 'stopped');
