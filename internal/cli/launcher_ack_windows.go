@@ -216,10 +216,12 @@ func (c *launcherScheduler) waitForStart(ctx context.Context, before launcherSch
 // The bootstrap runs inside Node, not the scheduled PowerShell host. Ack is
 // emitted only after the entry's module graph loads. It conveys software/process
 // startup, not a hub credential, backend authority, or successful delivery.
+// The rename fails while another program has the old file open.
 const launcherWindowsBootstrap = `import {writeFileSync,renameSync} from 'node:fs';import {pathToFileURL} from 'node:url';
 const d=JSON.parse(Buffer.from(process.env.VECNET_LAUNCHER_BOOTSTRAP,'base64').toString('utf8'));delete process.env.VECNET_LAUNCHER_BOOTSTRAP;
 process.argv=[process.execPath,...d.args.slice(1)];
 await import(pathToFileURL(d.args[1]).href);
 const ack={...d.request,pid:process.pid,host_pid:d.host_pid,host_created:d.host_created,node:process.execPath,entry:d.args[1],config:d.args[4]};
-const tmp=d.ack+'.'+process.pid+'.tmp';writeFileSync(tmp,JSON.stringify(ack),{flag:'wx',mode:0o600});renameSync(tmp,d.ack);
+const tmp=d.ack+'.'+process.pid+'.tmp';writeFileSync(tmp,JSON.stringify(ack),{flag:'wx',mode:0o600});
+for(const end=Date.now()+2000;;)try{renameSync(tmp,d.ack);break;}catch(e){if(!['EPERM','EACCES','EBUSY'].includes(e.code)||Date.now()>end)throw e;await new Promise(r=>setTimeout(r,50));}
 `

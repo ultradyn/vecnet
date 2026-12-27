@@ -89,7 +89,12 @@ await import(pathToFileURL(entry).href);
 const ack = join(home, '.local/share/vecnet-codex/delivery-active.json');
 const tmp = ack + '.' + process.pid + '.tmp';
 writeFileSync(tmp, JSON.stringify({ schema: 1, pid: process.pid, release, node: process.execPath }), { flag: 'wx', mode: 0o600 });
-renameSync(tmp, ack);
+// The rename fails while another program has the old file open.
+for (const end = Date.now() + 2000; ;) {
+ try { renameSync(tmp, ack); break; }
+ catch (e) { if (!['EPERM', 'EACCES', 'EBUSY'].includes(e.code) || Date.now() > end) throw e; }
+ await new Promise(resolve => setTimeout(resolve, 50));
+}
 `
 
 func addPlatformAssets(files map[string][]byte) {

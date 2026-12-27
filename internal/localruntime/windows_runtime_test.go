@@ -538,6 +538,60 @@ func TestWindowsHostEndsWithDeliveryThatDoesNotStart(t *testing.T) {
 	}
 }
 
+// Another program can have the file of the last start open while delivery replaces it:
+// vecnet that checks the start, or a virus scanner.
+func TestWindowsDeliveryStartWhileItsFileIsOpen(t *testing.T) {
+	node, e := exec.LookPath("node.exe")
+	if e != nil {
+		t.Fatal(e)
+	}
+	wr, e := windowsRoot()
+	if e != nil {
+		t.Fatal(e)
+	}
+	for name, tc := range map[string]struct {
+		held   time.Duration
+		starts bool
+	}{"for a moment": {600 * time.Millisecond, true}, "for good": {time.Minute, false}} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			release, ack := filepath.Join(root(home), strings.Repeat("d", 64)), filepath.Join(root(home), "delivery-active.json")
+			for path, text := range map[string]string{filepath.Join(release, "windows-delivery.mjs"): windowsBootstrap, filepath.Join(release, "connectors", "launcher", "src", "codex", "delivery-main.ts"): "", ack: ""} {
+				if e := platform.MkdirAll(filepath.Dir(path), 0700); e != nil {
+					t.Fatal(e)
+				}
+				if e := os.WriteFile(path, []byte(text), 0600); e != nil {
+					t.Fatal(e)
+				}
+			}
+			path, e := windows.UTF16PtrFromString(ack)
+			if e != nil {
+				t.Fatal(e)
+			}
+			handle, e := windows.CreateFile(path, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+			if e != nil {
+				t.Fatal(e)
+			}
+			let := sync.OnceFunc(func() { windows.CloseHandle(handle) })
+			defer let()
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			c := exec.CommandContext(ctx, node, "--disable-warning=ExperimentalWarning", "--experimental-strip-types", filepath.Join(release, "windows-delivery.mjs"), home, wr)
+			c.Dir = release
+			began := time.Now()
+			defer time.AfterFunc(tc.held, let).Stop()
+			out, e := c.CombinedOutput()
+			raw, readErr := os.ReadFile(ack)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if (e == nil) != tc.starts || (len(raw) > 0) != tc.starts {
+				t.Fatalf("after %s: %v, acknowledgement %q: %s", time.Since(began), e, raw, out)
+			}
+		})
+	}
+}
+
 // Only a real Task Scheduler shows that its task goes on between two runs. CI allows
 // 50 s, so the script waits a tenth of a second and not ten.
 func TestWindowsScheduledTaskStartsDeliveryAgain(t *testing.T) {

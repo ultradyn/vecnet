@@ -19,6 +19,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -309,7 +310,7 @@ func TestLauncherWindowsTaskDefinitionIsLiteralAndComplete(t *testing.T) {
 }
 func TestLauncherWindowsInstallPreviewAndExplicitIntent(t *testing.T) {
 	// This existing exclusive root covers cold admission through the real
-	// install's five-second probe. Do not prepare this image in the fixture.
+	// install's own probe. Do not prepare this image in the fixture.
 	f, _, manager, args := launcherWindowsFixture(t, coldLauncherNode)
 	if manager.state.Active || manager.state.Enabled {
 		t.Fatal("implicit install enabled/started task")
@@ -761,6 +762,53 @@ func TestLauncherWindowsReadsTheStartOfARealNode(t *testing.T) {
 	launcherTestOpenToAll(t, path)
 	if _, err := launcherReadStartAck(root, request, def); err == nil || !strings.Contains(err.Error(), "accessible to another Windows user") {
 		t.Fatalf("a start that everyone can write: %v", err)
+	}
+}
+
+// Another program can have the file of the last start open while the launcher replaces
+// it: vecnet that reads it, or a virus scanner.
+func TestLauncherWindowsStartWhileItsFileIsOpen(t *testing.T) {
+	f := newLauncherFixture(t, "launcher")
+	node, err := launcherFixtureNode(f.env["HOME"], preparedLauncherNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		held   time.Duration
+		starts bool
+	}{"for a moment": {600 * time.Millisecond, true}, "for good": {time.Minute, false}} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			entry, ack := filepath.Join(dir, "entry.mjs"), filepath.Join(dir, "launcher-active.json")
+			for _, path := range []string{entry, ack} {
+				if err := os.WriteFile(path, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path, err := windows.UTF16PtrFromString(ack)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handle, err := windows.CreateFile(path, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			release := sync.OnceFunc(func() { windows.CloseHandle(handle) })
+			defer release()
+			boot := base64.StdEncoding.EncodeToString(launcherManagedJSON(map[string]any{"args": []string{"", entry, "run", "--config", "config.json"}, "request": map[string]any{}, "host_pid": 1, "host_created": "1", "ack": ack}))
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, node, "--input-type=module", "--eval", launcherWindowsBootstrap)
+			cmd.Env = launcherTaskEnvironment(map[string]string{"HOME": dir, "USERPROFILE": dir, "PATH": filepath.Dir(node), "VECNET_LAUNCHER_BOOTSTRAP": boot})
+			cmd.Dir = dir
+			began := time.Now()
+			defer time.AfterFunc(tc.held, release).Stop()
+			out, err := cmd.CombinedOutput()
+			raw := launcherTestRead(t, ack)
+			if (err == nil) != tc.starts || (len(raw) > 0) != tc.starts {
+				t.Fatalf("after %s: %v, acknowledgement %q: %s", time.Since(began), err, raw, out)
+			}
+		})
 	}
 }
 
@@ -1744,7 +1792,7 @@ func TestLauncherWindowsKnowsEveryReleasedHost(t *testing.T) {
 	// Every text that a release has registered, oldest first, and then the current one.
 	released := []string{
 		"45f04ae3fb1d468f19165d5e7b64d0ef9d4241de45cb7f4db91eca719f59baa5", // 0.2.5 to 0.3.0
-		"cd1e48e1723dc83ef134578e289fc4d591daa609e3731e9014b7197e6341b658", // starts the launcher again
+		"3d8ea6dfc90df0b06b005431d137c8dee3c6bfee2f88b7978d4cb760087b0523", // starts the launcher again
 	}
 	if got := launcherHash([]byte(launcherTestEarlierHost(t))); got != released[0] {
 		t.Fatalf("the fixture is not what 0.2.5 registered: %s", got)

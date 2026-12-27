@@ -537,6 +537,10 @@ func (a *app) launcherHintRestart(root *launcherRoot) {
 	}
 }
 
+// launcherNodeLimit is for node --version. The first start of a node.exe that Windows
+// has not seen before has taken over 5 s.
+var launcherNodeLimit = 15 * time.Second
+
 func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
 		return usageErr("launcher install requires Linux/systemd or Windows Task Scheduler")
@@ -623,7 +627,7 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 		}
 		defer releaseBin()
 	}
-	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(a.ctx, launcherNodeLimit)
 	defer cancel()
 	probeStart := time.Now()
 	version, err := launcherNodeOutput(ctx, node)
@@ -632,13 +636,13 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	// context first: CommandContext commonly reports a killed process instead
 	// of the deadline that killed it. Never include arbitrary command output.
 	if cause := ctx.Err(); cause != nil {
-		reason := "timed out"
+		reason, again := "timed out", "; the first start of a new Node can be slow, so run the same command again"
 		if errors.Is(a.ctx.Err(), context.Canceled) {
-			reason = "canceled"
+			reason, again = "canceled", ""
 		} else if errors.Is(a.ctx.Err(), context.DeadlineExceeded) {
-			reason = "caller deadline exceeded"
+			reason, again = "caller deadline exceeded", ""
 		}
-		return fmt.Errorf("launcher Node --version probe %s after %s: %w", reason, probeElapsed, cause)
+		return fmt.Errorf("launcher Node --version probe %s after %s: %w%s", reason, probeElapsed, cause, again)
 	}
 	if err != nil {
 		var exitErr *exec.ExitError
