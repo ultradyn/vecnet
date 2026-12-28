@@ -21,15 +21,19 @@ await mkdir(path.join(cwd, 'dist'));
 for (const name of ['SHA256SUMS', tarball]) await writeFile(path.join(cwd, 'dist', name), name);
 
 // GitHub in memory. fault.at counts the calls from 1: that call takes fault.ms, or it
-// fails, before its effect, in the middle of it or after it.
-function release({ state = 'pending', npmTag = 'latest', releases = [], fault = {}, runDeadline } = {}) {
-  const github = structuredClone([{ tag_name: 'v0.1.0', draft: false, body: '', assets: [] }, ...releases]);
+// fails, before its effect, in the middle of it or after it. Before call number
+// meanwhile.at somebody else changes the release.
+function release({ state = 'pending', npmTag = 'latest', releases = [], newer = 0, fault = {}, meanwhile = {}, runDeadline } = {}) {
+  const others = ['v0.1.0', 'v0.1.10', 'v0.1.1-rc.1', ...Array.from({ length: newer }, (_, i) => `v1.0.${i}`)];
+  const github = structuredClone([...others.map(name => ({ tag_name: name, draft: false, body: '', assets: [] })), ...releases]);
   const calls = [], out = { log: '', summary: '' };
   const start = 1_000_000;
   let clock = start;
   const value = (args, flag) => args[args.indexOf(flag) + 1];
   const gh = (args, ms) => {
     calls.push(args);
+    assert.ok(ms > 0, 'a command without time must not start');
+    if (calls.length === meanwhile.at) meanwhile.change(github.find(item => item.tag_name === tag));
     const faulty = calls.length === fault.at;
     const takes = faulty && fault.ms ? fault.ms : 300;
     const error = takes > ms ? new Slow('gh took too long') : faulty && !fault.ms ? new Error('HTTP 502') : undefined;
@@ -43,7 +47,8 @@ function release({ state = 'pending', npmTag = 'latest', releases = [], fault = 
   };
   const effectsOf = args => {
     const [command, action, name] = args;
-    if (command === 'api' && action === 'repos/{owner}/{repo}/releases?per_page=100') return [() => JSON.stringify(github)];
+    const page = command === 'api' && /^repos\/\{owner\}\/\{repo\}\/releases\?per_page=100&page=(\d+)$/.exec(action)?.[1];
+    if (page) return [() => JSON.stringify(github.slice((page - 1) * 100, page * 100))];
     if (command === 'api') {
       assert.deepEqual(args, ['api', '--method', 'POST', 'repos/{owner}/{repo}/releases/generate-notes', '-f', `tag_name=${tag}`]);
       return [() => JSON.stringify({ name: tag, body: generated })];
@@ -61,17 +66,23 @@ function release({ state = 'pending', npmTag = 'latest', releases = [], fault = 
       ];
     };
     const files = args.filter(arg => arg.startsWith('dist/'));
+    const url = () => `https://github.example/releases/${tag}\n`;
     if (action === 'create') {
       assert.ok(args.includes('--draft') && args.includes('--verify-tag') && value(args, '--title') === tag);
-      return [() => { github.push({ tag_name: tag, draft: true, prerelease: args.includes('--prerelease'), body: value(args, '--notes'), assets: [] }); }, ...files.flatMap(put)];
+      return [() => { github.push({ tag_name: tag, draft: true, prerelease: args.includes('--prerelease'), body: value(args, '--notes'), assets: [] }); }, ...files.flatMap(put), url];
     }
-    if (action === 'upload') return files.flatMap(put);
+    if (action === 'upload') { assert.ok(files.length); return files.flatMap(put); }
     assert.equal(action, 'edit');
-    return [() => { target().body = value(args, '--notes'); target().draft = !args.includes('--draft=false'); }];
+    return [() => {
+      target().body = value(args, '--notes');
+      if (args.includes('--draft')) target().draft = true;
+      if (args.includes('--draft=false')) target().draft = false;
+      return url();
+    }];
   };
   let error;
   try {
-    githubRelease({ tag, tarball, npmTag, state, repo: 'owner/repo', runDeadline: runDeadline && start + runDeadline }, {
+    githubRelease({ tag, tarball, npmTag, state, repo: 'owner/repo', run: '77', runDeadline: runDeadline && start + runDeadline }, {
       cwd, gh, now: () => clock, log: text => { out.log += `${text}\n`; }, summary: text => { out.summary += text; },
     });
   } catch (caught) { error = caught; }
@@ -82,9 +93,10 @@ const has = (item, name) => item.assets.some(found => found.name === name && fou
 const names = calls => calls.map(args => args[0] === 'api' ? args.at(-1).split('/').at(-1) : args[1]);
 
 test('pending npm upload creates a clearly described draft with tested assets', () => {
-  const { error, releases: [item], calls, summary } = release();
+  const { error, releases: [item], calls, log, summary } = release();
   assert.ifError(error);
-  assert.deepEqual(names(calls), ['releases?per_page=100', `tag_name=${tag}`, 'create', 'upload', 'edit']);
+  assert.match(log, /^https:\/\/github\.example\/releases\/v0\.1\.1$/m);
+  assert.deepEqual(names(calls), ['releases?per_page=100&page=1', `tag_name=${tag}`, 'create', 'upload', 'edit']);
   assert.ok(item.draft && has(item, tarball) && has(item, 'SHA256SUMS'));
   assert.match(item.body, /not yet verified visible/);
   assert.match(item.body, /Do not republish/);
@@ -99,7 +111,7 @@ test('verified npm upload publishes the release only after its package is there'
     assert.ifError(error);
     assert.equal(releases.length, 1);
     assert.deepEqual({ ...releases[0], assets: names(calls) }, { tag_name: tag, draft: false, prerelease: npmTag === 'next', body: generated,
-      assets: ['releases?per_page=100', `tag_name=${tag}`, 'create', 'upload', 'edit'] });
+      assets: ['releases?per_page=100&page=1', `tag_name=${tag}`, 'create', 'upload', 'edit'] });
     assert.ok(has(releases[0], tarball) && has(releases[0], 'SHA256SUMS'));
   }
 });
@@ -113,9 +125,9 @@ test('an upload that takes too long leaves a draft that says so, and a warning',
     assert.ok(item.draft && !has(item, tarball));
     assert.match(item.body, /^This draft is not finished, and vecnet-0\.1\.1\.tgz may be missing here\. .*do not republish/);
     assert.ok(item.body.endsWith(releases.length ? 'my notes' : generated));
-    assert.match(log, /^::warning /);
-    assert.match(summary, /gh release upload v0\.1\.1 dist\/vecnet-0\.1\.1\.tgz --clobber --repo owner\/repo\n/);
-    assert.equal(ms, 12_500);
+    assert.match(log, /^::warning /m);
+    assert.match(summary, /gh run download 77 --repo owner\/repo --name npm-release --dir dist\ngh release upload v0\.1\.1 dist\/SHA256SUMS dist\/vecnet-0\.1\.1\.tgz --clobber --repo owner\/repo\n/);
+    assert.equal(ms, 12_000);
   }
 });
 
@@ -130,7 +142,7 @@ test('whatever call fails or hangs, no release is public without its package and
       const result = release({ state, releases, runDeadline, fault: { at, when, ms } });
       const message = JSON.stringify({ state, kind, runDeadline, at, when, ms, error: result.error?.message, calls: names(result.calls), releases: result.releases });
       cases++;
-      assert.ok(result.ms <= (runDeadline ? runDeadline - 4_500 : 12_500), message);
+      assert.ok(result.ms <= (runDeadline ? runDeadline - 4_500 : 12_000), message);
       if (kind.startsWith('public') || kind === 'two') {
         assert.deepEqual(result.releases, releases, message);
         assert.ok(names(result.calls).length === 1, message);
@@ -141,9 +153,9 @@ test('whatever call fails or hangs, no release is public without its package and
       if (!item) { assert.ok(result.error, message); continue; }
       if (!item.draft) assert.ok(kind === 'none' && state === 'verified' && has(item, tarball) && has(item, 'SHA256SUMS'), message);
       if (kind !== 'none' && result.calls.length === 1) { assert.deepEqual(result.releases, releases, message); continue; }
-      if (!has(item, tarball) && result.calls.length > 2) assert.match(item.body, /^This draft is not finished/, message);
+      if (!has(item, tarball) && (!result.error || names(result.calls).includes('upload'))) assert.match(item.body, /^This draft is not finished/, message);
       if (!result.error && !result.summary) assert.ok(has(item, tarball) && has(item, 'SHA256SUMS') && !/not finished/.test(item.body), message);
-      if (result.summary) assert.ok(!result.error && result.log.startsWith('::warning '), message);
+      if (result.summary) assert.ok(!result.error && /^::warning /m.test(result.log), message);
       if (ms === undefined && result.calls.length >= at) assert.match(result.error?.message ?? '', /HTTP 502/, message);
       assert.ok(item.body.endsWith(kind === 'none' ? generated : 'my notes'), message);
     }
@@ -154,11 +166,13 @@ test('whatever call fails or hangs, no release is public without its package and
 test('an existing draft gets what it lacks, and finalizing it is left to the controller', () => {
   for (const state of ['pending', 'verified']) for (const [assets, uploaded] of [
     [complete, []], [[], ['dist/SHA256SUMS', `dist/${tarball}`]], [[asset('SHA256SUMS'), asset(tarball, 'other')], [`dist/${tarball}`]],
+    [[asset('SHA256SUMS'), { ...asset(tarball), state: 'starter' }], [`dist/${tarball}`]],
   ]) {
     const first = release({ state, releases: [draftWith(assets)] });
     // A second run finds the draft as the first one left it, or as a slow one did.
     for (const { error, calls, releases: [item], summary } of [first, release({ state, releases: first.releases }),
-      release({ state, releases: release({ state, releases: [draftWith(assets)], fault: { at: 3, ms: 60_000 } }).releases })]) {
+      release({ state, releases: release({ state, releases: [draftWith(assets)], fault: { at: 3, ms: 60_000 } }).releases }),
+      release({ state, releases: [draftWith(assets)], newer: 250 })]) {
       assert.ifError(error);
       assert.equal(summary, '');
       assert.ok(item.draft && has(item, tarball) && has(item, 'SHA256SUMS'));
@@ -176,11 +190,29 @@ test('a public release is never changed', () => {
     ['verified', [asset('SHA256SUMS')], /public without the tested dist\/vecnet-0\.1\.1\.tgz; controller review required/],
     ['verified', [asset('SHA256SUMS'), asset(tarball, 'other')], /controller review required/],
   ]) {
-    const { error, calls, releases } = release({ state, releases: [publicWith(assets)] });
-    if (want) assert.match(error?.message ?? '', want); else assert.ifError(error);
-    assert.equal(calls.length, 1);
-    assert.deepEqual(releases, [publicWith(assets)]);
+    for (const newer of [0, 96, 97, 250]) { // 3 others are always there
+      const { error, calls, log, releases } = release({ state, releases: [publicWith(assets)], newer });
+      if (want) assert.match(error?.message ?? '', want);
+      else { assert.ifError(error); assert.match(log, /is public and has the tested files/); }
+      assert.equal(calls.length, Math.floor((newer + 4) / 100) + 1);
+      assert.deepEqual(releases, [publicWith(assets)]);
+    }
   }
+});
+
+test('a draft that somebody publishes during the step stays public', () => {
+  for (const state of ['pending', 'verified']) for (const at of [2, 3, 4]) {
+    const { error, releases: [item] } = release({ state, releases: [draftWith([])], meanwhile: { at, change: found => { found.draft = false; } } });
+    assert.ifError(error);
+    assert.equal(item.draft, false);
+  }
+});
+
+test('a draft that cannot be marked as unfinished in time fails the step', () => {
+  const { error, releases, summary } = release({ state: 'verified', releases: [draftWith([])], fault: { at: 2, ms: 60_000 } });
+  assert.match(error?.message ?? '', /took too long/);
+  assert.deepEqual(releases, [draftWith([])]);
+  assert.equal(summary, '');
 });
 
 test('several releases of one tag are left to the controller', () => {
@@ -206,7 +238,7 @@ printf '%s ' "$@" >> "$CALLS"; echo >> "$CALLS"
 case "$MODE $1 $2" in
   "code api hang") trap '' TERM; exec sleep 60 ;;
   "code api "*) exit "$2" ;;
-  *" api repos/{owner}/{repo}/releases?per_page=100") echo '[]' ;;
+  *" api repos/{owner}/{repo}/releases?per_page=100&page=1") echo '[]' ;;
   *" api --method") echo '{"body":"generated"}' ;;
   "late release upload") exec sleep 60 ;;
 esac
@@ -229,10 +261,15 @@ esac
   assert.equal(result.status, 0, result.stderr);
   assert.match(await readFile(calls, 'utf8'), /release create v0\.1\.1 dist\/SHA256SUMS .*\nrelease upload v0\.1\.1 dist\/vecnet-0\.1\.1\.tgz --clobber \nrelease edit v0\.1\.1 --draft=false --notes generated \n$/s);
   await writeFile(calls, '');
-  result = run('late', { CI_RUN_DEADLINE: String(Date.now() + 8_500) }); // 4 s for GitHub
+  result = run('late', { CI_RUN_DEADLINE: String(Date.now() + 10_500) }); // 6 s for GitHub
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^::warning title=GitHub Release v0\.1\.1 is not finished::gh release upload took too long\./m);
   assert.match(await readFile(path.join(bin, 'summary'), 'utf8'), /is not finished/);
+  await writeFile(calls, '');
+  result = run('fast', { CI_RUN_DEADLINE: String(Date.now()) });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /no time is left for GitHub/);
   result = run('fast', { NPM_STATE: '' });
   assert.equal(result.status, 1);
+  assert.equal(await readFile(calls, 'utf8'), '');
 });

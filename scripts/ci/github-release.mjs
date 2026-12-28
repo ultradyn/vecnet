@@ -23,15 +23,15 @@ export function runGh(args, ms) {
   return result.stdout;
 }
 
-export function githubRelease({ tag, tarball, npmTag, state, repo, runDeadline }, {
-  cwd = process.cwd(), gh = runGh, now = Date.now, log = console.log, summary = () => {},
+export function githubRelease({ tag, tarball, npmTag, state, repo, run, runDeadline }, {
+  cwd = process.cwd(), gh = runGh, now = Date.now, started = now(), log = console.log, summary = () => {},
 } = {}) {
   if (state !== 'pending' && state !== 'verified') {
     throw new Error('Expected explicit pending or verified npm publication state');
   }
   // The step has 14 s, or what the run has left less 3 s (budget.mjs). The rest is
-  // for ending a command and writing the summary.
-  const deadline = Math.min(now() + 12_500, runDeadline ? runDeadline - 4_500 : Infinity);
+  // for its start, for ending a command and for writing the summary.
+  const deadline = Math.min(started + 12_000, runDeadline ? runDeadline - 4_500 : Infinity);
   const call = (...args) => {
     const ms = deadline - now();
     if (ms <= 0) throw new Slow('no time is left for GitHub');
@@ -46,7 +46,12 @@ export function githubRelease({ tag, tarball, npmTag, state, repo, runDeadline }
 
   // The list also has the drafts. "gh release view" ends with the same code when there
   // is no release and when GitHub does not answer well.
-  const found = JSON.parse(call('api', 'repos/{owner}/{repo}/releases?per_page=100')).filter(release => release.tag_name === tag);
+  const found = [];
+  for (let page = 1, full = true; full; page++) {
+    const list = JSON.parse(call('api', `repos/{owner}/{repo}/releases?per_page=100&page=${page}`));
+    found.push(...list.filter(release => release.tag_name === tag));
+    full = list.length === 100;
+  }
   if (found.length > 1) throw new Error(`There are ${found.length} GitHub Releases for ${tag}; controller review required`);
   const [release] = found;
   const files = ['SHA256SUMS', tarball].filter(name => {
@@ -62,38 +67,37 @@ export function githubRelease({ tag, tarball, npmTag, state, repo, runDeadline }
     return;
   }
 
-  let notes;
+  // An edit names no draft state, so it cannot take back a release that somebody has
+  // published since the list was read.
+  let notes, missing = files;
   if (release) {
     notes = without(release.body ?? '', unfinished);
+    if (files.length) call('release', 'edit', tag, '--notes', join(unfinished, notes));
   } else {
     notes = JSON.parse(call('api', '--method', 'POST', 'repos/{owner}/{repo}/releases/generate-notes', '-f', `tag_name=${tag}`)).body;
     call('release', 'create', tag, 'dist/SHA256SUMS', '--draft', '--verify-tag', '--title', tag,
       '--notes', join(unfinished, notes), ...(npmTag === 'next' ? ['--prerelease'] : []));
-    files.shift();
+    missing = [`dist/${tarball}`];
   }
   try {
-    if (release && files.length) call('release', 'edit', tag, '--draft', '--notes', join(unfinished, notes));
-    if (files.length) call('release', 'upload', tag, ...files, '--clobber');
-    if (state === 'pending') {
-      call('release', 'edit', tag, '--draft', '--notes', join(pending, without(notes, pending)));
-    } else if (!release) {
-      call('release', 'edit', tag, '--draft=false', '--notes', notes);
-    } else {
-      // Existing drafts require controller verification of public tarball bytes.
-      // Matching npm metadata alone must not finalize them automatically.
-      call('release', 'edit', tag, '--draft', '--notes', notes);
-    }
+    if (missing.length) call('release', 'upload', tag, ...missing, '--clobber');
+    // Existing drafts require controller verification of public tarball bytes.
+    // Matching npm metadata alone must not finalize them automatically.
+    const last = state === 'pending' ? join(pending, without(notes, pending)) : notes;
+    if (!release && state === 'verified') call('release', 'edit', tag, '--draft=false', '--notes', last);
+    else if (missing.length || last !== release.body) call('release', 'edit', tag, '--notes', last);
   } catch (error) {
     if (!(error instanceof Slow)) throw error;
     log(`::warning title=GitHub Release ${tag} is not finished::${error.message}. The release stays a draft; see the summary.`);
-    summary(`## GitHub Release ${tag} is not finished\n\n${error.message}. ${unfinished}\n\n\`\`\`bash\ngh release upload ${tag} dist/${tarball} --clobber --repo ${repo}\n\`\`\`\n`);
+    summary(`## GitHub Release ${tag} is not finished\n\n${error.message}. ${unfinished}\n\nThis downloads the tested artifact and uploads it. The other steps are in scripts/ci/README.md, "npm publication recovery".\n\n\`\`\`bash\ngh run download ${run} --repo ${repo} --name npm-release --dir dist\ngh release upload ${tag} dist/SHA256SUMS dist/${tarball} --clobber --repo ${repo}\n\`\`\`\n`);
   }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { TAG: tag, TARBALL: tarball, NPM_TAG: npmTag, NPM_STATE: state, GH_REPO: repo, CI_RUN_DEADLINE, GITHUB_STEP_SUMMARY } = process.env;
+  const { TAG: tag, TARBALL: tarball, NPM_TAG: npmTag, NPM_STATE: state, GH_REPO: repo, GITHUB_RUN_ID: run, CI_RUN_DEADLINE, GITHUB_STEP_SUMMARY } = process.env;
   try {
-    githubRelease({ tag, tarball, npmTag, state, repo, runDeadline: Number(CI_RUN_DEADLINE) }, {
+    githubRelease({ tag, tarball, npmTag, state, repo, run, runDeadline: Number(CI_RUN_DEADLINE) }, {
+      started: Date.now() - process.uptime() * 1000,
       summary: text => { if (GITHUB_STEP_SUMMARY) appendFileSync(GITHUB_STEP_SUMMARY, text); },
     });
   } catch (error) { console.error(error.message); process.exitCode = 1; }
