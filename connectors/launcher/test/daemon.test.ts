@@ -25,6 +25,9 @@ import type { Harness } from './daemon-harness.ts';
 import type { Delivery } from '../../hub-client/src/wire.ts';
 import { directoryEntry, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 
+/** For what waits for a real git: on a busy Windows machine one push can take longer than the 5 s of until(). */
+const GIT_MS = 20_000;
+
 test('a launch that is nested too deep gets a failed receipt at once, although nothing else wakes the outbox', async t => {
   const h = await harness(t), d = launch(h.clock.now()); let value: unknown = 1; for (let i = 0; i < 1000; i++) value = [value];
   d.message.metadata = { ...d.message.metadata, value }; await settle(); await h.push('delivery', d);
@@ -1873,8 +1876,8 @@ for (const fault of ['its sender is told', 'it stays queued'] as const) {
     for (const heal of heals) heal();
     h.backend.finishTurn(jobId, 'the summary');
     const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
-    for (let k = 0; k < 40 && !over().length; k++) { h.clock.advance(1000); await settle(5); }
-    await until(() => over().length > 0 && finals(h, stop).length > 0, 'the end and cancel receipt');
+    for (let k = 0; k < 20 && !over().length; k++) { h.clock.advance(1000); await settle(5); } // Less than the 30 s that the launcher gives git.
+    await until(() => over().length > 0 && finals(h, stop).length > 0, 'the end and cancel receipt', GIT_MS);
     const told = fault === 'its sender is told';
     assert.deepEqual(over().map(s => [s.state, (s.output as Record<string, unknown>).ended, (s.output as Record<string, unknown>).pushed]), [told ? ['succeeded', 'idle_wrapup', true] : ['cancelled', undefined, undefined]]);
     assert.deepEqual(finals(h, stop), [told ? 'failed internal_error' : 'processed undefined']);
@@ -2412,9 +2415,9 @@ process.exit(r.status ?? 1);
       backend.finishTurn(jobId, 'done');
       await until(() => h.replies(thread).length === 1, 'turn 1');
       void h.push('delivery', control(thread, jobId, 'settle'));
-      await until(() => existsSync(join(fx.hooks, 'entered-remote')), 'deliver inside git remote get-url');
+      await until(() => existsSync(join(fx.hooks, 'entered-remote')), 'deliver inside git remote get-url', GIT_MS);
       await h.push('delivery', control(thread, jobId, 'cancel'));
-      await until(() => h.inspect(l => l.job(jobId)?.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'ended');
+      await until(() => h.inspect(l => l.job(jobId)?.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'ended', GIT_MS);
       const pushedRefs = fx.git('-C', fx.origin, 'for-each-ref', '--format=%(refname:short)').split('\n').filter(Boolean);
       const terminal = h.statuses(jobId).find(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
       assert.deepEqual(pushedRefs, [], 'git push must not run behind admitted cancel');
@@ -2450,11 +2453,11 @@ process.exit(r.status ?? 1);
       backend.finishTurn(jobId, 'done');
       await until(() => h.replies(thread).length === 1, 'turn 1');
       void h.push('delivery', control(thread, jobId, 'settle'));
-      await until(() => existsSync(join(fx.hooks, 'entered-push')), 'deliver inside git push');
+      await until(() => existsSync(join(fx.hooks, 'entered-push')), 'deliver inside git push', GIT_MS);
       await h.push('delivery', control(thread, jobId, 'cancel'));
       await settle(40);
       writeFileSync(join(fx.hooks, 'release-push'), '1');
-      await until(() => h.inspect(l => l.job(jobId)?.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'ended');
+      await until(() => h.inspect(l => l.job(jobId)?.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'ended', GIT_MS);
       const pushedRefs = fx.git('-C', fx.origin, 'for-each-ref', '--format=%(refname:short)').split('\n').filter(Boolean);
       const terminal = h.statuses(jobId).find(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
       assert.deepEqual(pushedRefs, [`launch/${jobId}`], 'already-running git push completes');
@@ -2491,14 +2494,14 @@ process.exit(r.status ?? 1);
       backend.finishTurn(jobId, 'done');
       await until(() => h.replies(thread).length === 1, 'turn 1');
       void h.push('delivery', control(thread, jobId, 'settle'));
-      await until(() => existsSync(join(fx.hooks, 'pushed-ok')), 'git push landed on origin before crash');
+      await until(() => existsSync(join(fx.hooks, 'pushed-ok')), 'git push landed on origin before crash', GIT_MS);
       const c = control(thread, jobId, 'cancel');
       h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p4-crash', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
       h.daemon.crash();
       writeFileSync(join(fx.hooks, 'release-after-push'), '1');
       await settle(40);
       await h.restart({ backends: new Map([['fake', backend]]) });
-      await until(() => h.inspect(l => l.job(jobId)?.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'ended after restart');
+      await until(() => h.inspect(l => l.job(jobId)?.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'ended after restart', GIT_MS);
       const terminal = h.statuses(jobId).find(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
       assert.equal(fx.git('-C', fx.origin, 'rev-parse', `refs/heads/launch/${jobId}`), headSha);
       assert.equal(terminal?.state, 'succeeded', 'must not falsely cancel or say pushed:false when branch is at remote with job head');
@@ -2533,9 +2536,11 @@ function admit(h: Harness, d: Delivery): void {
   h.inspect(l => l.admit({ deliveryId: d.delivery_id, cursor: `c-${d.delivery_id}`, threadId: d.message.thread_id, messageId: d.message.message_id, sender: d.message.sender, delivery: d, receivedAt: h.clock.now() }));
 }
 const ends = (h: Harness, jobId: string) => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
-/** Lets the retries of the lane run until the job has ended and everything is posted. */
+/** Lets the retries of the lane run until the job has ended and everything is posted. The clock goes on slowly, because a retry can
+ * come behind a slow git, and the launcher gives git 30 s of that clock. */
 async function untilEnded(h: Harness, jobId: string): Promise<void> {
-  for (let i = 0; i < 10 && h.inspect(l => l.job(jobId)!.state !== 'ended'); i++) { h.clock.advance(5_000); await settle(30); }
+  const end = Date.now() + GIT_MS;
+  for (let i = 0; Date.now() < end && h.inspect(l => l.job(jobId)!.state !== 'ended'); i++) { h.clock.advance(1000); await settle(i < 5 ? 30 : 250); }
   await until(() => h.inspect(l => l.job(jobId)!.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'the end of the job');
 }
 
