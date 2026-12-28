@@ -103,12 +103,17 @@ lane totals. Together with lane-first Windows placement (`windowsGroupTargetSeco
 longest Windows x64 lane from 79, 79, 71, 74, 100s to 62, 59, 58, 59, 68s and ARM64
 from 81, 84, 82, 80, 67s to 57, 62, 55, 60, 56s, with the longest single Windows
 group unchanged at 36s (48.5s at 1.35x, below the 51.5s step owner).
-The last two refreshes are small and for Windows only. Run 52303713134 (`b507df0a`) gave
-2 roots without a hint, and 9 that took more than twice their hint and 2s, most of
-them because their parallel subtests had not been counted. Run 52322201065 raised 9
-more by the same rule and replaced the estimates of three tests that had become
-shorter. Tests that were newer than that run have estimates from a development
-machine; reset them from a native run.
+The last two refreshes are small and take times of native runs for Windows only. Run
+52303713134 (`b507df0a`) gave 2 roots without a hint, and 9 that took more than twice
+their hint and 2s, most of them because their parallel subtests had not been counted.
+Run 52322201065 raised 9 more by the same rule and replaced the estimates of three
+tests, two of which had become shorter. Tests that were newer than that run have
+estimates from a development machine. Six Linux hints are such estimates as well: the
+changed ones of `TestAutomaticEnrollmentWaitsForNextConnectorStatus`,
+`TestRetentionOneRowSliceIndependentOfPolicyHistory` and
+`TestLinkCodeLockoutOutlastsTheWriteLock`, and the new ones of
+`TestLocalProjectIdentityIsWhatGitSays`, `TestInstallAdviceOfAPrerelease` and
+`TestPrerelease`. Reset them all from a native run.
 The file retains source/run/attempt, log SHA256 and metadata receipts. Placement
 estimates do not establish native throughput or waive the strict acceptance gates.
 
@@ -723,7 +728,7 @@ gate job `test-go-queued` (`name: go-queued`, avoiding `audit.mjs`'s
 `test-go-*` lane prefix, needs all three `test-compile-*` jobs, no checkout).
 Both `test-artifact-windows` (`needs: [build, test-go-queued]`) and
 `test-node-windows-extra` (`needs: [build, test-go-queued]`) wait for
-that gate so all 15 Go lanes enter GitHub's queue before the seven post-Go
+that gate so all Go lanes enter GitHub's queue before the seven post-Go
 Windows jobs even on cold-compile runs (eliminating the cold-compile tie where
 a fast `test-node (windows-2025)` finished before a 105s compile).
 
@@ -742,8 +747,10 @@ which runs while runners are still free.
 
 With the shorter Go tests each Windows platform has four lanes in place of five (45
 jobs). A lane takes some 25s to set up, and in the queue model the runners that two
-lanes held go to the last wave: with 19 runners a tag run is refused in 4% of the
-cases with four lanes and in 17% with five; with three lanes the Go jobs end last.
+lanes held go to the last wave: with 19 runners and a full Go cache a tag run is
+refused in 7% of the cases with four lanes and in 19% with five. With three lanes it
+is 11%, and the Go jobs end last. The model has the job times of seven runs, two of
+them with four lanes.
 
 In random-speed queue simulations calibrated to the first two trials (4,000
 runs), tag runs refused at 20 runners / 19 runners / 20 runners with a cold Go
