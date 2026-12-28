@@ -1953,6 +1953,15 @@ for (const stop of ['during that end', 'during that end, with the lane still bus
   meets(); await ending; stopped ??= s.lane.stop(); await stopped;
   assert.deepEqual([tries, lastEnd(s), results(s)], [2, [['succeeded', 'settled']], ['the result']]);
 });
+for (const stop of ['during that end', 'directly behind it'] as const) test(`a launcher that stops ${stop} posts the last turn also behind more events than the lane looks at one by one`, async t => {
+  const s = await setup(t, { kind: 'turn_running', caps: { resume: 'none' } }), end = s.handle.settle; let tries = 0, meets!: () => void; s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
+  s.handle.settle = mode => ++tries > 1 ? end(mode) : new Promise((_resolve, reject) => { meets = () => {
+    for (let i = 1; i <= 250; i++) s.publish({ type: 'progress', turnId: 'T', summary: `step ${i}` }); s.publish(finished('T', 'the result')); reject(new SettleUnfinished('turn_ended'));
+  }; });
+  const ending = s.lane.settle('requested', 'settled').catch(() => {}); await tick(); let stopped = stop === 'during that end' ? s.lane.stop() : undefined;
+  meets(); await ending; stopped ??= s.lane.stop(); await stopped; // Each turn of the event loop lets many events through, so the bound of 100 is enough.
+  assert.deepEqual([tries, lastEnd(s), results(s)], [2, [['succeeded', 'settled']], ['the result']]);
+});
 for (const stop of ['during that end', 'directly behind it'] as const) test(`a launcher that stops ${stop} posts the turn of a message that came between the look of the idle clock and the end`, async t => {
   const s = await setup(t, { caps: { resume: 'none' } }), end = s.handle.settle, d = s.message('one more'); let tries = 0, meets!: () => void;
   s.handle.settle = mode => ++tries > 1 ? end(mode) : new Promise((_resolve, reject) => { meets = () => {
