@@ -49,7 +49,8 @@ export function githubRelease({ tag, tarball, npmTag, state, repo, run, runDeadl
   const found = [];
   for (let page = 1, full = true; full; page++) {
     const list = JSON.parse(call('api', `repos/{owner}/{repo}/releases?per_page=100&page=${page}`));
-    found.push(...list.filter(release => release.tag_name === tag));
+    // A new release moves the others on, so one can stand on two pages.
+    found.push(...list.filter(({ id, tag_name }) => tag_name === tag && !found.some(known => known.id === id)));
     full = list.length === 100;
   }
   if (found.length > 1) throw new Error(`There are ${found.length} GitHub Releases for ${tag}; controller review required`);
@@ -72,7 +73,8 @@ export function githubRelease({ tag, tarball, npmTag, state, repo, run, runDeadl
   let notes, missing = files;
   if (release) {
     notes = without(release.body ?? '', unfinished);
-    if (files.length) call('release', 'edit', tag, '--notes', join(unfinished, notes));
+    const marked = join(unfinished, notes);
+    if (files.length && release.body !== marked) call('release', 'edit', tag, '--notes', marked);
   } else {
     notes = JSON.parse(call('api', '--method', 'POST', 'repos/{owner}/{repo}/releases/generate-notes', '-f', `tag_name=${tag}`)).body;
     call('release', 'create', tag, 'dist/SHA256SUMS', '--draft', '--verify-tag', '--title', tag,

@@ -25,7 +25,7 @@ for (const name of ['SHA256SUMS', tarball]) await writeFile(path.join(cwd, 'dist
 // meanwhile.at somebody else changes the release.
 function release({ state = 'pending', npmTag = 'latest', releases = [], newer = 0, fault = {}, meanwhile = {}, runDeadline } = {}) {
   const others = ['v0.1.0', 'v0.1.10', 'v0.1.1-rc.1', ...Array.from({ length: newer }, (_, i) => `v1.0.${i}`)];
-  const github = structuredClone([...others.map(name => ({ tag_name: name, draft: false, body: '', assets: [] })), ...releases]);
+  const github = [...others.map(name => ({ tag_name: name, draft: false, body: '', assets: [] })), ...releases].map((item, id) => ({ id, ...structuredClone(item) }));
   const calls = [], out = { log: '', summary: '' };
   const start = 1_000_000;
   let clock = start;
@@ -33,7 +33,7 @@ function release({ state = 'pending', npmTag = 'latest', releases = [], newer = 
   const gh = (args, ms) => {
     calls.push(args);
     assert.ok(ms > 0, 'a command without time must not start');
-    if (calls.length === meanwhile.at) meanwhile.change(github.find(item => item.tag_name === tag));
+    if (calls.length === meanwhile.at) meanwhile.change(github.find(item => item.tag_name === tag), github);
     const faulty = calls.length === fault.at;
     const takes = faulty && fault.ms ? fault.ms : 300;
     const error = takes > ms ? new Slow('gh took too long') : faulty && !fault.ms ? new Error('HTTP 502') : undefined;
@@ -86,7 +86,7 @@ function release({ state = 'pending', npmTag = 'latest', releases = [], newer = 
       cwd, gh, now: () => clock, log: text => { out.log += `${text}\n`; }, summary: text => { out.summary += text; },
     });
   } catch (caught) { error = caught; }
-  return { error, calls, ...out, ms: clock - start, releases: github.filter(item => item.tag_name === tag) };
+  return { error, calls, ...out, ms: clock - start, releases: github.filter(item => item.tag_name === tag).map(({ id, ...item }) => item) };
 }
 
 const has = (item, name) => item.assets.some(found => found.name === name && found.state === 'uploaded' && found.digest === asset(name).digest);
@@ -184,6 +184,28 @@ test('an existing draft gets what it lacks, and finalizing it is left to the con
   }
 });
 
+test('an existing draft is edited only when its notes have to change', () => {
+  for (const state of ['pending', 'verified']) for (const body of ['my notes', '', null]) {
+    const { releases } = release({ state, releases: [draftWith([], body)] });
+    assert.deepEqual(names(release({ state, releases }).calls), ['releases?per_page=100&page=1']);
+    // A slow run left it with its mark: a slow upload ends the next run in the same way.
+    const slow = release({ state, releases: [draftWith([], body)], fault: { at: 3, ms: 60_000 } });
+    const { error, calls, summary, releases: [item] } = release({ state, releases: slow.releases, fault: { at: 2, ms: 60_000 } });
+    assert.ifError(error);
+    assert.deepEqual(names(calls), ['releases?per_page=100&page=1', 'upload']);
+    assert.match(summary, /gh release upload/);
+    assert.deepEqual(item, slow.releases[0]);
+  }
+});
+
+test('a release that moves to the next page while the list is read is still one release', () => {
+  const { error, calls, releases } = release({ state: 'verified', releases: [publicWith(complete)], newer: 96,
+    meanwhile: { at: 2, change: (_, github) => { github.unshift({ id: 'new', tag_name: 'v9.0.0', draft: false, body: '', assets: [] }); } } });
+  assert.ifError(error);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(releases, [publicWith(complete)]);
+});
+
 test('a public release is never changed', () => {
   for (const [state, assets, want] of [
     ['pending', complete, /already public; controller review required/], ['verified', complete, undefined],
@@ -198,6 +220,7 @@ test('a public release is never changed', () => {
       assert.deepEqual(releases, [publicWith(assets)]);
     }
   }
+  for (const body of [null, 'my notes\n']) assert.equal(release({ state: 'verified', releases: [{ ...publicWith(complete), body }] }).calls.length, 1);
 });
 
 test('a draft that somebody publishes during the step stays public', () => {
@@ -255,7 +278,7 @@ esac
 
   const script = fileURLToPath(new URL('./github-release.mjs', import.meta.url));
   const run = (mode, extra) => spawnSync(process.execPath, [script], { cwd, encoding: 'utf8', timeout: 50_000,
-    env: { ...env, MODE: mode, TAG: tag, TARBALL: tarball, NPM_TAG: 'latest', NPM_STATE: 'verified', GH_REPO: 'owner/repo', GITHUB_STEP_SUMMARY: path.join(bin, 'summary'), ...extra } });
+    env: { ...env, MODE: mode, TAG: tag, TARBALL: tarball, NPM_TAG: 'latest', NPM_STATE: 'verified', GH_REPO: 'owner/repo', GITHUB_RUN_ID: '77', GITHUB_STEP_SUMMARY: path.join(bin, 'summary'), ...extra } });
   await writeFile(calls, '');
   let result = run('fast');
   assert.equal(result.status, 0, result.stderr);
@@ -264,9 +287,13 @@ esac
   result = run('late', { CI_RUN_DEADLINE: String(Date.now() + 10_500) }); // 6 s for GitHub
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^::warning title=GitHub Release v0\.1\.1 is not finished::gh release upload took too long\./m);
-  assert.match(await readFile(path.join(bin, 'summary'), 'utf8'), /is not finished/);
+  assert.match(await readFile(path.join(bin, 'summary'), 'utf8'), /is not finished[^]*gh run download 77 --repo owner\/repo /);
   await writeFile(calls, '');
   result = run('fast', { CI_RUN_DEADLINE: String(Date.now()) });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /no time is left for GitHub/);
+  // The 12 s count from the start of the process, however long Node took to start.
+  result = run('fast', { NODE_OPTIONS: '--import=data:text/javascript,process.uptime=()=>12.5' });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /no time is left for GitHub/);
   result = run('fast', { NPM_STATE: '' });
