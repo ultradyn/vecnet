@@ -465,6 +465,9 @@ after non-tag preflight (R5 audit4s/posts0s; verification unmeasured) or61s for 
 (40s npm +14s GitHub publication caps plus7s verification/cleanup), and exports an absolute overall deadline.
 All remaining commands cap themselves to that deadline with cleanup reserve;
 npm publication additionally has a40s cap and GitHub Release creation a14s cap.
+The upload of the package to GitHub took 3 to 9 s for the releases until 0.3.1, whose own
+run did not finish it in time. After 12 s, or 1.5 s before the run's own deadline ends
+the step, `github-release.mjs` stops waiting for GitHub and leaves a draft.
 The npm helper shares a38s internal deadline across lookup/upload/verification;
 after one successful upload it polls only registry visibility for at most5s,
 within that deadline. Publication is never retried. No retries mask failures.
@@ -533,8 +536,19 @@ Pending publication creates a clearly described **draft** GitHub Release, with
 the tested assets and no claim that npm is available. Existing drafts remain
 drafts even on verified recovery: the controller must verify actual public
 tarball bytes before finalizing them or installing. Pending state against an
-existing public GitHub Release fails for controller review. A green pending
-upload result does not change an earlier failed run or establish public npm
+existing public GitHub Release fails for controller review.
+
+Every GitHub Release starts as a draft with `SHA256SUMS` and notes that begin with
+"This draft is not finished". It gets its package, and only then other notes, and it
+becomes public when npm is verified. If GitHub takes too long once the draft has these
+notes, the step ends green with a warning: the draft stays as it is, and the Actions
+summary names the commands that download the run's tested artifact and upload it. Run
+them before the steps below. The step fails when GitHub refuses a request or takes too
+long before that, when several releases have the tag, and when a public release lacks a
+tested file. It does not change a release that is public when it begins. Leave the
+release alone while the step runs: it does not notice a change in these seconds.
+
+A green pending upload result does not change an earlier failed run or establish public npm
 availability; the completed-run budget acceptance status remains required.
 
 Do not rerun the publish command or a tagged workflow while that version is
@@ -562,8 +576,9 @@ public_archive=$(mktemp)
 Only after that comparison succeeds and the exact-source budget acceptance
 passes may the controller finalize an existing draft. That evidence can come
 from accepted source CI; recovery does not require a new successful tag run to
-replace a failed upload attempt. Replace pending notes with verified release notes:
-`gh release edit "v$version" --draft=false --notes-file VERIFIED_RELEASE_NOTES.md`.
+replace a failed upload attempt. Replace notes that call the draft pending or not
+finished with verified release notes:
+`gh release edit "v$version" --repo ultradyn/vecnet --draft=false --notes-file VERIFIED_RELEASE_NOTES.md`.
 Remove the temporary public archive after inspection. None of these recovery
 commands upload to npm, create a new version, or repair an earlier failed run.
 

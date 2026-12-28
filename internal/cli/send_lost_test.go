@@ -247,9 +247,7 @@ func TestSendHintOnlyForAnUnknownOutcome(t *testing.T) {
 	}
 
 	t.Run("no connection", func(t *testing.T) {
-		srv := httptest.NewServer(http.NotFoundHandler())
-		u := profileUser(t, srv.URL, "synthetic-secret")
-		srv.Close()
+		u := profileUser(t, "http://127.0.0.1:1", "synthetic-secret")
 		if code, _, errs := u.run("send", peer, "text", "--hold"); code != 3 || strings.Contains(errs, mayBeCommitted) {
 			t.Fatalf("exit %d %q", code, errs)
 		}

@@ -905,4 +905,4 @@ jobs:
           TARBALL: ${{ needs.build.outputs.tarball }}
           NPM_TAG: ${{ needs.build.outputs.npm-tag }}
           NPM_STATE: ${{ steps.npm-publication.outputs.state }}
-        run: node scripts/ci/budget.mjs 14000 bash scripts/ci/github-release.sh
+        run: node scripts/ci/budget.mjs 14000 node scripts/ci/github-release.mjs

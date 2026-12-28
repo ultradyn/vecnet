@@ -112,6 +112,10 @@ func (r *receiver) Verifications() []hit {
 	return append([]hit(nil), r.verifications...)
 }
 
+// dropped ends the connection without an answer. A closed server is no network
+// error to rely on: another test's server can get its port.
+func dropped(int, hit) reply { panic(http.ErrAbortHandler) }
+
 // always answers every push with status.
 func always(status int) func(int, hit) reply {
 	return func(int, hit) reply { return reply{Status: status} }
