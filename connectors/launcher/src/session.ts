@@ -95,6 +95,8 @@ const UPLOAD_LIFE_MS = 86_400_000;
 const UNREAD_MS = 10_000;
 /** A settle waits this long at most for an open launch call once the launch prompt has gone out. */
 const LAUNCH_SETTLE_WAIT_MS = 20_000;
+/** A launcher that stops gives the last try of an end this long. ACP needs up to 7 s to stop its agent, and systemd ends the launcher after 45 s. */
+const LAST_TRY_MS = 10_000;
 /** A turn text over this size waits for its place among the uploads. */
 const LONG_TEXT_BYTES = 1024 * 1024;
 type Finished = Extract<TurnEvent, { type: 'turn_finished' }>;
@@ -625,7 +627,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); if (!wrapupSure) scheduleRecovery(); };
     if (w?.state === 'sent' && handle) { running(); return; } // the wrap-up turn is still running
     const cut = await endWait(again);
-    const asked = !jobOver && asks && !w && !hasCancel() && await startWrapup(extra);
+    const asked = !jobOver && asks && !w && !hasCancel() && !(stopped && deps.caps.resume === 'none') && await startWrapup(extra);
     if (isOver()) return; // Its deadline came meanwhile, and nothing opens it again.
     if (asked) { running(); return; }
     if (!e.result) {
@@ -1107,6 +1109,22 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       } else await finishEnd(true);
     } catch { endLater(); }
   }
+  /** Whether an end waits for its next try that no later launcher can make: nobody gets this session back. */
+  const endsHere = () => !!ending && !ending.result && !!handle && !jobOver && deps.caps.resume === 'none';
+  /** The last tries of such an end. The first can still meet a turn that the stream is about to give, the second waits for none. */
+  async function endHere(): Promise<void> {
+    let late = false, limit: ReturnType<Clock['timer']> | undefined;
+    const over = new Promise<void>(resolve => { limit = clock.timer(LAST_TRY_MS, () => { if (endsHere()) { late = true; resolve(); } }); }); // A push has its own limit.
+    const tries = (async () => {
+      for (const waits of [true, false]) await serial(async () => {
+        if (late || !endsHere()) return;
+        if (!waits) unreadUntil = clock.now();
+        await end(ending!.mode, ending!.ended);
+      });
+    })().catch(() => {});
+    await Promise.race([tries, over]); limit?.cancel();
+    if (late) letGo?.(); // The backend gives no answer. The end stays in the ledger.
+  }
   function saveEnding() {
     if (!ending) return;
     if (launchWaitUntil !== undefined) ledger.tx(() => {
@@ -1319,7 +1337,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     activity: () => serial(async () => ({ ...(await handle?.activity().catch(error => { if (error instanceof SessionKept) return { ...noActivity(), kept: true as const }; throw error; }) ?? noActivity()), ...(upload ? { turnRunning: true } : {}), launcherBuffered: ledger.inputs(jobId, ['buffered', 'sending']).length, lastRelayAt: Number(store.get('lastRelayAt') ?? initial.lastActivityAt) })),
     notice: ev => serial(() => { ledger.tx(() => approvalWait(ev)); }),
     async stop() {
-      stopped = true; cancelRetries(); controller?.abort();
+      const first = !stopped; stopped = true; cancelRetries();
+      if (first && endsHere()) await endHere(); // Before the stream ends: it can have the text of the last turn.
+      controller?.abort();
       if (upload || ending?.result) await serial(async () => {
         if (ending?.result) await end(ending.mode, ending.ended);
         else if (upload) await endWait(false);

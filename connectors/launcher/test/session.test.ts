@@ -1893,6 +1893,55 @@ async function heldTurn(t: TestContext, text = 'the result') {
   await assert.rejects(s.lane.handleMessage(d)); s.publish(finished('T', text)); await tick(); assert.equal(s.ledger.job('job_one')!.turns, 0);
   return { ...s, d, answers: () => { lost = false; }, stored: () => s.ledger.kv('lane:job_one').get('held') };
 }
+/** An end whose first try met the end of a turn (ACP), so it waits for the next one. The backend answers that with `again`. */
+async function unfinishedEnd(t: TestContext, resume: BackendCapabilities['resume'], again: () => Promise<void>, o: { unread?: true } = {}) {
+  const s = await setup(t, { kind: 'turn_running', caps: { resume }, input: { deliver: { push_branch: true } } }), end = s.handle.settle, turns = s.handle.turns; let tries = 0;
+  s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
+  if (o.unread) s.handle.turns = async function* (after, signal) { for await (const x of turns(after, signal)) if (x.event.type !== 'turn_finished') yield x; };
+  s.handle.settle = async mode => { if (++tries === 1) { s.publish(finished('T', 'the result')); throw new SettleUnfinished('turn_ended'); } await again(); return end(mode); };
+  await s.lane.settle('requested', 'settled').catch(() => {}); await tick(); assert.deepEqual(s.statuses(), []);
+  return { ...s, tries: () => tries, open: () => s.ledger.job('job_one')!.state !== 'ended' };
+}
+test('a launcher that stops finishes an end that waits for its next try when nobody can resume the session, and leaves it to the next launcher otherwise', async t => {
+  const gone = await unfinishedEnd(t, 'none', async () => {}); await gone.lane.stop();
+  assert.deepEqual([gone.tries(), lastEnd(gone), results(gone)], [2, [['succeeded', 'settled']], ['the result']]);
+  const kept = await unfinishedEnd(t, 'transcript', async () => {}); await kept.lane.stop();
+  assert.deepEqual([kept.tries(), kept.open(), results(kept)], [1, true, ['the result']]); assert.ok(kept.ledger.kv('lane:job_one').get('ending'));
+});
+test('a launcher that stops does not wait for a turn that the stream does not give when nobody can resume the session', async t => {
+  const s = await unfinishedEnd(t, 'none', async () => {}, { unread: true }); await s.lane.stop();
+  assert.deepEqual([s.tries(), lastEnd(s), results(s)], [2, [['succeeded', 'settled']], []]);
+});
+test('a launcher that stops waits 10 s at most for the last try of an end that the backend does not answer, and keeps that end', async t => {
+  let letGo = () => {}; t.after(() => letGo());
+  const s = await unfinishedEnd(t, 'none', () => new Promise(resolve => { letGo = resolve; })); let stopped = false; void s.lane.stop().then(() => { stopped = true; });
+  await tick(); assert.equal(s.tries(), 2); await seconds(s, 9); assert.equal(stopped, false); await seconds(s, 1); assert.equal(stopped, true);
+  assert.equal(s.open(), true); assert.ok(s.ledger.kv('lane:job_one').get('ending')); assert.deepEqual(results(s), ['the result']);
+});
+test('a launcher that stops waits 10 s at most when the end that is under way gets no answer, and does not ask again', async t => {
+  let letGo = () => {}, tries = 0, stopped = false; t.after(() => letGo()); // Before the hook that stops the lane.
+  const s = await setup(t, { caps: { resume: 'none' } });
+  s.handle.settle = () => { tries++; return new Promise((_resolve, reject) => { letGo = () => reject(new SettleUnfinished('dead')); }); };
+  void s.lane.settle('requested', 'settled').catch(() => {}); await tick(); void s.lane.stop().then(() => { stopped = true; });
+  await seconds(s, 9); assert.equal(stopped, false); await seconds(s, 1); assert.deepEqual([stopped, tries, s.statuses()], [true, 1, []]);
+});
+test('a launcher that stops waits for a push that has begun as long as it takes', async t => {
+  let pushes = 0; const s = await unfinishedEnd(t, 'none', async () => {}); let arrived!: () => void, stopped = false;
+  s.deps.deliver = () => { pushes++; return new Promise(resolve => { arrived = () => resolve({ pushed: true, started: true }); }); };
+  void s.lane.stop().then(() => { stopped = true; }); await seconds(s, 40); assert.deepEqual([stopped, pushes], [false, 1]);
+  arrived(); await tick(); assert.deepEqual([stopped, pushes, (s.statuses()[0].output as Record<string, unknown>).pushed], [true, 1, true]);
+});
+test('a launcher that stops during an end that meets the end of a turn posts that turn when nobody can resume the session', async t => {
+  const s = await setup(t, { kind: 'turn_running', caps: { resume: 'none' } }), end = s.handle.settle; let tries = 0, meets!: () => void; s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
+  s.handle.settle = mode => ++tries > 1 ? end(mode) : new Promise((_resolve, reject) => { meets = () => { s.publish(finished('T', 'the result')); reject(new SettleUnfinished('turn_ended')); }; });
+  void s.lane.settle('wrapup', 'deadline').catch(() => {}); await tick(); const stopped = s.lane.stop(); await tick(); meets(); await stopped;
+  assert.deepEqual([tries, lastEnd(s), results(s)], [2, [['succeeded', 'deadline']], ['the result']]);
+});
+test('a launcher that stops ends an idle session that nobody can resume without asking it for a summary', async t => {
+  const s = await setup(t, { caps: { resume: 'none' }, input: { idle: { wrapup_turn: true } } }); s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
+  await s.lane.settle('wrapup', 'idle_wrapup'); assert.deepEqual([s.statuses(), s.sends.length], [[], 0]); // It waits for a turn.
+  await s.lane.stop(); assert.deepEqual([lastEnd(s), s.sends.length], [[['succeeded', 'idle_wrapup']], 0]);
+});
 for (const alive of [false, true]) test(`a launcher that dies while it ends the session has stored a held turn: the next one posts it once, ${alive ? 'and the stream gives it again' : 'although the session is gone'}`, async t => {
   let letGo = () => {}; t.after(() => letGo()); // Before the hook that stops the lane, which waits for the settle.
   const key = 'a1B2c3D4'.repeat(6), s = await heldTurn(t, `the result Bearer ${key} ${'x'.repeat(200_000)}`), end = s.handle.settle; let asked!: () => void; const ending = new Promise<void>(r => { asked = r; });

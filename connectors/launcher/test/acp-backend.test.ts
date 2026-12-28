@@ -675,14 +675,16 @@ async function endsFirst(t: TestContext) {
   const h = await daemonHarness(t, { cfg: { backends: [{ id: 'acp', module: 'unused', config: {} }], projects: { repo: { repo_root: join(f.dir, 'repo'), base_ref: 'base' } },
     policies: { default: { backends: ['acp'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } } } });
   f.ctx.now = () => new Date(h.clock.now());
-  const b = await plugin.create(f.config, f.ctx), start = b.launch.bind(b), settles: string[] = [];
+  const b = await plugin.create(f.config, f.ctx), start = b.launch.bind(b), settles: string[] = [], answers: Array<Promise<unknown>> = [];
   b.launch = async (...args) => {
     const handle = await start(...args), end = handle.settle.bind(handle); fixtureHandles.get(t)!.add(handle);
-    handle.settle = mode => { settles.push(mode); return end(mode); };
+    handle.settle = mode => { settles.push(mode); const answer = end(mode); answers.push(answer.catch(() => {})); return answer; };
     return handle;
   };
   await h.restart({ backends: new Map([['acp', b]]) });
-  return { h, settles, job: await launched(h, { backend: 'acp', preset: 'fake' }) };
+  // Another process has no session, and only what the first one stored.
+  const next = async () => h.restart({ backends: new Map([['acp', await plugin.create(f.config, f.ctx)]]) });
+  return { h, settles, answers, next, job: await launched(h, { backend: 'acp', preset: 'fake' }) };
 }
 test('ACP: the result of a turn that ends by itself directly behind a settle is posted', async t => {
   const { h, settles, job } = await endsFirst(t), d = message(job.thread, REQUESTER, 'settle'); d.message.metadata = { 'launch.control': 'settle' };
@@ -691,6 +693,16 @@ test('ACP: the result of a turn that ends by itself directly behind a settle is 
   assert.deepEqual([end.state, output.ended, output.turns, h.replies(job.thread).map(r => r.content.text)], ['succeeded', 'settled', 1, ['Hi 🌊 there']]);
   assert.deepEqual(settles, ['requested', 'requested']);
 });
+for (const when of ['during that settle', 'directly behind it', '300 ms behind it'] as const)
+  test(`ACP: a settle meets a turn that ends by itself, and the launcher is stopped ${when}: the job ends with the result`, async t => {
+    const { h, settles, answers, next, job } = await endsFirst(t), d = message(job.thread, REQUESTER, 'settle'); d.message.metadata = { 'launch.control': 'settle' };
+    void h.push('delivery', d).catch(() => {}); await until(() => answers.length === 1, 'the settle'); if (when !== 'during that settle') await answers[0]; if (when.startsWith('300')) await settle(300);
+    await h.daemon.stop(); assert.deepEqual(settles, ['requested', 'requested']); // The clock stands still.
+    await next(); await until(() => h.statuses(job.jobId).length > 2, 'the end of the job');
+    const end = h.statuses(job.jobId)[2], output = end.output as Record<string, unknown>;
+    const texts = new Map(h.replies(job.thread).map(r => [r.idempotency_key, r.content.text])); // A stop can cut off the answer to a post, which then goes out again with its key.
+    assert.deepEqual([end.state, output.ended, output.turns, [...texts.values()]], ['succeeded', 'settled', 1, ['Hi 🌊 there']]);
+  });
 test('ACP: a cancel does not wait for the result of a turn that ends by itself directly behind it', async t => {
   const { h, settles, job } = await endsFirst(t), d = message(job.thread, REQUESTER, 'cancel');
   Object.assign(d.message, { kind: 'job_status', job_status: { job_id: job.jobId, sequence: 1, state: 'cancelled' } });
