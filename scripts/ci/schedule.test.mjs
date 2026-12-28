@@ -1,7 +1,7 @@
 import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { planGo, unweightedGoRoots, bounded, runGoGroup, nativeGoWorkers, releaseJobCount, goLanes, nativeGoLanes, goGroups, nativeGoGroups, goPartitions } from './schedule.mjs';
+import { planGo, unweightedGoRoots, bounded, runGoGroup, nativeGoWorkers, releaseJobCount, nativeGoLanes, goGroups, nativeGoGroups } from './schedule.mjs';
 const inventory = [
  {pkg:'heavy', names:Array.from({length:48},(_,i)=>`Test${i}`), binary:'heavy'},
  {pkg:'small', names:['Example','FuzzSeed'],binary:'small'},
@@ -62,11 +62,9 @@ test('bounded failures stop queued work, drain active work and propagate failure
  assert.deepEqual(starts,[0,1]);assert.equal(drained,true);
 });
 test('acceptance cardinality includes every native lane and existing release gate',()=>{
- assert.equal(goLanes,5);
  assert.equal(goGroups,5);
- assert.equal(goPartitions,25);
- assert.equal(releaseJobCount(),47);
- assert.equal(nativeGoLanes('linux'),5);assert.equal(nativeGoLanes('win32'),5);
+ assert.equal(releaseJobCount(),45);
+ assert.equal(nativeGoLanes('linux'),5);assert.equal(nativeGoLanes('win32'),4);
  assert.equal(nativeGoGroups('linux'),2);assert.equal(nativeGoGroups('win32'),5);
  const input=[{pkg:'p',names:Array.from({length:401},(_,i)=>`Test${i}`)}];
  for(const platform of ['linux','win32']){
@@ -399,7 +397,7 @@ test('Windows reserves an existing group for the complete invitation refusal mat
   ...Array.from({length:30},(_,i)=>({pkg:`ordinary${i}`,names:['TestOrdinary']}))];
  const profile={roots:{[pkg]:{[matrix]:29.34,[repair]:28}},startup:0.049};
  const bins=planGo(input,profile,{platform:'win32'});
- assert.equal(bins.length,25,'reserve existing groups without adding lanes or steps');
+ assert.equal(bins.length,20,'reserve existing groups without adding lanes or steps');
  const matrixBin=bins.find(g=>g.some(t=>t.pkg===pkg&&t.selected.includes(matrix)));
  assert.equal(matrixBin.length,1,'the long matrix must have no competing or queued ordinary packets');
  assert.deepEqual(matrixBin[0].selected,[matrix]);
@@ -500,7 +498,9 @@ async function virtualGroupElapsed(tasks) {
  return now;
 }
 
-for(const count of [144,240])test(`Windows balances whole lane totals for ${count} ordinary packets within the 20s group target`,async()=>{
+// 174 packets of 6s, six at once, and the 62s of the reserved roots give each of the four
+// lanes 59s, just below the 60s that five groups of two waves hold.
+for(const count of [144,174])test(`Windows balances whole lane totals for ${count} ordinary packets within the 20s group target`,async()=>{
  const pkg='github.com/XertroV/vecnet/internal/cli';
  const reserved=['TestLauncherWindowsManagedRepairPreservesServiceIntent','TestInviteHubURLResponseRefusesUnsafe'];
  const input=[{pkg,names:reserved,binary:'cli'},
@@ -508,13 +508,13 @@ for(const count of [144,240])test(`Windows balances whole lane totals for ${coun
  const profile={roots:{[pkg]:{[reserved[0]]:32,[reserved[1]]:30}},
   packages:Object.fromEntries(input.slice(1).map(row=>[row.pkg,6]))};
  const bins=planGo(input,profile,{platform:'win32'});
- assert.equal(bins.length,25);
+ assert.equal(bins.length,20);
  const elapsed=await Promise.all(bins.map(virtualGroupElapsed));
  const ordinary=bins.map((tasks,i)=>({tasks,elapsed:elapsed[i]})).filter(g=>!g.tasks.some(t=>t.exclusive));
  assert.ok(ordinary.every(g=>g.elapsed<=12),`ordinary load must fit two six-worker waves: ${ordinary.map(g=>g.elapsed)}`);
- const laneTotals=Array.from({length:goLanes},(_,lane)=>Array.from({length:goGroups},(_,group)=>elapsed[group*goLanes+lane]).reduce((a,b)=>a+b,0));
+ const lanes=nativeGoLanes('win32'),laneTotals=Array.from({length:lanes},(_,lane)=>Array.from({length:goGroups},(_,group)=>elapsed[group*lanes+lane]).reduce((a,b)=>a+b,0));
  assert.ok(Math.max(...laneTotals)-Math.min(...laneTotals)<=6,`whole lanes must balance beside reserved roots: ${laneTotals}`);
- if(count===240)assert.ok(bins.every(group=>group.length),'all existing groups carry work once lanes catch up');
+ if(count===174)assert.ok(bins.every(group=>group.length),'all existing groups carry work once lanes catch up');
  for(const root of reserved){
   const group=bins.find(tasks=>tasks.some(t=>t.selected.includes(root)));
   assert.equal(group.length,1);assert.equal(group[0].exclusive,true);
@@ -623,7 +623,7 @@ test('Windows linked-worktree real-Git root finishes before ordinary admission i
  const keys=(pkg,names)=>(names.length?names:['']).map(name=>`${pkg}/${name}`);
  const expected=input.flatMap(row=>keys(row.pkg,row.names)).sort();
  assert.deepEqual(bins.flat().flatMap(t=>keys(t.pkg,t.selected)).sort(),expected);
- assert.equal(bins.length,25);assert.equal(releaseJobCount(),47);
+ assert.equal(bins.length,20);assert.equal(releaseJobCount(),45);
  for(const platform of ['linux','darwin']){
   const packets=planGo(input,profile,{platform,lanes:nativeGoLanes(platform)}).flat();
   assert.ok(packets.every(t=>!t.exclusive));

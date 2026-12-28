@@ -2,8 +2,8 @@
 
 The workflow preserves full native Linux x64 / Windows x64 / Windows ARM64
 Go, Node and E2E coverage. Five Linux lanes execute two complete whole-root
-groups each (10 Linux partitions) and five Windows lanes per platform execute
-five complete whole-root groups each (25 Windows partitions per platform). Three independent
+groups each (10 Linux partitions) and four Windows lanes per platform execute
+five complete whole-root groups each (20 Windows partitions per platform). Three independent
 Linux producer jobs cross-compile platform-selected test packages once in six
 bounded groups, after cold-dependency stages; source/hash-bound bundles include
 native test2json. Consumers validate/copy to private physical temp, discover
@@ -19,7 +19,7 @@ packet caps are scheduling policy,
 not a measured speedup or a claim that the native budget passes.
 
 Finalized Go test bundles travel as one solid `go-tests.tar.zst` archive of the
-contents of `dist/go-tests`, encoded on Linux with `zstd -9 --long=27 -T2`
+contents of `dist/go-tests`, encoded on Linux with `zstd -9 --long=27 -T4`
 inside the existing 53s command owner. Artifact upload uses compression level 0
 to avoid recompressing it. Consumers download to `dist/go-test-archive`, then
 expand with native `tar` in a separate one-minute step before source restore;
@@ -123,7 +123,7 @@ ATTEMPT [INVENTORY_JSON]`. Without inventory the importer emits root costs only,
 not whole-package elapsed. Inventory JSON binds `sha`, `run`, `attempt` and a
 `platforms` map (`linux`, `windows-x64`, `windows-arm` → package/root arrays).
 The importer requires the exact Go lane names and unique job IDs of
-one complete geometry: historical 6+6+6, historical 2+6+6 or current 5+5+5. Job metadata must
+one complete geometry: historical 6+6+6, 2+6+6 and 5+5+5 or current 5+4+4. Job metadata must
 match source/run/attempt and completion; the current archive also requires
 matching `run.json` and each indexed log's SHA256 and byte length. The output
 retains the raw log hashes. R12 supplies 2,557 Linux and 2,548 Windows observed
@@ -219,8 +219,8 @@ policy, not assuming the cold Release bin will pass or meet the budget.
 
 Each platform's consumers wait only for its matching producers, not the
 slowest of all three compile jobs or all four target jobs. YAML step/strategy anchors share identical
-commands, not coverage exceptions. There are 47 executed jobs including acceptance
-(46 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
+commands, not coverage exceptions. There are 45 executed jobs including acceptance
+(44 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
 in 351s, with a 60s Linux Node artifact download and a failing ARM Go group.
 The critical path was ARM Go lane 4, then acceptance; Linux Go started up to
 49s after its producer and also finished late. Replaying the same R12 PASS
@@ -743,7 +743,12 @@ Now each connector and e2e job needs only the target of its own platform, and th
 lanes of a platform need that target too. They do not use it: this only puts them
 behind the long jobs in the queue. Only `build` needs all four targets. Connector
 group 10 moved from `test-e2e (ubuntu-24.04)` to a sixth `test-node-linux-extra` job,
-which runs while runners are still free (47 jobs).
+which runs while runners are still free.
+
+With the shorter Go tests each Windows platform has four lanes in place of five (45
+jobs). A lane takes some 25s to set up, and in the queue model the runners that two
+lanes held go to the last wave: with 19 runners a tag run is refused in 4% of the
+cases with four lanes and in 17% with five; with three lanes the Go jobs end last.
 
 In random-speed queue simulations calibrated to the first two trials (4,000
 runs), tag runs refused at 20 runners / 19 runners / 20 runners with a cold Go

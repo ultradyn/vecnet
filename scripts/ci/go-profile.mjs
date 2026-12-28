@@ -107,8 +107,8 @@ if(process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.
   new Set(rows.map(row=>row.name)).size===expected.length&&
   new Set(rows.map(row=>row.id)).size===expected.length&&
   rows.every(row=>Number.isSafeInteger(row.id)&&row.id>0&&expected.includes(row.name));
- const geometry=[[5,5],[2,6],[6,6]].map(names).find(expected=>exact(selected,expected)&&exact(metadata,expected));
- if(!geometry||(total_count!==undefined&&total_count!==jobs.length))throw new Error('expected exact full geometry (14, 15 or 18 native Go logs)');
+ const geometry=[[5,4],[5,5],[2,6],[6,6]].map(names).find(expected=>exact(selected,expected)&&exact(metadata,expected));
+ if(!geometry||(total_count!==undefined&&total_count!==jobs.length))throw new Error('expected exact full geometry (13, 14, 15 or 18 native Go logs)');
  const bound=geometry.length!==18;
  // Historical 18-job indexes carry conclusions, but no run receipt or hashes.
  // Current archives also bind the separate run receipt and raw log bytes.

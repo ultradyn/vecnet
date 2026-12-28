@@ -327,7 +327,7 @@ jobs:
         timeout-minutes: 1
         run: |
           mkdir -p dist/go-test-archive
-          node scripts/ci/budget.mjs 53000 tar -I 'zstd -9 --long=27 -T2' -cf dist/go-test-archive/go-tests.tar.zst -C dist/go-tests .
+          node scripts/ci/budget.mjs 53000 tar -I 'zstd -9 --long=27 -T4' -cf dist/go-test-archive/go-tests.tar.zst -C dist/go-tests .
       - uses: actions/upload-artifact@v4
         timeout-minutes: 1
         with:
@@ -378,7 +378,7 @@ jobs:
   # connector and e2e jobs of the platform get their runners first.
   test-go-linux:
     needs: [test-compile-linux, target-linux-x64]
-    strategy: &go-strategy
+    strategy:
       fail-fast: false
       matrix:
         lane: [0, 1, 2, 3, 4]
@@ -447,7 +447,10 @@ jobs:
 
   test-go-windows-x64:
     needs: [test-compile-windows-x64, target-win32-x64]
-    strategy: *go-strategy
+    strategy: &windows-go-strategy
+      fail-fast: false
+      matrix:
+        lane: [0, 1, 2, 3]
     runs-on: windows-2025
     timeout-minutes: 5
     env:
@@ -456,7 +459,7 @@ jobs:
 
   test-go-windows-arm:
     needs: [test-compile-windows-arm, target-win32-arm64]
-    strategy: *go-strategy
+    strategy: *windows-go-strategy
     runs-on: windows-11-arm
     timeout-minutes: 5
     env:

@@ -86,7 +86,7 @@ test('overlapping packets keep root state and exclude ambiguous startup samples'
  assert.deepEqual(obs.overhead,[0.5]);
 });
 
-for(const [linuxLanes,windowsLanes] of [[6,6],[2,6],[5,5]])test(`archive binding requires all ${linuxLanes+2*windowsLanes} native Go logs`,async t=>{
+for(const [linuxLanes,windowsLanes] of [[6,6],[2,6],[5,5],[5,4]])test(`archive binding requires all ${linuxLanes+2*windowsLanes} native Go logs`,async t=>{
  const {mkdtemp,writeFile,rm,readFile,rename}=await import('node:fs/promises');
  const {createHash}=await import('node:crypto');
  const {execFileSync}=await import('node:child_process');

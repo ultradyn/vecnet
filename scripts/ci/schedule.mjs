@@ -1,13 +1,12 @@
 import {availableParallelism} from 'node:os';
 // Scheduling policy only. Discovery, not timing observations, determines coverage.
-export const goLanes = 5;
+// A Windows lane spends some 25s on its setup and holds a runner that later jobs wait for.
+export const nativeGoLanes = platform => platform==='win32'?4:5;
 export const goGroups = 5;
-export const nativeGoLanes = () => goLanes;
 export const nativeGoGroups = platform => platform==='linux'?2:goGroups;
 // Only the hosted native Go execution step opts into the wider pool.
 export const nativeGoWorkers = platform => platform==='win32'?6:platform==='linux'?4:2;
-export const goPartitions = goLanes * goGroups;
-// target4 + compile3 + gate1 + build1 + Go(5+5+5) + Node15 + E2E3 + artifact4 + accept1.
+// target4 + compile3 + gate1 + build1 + Go(5+4+4) + Node15 + E2E3 + artifact4 + accept1.
 export const releaseJobCount = () => 4 + 3 + 1 + 1 + nativeGoLanes('linux') + 2 * nativeGoLanes('win32') + 15 + 3 + 4 + 1;
 // Explicit producer opt-in only; unrelated callers retain the two-job default.
 export function goCompileJobs(value, available=availableParallelism()) {
