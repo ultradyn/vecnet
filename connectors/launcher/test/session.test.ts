@@ -202,7 +202,7 @@ test('an upload does not begin when the requester\'s cancel waits in the queue, 
   wait({}); await s.emit(finished('longer', 'y'.repeat(100 * 1024))); assert.deepEqual(s.posts(), ['full reply', 'cut reply']);
 });
 test('a long turn is posted although the queue cannot be read for a waiting cancel', async t => {
-  const s = await uploading(t, ({ ledger }) => ({ ledger: { ...ledger, queued() { throw new Error('disk I/O error'); } } }));
+  const s = await uploading(t, ({ ledger }) => ({ ledger: { ...ledger, queuedStatuses() { throw new Error('disk I/O error'); } } }));
   await s.emit(long()); s.answer(); await tick(); assert.deepEqual(s.posts(), ['full reply']);
 });
 test('a long turn that ends while a cancel waits for its next try does not hold it', async t => {
@@ -2597,15 +2597,32 @@ test('input waits for a first turn that a broken stream cannot give yet, also lo
   s.publish(finished('one', 'the result')); await seconds(s, 40); assert.deepEqual(sent(), []);
   broken = false; await seconds(s, 60); assert.deepEqual(results(s), ['the result']); assert.deepEqual(consumed(), [['msg_launch']]); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
 });
-test('input that waits for a first turn that never comes goes out once the backend answers', async t => {
-  let away = true; const { s, d, sent } = await owedFirst(t, s => { const activity = s.handle.activity.bind(s.handle); s.handle.activity = async () => { if (away) throw new Error('away'); return activity(); }; });
-  await seconds(s, 60); assert.deepEqual(sent(), []); assert.equal(s.log.text(), ''); away = false; await seconds(s, 10); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+test('input that waits for a first turn that never comes goes out when the stream has worked for 10 s, also behind a failure and while activity() does not answer', async t => {
+  let calls = 0; const { s, d, sent } = await owedFirst(t, s => {
+    const turns = s.handle.turns.bind(s.handle); s.handle.turns = async function* (...args) { if (++calls === 1) throw new Error('stream'); yield* turns(...args); }; s.handle.activity = async () => { throw new Error('away'); };
+  });
+  await seconds(s, 10); assert.equal(calls, 2); assert.deepEqual(sent(), []); await seconds(s, 10); assert.deepEqual(sent(), [['start', [d.delivery_id]]]); assert.equal(s.log.text().split('\n').length, 1, s.log.text());
+});
+test('input that waits for the first turn goes out after 10 minutes in which the stream always fails', async t => {
+  const { s, d, sent } = await owedFirst(t, s => { s.handle.turns = async function* () { throw new Error('stream'); }; });
+  await seconds(s, 590); assert.deepEqual(sent(), []); await seconds(s, 30); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('behind a restart input waits without a limit for a first turn that the launcher saw running, and 10 s for one that it did not', async t => {
+  for (const seen of [true, false]) {
+    const first = await setup(t, { attach: false, kind: seen ? 'turn_running' : 'idle' }); launchInput(first); first.lane.attach(first.handle); await tick(); await first.lane.stop();
+    first.handle.state = () => ({ kind: 'idle' }) as SessionState; const next = createLane(first.ledger.job('job_one')!, first.deps); t.after(() => next.stop()); next.attach(first.handle); await tick();
+    assert.equal(await next.handleMessage(first.message('the second task')), 'buffered'); await seconds(first, 60); assert.equal(first.sends.length, seen ? 0 : 1);
+  }
+});
+test('input for Codex does not wait for the first turn: Codex names the turn of each input', async t => {
+  const s = await setup(t, { attach: false }); launchInput(s); s.ledger.updateJob('job_one', { backend: 'codex-app-server' } as Partial<JobRow>); s.lane.attach(s.handle); await tick();
+  assert.equal(await s.lane.handleMessage(s.message('the second task')), 'relayed'); assert.equal(s.sends.length, 1);
 });
 test('a first turn that begins only after the session came runs on: what waited goes out behind it, and new input steers it', async t => {
-  const { s, d, sent } = await owedFirst(t), state = s.handle.state, activity = s.handle.activity.bind(s.handle);
-  s.handle.state = () => ({ kind: 'turn_running' }) as SessionState; s.handle.activity = async () => ({ ...await activity(), turnRunning: true });
+  const { s, d, sent } = await owedFirst(t), state = s.handle.state;
+  s.handle.state = () => ({ kind: 'turn_running' }) as SessionState;
   await seconds(s, 11); assert.deepEqual(sent(), []); const steer = s.message('steer'); assert.equal(await s.lane.handleMessage(steer), 'relayed'); assert.deepEqual(sent(), [['steer', [steer.delivery_id]]]);
-  s.handle.state = state; s.handle.activity = activity; await s.emit(finished('one', 'the result')); assert.deepEqual(sent(), [['steer', [steer.delivery_id]], ['start', [d.delivery_id]]]);
+  s.handle.state = state; await s.emit(finished('one', 'the result')); assert.deepEqual(sent(), [['steer', [steer.delivery_id]], ['start', [d.delivery_id]]]);
 });
 test('a session whose process exits before its first turn was given takes the input that waits', async t => {
   const { s, d, sent } = await owedFirst(t); await s.emit({ type: 'process_exited', at: 'now', code: 0, resumable: true }); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);

@@ -15,8 +15,8 @@ export function cancelsJob(m: Delivery['message'], job: Pick<JobRow, 'jobId' | '
   return m.kind === 'job_status' && m.job_status?.state === 'cancelled' && m.job_status.job_id === job.jobId && m.thread_id === job.threadId && m.sender === job.requester;
 }
 /** Whether a cancel for this job is already admitted and waiting in the ingress queue. */
-export function queuedCancelFor(ledger: Pick<Ledger, 'queued'>, job: Pick<JobRow, 'jobId' | 'threadId' | 'requester'>): boolean {
-  try { return ledger.queued(500).some(row => cancelsJob(row.delivery.message, job)); } catch { return false; }
+export function queuedCancelFor(ledger: Pick<Ledger, 'queuedStatuses'>, job: Pick<JobRow, 'jobId' | 'threadId' | 'requester'>): boolean {
+  try { return ledger.queuedStatuses(job.threadId).some(row => cancelsJob(row.delivery.message, job)); } catch { return false; }
 }
 // Strip line separators, terminal controls and directional overrides from labels.
 const label = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');

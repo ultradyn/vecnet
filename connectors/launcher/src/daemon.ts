@@ -463,7 +463,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
         ledger, outbox, jobs, dir, hub, uploads, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms, stopping: signal,
-        launchPrompted: () => launchPrompted.has(jobId) && ledger.kv('launch-failure').get(jobId) === undefined,
+        launchPrompted: () => launchPrompted.has(jobId),
         onActivity: id => idle.touch(id),
         onEnded(id) {
           ended(id);

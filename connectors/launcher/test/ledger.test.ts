@@ -148,7 +148,7 @@ test('turn dedupe, counters and outbox roll back together', t => {
   assert.equal(l.nextStatusSeq('job_one'), 1); assert.deepEqual(l.pendingOutbox(10, 0), []);
 });
 
-const INDEXES = ['ingress_state', 'inputs_job_state', 'outbox_pending'];
+const INDEXES = ['ingress_kind', 'ingress_state', 'inputs_job_state', 'outbox_pending'];
 /** The query plan of each statement that fn prepares. */
 function plans(path: string, fn: () => unknown): string[] {
   const seen: string[] = [], prepare = DatabaseSync.prototype.prepare;
@@ -161,11 +161,19 @@ test('the lookups of queued deliveries, inputs, posts and keys by prefix never r
   const d = disk(), l = openLedger(d.path, fakeClock(100)); t.after(() => { l.close(); d.cleanup(); });
   const plan = (fn: () => unknown) => { const all = plans(d.path, fn); assert.equal(all.length, 1); return all[0]; };
   assert.match(plan(() => l.queued(50)), /^SEARCH ingress USING INDEX ingress_state \(<expr>=\?\)$/);
+  assert.match(plan(() => l.queuedStatuses('thr_one')), /^SEARCH ingress USING INDEX ingress_kind \(<expr>=\? AND <expr>=\? AND <expr>=\?\)$/);
   assert.match(plan(() => l.inputs('job_one', ['buffered', 'sent'])), /^SEARCH inputs USING INDEX inputs_job_state \(<expr>=\? AND <expr>=\?\)/);
   assert.match(plan(() => l.pendingOutbox(1, 100)), /^SCAN outbox USING INDEX outbox_pending$/);
   assert.match(plan(() => l.kv('daemon').keys('retire:')), /^SEARCH kv USING COVERING INDEX \S+ \(ns=\? AND key>\? AND key<\?\)$/);
 });
 
+test('queuedStatuses gives the queued job_status messages of one thread, however long the queue is', t => {
+  const l = openLedger(':memory:', fakeClock(100)); t.after(() => l.close());
+  const admit = (id: string, thread: string, kind: string) => { const d = delivery(); Object.assign(d.message, { kind, thread_id: thread }); l.admit({ deliveryId: id, cursor: id, threadId: thread, messageId: `msg_${id}`, sender: 'peer_one', delivery: d, receivedAt: 100 }); };
+  for (let i = 0; i < 600; i++) admit(`dly_text${i}`, 'thr_one', 'message');
+  admit('dly_other', 'thr_two', 'job_status'); admit('dly_done', 'thr_one', 'job_status'); l.finishIngress('dly_done', 'done'); admit('dly_b', 'thr_one', 'job_status'); admit('dly_a', 'thr_one', 'job_status');
+  assert.deepEqual(l.queuedStatuses('thr_one').map(r => r.deliveryId), ['dly_b', 'dly_a']); assert.deepEqual(l.queuedStatuses('thr_none'), []);
+});
 test('a ledger from before the indexes gets them when it is opened, keeps its rows and its schema version', t => {
   const d = disk(), clock = fakeClock(100); t.after(d.cleanup);
   const row = { deliveryId: 'dly_one', cursor: 'e1.1', threadId: 'thr_one', messageId: 'msg_one', sender: 'peer_one', delivery: delivery(), receivedAt: 100 };
@@ -198,7 +206,7 @@ for (const [why, before] of [
   assert.deepEqual(l.queued(10).map(r => r.deliveryId), ['dly_one']); assert.deepEqual(l.kv('a').keys(), []); l.close();
   assert.equal(indexes(), 0);
   assert.deepEqual(log.entries, [{ level: 'warn', msg: 'ledger opened without its indexes, so its lookups are slower; the next start makes them', meta: { reason: busy ? 'busy' : 'disk full' } }]);
-  l = openLedger(d.path, clock, log); l.close(); assert.equal(indexes(), 3); assert.equal(log.entries.length, 1);
+  l = openLedger(d.path, clock, log); l.close(); assert.equal(indexes(), INDEXES.length); assert.equal(log.entries.length, 1);
 });
 
 test('a ledger that holds deliveries which SQLite cannot read opens without them, keeps them, and tells their senders once', t => {
@@ -206,7 +214,7 @@ test('a ledger that holds deliveries which SQLite cannot read opens without them
   const row = (id: string, state = 'queued') => JSON.stringify({ deliveryId: id, cursor: 'e1.1', threadId: 'thr_one', messageId: `msg_${id}`, sender: 'peer_one', delivery: delivery(), receivedAt: 100, state, note: null });
   const deep = (id: string, levels: number, state?: string) => row(id, state).replace(/}$/, `,"x":${'['.repeat(levels - 1)}${']'.repeat(levels - 1)}}`);
   const before: Record<string, string> = { dly_fine: row('dly_fine'), dly_deep: deep('dly_deep', 1001), dly_edge: deep('dly_edge', 1000), dly_deeper: deep('dly_deeper', 100_000), dly_done: deep('dly_done', 1001, 'done'), dly_torn: '{"state":' };
-  l.close(); const db = new DatabaseSync(d.path); db.exec('DROP INDEX ingress_state');
+  l.close(); const db = new DatabaseSync(d.path); db.exec('DROP INDEX ingress_kind; DROP INDEX ingress_state');
   for (const [id, data] of Object.entries(before)) db.prepare('INSERT INTO ingress VALUES (?, ?)').run(id, data);
   db.close(); l = openLedger(d.path, clock, log);
   assert.deepEqual(l.queued(10).map(r => r.deliveryId), ['dly_fine', 'dly_edge']);
@@ -222,7 +230,7 @@ test('a ledger that holds deliveries which SQLite cannot read opens without them
 
 test('a ledger that could not set an unreadable delivery aside when it was opened does it at a look at the queue, once a minute at most', t => {
   const d = disk(), clock = fakeClock(100), log = memoryLog(); openLedger(d.path, clock).close(); const db = new DatabaseSync(d.path), looks: number[] = [];
-  db.exec("DROP INDEX ingress_state; INSERT INTO ingress VALUES ('dly_torn', '{\"state\":')");
+  db.exec("DROP INDEX ingress_kind; DROP INDEX ingress_state; INSERT INTO ingress VALUES ('dly_torn', '{\"state\":')");
   const row = { deliveryId: 'dly_fine', cursor: 'e1.1', threadId: 'thr_one', messageId: 'msg_one', sender: 'peer_one', delivery: delivery(), receivedAt: 100 };
   // The disk is full, or another process writes, as SQLite says it: at the opening and at the next look.
   const exec = DatabaseSync.prototype.exec, prepare = DatabaseSync.prototype.prepare; let away = true;
@@ -240,7 +248,7 @@ test('a ledger that could not set an unreadable delivery aside when it was opene
 test('a delivery that SQLite cannot read stays where it is when it cannot be moved whole', t => {
   const d = disk(), clock = fakeClock(100); openLedger(d.path, clock).close(); t.after(d.cleanup);
   const db = new DatabaseSync(d.path), count = (table: string) => Number(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()!.n);
-  db.exec("DROP INDEX ingress_state; INSERT INTO ingress VALUES ('dly_one', '{'); CREATE TRIGGER no_receipt BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'refused'); END");
+  db.exec("DROP INDEX ingress_kind; DROP INDEX ingress_state; INSERT INTO ingress VALUES ('dly_one', '{'); CREATE TRIGGER no_receipt BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'refused'); END");
   try { assert.throws(() => openLedger(d.path, clock), /refused/); assert.deepEqual([count('ingress'), count('kv'), count('outbox')], [1, 0, 0]);
     db.exec('DROP TRIGGER no_receipt'); openLedger(d.path, clock).close(); assert.deepEqual([count('ingress'), count('kv'), count('outbox')], [0, 1, 1]); } finally { db.close(); }
 });
