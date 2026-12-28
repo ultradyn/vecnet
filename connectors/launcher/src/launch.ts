@@ -217,7 +217,7 @@ export async function recoverFailedLaunch(job: JobRow, backend: Backend, deps: L
       // One empty search does not say that there is no session: the job ends, and its mark stays for one that appears late.
       if (ref) clearPending(job.jobId,deps);
       else if (!launchMissed(latest,deps) && latest.state === 'ended') return 'unreachable' as const;
-      reportUnattached(latest,deps,{error:'backend_error',reason:fence.reason,...(settled ? {settled_orphan:true} : {})},!ref);
+      reportUnattached(latest,deps,{error:'backend_error',reason:fence.reason,...(settled ? {settled_orphan:true} : {})},false); // The reason also when a settle waits.
       store.delete(job.jobId);
       return 'lost' as const;
     });

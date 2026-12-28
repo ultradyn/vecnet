@@ -348,6 +348,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       if (branch !== `launch/${job.jobId}` || !job.workspace || !isAbsolute(job.workspace)) return { pushed: false };
       const deliverSignal = opts?.signal;
       if (!opts?.checkRemote && deliverSignal?.aborted) return { pushed: false };
+      let unread = false;
+      const cancelled = () => { unread = true; const found = hasCancelFor(ledger, job); unread = false; return found; };
       try {
         // The agent can edit the workspace's hooks and config: run none of them,
         // and push to the remote configured in the operator's own checkout.
@@ -381,13 +383,14 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
           if (opts.checkOnly) return { pushed: false };
         }
         // Nothing awaits between this check and starting git push. Once push has started, it is not interrupted so the result stays truthful.
-        if (deliverSignal?.aborted || hasCancelFor(ledger, job)) return { pushed: false };
+        if (deliverSignal?.aborted || cancelled()) return { pushed: false };
         const res = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.sshCommand=ssh', '-c', 'core.fsmonitor=false',
           '-c', 'protocol.ext.allow=never', '-C', job.workspace,
           'push', '--no-verify', url, `refs/heads/${branch}:refs/heads/${branch}`], { timeoutMs: PUSH_TIMEOUT_MS, env: { GIT_CONFIG_NOSYSTEM: '1' } });
         if (res.code !== 0) log.warn('launch branch push failed', { jobId: job.jobId, code: res.code });
         return { pushed: res.code === 0, started: true };
-      } catch {
+      } catch (error) {
+        if (unread) throw error; // The ledger failed, not git: the end is tried again, and the push with it.
         if (!deliverSignal?.aborted) log.warn('launch branch push failed', { jobId: job.jobId });
         return { pushed: false };
       }
@@ -460,7 +463,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
         ledger, outbox, jobs, dir, hub, uploads, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms, stopping: signal,
-        launchPrompted: () => launchPrompted.has(jobId),
+        launchPrompted: () => launchPrompted.has(jobId) && ledger.kv('launch-failure').get(jobId) === undefined,
         onActivity: id => idle.touch(id),
         onEnded(id) {
           ended(id);

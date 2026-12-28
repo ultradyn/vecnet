@@ -2588,3 +2588,62 @@ for (const waits of ['nothing', 'a settle', 'a cancel'] as const) {
     h.clock.advance(60_000); await settle(); assert.equal(looks, 0); assert.equal(ends(h, jobId).length, 1);
   });
 }
+
+/** A launch whose first turn ends before launch() returns, and a message that comes meanwhile. As with T3, no "turn started" is reported. */
+async function messageDuringLaunch(t: TestContext, o: { restart?: boolean; mute?: boolean } = {}) {
+  const h = await harness(t), start = h.backend.launch.bind(h.backend), again = h.backend.reattach.bind(h.backend), late = { ms: 0 }; let enter!: () => void, go!: () => void;
+  const entered = new Promise<void>(r => { enter = r; }), released = new Promise<void>(r => { go = r; });
+  const quiet = (handle: Awaited<ReturnType<typeof start>>) => {
+    const turns = handle.turns.bind(handle);
+    handle.turns = async function* (after, signal) {
+      if (o.mute) { await new Promise<void>(r => signal?.addEventListener('abort', () => r(), { once: true })); return; }
+      for await (const x of turns(after, signal)) { if (x.event.type === 'turn_started') continue; if (late.ms) await h.clock.sleep(late.ms, signal).catch(() => {}); if (signal?.aborted) return; yield x; }
+    };
+    return handle;
+  };
+  h.backend.launch = async (spec, hooks, signal) => { const handle = quiet(await start(spec, hooks, signal)); h.backend.finishTurn(spec.jobId, 'the first result'); enter(); await released; if (o.restart) await new Promise(() => {}); return handle; };
+  h.backend.reattach = async (...args) => { const r = await again(...args); if (r.found !== 'none') quiet(r.handle); return r; };
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id; await h.push('delivery', d); await entered;
+  const next = message(thread, REQUESTER, 'the second task'); await h.push('delivery', next); await settle(); go(); if (o.restart) await h.restart();
+  return { h, d, jobId, thread, next, late };
+}
+for (const restart of [false, true]) {
+  test(`a message that waits during the launch gets a turn of its own when the first turn ended before launch() returned${restart ? ' and the launcher died there' : ''}`, async t => {
+    const { h, d, jobId, thread, next, late } = await messageDuringLaunch(t, { restart }), sent = () => h.backend.sessions()[0].sent.length;
+    await until(() => h.replies(thread).length === 1 && sent() === 1, 'the first reply and the second prompt'); await settle();
+    assert.deepEqual(h.replies(thread)[0].metadata!['launch.consumed'], [d.message.message_id]); assert.deepEqual(finals(h, next), []);
+    late.ms = 3000; h.backend.finishTurn(jobId, 'the second result'); await h.push('delivery', control(thread, jobId, 'settle')); await untilEnded(h, jobId);
+    assert.deepEqual(h.replies(thread).map(r => [r.content.text, r.metadata!['launch.consumed']]), [['the first result', [d.message.message_id]], ['the second result', [next.message.message_id]]]);
+    assert.deepEqual(finals(h, next), ['processed undefined']);
+  });
+}
+test('a message does not wait for good for a first turn that never comes', async t => {
+  const { h, thread } = await messageDuringLaunch(t, { mute: true }), sent = () => h.backend.sessions()[0].sent.length; await settle();
+  const later = message(thread, REQUESTER, 'one more'); await h.push('delivery', later); await settle();
+  for (let s = 0; s < 9; s++) await tick(h, 1000);
+  assert.equal(sent(), 0); await tick(h, 2000); await until(() => sent() === 1, 'the prompt'); assert.match(JSON.stringify(h.backend.sessions()[0].sent), /the second task.*one more/);
+});
+for (const at of [2, 15]) {
+  test(`a settle ${at} s behind a launch that failed ends the job at once, with the reason`, async t => {
+    const h = await harness(t); let looks = 0; const find = h.backend.findByTag.bind(h.backend); h.backend.findByTag = async tag => { looks++; return find(tag); };
+    h.backend.launch = async (_spec, hooks) => { hooks.onPromptDispatched?.(); throw new Error('runtime_mode_escalation_denied'); };
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, stop = control(d.message.thread_id, jobId, 'settle'); await h.push('delivery', d); await until(() => looks > 0, 'the search');
+    for (let s = 0; s < at; s++) await tick(h, 1000);
+    await h.push('delivery', stop); await until(() => ends(h, jobId).length > 0, 'the end of the job'); await until(() => finals(h, stop).length > 0, 'the answer to the settle');
+    const [end] = ends(h, jobId), output = end.output as Record<string, unknown>; assert.deepEqual([end.state, output.error, output.reason], ['failed', 'backend_error', 'runtime_mode_escalation_denied']);
+    assert.deepEqual(finals(h, stop), ['processed undefined']); assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true); // The search goes on: the session can appear late.
+  });
+}
+test('a ledger read that fails directly before git push does not lose the push', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'launcher-push-')); t.after(() => removeTree(root));
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
+  const bare = join(root, 'origin.git'), repo = join(root, 'repo'); git('init', '-q', '--bare', bare); git('init', '-q', '-b', 'master', repo); writeFileSync(join(repo, 'f'), 'x');
+  git('-C', repo, 'add', 'f'); git('-C', repo, 'commit', '-qm', 'base'); git('-C', repo, 'remote', 'add', 'origin', bare);
+  const backend = createFakeBackend({ clock: fakeClock(T0) }), start = backend.launch.bind(backend);
+  backend.launch = async (spec, hooks, signal) => { const handle = await start(spec, hooks, signal), ws = join(root, `ws-${spec.jobId}`); git('clone', '-q', repo, ws); git('-C', ws, 'checkout', '-qb', spec.branch); (handle.ref.extra as Record<string, unknown>).workspace = ws; return handle; };
+  const h = await harness(t, { backend, cfg: { projects: { repo: { repo_root: repo, base_ref: 'master' } } } }), { jobId, thread } = await launched(h, { deliver: { push_branch: true } });
+  const prepare = DatabaseSync.prototype.prepare; let failed = 0; t.after(() => { DatabaseSync.prototype.prepare = prepare; });
+  DatabaseSync.prototype.prepare = function (sql, ...rest) { if (!failed && /^\s*SELECT/i.test(sql) && /\bdeliver \(/.test(new Error().stack ?? '')) { failed++; throw new Error('disk I/O error'); } return prepare.call(this, sql, ...rest); };
+  await h.push('delivery', control(thread, jobId, 'settle')); await untilEnded(h, jobId);
+  assert.equal(failed, 1); assert.equal((ends(h, jobId)[0].output as Record<string, unknown>).pushed, true); assert.match(git('--git-dir', bare, 'for-each-ref'), new RegExp(`launch/${jobId}`));
+});

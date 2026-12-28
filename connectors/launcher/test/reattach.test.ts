@@ -504,8 +504,8 @@ for (const waiting of ['nothing', 'a settle', 'a cancel'] as const) {
     // The search of the first launcher waits for the clock. This is the next one.
     assert.equal((await reattachAll(deps))[0].outcome,'lost');
     const end = reports().at(-1)!, output = end.output as Record<string,unknown>;
-    assert.deepEqual([end.state,output.error,output.reason,output.ended,output.note],waiting === 'nothing' ? ['failed','backend_error','bridge timeout',undefined,undefined] :
-      waiting === 'a settle' ? ['succeeded',undefined,undefined,'settled','kept'] : ['cancelled',undefined,undefined,undefined,undefined]);
+    assert.deepEqual([end.state,output.error,output.reason,output.ended,output.note],waiting === 'a cancel' ? ['cancelled',undefined,undefined,undefined,undefined] :
+      ['failed','backend_error','bridge timeout',undefined,undefined]);
     assert.equal(job().reattachPending,true); assert.equal(ledger.kv('launch-failure').get(id),undefined); assert.deepEqual(lane.keys().filter(k => k === 'ending' || k === 'cancel'),[]);
     clock.advance(240_000); assert.equal((await retryPending(deps))[0].outcome,'unreachable');
     backend.findByTag = find; clock.advance(30_000); await retryPending(deps);
