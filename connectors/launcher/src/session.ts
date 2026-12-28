@@ -246,6 +246,12 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   const hasCancel = () => cancelling > 0 || store.get('cancel') !== undefined || queuedCancel();
   /** Nothing goes to the agent any more: the job is cancelled, or its end has begun. */
   const closing = () => hasCancel() || begun() !== undefined;
+  /** closing(), for what is held back and has nobody to take it up again: a cancel that is only queued can still be refused, without a word to the lane. */
+  function heldBack(): boolean {
+    if (!closing()) return false;
+    if (!cancelling && store.get('cancel') === undefined && begun() === undefined) scheduleRecovery();
+    return true;
+  }
   /** The process has exited for good, and the stream has yet to say so. Not for a session that somebody settled: T3 reports no exit
    * for one, so a message kept for it would wait until the deadline. */
   const exited = () => { const s = handle?.state(); return s?.kind === 'ended' && !s.resumable && s.reason !== 'settled'; };
@@ -427,7 +433,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         return;
       }
       // While the batch was refused the job can have been cancelled, or its session have exited. Nothing awaits between this look and the send.
-      if (closing() || deps.stopping?.aborted || exited()) return;
+      if (heldBack() || deps.stopping?.aborted || exited()) return;
       await sendBatch([ledger.inputs(jobId, ['buffered']).find(r => r.deliveryId === first.deliveryId)!], mode);
       return;
     }
@@ -449,7 +455,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   async function flush(mode: SendMode) {
     // While the launcher stops nothing new goes to the backend: the input stays for the next start.
-    if (recovering || owed || blocked(mode) || deps.stopping?.aborted || closing() || exited()) return;
+    if (recovering || owed || blocked(mode) || deps.stopping?.aborted || heldBack() || exited()) return;
     const buffered = ledger.inputs(jobId, ['buffered']).filter(row => {
       if (mode === 'start') return true;
       // Holds join the next non-hold turn batch, including a native queue,
@@ -970,7 +976,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   function startPump() {
     if (!handle || pump || stopped || known()?.state === 'ended') return;
     // The stream begins with the launch prompt, which must not go out any more, or with the turn that the end records first.
-    try { if ((promptOpen || unrecorded) && closing()) return; } catch { streamLater(); return; }
+    try { if ((promptOpen || unrecorded) && heldBack()) return; } catch { streamLater(); return; }
     if (unrecorded) { unrecorded = undefined; missed = true; } // It comes again, and two copies of a long text are too many.
     streamRetry?.cancel(); streamRetry = undefined;
     const next = handle, own = hush = new AbortController(), signal = AbortSignal.any([controller!.signal, own.signal]), generation = sendGeneration;
@@ -1121,7 +1127,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     adopt();
     if (promptHere) promptArrived();
     const batches = sendingBatches();
-    for (const rows of batches.values()) if (!closing() && !exited()) await sendBatch(rows, rows[0].mode!, true);
+    for (const rows of batches.values()) if (!heldBack() && !exited()) await sendBatch(rows, rows[0].mode!, true);
     const later = await wrapupAgain(handle);
     const waiting = fence; fence = undefined; waiting?.release();
     // At attach the pump starts only once every uncertain send is restored;
