@@ -255,7 +255,7 @@ test('every system runs each Node group exactly once',()=>{
   assert.equal(field(head,'runs-on'),'ubuntu-24.04');
   assert.equal(field(head,'timeout-minutes'),'5');
   assert.equal(field(head,'fail-fast'),'false');
-  assert.equal(field(head,'part'),'[1, 2, 3, 4, 5]');
+  assert.equal(field(head,'part'),'[1, 2, 3, 4, 5, 6]');
   assert.equal(field(head,'needs'),undefined);assert.equal(field(head,'if'),undefined);
   const folders=block(text,'sparse-checkout').trim().split(/\s+/);
   for(const folder of ['connectors','docs/protocol','internal/envelope','npm','scripts'])assert.ok(folders.includes(folder),folder);
@@ -352,7 +352,7 @@ test('every system runs each Node group exactly once',()=>{
   const byJob=os==='Linux'?[
    [`test-node (${runner})`,extract(linNode,{runner:{os,arch}})],
    [`test-node-ui (${runner})`,extract(linUi,{runner:{os,arch}})],
-   ...[1,2,3,4,5].map(part=>[`test-node-extra-${part} (${runner})`,extract(linExtra,{runner:{os,arch},matrix:{part}})]),
+   ...[1,2,3,4,5,6].map(part=>[`test-node-extra-${part} (${runner})`,extract(linExtra,{runner:{os,arch},matrix:{part}})]),
    [`test-e2e (${runner})`,extract(e2e,{runner:{os,arch}})],
   ]:[
    [`test-node (${runner})`,extract(winNode,{runner:{os,arch}})],
@@ -443,7 +443,7 @@ test('audit rejects a missing Go lane or a missing or skipped Go group step',()=
  for(let i=0;i<nativeGoLanes('linux');i++)all.push(goJob(id++,`test-go-linux (${i})`,nativeGoGroups('linux'),[3,4,5]));
  for(const p of ['windows-x64','windows-arm'])for(let i=0;i<nativeGoLanes('win32');i++)all.push(goJob(id++,`test-go-${p} (${i})`,nativeGoGroups('win32')));
  for(const [name,groups] of Object.entries(nodeJobGroups))all.push(nodeJob(id++,name,groups));
- // All 46 Release jobs include the go-queued gate (whose display name avoids the test-go-* lane prefix).
+ // All 47 Release jobs include the go-queued gate (whose display name avoids the test-go-* lane prefix).
  all.push({...job,id:id++,name:'go-queued'});
  while(all.length<releaseJobCount()-1)all.push({...job,id:id++,name:`other-${id}`});
  const full=[...all,{...job,id:id++,name:'accept',completed_at:at(130)}];

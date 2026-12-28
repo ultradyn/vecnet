@@ -211,8 +211,8 @@ policy, not assuming the cold Release bin will pass or meet the budget.
 
 Each platform's consumers wait only for its matching producers, not the
 slowest of all three compile jobs or all four target jobs. YAML step/strategy anchors share identical
-commands, not coverage exceptions. There are 46 executed jobs including acceptance
-(45 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
+commands, not coverage exceptions. There are 47 executed jobs including acceptance
+(46 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
 in 351s, with a 60s Linux Node artifact download and a failing ARM Go group.
 The critical path was ARM Go lane 4, then acceptance; Linux Go started up to
 49s after its producer and also finished late. Replaying the same R12 PASS
@@ -667,12 +667,12 @@ does not establish a median speedup or a successful overall budget.
 
 On Linux, `test-node-linux` (helper guards, offline Codex busy tests and the
 compiled Go execution conservation tests moved from `test-compile-linux`),
-`test-node-ui` (web UI tests) and five two-group `test-node-linux-extra` jobs
-(groups 0 to 9) run with no upstream dependency, using runners that otherwise
+`test-node-ui` (web UI tests) and six `test-node-linux-extra` jobs
+(groups 0 to 10) run with no upstream dependency, using runners that otherwise
 sit idle beside `target` and `test-compile-*`. Only
 `connectors/launcher/test/windows-platform.test.ts` invokes `vecnet` during
-Linux connector unit tests; `node-schedule.mjs` pins it on Linux to the groups
-of `test-e2e (ubuntu-24.04)` (groups 10 and 11), which still installs the fresh
+Linux connector unit tests; `node-schedule.mjs` pins it on Linux to the group
+of `test-e2e (ubuntu-24.04)` (group 11), which still installs the fresh
 `native-linux-x64` binary. On Windows x64, groups 0 and 1 run in
 `test-node (windows-2025)` with the guards, groups 2 to 7 run in three
 two-group `test-node-windows-extra` jobs, and groups 8 to 11 follow E2E. On
@@ -724,7 +724,9 @@ the 15 Go lanes entered the queue before the long Windows jobs did, and
 `test-e2e (windows-11-arm)`, 155s long, got its runner only at 101s and ended last.
 Now each connector and e2e job needs only the target of its own platform, and the Go
 lanes of a platform need that target too. They do not use it: this only puts them
-behind the long jobs in the queue. Only `build` needs all four targets.
+behind the long jobs in the queue. Only `build` needs all four targets. Connector
+group 10 moved from `test-e2e (ubuntu-24.04)` to a sixth `test-node-linux-extra` job,
+which runs while runners are still free (47 jobs).
 
 In random-speed queue simulations calibrated to the first two trials (4,000
 runs), tag runs refused at 20 runners / 19 runners / 20 runners with a cold Go

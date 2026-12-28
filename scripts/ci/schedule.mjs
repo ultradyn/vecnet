@@ -7,8 +7,8 @@ export const nativeGoGroups = platform => platform==='linux'?2:goGroups;
 // Only the hosted native Go execution step opts into the wider pool.
 export const nativeGoWorkers = platform => platform==='win32'?6:platform==='linux'?4:2;
 export const goPartitions = goLanes * goGroups;
-// target4 + compile3 + gate1 + build1 + Go(5+5+5) + Node14 + E2E3 + artifact4 + accept1.
-export const releaseJobCount = () => 4 + 3 + 1 + 1 + nativeGoLanes('linux') + 2 * nativeGoLanes('win32') + 14 + 3 + 4 + 1;
+// target4 + compile3 + gate1 + build1 + Go(5+5+5) + Node15 + E2E3 + artifact4 + accept1.
+export const releaseJobCount = () => 4 + 3 + 1 + 1 + nativeGoLanes('linux') + 2 * nativeGoLanes('win32') + 15 + 3 + 4 + 1;
 // Explicit producer opt-in only; unrelated callers retain the two-job default.
 export function goCompileJobs(value, available=availableParallelism()) {
   if(value===undefined)return '2';

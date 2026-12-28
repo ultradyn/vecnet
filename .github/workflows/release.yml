@@ -524,8 +524,8 @@ jobs:
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node --test --test-concurrency=2 internal/ui/jstest/
 
-  # Groups 1 to 10 contain no Linux binary-using connector tests (node-schedule.mjs
-  # keeps those in test-e2e), so five short jobs finish before the Go wave peaks.
+  # Groups 1 to 11 contain no Linux binary-using connector tests (node-schedule.mjs
+  # keeps those in test-e2e), so six short jobs finish before the Go wave peaks.
   test-node-linux-extra:
     name: test-node-extra-${{ matrix.part }} (ubuntu-24.04)
     runs-on: ubuntu-24.04
@@ -533,7 +533,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5]
+        part: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v5
         timeout-minutes: 1
@@ -588,6 +588,10 @@ jobs:
         if: matrix.part == 5
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 9
+      - name: node complete group 11 of 12
+        if: matrix.part == 6
+        timeout-minutes: 1
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 10
 
   test-node-windows-x64:
     name: test-node (windows-2025)
@@ -776,7 +780,7 @@ jobs:
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs e2e 0 1
 
       # Run the remaining connector groups after E2E so each runner stays well
-      # ahead of the Go wave; Linux carries groups 11-12 (including binary tests).
+      # ahead of the Go wave; Linux carries group 12 (including binary tests).
       - name: node complete group 9 of 12
         if: runner.os == 'Windows'
         timeout-minutes: 1
@@ -786,6 +790,7 @@ jobs:
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 9
       - name: node complete group 11 of 12
+        if: runner.os == 'Windows'
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 10
       - name: node complete group 12 of 12
