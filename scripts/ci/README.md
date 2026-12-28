@@ -254,12 +254,6 @@ testhub closes a finished store without fsync. Timing hints cannot show this
 cost, because the time is charged to the neighbours: a new fixture that writes
 tens of megabytes should not flush them.
 
-The tests of `internal/cli` and `internal/localruntime` do not flush at all: their
-`TestMain` replaces `platform.SyncFile` and clears `platform.ReplaceDurably`. They let
-a process die, but never the machine. `TestDurableWritersFlushBeforeTheyPublish` and
-`TestRuntimeWritersFlushBeforeTheyPublish` check that the product flushes; add a new
-durable writer there, and let it call `platform.SyncFile`, not `Sync`.
-
 Test processes get `-test.parallel=4`. Go's default is GOMAXPROCS, which is 1 on
 Windows, and parallel tests that only wait would run one after the other.
 
