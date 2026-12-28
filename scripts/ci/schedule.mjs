@@ -46,11 +46,12 @@ const invitationMatrixRoot = 'TestInviteHubURLResponseRefusesUnsafe';
 const reservedWindowsRoots = new Set([repairRoot, invitationMatrixRoot]);
 // Both register a task with the real Task Scheduler. Side by side they had to wait for
 // each other, and once one of them had no answer after 20 s.
-const apartWindowsRoots = new Set([
-  'github.com/XertroV/vecnet/internal/cli/TestLauncherWindowsScheduledTaskStartsTheLauncherAgain',
-  'github.com/XertroV/vecnet/internal/localruntime/TestWindowsScheduledTaskStartsDeliveryAgain',
+const apartWindowsRoots = new Map([
+  ['github.com/XertroV/vecnet/internal/cli','TestLauncherWindowsScheduledTaskStartsTheLauncherAgain'],
+  ['github.com/XertroV/vecnet/internal/localruntime','TestWindowsScheduledTaskStartsDeliveryAgain'],
 ]);
-const apart = task => task.selected.some(name => apartWindowsRoots.has(`${task.pkg}/${name}`));
+// planGo asks this for every packet of every group and each root it places.
+const apart = task => {const root=apartWindowsRoots.get(task.pkg);return root!==undefined&&task.selected.includes(root);};
 const exclusiveGoRoots = new Map([
   ['github.com/XertroV/vecnet/internal/httpapi',['TestSlowSSEConsumerDoesNotBlockSend']],
   ['github.com/XertroV/vecnet/internal/cli',[
