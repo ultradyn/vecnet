@@ -194,6 +194,13 @@ export function gateWrites(gate: (run: () => unknown, sql: string, args: unknown
   return () => { Object.assign(db, { prepare, exec }); Object.assign(statement, { run, get }); };
 }
 
+/** A signal that counts as aborted from its look number `n` on, for a launch that has to look again directly before its request. */
+export function abortedAt(n: number): { signal: AbortSignal; looks: () => number } {
+  const { signal } = new AbortController(); let looks = 0;
+  Object.defineProperty(signal, 'aborted', { get: () => ++looks >= n });
+  return { signal, looks: () => looks };
+}
+
 /** Push a launch and wait for its accepted and running reports, and until the launcher has noted them as sent. */
 export async function launched(h: Harness, extra: Record<string, unknown> = {}): Promise<{ d: Delivery; jobId: string; thread: string }> {
   const d = launch(h.clock.now(), extra);

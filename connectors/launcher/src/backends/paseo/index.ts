@@ -133,6 +133,7 @@ class PaseoBackend implements Backend {
       return new PaseoSession(this, ref, hooks);
     } catch (error) {
       if (!ref.id && error instanceof CommandRefusedError) {
+        if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
         this.ctx.log.warn('launch refused by batch command limit', { jobId: spec.jobId, detail: error.message });
         throw new LaunchNotStarted(error.message);
       }

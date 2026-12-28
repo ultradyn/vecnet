@@ -17,9 +17,9 @@ import { pluginContext } from '../../src/plugins.ts';
 import plugin from '../../src/backends/paseo/index.ts';
 import { validateSchema } from '../../src/contract/metadata.ts';
 import type { Schema } from '../../src/contract/metadata.ts';
-import { LaunchNotStarted } from '../../src/backend.ts';
+import { LaunchAborted, LaunchNotStarted } from '../../src/backend.ts';
 import type { PluginContext, SessionHooks, LaunchSpec, TurnEvent, SessionHandle, TurnCursor } from '../../src/backend.ts';
-import { harness as daemonHarness, launch as launchDelivery, message, settle as settleWait, until, REQUESTER } from '../daemon-harness.ts';
+import { abortedAt, harness as daemonHarness, launch as launchDelivery, message, settle as settleWait, until, REQUESTER } from '../daemon-harness.ts';
 const fixture = fileURLToPath(new URL('../fixtures/fake-paseo-bridge.mjs', import.meta.url));
 async function run(argv: string[], env?: Record<string, string>, signal?: AbortSignal, timeout = 10_000, cwd?: string) {
   return new Promise<{code:number; stdout:string; stderr:string}>((resolve, reject) => {
@@ -1282,4 +1282,20 @@ test('a Paseo launch that the batch file refuses fails its job at once, with the
   assert.deepEqual([h.statuses(jobId)[1].state,h.statuses(jobId)[1].output],['failed',{error:'backend_error',reason:refusal}]);
   assert.equal(h.inspect(l=>l.job(jobId)!.reattachPending),false); assert.equal(h.inspect(l=>l.kv('launch-failure').get(jobId)),undefined);
   assert.equal(p.calls.filter(c=>c.argv.includes('ls')).length,0);
+});
+test('a Paseo launch that is aborted while the batch file refuses it counts as aborted', async t => {
+  const h=await harness(t), b=await h.create(), exec=h.ctx.exec, stop=new AbortController();
+  h.ctx.exec=async(argv,opts)=>{ if(argv[0]==='fake-paseo-bridge' && argv[2]==='launch') { stop.abort(); throw new CommandRefusedError('line_break','paseo-bridge.cmd is a batch file'); } return exec(argv,opts); };
+  await assert.rejects(b.launch(h.spec,h.hooks,stop.signal),LaunchAborted);
+});
+test('a Paseo launch looks at its signal directly before the bridge launches: whichever look finds the abort, no agent is started or looked for', async t => {
+  const h=await harness(t), b=await h.create(), exec=h.ctx.exec; let n=1;
+  h.ctx.exec=(argv,opts)=>exec(argv,{...opts,signal:undefined}); // The signal is only looked at by the launch itself.
+  const asked=(what:string)=>h.calls.filter(c=>c.argv[0]==='fake-paseo-bridge' && c.argv[2]===what).length;
+  for(;;n++) {
+    const stop=abortedAt(n), jobId=`job_look${n}`;
+    const launched=await b.launch({...h.spec,jobId,tag:`vl-${jobId}`,branch:`launch/${jobId}`},h.hooks,stop.signal).catch(error=>{ assert.ok(error instanceof LaunchAborted); });
+    assert.deepEqual([asked('launch'),asked('ls')],launched?[1,0]:[0,0],`look ${n}`); if(launched) break;
+  }
+  assert.ok(n>5);
 });

@@ -10,7 +10,7 @@ import { commandInvocation, CommandRefusedError } from '../../../hub-client/src/
 import type { ReceiptBody } from '../../../hub-client/src/wire.ts';
 import plugin from '../../src/backends/t3/index.ts';
 import type { T3Config } from '../../src/backends/t3/index.ts';
-import { LaunchNotStarted, SettleUnfinished } from '../../src/backend.ts';
+import { LaunchAborted, LaunchNotStarted, SettleUnfinished } from '../../src/backend.ts';
 import type { LaunchSpec, PluginContext, SessionHooks, TurnEvent, TurnInput, TurnCursor } from '../../src/backend.ts';
 import { createJobReporter } from '../../src/jobs.ts';
 import { openLedger } from '../../src/ledger.ts';
@@ -21,7 +21,7 @@ import { createLane } from '../../src/session.ts';
 import { createUploadGate } from '../../src/uploads.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { removeTree } from '../fixtures/platform.ts';
-import { harness as daemonHarness, launch as launchDelivery, message, settle, until, REQUESTER } from '../daemon-harness.ts';
+import { abortedAt, harness as daemonHarness, launch as launchDelivery, message, settle, until, REQUESTER } from '../daemon-harness.ts';
 import { threadDelivery } from '../fixtures.ts';
 
 const time = '2026-11-05T00:00:00Z';
@@ -1010,4 +1010,20 @@ test('a T3 launch that the batch file refuses fails its job at once, with the re
 test('a refusal behind t3_thread_launch does not say that nothing was started: the thread exists', async t => {
   const f=await fixture(t), exec=f.ctx.exec; f.ctx.exec=async (argv,opts) => { if (argv.includes('t3_thread_read')) throw new CommandRefusedError('too_long',REFUSAL); return exec(argv,opts); };
   await assert.rejects((await f.backend()).launch(spec(),f.hooks),CommandRefusedError); assert.ok((await f.calls()).some(x => x[3]==='t3_thread_launch'));
+});
+test('a T3 launch that is aborted while the batch file refuses it counts as aborted', async t => {
+  const f=await fixture(t), exec=f.ctx.exec, stop=new AbortController();
+  f.ctx.exec=async (argv,opts) => { if (argv.includes('t3_thread_launch')) { stop.abort(); throw new CommandRefusedError('too_long',REFUSAL); } return exec(argv,opts); };
+  await assert.rejects((await f.backend()).launch(spec(),f.hooks,stop.signal),LaunchAborted);
+});
+test('a T3 launch looks at its signal directly before t3_thread_launch: whichever look finds the abort, no thread is asked for', async t => {
+  const f=await fixture(t), exec=f.ctx.exec, b=await f.backend(); let asked=0, n=1;
+  // The signal is only looked at by the launch itself.
+  f.ctx.exec=(argv,opts) => { if (argv.includes('t3_thread_launch')) asked++; return exec(argv,{...opts,signal:undefined}); };
+  for (;; n++) {
+    const stop=abortedAt(n); let dispatched=0;
+    const launched=await b.launch(spec(),{...f.hooks,onPromptDispatched() { dispatched++; }},stop.signal).catch(error => { assert.ok(error instanceof LaunchAborted); });
+    assert.deepEqual([asked,dispatched],launched ? [1,1] : [0,0],`look ${n}`); if (launched) break;
+  }
+  assert.ok(n>2);
 });

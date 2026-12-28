@@ -258,6 +258,7 @@ class T3Backend implements Backend {
       });
     } catch (error) {
       if (!(error instanceof CommandRefusedError)) throw error;
+      if (signal?.aborted) throw new LaunchAborted('t3_launch_aborted');
       this.ctx.log.warn('launch refused by batch command limit', { jobId: spec.jobId, detail: error.message });
       throw new LaunchNotStarted(error.message);
     }

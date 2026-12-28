@@ -12,7 +12,7 @@ import type { AcpConfig } from '../src/backends/acp/index.ts';
 import type { AcpLaunchSpec } from '../src/backends/acp/workspace.ts';
 import type { PluginContext, SessionHandle, SessionHooks, TurnEvent, TurnInput } from '../src/backend.ts';
 import * as backendMod from '../src/backend.ts';
-const { LaunchNotStarted, PermissionRefused } = backendMod;
+const { LaunchAborted, LaunchNotStarted, PermissionRefused } = backendMod;
 import { redactText } from '../src/redact.ts';
 import { APPROVAL_WAIT } from '../src/session.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
@@ -588,8 +588,7 @@ test('acp launch checks abort directly before sending session/prompt', async t =
     origRemove(type, listener, options);
     if (type === 'abort' && ++cleanups === 3) ac.abort();
   }) as typeof ac.signal.removeEventListener;
-  const LaunchAborted = (backendMod as { LaunchAborted?: new (...args: any[]) => Error }).LaunchAborted;
-  await assert.rejects(f.backend.launch(f.spec(), f.hooks, ac.signal), (err: unknown) => !!LaunchAborted && err instanceof LaunchAborted);
+  await assert.rejects(f.backend.launch(f.spec(), f.hooks, ac.signal), LaunchAborted);
   const calls = await f.calls();
   assert.equal(calls.filter(c => c.method === 'session/set_mode').length, 1, 'session/set_mode completed before abort');
   assert.equal(calls.filter(c => c.method === 'session/prompt').length, 0, 'no session/prompt after abort');
@@ -636,4 +635,16 @@ test('an ACP launch that the batch file refuses fails its job at once, with the 
   await until(() => h.statuses(jobId).length === 2, 'the end of the job'); const output = h.statuses(jobId)[1].output as Record<string, unknown>;
   assert.deepEqual([h.statuses(jobId)[1].state, output.error], ['failed', 'backend_error']); assert.match(String(output.reason), /agent\.cmd is a batch file/);
   assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false); assert.equal(h.inspect(l => l.kv('launch-failure').get(jobId)), undefined);
+});
+test('an ACP launch that is aborted while the batch file refuses it counts as aborted', async t => {
+  const f = await fixture(t), shim = join(f.dir, 'agent.cmd'), stop = new AbortController(), save = f.ctx.store.set, platform = Object.getOwnPropertyDescriptor(process, 'platform')!; await writeFile(shim, '@echo off\r\n');
+  f.ctx.store.set = (key, value) => { save(key, value); if (JSON.parse(value).phase === 'lost') stop.abort(); }; // Behind the refusal, before the launch reports it.
+  const b = await plugin.create({ ...f.config, presets: { fake: { argv: [shim, 'two\nlines'], provider: 'fixture', mode_id: 'ask' } } }, f.ctx);
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  try { await assert.rejects(b.launch(f.spec(), f.hooks, stop.signal), LaunchAborted); } finally { Object.defineProperty(process, 'platform', platform); }
+});
+test('an ACP launch says once, directly before session/prompt, that its prompt goes out', async t => {
+  const f = await fixture(t), seen: string[][] = [];
+  await f.launch({}, { ...f.hooks, onPromptDispatched() { seen.push(f.ctx.store.keys('sent:')); } });
+  assert.deepEqual(seen, [[]]); assert.equal(f.ctx.store.keys('sent:').length, 1); // The note about the prompt is stored behind it.
 });
