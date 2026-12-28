@@ -1014,10 +1014,7 @@ func TestInstallAdviceOfAPrerelease(t *testing.T) {
 	find, version := localExecutable, buildinfo.Version
 	t.Cleanup(func() { localExecutable, buildinfo.Version = find, version })
 	localExecutable = func() (string, error) { return "/tmp/x/vecnet", nil }
-	p, err := localapi.PathsFor(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	p := localHome(t)
 	for v, want := range map[string]struct{ install, update string }{
 		"0.4.0-rc.1":               {"npm install -g vecnet@0.4.0-rc.1", "npm install -g vecnet, once a release is out that is newer than 0.4.0-rc.1"},
 		"0.4.0":                    {"npm install -g vecnet", "npm install -g vecnet"},
