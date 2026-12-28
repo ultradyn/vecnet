@@ -136,7 +136,8 @@ if (kind === 'prepare-go') {
           env[key]=path.join(privateRoot,leaf);await mkdir(env[key],{recursive:true,mode:0o700});
         }
         await new Promise((resolve,reject)=>{
-          const child=spawn(tool,['-t','-p',pkg,binary,'-test.v=test2json','-test.count=1','-test.timeout=50s',...filter],{cwd:directory,stdio:'inherit',env});
+          // Parallel tests mostly wait. Without -test.parallel the GOMAXPROCS=1 of Windows would run them one after the other.
+          const child=spawn(tool,['-t','-p',pkg,binary,'-test.v=test2json','-test.count=1','-test.timeout=50s','-test.parallel=4',...filter],{cwd:directory,stdio:'inherit',env});
           child.once('error',reject);
           child.once('close',(code,signal)=>code===0?resolve():reject(new Error(`${pkg} failed: exit=${code} signal=${signal}`)));
         });
