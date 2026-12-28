@@ -167,7 +167,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   let recovering = false;
   // The first turn ended before the session came, and the stream has yet to give it. Input that goes out before is credited to it.
   // Not with Codex, which names the turn of each input.
-  let owed = false, owedTimer: ReturnType<Clock['timer']> | undefined, owedSince = 0, pumpSince = 0, inHand = false; // In hand: the stream has given an event that waits for the lane.
+  let owed = false, owedTimer: ReturnType<Clock['timer']> | undefined, owedSince = 0, inHand = false; // In hand: the stream has given an event that waits for the lane.
+  let pumpSince = 0, answered: number | undefined; // Since when the stream runs, and the backend answers.
   // Uncertain backend I/O has one serialized recovery path. A rejected send
   // leaves its batch `sending`: the backend may or may not have accepted it.
   // `reconcile` resends every such batch as stored (same payload, order, mode
@@ -935,20 +936,27 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (running || !job().turnCursor) ledger.tx(() => { if (running) ledger.updateJob(jobId, { sessionKind: 'turn_running' }); store.set('awaitingTurn', '1'); });
     promptOpen = false;
   }
-  /** Input does not wait for good for a first turn that never comes: it goes out once the stream has worked for 10 s without giving
-   * it, and after 10 minutes also when the stream fails again and again. */
-  function awaitFirst(ms = UNREAD_MS) {
+  /** Input does not wait for good for a first turn that never comes: it goes out once the backend has answered and the stream has run for 10 s
+   * without giving it, and after 10 minutes also when one of them fails again and again. */
+  function awaitFirst(ms = 1000) {
     owedTimer ??= clock.timer(ms, () => {
       owedTimer = undefined;
-      void serial(async () => {
-        if (!owed || !handle || stopped || jobOver) return;
-        const up = pump ? clock.now() - pumpSince : 0, unread = missed || up < UNREAD_MS;
-        if (closing() || upload || unrecorded || inHand || unread && clock.now() - owedSince < UNCONFIRMED_MS) { awaitFirst(Math.max(1000, UNREAD_MS - up)); return; }
-        const running = ['turn_running', 'waiting_approval'].includes(handle.state().kind); // It had not begun when the session came.
-        if (running) ledger.tx(() => { store.delete('owed'); ledger.updateJob(jobId, { sessionKind: 'turn_running' }); });
-        owed = false;
-        await drive(running ? 'steer' : 'start');
-      }).catch(() => awaitFirst());
+      void askFirst().catch(() => { if (!stopped) awaitFirst(5000); });
+    });
+  }
+  async function askFirst() {
+    if (!owed || !handle || stopped || jobOver) return;
+    // Asked, not read from state(), which can still say what it was when the session came. The lane does not wait for a slow answer.
+    const said = await handle.activity().then(a => a.turnRunning || a.openApprovals > 0, () => undefined);
+    await serial(async () => {
+      if (!owed || !handle || stopped || jobOver) return;
+      answered = said === undefined || missed || !pump ? undefined : answered ?? clock.now();
+      const left = answered === undefined ? 5000 : Math.max(answered, pumpSince) + UNREAD_MS - clock.now();
+      if (closing() || upload || unrecorded || inHand || left > 0 && clock.now() - owedSince < UNCONFIRMED_MS) { awaitFirst(Math.max(1000, left)); return; }
+      const running = said ?? ['turn_running', 'waiting_approval'].includes(handle.state().kind); // It had not begun when the session came.
+      if (running) ledger.tx(() => { store.delete('owed'); ledger.updateJob(jobId, { sessionKind: 'turn_running' }); });
+      owed = false;
+      await drive(running ? 'steer' : 'start');
     });
   }
   function streamLater() {
@@ -1131,10 +1139,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       // A stored cursor says that the prompt arrived or was given up.
       const arrival = current.turnCursor || promptOpen ? undefined : handle.promptArrival?.();
       const first = !arrival && !promptOpen && firstOwed();
-      // A turn that the launcher saw running is given for sure: behind a restart input waits for it without a limit.
-      owed = first && rests && current.backend !== 'codex-app-server' && (!awaitingTurn || store.get('owed') === '1');
+      // A turn that the launcher saw running is given for sure, and so is that of an input it has sent: behind a restart input waits for them without a limit.
+      const sent = ledger.inputs(jobId, ['sending', 'sent']).some(r => r.messageId !== current.launchMessageId);
+      owed = first && rests && !sent && current.backend !== 'codex-app-server' && (!awaitingTurn || store.get('owed') === '1');
       recovering = awaitingTurn && rests && !owed;
-      if (owed) { store.set('owed', '1'); owedSince = clock.now(); awaitFirst(); }
+      if (owed) { store.set('owed', '1'); owedSince = clock.now(); awaitFirst(); } else if (!rests) store.delete('owed');
       if (awaitingTurn || first) store.set('awaitingTurn', '1');
       launchWaitUntil = undefined;
       if (arrival) {
