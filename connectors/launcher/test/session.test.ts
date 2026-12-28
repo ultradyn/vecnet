@@ -2547,3 +2547,13 @@ test('of several messages whose answers were lost none is sent again behind a ca
   s.handle.send = async (inp, mode) => { sent.push(inp.items.map(i => i.deliveryId)); queueCancel(s); return { mode }; };
   s.lane.attach(s.handle); await tick(); assert.deepEqual(sent, [['one']]);
 });
+for (const how of ['fresh', 'again behind a restart'] as const) {
+  test(`an interrupt that is refused behind the deadline of its job has one receipt (${how})`, async t => {
+    const s = await setup(t, { kind: 'turn_running' }), d = s.message('stop'); d.message.metadata = { 'launch.control': 'interrupt' }; let refuse!: () => void, enter!: () => void; const asked = new Promise<void>(r => { enter = r; });
+    s.handle.state = () => ({ kind: 'turn_running', turnId: 'one', since: '' });
+    s.handle.interrupt = () => { enter(); return new Promise((_r, rej) => { refuse = () => rej(new CommandRefusedError('too_long', 'too long for the batch file')); }); };
+    if (how !== 'fresh') s.ledger.kv('lane:job_one').set(`control:${d.delivery_id}`, JSON.stringify({ command: 'interrupt', state: 'claimed', turnSeq: 0, turnId: 'one' }));
+    const handled = s.lane.handleMessage(d).catch(() => {}); await asked; await s.lane.expire(); refuse(); await handled; await tick();
+    assert.deepEqual(s.receipts().filter(r => r.delivery_id === d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed' }]);
+  });
+}

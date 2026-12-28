@@ -978,6 +978,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       try { await control('interrupt', from); return true; }
       catch (error) {
         if (!(error instanceof CommandRefusedError)) throw error;
+        if (jobOver) return false; // Its deadline came first, and the interrupt has its receipt.
         ledger.tx(() => {
           store.set(key, JSON.stringify({ ...decision, state: 'done' }));
           receipt(id, 'failed', error.message);
