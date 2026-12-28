@@ -490,7 +490,7 @@ for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash'
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'mark kept after first empty look');
     // Now T3 finishes creating the thread.
     releaseLaunch();
-    await launchFinished;
+    await launchFinished; await f.quiet(0); // What the launch does behind its answer.
     assert.equal((await f.state()).threads.length, 1, 't3 thread created');
     for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await f.quiet(60); }
     assert.equal((await f.state()).threads[0].thread.settled, true, 't3 thread settled after restart');

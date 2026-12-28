@@ -98,8 +98,11 @@ export async function until(cond: () => boolean, what: string, ms = 5000): Promi
 export function oneByOne(): { <T>(run: () => Promise<T> | T): Promise<T>; quiet(ms: number): Promise<void> } {
   let last: Promise<unknown> = Promise.resolve(), runs = 0;
   const inTurn = <T>(run: () => Promise<T> | T): Promise<T> => { runs++; const work = last.then(run); last = work.catch(() => {}); return work; };
-  /** settle(), and as long as something still runs or has begun meanwhile: a process can take longer than any fixed time. */
-  const quiet = async (ms: number) => { for (let seen = -1; seen !== runs;) { seen = runs; await last; await settle(ms); } };
+  /** settle(), and as long as something still runs or has begun meanwhile: a process can take longer than any fixed time. Fails when that does not end. */
+  const quiet = async (ms: number) => {
+    const first = runs, end = Date.now() + 30_000;
+    for (let seen = -1; seen !== runs;) { if (Date.now() > end) assert.fail(`${runs - first} calls in 30 s, and no end`); seen = runs; await last; await settle(ms); }
+  };
   return Object.assign(inTurn, { quiet });
 }
 /** Let pending I/O and microtasks settle without waiting on a condition. */
