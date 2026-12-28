@@ -197,6 +197,9 @@ func launcherProcessTexts(ctx context.Context, data string, note func([]byte)) b
 // and the program of meta. Only then is its environment read, which alone names
 // the program.
 func launcherRuns(pid int, meta launcherManaged) bool {
+	if pid <= 0 {
+		return false
+	}
 	command, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
 	if err != nil || !bytes.Contains(command, []byte("\x00"+strings.Join([]string{meta.Runtime.Entry, "run", "--config", meta.ConfigPath}, "\x00")+"\x00")) {
 		return false

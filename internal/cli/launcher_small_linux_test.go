@@ -251,6 +251,8 @@ case "$2" in
   printf 'ExecStart={ path=%s ; argv[]=%s ; ignore_errors=no ; }\n' "$node" "$command"
   if [ "$active" = active ]; then echo "MainPID=$(/bin/cat "$state/pid")"; else echo MainPID=0; fi
   echo Result=success
+  echo ExecMainCode=0
+  echo ExecMainStatus=0
   ;;
  daemon-reload) ;;
  restart)
@@ -460,7 +462,7 @@ case "$2" in
   printf 'LoadState=loaded\nActiveState=%s\nSubState=dead\nUnitFileState=%s\nFragmentPath=%s\nDropInPaths=\n' "$active" "$(/bin/cat "$state/enabled")" "$unit"
   command=$(/bin/sed -n 's/^ExecStart=//p' "$unit" | /bin/sed 's/"//g')
   node=${command%% *}
-  printf 'ExecStart={ path=%s ; argv[]=%s ; ignore_errors=no ; }\nMainPID=0\nResult=success\n' "$node" "$command"
+  printf 'ExecStart={ path=%s ; argv[]=%s ; ignore_errors=no ; }\nMainPID=0\nResult=success\nExecMainCode=0\nExecMainStatus=0\n' "$node" "$command"
   ;;
  daemon-reload) ;;
  *) exit 1 ;;
@@ -490,8 +492,10 @@ esac
 	})
 
 	mutations := map[string]func(string) string{
-		"extra directive":       func(u string) string { return u + "Nice=5\n" },
-		"extra node option":     func(u string) string { return strings.Replace(u, " --disable-warning=", " --inspect --disable-warning=", 1) },
+		"extra directive": func(u string) string { return u + "Nice=5\n" },
+		"extra node option": func(u string) string {
+			return strings.Replace(u, " --disable-warning=", " --inspect --disable-warning=", 1)
+		},
 		"dollar doubled in env": func(u string) string { return strings.Replace(u, `n$1`, `n$$1`, 2) }, // also hits ENV_PATH
 		"triple dollar in node": func(u string) string { return strings.Replace(u, `n$$1/node`, `n$$$1/node`, 1) },
 	}
