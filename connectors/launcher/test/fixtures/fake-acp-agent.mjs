@@ -129,13 +129,14 @@ lines.on('line', line => {
       finish(m.id); return;
     }
     if (scenario.startsWith('reuse-')) { reusedPermission(m.id); return; }
-    if (scenario === 'hold' || scenario === 'hold-after-first' && prompts > 1) return;
+    if (scenario === 'hold' || scenario === 'ends-first' || scenario === 'hold-after-first' && prompts > 1) return;
     if (scenario === 'permission' || scenario === 'unknown-option' || scenario === 'long-label') { permission(m.id); return; }
     reply(m.id);
     if (scenario === 'mode-change-idle') setTimeout(() => update({ sessionUpdate: 'current_mode_update', currentModeId: 'bypassPermissions' }), 5);
   } else if (m.method === 'session/cancel') {
     if (m.id !== undefined) { error(m.id); return; }
-    if (active !== undefined) {
+    if (active !== undefined && scenario === 'ends-first') reply(active); // The turn was over before the cancel was read.
+    else if (active !== undefined) {
       update({ sessionUpdate: 'tool_call_update', toolCallId: 'tool-cancel', status: 'failed' });
       if (scenario !== 'permission' && scenario !== 'unknown-option' && scenario !== 'stream-hold') finish(active, 'cancelled');
     }

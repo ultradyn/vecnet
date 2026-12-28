@@ -12,12 +12,12 @@ import type { AcpConfig } from '../src/backends/acp/index.ts';
 import type { AcpLaunchSpec } from '../src/backends/acp/workspace.ts';
 import type { PluginContext, SessionHandle, SessionHooks, TurnEvent, TurnInput } from '../src/backend.ts';
 import * as backendMod from '../src/backend.ts';
-const { LaunchAborted, LaunchNotStarted, PermissionRefused } = backendMod;
+const { LaunchAborted, LaunchNotStarted, PermissionRefused, SettleUnfinished } = backendMod;
 import { redactText } from '../src/redact.ts';
 import { APPROVAL_WAIT } from '../src/session.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
 import { acpTestDir, acpTestParent } from './fixtures/acp-test-root.ts';
-import { assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, settle, until, REQUESTER } from './daemon-harness.ts';
+import { assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, launched, message, settle, until, REQUESTER } from './daemon-harness.ts';
 
 const fixtureHandles = new WeakMap<TestContext, Set<SessionHandle>>();
 const fixturePath = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
@@ -663,3 +663,43 @@ for (const how of ['settle', 'idle clock', 'cancel'] as const) for (const restar
     const r = await ending; assert.deepEqual([r.texts, r.ends.map(e => e[0])], [[], [how === 'cancel' ? 'cancelled' : 'succeeded']]); assert.ok(r.ms < 1000, `waited ${r.ms} ms for a session that cannot come back`);
   });
 }
+
+/** A job of the daemon with an agent that ends its turn by itself directly before it reads that it is to stop. */
+async function endsFirst(t: TestContext) {
+  const f = await fixture(t, 'ends-first'); await mkdir(join(f.dir, 'repo'));
+  f.ctx.exec = async argv => { if (argv.includes('worktree')) await mkdir(argv.at(-2)!, { recursive: true }); return { code: 0, stdout: argv.includes('rev-parse') ? 'deadbeef\n' : '', stderr: '' }; };
+  const h = await daemonHarness(t, { cfg: { backends: [{ id: 'acp', module: 'unused', config: {} }], projects: { repo: { repo_root: join(f.dir, 'repo'), base_ref: 'base' } },
+    policies: { default: { backends: ['acp'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } } } });
+  f.ctx.now = () => new Date(h.clock.now());
+  const b = await plugin.create(f.config, f.ctx), start = b.launch.bind(b), settles: string[] = [];
+  b.launch = async (...args) => {
+    const handle = await start(...args), end = handle.settle.bind(handle); fixtureHandles.get(t)!.add(handle);
+    handle.settle = mode => { settles.push(mode); return end(mode); };
+    return handle;
+  };
+  await h.restart({ backends: new Map([['acp', b]]) });
+  return { h, settles, job: await launched(h, { backend: 'acp', preset: 'fake' }) };
+}
+test('ACP: the result of a turn that ends by itself directly behind a settle is posted', async t => {
+  const { h, settles, job } = await endsFirst(t), d = message(job.thread, REQUESTER, 'settle'); d.message.metadata = { 'launch.control': 'settle' };
+  await h.push('delivery', d); await until(() => { h.clock.advance(250); return h.statuses(job.jobId).length > 2; }, 'the end of the job');
+  const end = h.statuses(job.jobId)[2], output = end.output as Record<string, unknown>;
+  assert.deepEqual([end.state, output.ended, output.turns, h.replies(job.thread).map(r => r.content.text)], ['succeeded', 'settled', 1, ['Hi 🌊 there']]);
+  assert.deepEqual(settles, ['requested', 'requested']);
+});
+test('ACP: a cancel does not wait for the result of a turn that ends by itself directly behind it', async t => {
+  const { h, settles, job } = await endsFirst(t), d = message(job.thread, REQUESTER, 'cancel');
+  Object.assign(d.message, { kind: 'job_status', job_status: { job_id: job.jobId, sequence: 1, state: 'cancelled' } });
+  await h.push('delivery', d); await until(() => h.statuses(job.jobId).length > 2, 'the end of the job'); // The clock stands still.
+  assert.equal(h.statuses(job.jobId)[2].state, 'cancelled'); assert.deepEqual(settles, ['cancel']);
+});
+test('ACP: a settle is unfinished once when the turn it was to stop has a result, and never for a turn that was stopped', async t => {
+  for (const mode of ['requested', 'wrapup'] as const) {
+    const h = await (await fixture(t, 'ends-first')).launch();
+    await assert.rejects(h.settle(mode), SettleUnfinished); assert.equal(h.state().kind, 'idle');
+    assert.equal((await h.settle(mode)).workspaceKept, true); assert.equal(h.state().kind, 'ended');
+  }
+  for (const [scenario, mode] of [['hold', 'requested'], ['hold', 'cancel'], ['ends-first', 'cancel'], ['ends-first', 'lost'], ['permission', 'requested']] as const) {
+    const h = await (await fixture(t, scenario)).launch(); await h.settle(mode); assert.equal(h.state().kind, 'ended', `${scenario} ${mode}`);
+  }
+});

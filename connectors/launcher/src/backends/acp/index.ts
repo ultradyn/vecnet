@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { access, constants } from 'node:fs/promises';
 import { isAbsolute, basename } from 'node:path';
-import { CommandRefusedError, definePlugin, LaunchAborted, LaunchNotStarted, MAX_TURN_INPUT_BYTES, PermissionRefused } from '../../backend.ts';
+import { CommandRefusedError, definePlugin, LaunchAborted, LaunchNotStarted, MAX_TURN_INPUT_BYTES, PermissionRefused, SettleUnfinished } from '../../backend.ts';
 import type { ActivityReport, Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks,
   SessionRef, SessionState, TurnCursor, TurnEvent, TurnInput, SendMode, SendResult, SettleMode, SettleResult } from '../../backend.ts';
 import { AcpRpc, object } from './rpc.ts';
@@ -26,6 +26,8 @@ interface Owned {
   removing?: boolean;
 }
 interface Active { id: string; consumed: string[]; text: string; messageId?: string; cancelSent: boolean; done: Promise<void>;
+  /** The turn has ended by itself, so its text is a result. */
+  result?: true;
   /** Progress not emitted yet, and when the turn last emitted some. */
   heldText: string; heldStatus: string; progressAt: number }
 const configSchema = {
@@ -324,6 +326,7 @@ class AcpSession implements SessionHandle {
       reason === 'max_tokens' ? 'max_tokens' : 'failed';
     if (!['end_turn', 'cancelled', 'refusal', 'max_tokens', 'max_turn_requests'].includes(String(reason))) { this.failed(active); return; }
     this.cancelApprovals(); this.flushProgress(); this.active = undefined;
+    if (outcome !== 'interrupted') active.result = true;
     this.emit({ type: 'turn_finished', turnId: active.id, at: this.now(), outcome, finalText: active.text, consumed: active.consumed });
     if (!this.closing && this.rpc.alive) this.stateTo({ kind: 'idle', since: this.now() });
   }
@@ -437,6 +440,8 @@ class AcpSession implements SessionHandle {
       const deadline = new AbortController();
       try { await Promise.race([active.done, this.backend.ctx.sleep(1000, deadline.signal)]); }
       finally { deadline.abort(); }
+      // The launcher reads it and tries again: then no turn runs. It reads nothing while it waits here.
+      if (active.result && (mode === 'requested' || mode === 'wrapup')) throw new SettleUnfinished('turn_ended');
     }
     this.closing = true; this.cancelApprovals();
     await this.rpc.stop();
