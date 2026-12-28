@@ -1,4 +1,5 @@
-// Package localruntime installs the private standalone Codex delivery runtime.
+// Package localruntime installs the private standalone Codex delivery runtime,
+// and the user service of the local hub (hubunit_linux.go).
 // It manages software only: delivery authority, ledgers and readiness belong to
 // the connector and CLI, and are never changed by installation.
 package localruntime

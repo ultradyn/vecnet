@@ -113,6 +113,16 @@ func TestAgyHookProcWalksNamedAncestors(t *testing.T) {
 			t.Fatalf("walk found %+v, want the agy pid 98", p)
 		}
 	})
+	t.Run("exe replaced while running", func(t *testing.T) {
+		// Upgrading agy in place appends " (deleted)" to /proc/<pid>/exe.
+		fakeProcTree(t, map[int]fakeProc{
+			99: {ppid: 98, comm: "sh", exe: "/usr/bin/dash"},
+			98: {ppid: 97, comm: "MainThread", exe: agyBin + " (deleted)"},
+		})
+		if p := agyProcAt(99); p.PID != 98 {
+			t.Fatalf("walk found %+v, want the agy pid 98", p)
+		}
+	})
 	t.Run("no agy ancestor", func(t *testing.T) {
 		fakeProcTree(t, map[int]fakeProc{
 			99: {ppid: 98, comm: "sh", exe: "/usr/bin/dash"},

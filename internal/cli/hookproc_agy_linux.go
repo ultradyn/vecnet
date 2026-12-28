@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/XertroV/vecnet/internal/clientproc"
 )
 
 // agyProcFS is the process tree the agy ancestor walk reads: /proc in
@@ -99,13 +101,14 @@ func procComm(root string, pid int) string {
 	return strings.TrimSpace(string(raw))
 }
 
-// procExeBase reads the basename of pid's exe symlink.
+// procExeBase reads the basename of pid's exe symlink, stripping the Linux
+// kernel's " (deleted)" suffix when the binary was replaced while running.
 func procExeBase(root string, pid int) string {
 	exe, err := os.Readlink(root + "/" + strconv.Itoa(pid) + "/exe")
 	if err != nil {
 		return ""
 	}
-	return filepath.Base(exe)
+	return filepath.Base(strings.TrimSuffix(exe, " (deleted)"))
 }
 
 // procParent is pid's parent pid from /proc, or 0 when unknown.
@@ -197,7 +200,7 @@ func agyHeadless() bool {
 
 func agyHeadlessIn(root string, pid int) bool {
 	args, ok := procCmdline(root, pid)
-	return ok && agyHeadlessArgs(args)
+	return ok && clientproc.AgyHeadlessArgs(args)
 }
 
 // procCmdline reads pid's NUL-separated arguments from <root>/<pid>/cmdline.

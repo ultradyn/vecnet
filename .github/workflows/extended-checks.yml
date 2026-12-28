@@ -109,6 +109,7 @@ jobs:
           bash scripts/bb/build2.test.sh
           python3 -m unittest scripts/test_install_codex_delivery.py
           python3 -m unittest scripts/e2e/test_claude_delivery_e2e.py
+          python3 scripts/e2e/test_local_lab.py
 
   race:
     name: race detector (${{ matrix.group }})
@@ -124,8 +125,8 @@ jobs:
             packages: ./internal/hub
           - group: cli
             packages: ./internal/cli
-          - group: api and storage
-            packages: ./internal/store ./internal/oauth ./internal/httpapi ./internal/mcpserver ./internal/blob
+          - group: api, storage and local hub
+            packages: ./internal/store ./internal/oauth ./internal/httpapi ./internal/mcpserver ./internal/blob ./internal/localhub ./internal/localmcp
     env:
       CGO_ENABLED: '1'
       PACKAGES: ${{ matrix.packages }}

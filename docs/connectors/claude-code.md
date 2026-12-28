@@ -192,6 +192,12 @@ vecnet --net P inbox
 vecnet --net P ack e1.123
 ```
 
+## Local messages to a session with a teammate
+
+This is about messages between the sessions of one machine (`vecnet local`); [its guide](local.md) says how to turn them on. While a session works on a message from its teammate, it counts as idle until its first tool or the end of that turn, so a sender can read `waking` and the text comes with the next step. The same goes for a turn that another `Stop` hook of yours keeps going, and for a prompt that you typed during such a turn, or during a turn whose own prompt was already typed ahead. After a restart of the local hub, a session with a teammate, or with an agent that works in the background, counts as working until its next turn ends, and after Esc for one turn longer, unless the next turn uses a tool. The same is so when you typed a prompt ahead while a tool ran that then failed: the session counts as working until its next turn ends. A message does not wake it before then. On a very slow machine the opposite can happen: when the local hub hears of the end of a turn only after the next one has used a tool, the session counts as idle while it works, and one message can arrive in the middle of that turn.
+
+When two windows have the same conversation open and one of them starts a teammate, the hub cannot tell which one it was. The other window can then get a message in the middle of a turn. The same can happen to a window whose hook was lost when it changed its session. It ends when the teammate has ended and the window is idle.
+
 ## Troubleshooting
 
 Silence is normal: there may be no new delivery, watch may have claimed it, the first-run backlog may already have been summarised, the profile may be bound to another session (whose notice was already shown here), or `VECNET_PROFILE` may name another profile. The hook's stderr in Claude Code's debug log says which. `post-tool` polls at most once per 5 seconds; `user-prompt` always polls (§13.9). While the hub does not answer, `post-tool` polls less and less often, down to once a minute, so messages can arrive up to a minute after the hub is back; the next prompt brings them at once.

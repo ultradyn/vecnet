@@ -1592,69 +1592,6 @@ func mcpStripToolSummary(raw []byte, msg mcpRelayMessage) []byte {
 // be running under a headless agy process.
 var agyHeadlessHost = agyHeadless
 
-// agyHeadlessFlags are agy's print/prompt flags (one dash or two).
-// --output-format alone still opens agy's interactive TUI.
-var agyHeadlessFlags = []string{"-p", "--p", "-print", "--print", "-prompt", "--prompt"}
-
-// agyValueFlags are agy's flags that take the next argument as their value,
-// used so a flag's value is not mistaken for a subcommand or flag.
-var agyValueFlags = []string{
-	"add-dir", "agent", "conversation", "effort", "hub-port", "i", "input-format",
-	"json-schema", "log-file", "mode", "model", "output-format", "print-timeout",
-	"project", "prompt-interactive", "r", "resume", "settings",
-}
-
-// agyServesACP reports whether agy's subcommand (the first argument that is
-// neither a flag nor the value of one) is "acp".
-func agyServesACP(args []string) bool {
-	for i := 1; i < len(args); i++ {
-		if !strings.HasPrefix(args[i], "-") {
-			return args[i] == "acp"
-		}
-		if slices.Contains(agyValueFlags, strings.TrimLeft(args[i], "-")) {
-			i++
-		}
-	}
-	return false
-}
-
-// agyHeadlessArgs reports whether an agy command line runs non-interactively
-// (-p/--print/--prompt, --input-format stream-json, or `agy acp`).
-func agyHeadlessArgs(args []string) bool {
-	if len(args) < 2 {
-		return false
-	}
-	if agyServesACP(args) {
-		return true
-	}
-	for i := 1; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			break
-		}
-		name, value, joined := strings.Cut(arg, "=")
-		if !joined && i+1 < len(args) {
-			value = args[i+1]
-		}
-		if slices.Contains(agyHeadlessFlags, name) {
-			return true
-		}
-		if name == "-input-format" || name == "--input-format" {
-			if value == "stream-json" {
-				return true
-			}
-			if !joined {
-				i++
-			}
-			continue
-		}
-		if !joined && strings.HasPrefix(arg, "-") && slices.Contains(agyValueFlags, strings.TrimLeft(name, "-")) {
-			i++
-		}
-	}
-	return false
-}
-
 // mcpWaitName is the relay-local wait tool agy runs in the background.
 const mcpWaitName = "vecnet_wait"
 

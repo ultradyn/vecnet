@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -51,6 +52,12 @@ func writeErr(w http.ResponseWriter, status int, code, msg string, details map[s
 // payload_too_large; store.ErrBusy → 503 storage_busy; anything else → 500
 // internal, logged, with a body that says only "internal".
 func writeError(w http.ResponseWriter, err error) {
+	writeErrorFor(context.Background(), w, err)
+}
+
+// writeErrorFor is writeError for a request with context ctx. Once ctx has
+// ended, its end can be the cause of any error, so nothing is logged.
+func writeErrorFor(ctx context.Context, w http.ResponseWriter, err error) {
 	var apiErr *hub.APIError
 	var schemaErr *envelope.SchemaError
 	var maxErr *http.MaxBytesError
@@ -81,7 +88,9 @@ func writeError(w http.ResponseWriter, err error) {
 			map[string]any{"retry_after_seconds": 1})
 	default:
 		// Errors from the hub carry ids and SQL, never secrets or bodies (§12).
-		slog.Error("internal error", "err", err)
+		if ctx.Err() == nil {
+			slog.Error("internal error", "err", err)
+		}
 		writeErr(w, http.StatusInternalServerError, "internal", "internal", nil)
 	}
 }
