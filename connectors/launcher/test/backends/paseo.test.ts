@@ -20,7 +20,7 @@ import { validateSchema } from '../../src/contract/metadata.ts';
 import type { Schema } from '../../src/contract/metadata.ts';
 import { LaunchAborted, LaunchNotStarted } from '../../src/backend.ts';
 import type { PluginContext, SessionHooks, LaunchSpec, TurnEvent, SessionHandle, TurnCursor } from '../../src/backend.ts';
-import { abortedAt, assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, settle as settleWait, until, REQUESTER } from '../daemon-harness.ts';
+import { abortedAt, assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, oneByOne, settle as settleWait, until, REQUESTER } from '../daemon-harness.ts';
 const fixture = fileURLToPath(new URL('../fixtures/fake-paseo-bridge.mjs', import.meta.url));
 async function run(argv: string[], env?: Record<string, string>, signal?: AbortSignal, timeout = 10_000, cwd?: string) {
   return new Promise<{code:number; stdout:string; stderr:string}>((resolve, reject) => {
@@ -55,7 +55,7 @@ async function harness(t: TestContext) {
     doctor:{ok:true, checks:[] as Array<{name:string; ok:boolean; detail:string}>}, launch:undefined as Record<string,unknown>|undefined,
     ambiguousLaunch:undefined as 'null'|'malformed'|'nonzero'|undefined, sendCode:0};
   await writeFile(logFile, '');
-  const saved = new Map<string,string>(), calls:Array<{argv:string[]; timeoutMs:number; env?:Record<string,string>}> = [], events:TurnEvent[] = [], logs:string[] = [], sleeps:number[] = [];
+  const inTurn = oneByOne(), saved = new Map<string,string>(), calls:Array<{argv:string[]; timeoutMs:number; env?:Record<string,string>}> = [], events:TurnEvent[] = [], logs:string[] = [], sleeps:number[] = [];
   let failed = [] as string[], botActive = true;
   const ctx:PluginContext = {
     host:'test-host', redact:s => s.replaceAll('SECRET', '[redacted]'), now:() => new Date('2026-11-05T00:00:00Z'),
@@ -68,7 +68,7 @@ async function harness(t: TestContext) {
         if (argv.includes('is-active')) return {code:botActive?0:3, stdout:botActive?'active\n':'inactive\n', stderr:''};
         return {code:failed.length?0:1, stdout:['paseo-bot.service','paseo-bridge-watch.service','paseo-cache-prune.service'].map(x=>failed.includes(x)?'failed':'active').join('\n'), stderr:''};
       }
-      if (argv[0] === 'fake-paseo-bridge') return run([process.execPath, fixture, ...argv.slice(1)], {FAKE_PASEO_STATE:stateFile, FAKE_PASEO_LOG:logFile, ...opts.env}, opts.signal, opts.timeoutMs, opts.cwd);
+      if (argv[0] === 'fake-paseo-bridge') return inTurn(() => run([process.execPath, fixture, ...argv.slice(1)], {FAKE_PASEO_STATE:stateFile, FAKE_PASEO_LOG:logFile, ...opts.env}, opts.signal, opts.timeoutMs, opts.cwd));
       return run(argv, opts.env, opts.signal, opts.timeoutMs, opts.cwd);
     },
   };
@@ -78,9 +78,12 @@ async function harness(t: TestContext) {
   async function save() { await writeFile(stateFile, JSON.stringify(state)); }
   async function entries() { return (await readFile(logFile,'utf8')).trim().split('\n').filter(Boolean).map(s=>JSON.parse(s) as {args:string[]; cwd:string; messageFile?:string; mode?:number; prompt?:string}); }
   async function create() { await save(); return plugin.create(config, ctx); }
+  const now = async ():Promise<any> => JSON.parse(await readFile(stateFile,'utf8'));
+  const change = (fn:(now:any) => void) => inTurn(async () => { const next = await now(); fn(next); await writeFile(stateFile, JSON.stringify(next)); });
+  const agents = ():Promise<Array<{id:string; name:string; cwd:string; status:string; archived:boolean}>> => inTurn(async () => (await now()).agents);
   // As a settle leaves the directory of the bridge.
-  async function ended() { const now = JSON.parse(await readFile(stateFile,'utf8')); for (const agent of now.agents) agent.archived = true; await writeFile(stateFile, JSON.stringify(now)); }
-  return {root, repo, ws, base, state, ctx, config, spec, hooks, calls, saved, events, logs, sleeps, git, save, ended, entries, create, healthUnits:(units:string[], active=true)=>{failed=units; botActive=active;}};
+  const ended = () => change(now => { for (const agent of now.agents) agent.archived = true; });
+  return {root, repo, ws, base, state, ctx, config, spec, hooks, calls, saved, events, logs, sleeps, git, save, change, agents, ended, entries, create, healthUnits:(units:string[], active=true)=>{failed=units; botActive=active;}};
 }
 async function take(handle:SessionHandle, count:number, after?:TurnCursor) {
   const it = handle.turns(after)[Symbol.asyncIterator](); const out=[];
@@ -864,17 +867,13 @@ for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash'
     h.daemon.crash();
     releaseLaunch();
     await settleWait(30);
-    const stateFile = join(p.root, 'state.json');
-    const loadState = async () => JSON.parse(await readFile(stateFile, 'utf8')) as { agents: Array<{ id: string; name: string; cwd: string; status: string; archived: boolean }> };
     await h.restart({ backends: new Map([['paseo', await plugin.create(p.config, p.ctx)]]) });
     h.clock.advance(30_000); await settleWait(60);
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'mark kept after first empty look');
     // Now the remote Paseo daemon finishes creating the agent (no first-launcher code runs).
-    const st = await loadState();
-    st.agents.push({ id: 'ag-late-1', name: launchTitle, cwd: launchCwd, status: 'running', archived: false });
-    await writeFile(stateFile, JSON.stringify(st));
+    await p.change(s => { s.agents.push({ id: 'ag-late-1', name: launchTitle, cwd: launchCwd, status: 'running', archived: false }); });
     for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settleWait(80); }
-    assert.equal((await loadState()).agents[0]?.archived, true, 'paseo agent settled after restart');
+    assert.equal((await p.agents())[0]?.archived, true, 'paseo agent settled after restart');
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
     assert.equal(JSON.parse(p.saved.get(`ref:vl-${jobId}`)!).id, 'ag-late-1', 'merged ref saved under tag');
     assert.equal(JSON.parse(p.saved.get('id:ag-late-1')!).id, 'ag-late-1', 'merged ref saved under id');
@@ -884,7 +883,6 @@ for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash'
 test('paseo cancel during failing paseo launch with late agent settles the discovered agent without clobbering ref.id', async t => {
   const p = await harness(t);
   const execOrig = p.ctx.exec;
-  const stateFile = join(p.root, 'state.json');
   let inLaunch!: () => void, releaseLaunch!: () => void, lsLooks = 0;
   let delayedAgent: { id: string; name: string; cwd: string; status: string; archived: boolean } | undefined;
   const launchEntered = new Promise<void>(r => { inLaunch = r; });
@@ -906,9 +904,7 @@ test('paseo cancel during failing paseo launch with late agent settles the disco
     }
     if (argv[0] === 'fake-paseo-bridge' && argv[2] === 'ls' && delayedAgent) {
       if (++lsLooks >= 2) {
-        const st = JSON.parse(await readFile(stateFile, 'utf8'));
-        st.agents.push(delayedAgent); delayedAgent = undefined;
-        await writeFile(stateFile, JSON.stringify(st));
+        const agent = delayedAgent; delayedAgent = undefined; await p.change(s => { s.agents.push(agent); });
       }
     }
     return execOrig(argv, opts);
@@ -924,8 +920,7 @@ test('paseo cancel during failing paseo launch with late agent settles the disco
   await until(() => h.statuses(jobId).some(s => s.state === 'cancelled'), 'cancelled during failing paseo launch');
   releaseLaunch();
   for (let n = 0; n < 20 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(10_000); await settleWait(40); }
-  const st = JSON.parse(await readFile(stateFile, 'utf8')) as { agents: Array<{ id: string; archived: boolean }> };
-  assert.equal(st.agents[0]?.archived, true, 'late agent discovered by recoverFailedLaunch must be archived');
+  assert.equal((await p.agents())[0]?.archived, true, 'late agent discovered by recoverFailedLaunch must be archived');
   assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
   assert.equal(JSON.parse(p.saved.get(`ref:vl-${jobId}`)!).id, 'ag-delayed-1', 'merged ref saved under tag');
   assert.equal(JSON.parse(p.saved.get('id:ag-delayed-1')!).id, 'ag-delayed-1', 'merged ref saved under id');
@@ -1059,13 +1054,9 @@ test('paseo settle during paseo launch + crash during 20s wait ends soon on firs
   assert.deepEqual(terminals.map(s => s.state), ['succeeded'], 'requester gets one result soon');
   assert.equal((terminals[0].output as Record<string, unknown>).ended, 'settled');
   assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'pending mark stays as miss 1');
-  const stateFile = join(p.root, 'state.json');
-  const st = JSON.parse(await readFile(stateFile, 'utf8'));
-  st.agents.push({ id: 'ag-late-f2b', name: launchTitle, cwd: launchCwd, status: 'running', archived: false });
-  await writeFile(stateFile, JSON.stringify(st));
+  await p.change(s => { s.agents.push({ id: 'ag-late-f2b', name: launchTitle, cwd: launchCwd, status: 'running', archived: false }); });
   for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settleWait(60); }
-  const after = JSON.parse(await readFile(stateFile, 'utf8')) as { agents: Array<{ id: string; archived: boolean }> };
-  assert.equal(after.agents[0]?.archived, true, 'late Paseo agent archived');
+  assert.equal((await p.agents())[0]?.archived, true, 'late Paseo agent archived');
   assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
 });
 
@@ -1308,11 +1299,11 @@ test('a Paseo launch that is aborted while its prompt file is written starts no 
 });
 for (const how of ['settle','idle clock','cancel'] as const) for (const restart of [false,true]) {
   test(`Paseo: the first turn ends before launch() returns${restart?' and the launcher dies there':''}, then ${how} ends the job`, async t => {
-    const p=await harness(t), stateFile=join(p.root,'state.json'); await p.save();
+    const p=await harness(t); await p.save();
     const h=await daemonHarness(t,{cfg:{backends:[{id:'paseo',module:'unused',config:{}}],projects:{repo:{repo_root:p.repo,base_ref:'main'}},
       policies:{default:{backends:['paseo'],permission_modes:['full-access'],projects:['repo'],max_sessions:3,max_open_sessions:5,launches_per_hour:30}}}});
     p.ctx.now=()=>new Date(h.clock.now()); p.ctx.sleep=(ms,signal)=>h.clock.sleep(ms,signal);
-    const turnEnds=async()=>{ const s=JSON.parse(await readFile(stateFile,'utf8')); s.agents[0].status='idle'; s.reads=[['first result']]; await writeFile(stateFile,JSON.stringify(s)); };
+    const turnEnds=()=>p.change(s=>{ s.agents[0].status='idle'; s.reads=[['first result']]; });
     assertFirstTurnKept(await endBehindFirstTurn(h,'paseo',{make:()=>plugin.create(p.config,p.ctx),input:{backend:'paseo',preset:'sol',permission_mode:'full-access'},turnEnds,how,restart}),how,'first result');
   });
 }

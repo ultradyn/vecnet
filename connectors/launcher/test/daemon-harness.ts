@@ -89,6 +89,11 @@ export async function until(cond: () => boolean, what: string, ms = 5000): Promi
     await new Promise(resolve => setTimeout(resolve, 5));
   }
 }
+/** Runs what it is given one after the other. The stand-in bridges read and write a state file at each call, and the launcher makes several at once. */
+export function oneByOne(): <T>(run: () => Promise<T> | T) => Promise<T> {
+  let last: Promise<unknown> = Promise.resolve();
+  return run => { const work = last.then(run); last = work.catch(() => {}); return work; };
+}
 /** Let pending I/O and microtasks settle without waiting on a condition. */
 export async function settle(ms = 60): Promise<void> { await new Promise(resolve => setTimeout(resolve, ms)); }
 

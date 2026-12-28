@@ -13,7 +13,7 @@ import paseo from '../src/backends/paseo/index.ts';
 import t3 from '../src/backends/t3/index.ts';
 import { openLedger } from '../src/ledger.ts';
 import { pluginContext } from '../src/plugins.ts';
-import { harness, launched, message, settle, until, REQUESTER } from './daemon-harness.ts';
+import { harness, launched, message, oneByOne, settle, until, REQUESTER } from './daemon-harness.ts';
 import type { Harness } from './daemon-harness.ts';
 import type { Delivery } from '../../hub-client/src/wire.ts';
 import { startFakeNativeCodex } from './fake-native-codex.ts';
@@ -41,10 +41,9 @@ function repository(dir: string): string {
   git('init', '-b', 'master'); git('commit', '--allow-empty', '-m', 'base');
   return repo;
 }
-/** A bridge program that reads and writes a state file at each call, so its calls and the changes of the test go one after the other. */
+/** A stand-in bridge. Its calls and the changes of the test go one after the other. */
 function bridge(h: Harness, ctx: PluginContext, program: string, state: string, env: Record<string, string>) {
-  let cut: Cut | undefined, last: Promise<unknown> = Promise.resolve();
-  const inTurn = <T>(run: () => Promise<T> | T): Promise<T> => { const work = last.then(run); last = work.catch(() => {}); return work; };
+  let cut: Cut | undefined; const inTurn = oneByOne();
   const exec: PluginContext['exec'] = async (argv, opts) => {
     if (argv[0] === 'systemctl') return argv.includes('is-active') ? { code: 0, stdout: 'active\n', stderr: '' } : { code: 1, stdout: 'active\nactive\nactive\n', stderr: '' };
     if (argv[0] !== 'bridge') return ctx.exec(argv, opts);

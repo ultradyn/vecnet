@@ -21,7 +21,7 @@ import { createLane } from '../../src/session.ts';
 import { createUploadGate } from '../../src/uploads.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { removeTree } from '../fixtures/platform.ts';
-import { abortedAt, assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, settle, until, REQUESTER } from '../daemon-harness.ts';
+import { abortedAt, assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, oneByOne, settle, until, REQUESTER } from '../daemon-harness.ts';
 import { threadDelivery } from '../fixtures.ts';
 
 const time = '2026-11-05T00:00:00Z';
@@ -55,27 +55,27 @@ async function fixture(t: TestContext) {
   const events: TurnEvent[] = [];
   const hooks: SessionHooks = {onEvent:event => events.push(event),onPermissionRequest:async () => {throw new Error('UI only');},onQuestion:async () => {throw new Error('text only');}};
   const clock = fakeClock(Date.parse(time));
-  const store = new Map<string,string>();
+  const store = new Map<string,string>(), inTurn = oneByOne();
   const ctx: PluginContext & {clock:typeof clock} = {
     clock, host:'test-host',now:() => new Date(clock.now()),sleep:(ms,signal) => clock.sleep(ms,signal),redact:s => redactText(s).text,
     checkRoute:route => checkRoute(route,{readFile:async () => 'route-key',fetch:async () => new Response('',{status:503})}),
     log:{info(){},warn(){},error(){}},store:{get:k => store.get(k),set:(k,v) => {store.set(k,v);},delete:k => {store.delete(k);},keys:(prefix='') => [...store.keys()].filter(k => k.startsWith(prefix))},
     readSecretFile:async () => { throw new Error('plugin must not read credentials'); },
-    exec:async (argv,opts) => new Promise((resolve,reject) => {
+    exec:(argv,opts) => inTurn(() => new Promise((resolve,reject) => {
       const command = argv[0].endsWith('fake-t3-bridge.mjs') ? [process.execPath, ...argv] : argv;
       execFile(command[0],command.slice(1),{signal:opts.signal,timeout:opts.timeoutMs,maxBuffer:2*1024*1024,
         env:{PATH:process.env.PATH,FAKE_T3_STATE:statePath,FAKE_T3_LOG:logPath,...opts.env,...env}},(err,stdout,stderr) => {
           if (err && typeof err.code !== 'number') {reject(err);return;}
           resolve({code:err?.code as number ?? 0,stdout,stderr});
         });
-    }),
+    })),
   };
   const env: Record<string,string> = {};
   const config: T3Config = {bridge_bin:fileURLToPath(new URL('../fixtures/fake-t3-bridge.mjs',import.meta.url)),caller:'vecnet-launcher',
     presets:{good:{instance:'provider',model:'model',runtime_modes:['ask','auto','full-access'],options:[{id:'effort',value:'high'}]}},projects:{repo:{project_id:'project'}}};
   const backend = () => plugin.create(config,ctx);
   const state = async () => JSON.parse(await readFile(statePath,'utf8')) as typeof initial & Record<string,any>;
-  const update = async (fn:(value: Awaited<ReturnType<typeof state>>) => void) => {const value=await state();fn(value);await writeFile(statePath,JSON.stringify(value));};
+  const update = (fn:(value: Awaited<ReturnType<typeof state>>) => void) => inTurn(async () => {const value=await state();fn(value);await writeFile(statePath,JSON.stringify(value));});
   const calls = async (): Promise<string[][]> => (await readFile(logPath,'utf8')).trim().split('\n').filter(Boolean).map(x => JSON.parse(x));
   const live = async () => { const b=await backend(); const found=await b.reattach({backend:'t3',host:'test-host',id:'existing',extra:{tag:'vl-job_test'}},hooks); assert.equal(found.found,'live'); return found.handle; };
   return {config,ctx,backend,live,hooks,events,env,state,update,calls,clock};
@@ -845,13 +845,6 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   await f.update(s => { s.threads[0].thread.status='idle'; s.threads[0].thread.activeRunId=null; });
   const originalExec=f.ctx.exec;
   let spawned=0, sendSpawns=0;
-  let stateLock: Promise<void>=Promise.resolve();
-  const locked=<T>(fn: () => Promise<T>): Promise<T> => {
-    const run=stateLock.then(fn,fn);
-    stateLock=run.then(() => {},() => {});
-    return run;
-  };
-  const updateState=(fn: Parameters<typeof f.update>[0]) => locked(() => f.update(fn));
   f.config.bridge_bin=shim;
   f.ctx.exec=async (argv,opts) => {
     const platform=Object.getOwnPropertyDescriptor(process,'platform')!;
@@ -860,7 +853,7 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
     finally { Object.defineProperty(process,'platform',platform); }
     spawned++;
     if (argv.includes('t3_thread_send')) sendSpawns++;
-    return locked(() => originalExec([fileURLToPath(new URL('../fixtures/fake-t3-bridge.mjs',import.meta.url)),...argv.slice(1)],opts));
+    return originalExec([fileURLToPath(new URL('../fixtures/fake-t3-bridge.mjs',import.meta.url)),...argv.slice(1)],opts);
   };
   const b=await f.backend();
   const winPlatform=Object.getOwnPropertyDescriptor(process,'platform')!;
@@ -941,7 +934,7 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   // Two smaller messages (< 4,000 bytes together, so flushed as one batch) that exceed 8,000 quoted chars together are split and sent individually.
   const half='a "b" '.repeat(220); // 1,320 bytes (~4,400 quoted chars each; ~8,800 together > 8,000)
   assert.ok(Buffer.byteLength(half,'utf8') * 2 < 4_000);
-  await updateState(s => { s.threads[0].thread.status='running'; s.threads[0].thread.activeRunId='run-2'; });
+  await f.update(s => { s.threads[0].thread.status='running'; s.threads[0].thread.activeRunId='run-2'; });
   await h.activity(); // updates handle state to turn_running
   ledger.updateJob('job_t3win',{sessionKind:'turn_running'});
   const b1=threadDelivery('thr_1','req',half,'wake_idle'), b2=threadDelivery('thr_1','req',half,'wake_idle');
@@ -950,7 +943,7 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   const sendsBeforeSplit=(await f.calls()).filter(x => x[3]==='t3_thread_send').length;
   // Transition idle to flush both as one batch, which exceeds 8,000 quoted chars and splits so b1 sends alone while b2 stays buffered.
   await lane.stop();
-  await updateState(s => { s.threads[0].thread.status='idle'; s.threads[0].thread.activeRunId=null; });
+  await f.update(s => { s.threads[0].thread.status='idle'; s.threads[0].thread.activeRunId=null; });
   await h.activity();
   ledger.updateJob('job_t3win',{sessionKind:'idle'});
   ledger.kv('lane:job_t3win').set('awaitingTurn','0');
