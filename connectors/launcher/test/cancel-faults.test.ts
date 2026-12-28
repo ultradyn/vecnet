@@ -47,7 +47,7 @@ async function run(c: Case): Promise<{ reached: boolean; problems: string[] }> {
 
   // The process: a crash ends what it does, at once and for good.
   interface Life { dead: boolean; stop: AbortController; ledger: Ledger; lanes: Map<string, SessionLane>; kick(): void }
-  let life!: Life, seen = 0, armed = false, cancelled = false, endedBefore = false, hung = false, lost = false, owed = false;
+  let life!: Life, seen = 0, armed = false, cancelled = false, endedBefore = false, hung = false, lost = false, taken = false, owed = false;
   const never = () => new Promise<never>(() => {});
   const guard = <T extends object>(own: Life, target: T): T => new Proxy(target, { get(from, key) {
     const value = Reflect.get(from, key) as unknown;
@@ -67,7 +67,7 @@ async function run(c: Case): Promise<{ reached: boolean; problems: string[] }> {
   const handleFor = (own: Life): SessionHandle => ({
     ref, state: () => ({ kind, turnId: summarySent ? 'summary' : undefined, since: '', reason: 'settled', resumable: false }) as unknown as SessionState,
     async send(input) {
-      if (own.dead) return never(); if (input.items[0].deliveryId === 'dly_task') { if (!lost) { lost = true; throw new Error('no answer'); } return { mode: 'start', ...(c.held === 'then a turn' ? { turnId: 'third' } : {}) }; }
+      if (own.dead) return never(); if (input.items[0].deliveryId === 'dly_task') { if (!lost) { lost = true; throw new Error('no answer'); } taken = true; return { mode: 'start', ...(c.held === 'then a turn' ? { turnId: 'third' } : {}) }; }
       summarySent = true; kind = 'turn_running'; return { mode: 'start', turnId: 'summary' };
     },
     async *turns(after, signal) {
@@ -166,7 +166,11 @@ async function run(c: Case): Promise<{ reached: boolean; problems: string[] }> {
     const posted = (text: string) => base.pendingOutbox(1000, 1e15).filter(r => r.kind === 'send' && (r.payload as SendRequest).content.text === text).length, posts = posted('the second result'), more = posted('the third result');
     if (posts !== (c.held ? 1 : 0)) problems.push(`the held turn was posted ${posts} times`);
     if (more > 1 || owed && !more) problems.push(`the turn behind the held one was posted ${more} times`);
-    if (c.held === 'then a turn') { const task = receipts('dly_task').map(r => r.state).join(); if (task !== (more ? 'processed' : 'failed')) problems.push(`receipts for the message: ${task}, and its turn was posted ${more} times`); }
+    if (c.held) {
+      // Alone, the backend has not said in which turn the message arrived: once it has said that it has it, the message counts for the held turn.
+      const task = receipts('dly_task').map(r => r.state).join(), right = c.held === 'then a turn' ? [more ? 'processed' : 'failed'] : taken ? ['processed', 'failed'] : ['failed'];
+      if (!right.includes(task)) problems.push(`receipts for the message: ${task || 'none'}, its turn was posted ${more} times, and the backend ${taken ? 'has' : 'never'} answered for it`);
+    }
     const ends = base.pendingOutbox(1000, 1e15).map(r => (r.payload as SendRequest).job_status).filter(s => s && ['succeeded', 'failed', 'cancelled'].includes(s.state)), end = ends[0], output = (end?.output ?? {}) as Record<string, unknown>;
     if (ends.length !== 1) problems.push(`${ends.length} results`);
     const answers = receipts('dly_cancel').map(r => r.state); if (answers.length !== 1) problems.push(`${answers.length} receipts for the cancel`);
