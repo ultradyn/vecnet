@@ -95,7 +95,7 @@ const UPLOAD_LIFE_MS = 86_400_000;
 const UNREAD_MS = 10_000;
 /** A settle waits this long at most for an open launch call once the launch prompt has gone out. */
 const LAUNCH_SETTLE_WAIT_MS = 20_000;
-/** A launcher that stops gives the last try of an end this long. ACP needs up to 7 s to stop its agent, and systemd ends the launcher after 45 s. */
+/** A launcher that stops gives the last try of an end this long. ACP needs up to 7 s to stop its agent, and a service manager does not wait for a launcher for good. */
 const LAST_TRY_MS = 10_000;
 /** A turn text over this size waits for its place among the uploads. */
 const LONG_TEXT_BYTES = 1024 * 1024;
