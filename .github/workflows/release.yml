@@ -22,30 +22,16 @@ env:
   GOMAXPROCS: '2'
 
 jobs:
-  target:
+  # One job per platform, not a matrix: a job that needs a matrix waits for all of it.
+  target-linux-x64:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux-x64
-            goos: linux
-            goarch: amd64
-          - platform: linux-arm64
-            goos: linux
-            goarch: arm64
-          - platform: win32-x64
-            goos: windows
-            goarch: amd64
-          - platform: win32-arm64
-            goos: windows
-            goarch: arm64
     env:
-      GOOS: ${{ matrix.goos }}
-      GOARCH: ${{ matrix.goarch }}
+      GOOS: linux
+      GOARCH: amd64
+      CI_TARGET_PLATFORM: linux-x64
       CI_GO_CACHE_ROLE: target
-    steps:
+    steps: &target-steps
       - name: Preserve LF bytes on Windows
         if: runner.os == 'Windows'
         timeout-minutes: 1
@@ -113,21 +99,51 @@ jobs:
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs prepare-go 3
       - name: Build one source-bound native target
         timeout-minutes: 1
-        run: node scripts/ci/budget.mjs 53000 node scripts/npm/target.mjs ${{ matrix.platform }}
+        run: node scripts/ci/budget.mjs 53000 node scripts/npm/target.mjs ${{ env.CI_TARGET_PLATFORM }}
       - name: Stage committed source for Windows Node and E2E tests
-        if: matrix.goos == 'windows'
+        if: env.GOOS == 'windows'
         timeout-minutes: 1
-        run: node scripts/ci/budget.mjs 53000 node scripts/ci/source-archive.mjs stage dist/node-source/${{ matrix.platform }} node
+        run: node scripts/ci/budget.mjs 53000 node scripts/ci/source-archive.mjs stage dist/node-source/${{ env.CI_TARGET_PLATFORM }} node
       - uses: actions/upload-artifact@v4
         timeout-minutes: 1
         with:
-          name: native-${{ matrix.platform }}
+          name: native-${{ env.CI_TARGET_PLATFORM }}
           path: dist
           if-no-files-found: error
           retention-days: 7
 
+  target-linux-arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GOOS: linux
+      GOARCH: arm64
+      CI_TARGET_PLATFORM: linux-arm64
+      CI_GO_CACHE_ROLE: target
+    steps: *target-steps
+
+  target-win32-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GOOS: windows
+      GOARCH: amd64
+      CI_TARGET_PLATFORM: win32-x64
+      CI_GO_CACHE_ROLE: target
+    steps: *target-steps
+
+  target-win32-arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GOOS: windows
+      GOARCH: arm64
+      CI_TARGET_PLATFORM: win32-arm64
+      CI_GO_CACHE_ROLE: target
+    steps: *target-steps
+
   build:
-    needs: target
+    needs: [target-linux-x64, target-linux-arm64, target-win32-x64, target-win32-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -358,8 +374,10 @@ jobs:
 
   # Each native platform waits only for its own source-bound bundle. Avoid
   # imposing the slowest producer's tail on both already-ready Windows bundles.
+  # The need for the target job is only for the order of the queue: the long
+  # connector and e2e jobs of the platform get their runners first.
   test-go-linux:
-    needs: test-compile-linux
+    needs: [test-compile-linux, target-linux-x64]
     strategy: &go-strategy
       fail-fast: false
       matrix:
@@ -428,7 +446,7 @@ jobs:
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs cleanup-launcher-node
 
   test-go-windows-x64:
-    needs: test-compile-windows-x64
+    needs: [test-compile-windows-x64, target-win32-x64]
     strategy: *go-strategy
     runs-on: windows-2025
     timeout-minutes: 5
@@ -437,7 +455,7 @@ jobs:
     steps: *native-go-steps
 
   test-go-windows-arm:
-    needs: test-compile-windows-arm
+    needs: [test-compile-windows-arm, target-win32-arm64]
     strategy: *go-strategy
     runs-on: windows-11-arm
     timeout-minutes: 5
@@ -573,7 +591,7 @@ jobs:
 
   test-node-windows-x64:
     name: test-node (windows-2025)
-    needs: target
+    needs: target-win32-x64
     runs-on: windows-2025
     timeout-minutes: 5
     env:
@@ -629,7 +647,7 @@ jobs:
 
   test-node-windows-arm:
     name: test-node (windows-11-arm)
-    needs: target
+    needs: target-win32-arm64
     runs-on: windows-11-arm
     timeout-minutes: 5
     env:
@@ -640,7 +658,7 @@ jobs:
   # enters the queue ahead of them, including on cold-compile runs.
   test-node-windows-extra:
     name: test-node-extra-${{ matrix.part }} (${{ matrix.runner }})
-    needs: [target, build, test-go-queued]
+    needs: [build, test-go-queued]
     strategy:
       fail-fast: false
       matrix:
@@ -703,17 +721,14 @@ jobs:
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 7
 
-  test-e2e:
-    needs: target
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, windows-2025, windows-11-arm]
-    runs-on: ${{ matrix.runner }}
+  test-e2e-linux:
+    name: test-e2e (ubuntu-24.04)
+    needs: target-linux-x64
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
-      VECNET_BIN: ${{ github.workspace }}/bin/vecnet${{ startsWith(matrix.runner, 'windows') && '.exe' || '' }}
-    steps:
+      VECNET_BIN: ${{ github.workspace }}/bin/vecnet
+    steps: &e2e-steps
       - name: Preserve LF bytes on Windows
         if: runner.os == 'Windows'
         timeout-minutes: 1
@@ -782,6 +797,24 @@ jobs:
       - name: node complete group 12 of 12
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs node 0 11
+
+  test-e2e-windows-x64:
+    name: test-e2e (windows-2025)
+    needs: target-win32-x64
+    runs-on: windows-2025
+    timeout-minutes: 5
+    env:
+      VECNET_BIN: ${{ github.workspace }}/bin/vecnet.exe
+    steps: *e2e-steps
+
+  test-e2e-windows-arm:
+    name: test-e2e (windows-11-arm)
+    needs: target-win32-arm64
+    runs-on: windows-11-arm
+    timeout-minutes: 5
+    env:
+      VECNET_BIN: ${{ github.workspace }}/bin/vecnet.exe
+    steps: *e2e-steps
 
   # Let every Go lane enter the queue before Windows package tests claim slots.
   test-artifact-windows:
@@ -856,7 +889,7 @@ jobs:
   accept:
     # Always run the audit: skipped/failed dependencies must not become green.
     if: always()
-    needs: [target, test-compile-linux, test-compile-windows-x64, test-compile-windows-arm, test-go-queued, build, test-go-linux, test-go-windows-x64, test-go-windows-arm, test-node-linux, test-node-ui, test-node-linux-extra, test-node-windows-x64, test-node-windows-arm, test-node-windows-extra, test-e2e, test-artifact-windows, test-artifact-linux]
+    needs: [target-linux-x64, target-linux-arm64, target-win32-x64, target-win32-arm64, test-compile-linux, test-compile-windows-x64, test-compile-windows-arm, test-go-queued, build, test-go-linux, test-go-windows-x64, test-go-windows-arm, test-node-linux, test-node-ui, test-node-linux-extra, test-node-windows-x64, test-node-windows-arm, test-node-windows-extra, test-e2e-linux, test-e2e-windows-x64, test-e2e-windows-arm, test-artifact-windows, test-artifact-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

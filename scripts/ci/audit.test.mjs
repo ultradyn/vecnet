@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { audit, acceptanceReserve, attemptStart, completeJobs, parseAttempt, runDeadline } from './audit.mjs';
+import { nativeTargets } from '../npm/platforms.mjs';
 import { nodeGroups, nodeJobGroups } from './node-schedule.mjs';
 import { nativeGoGroups, nativeGoLanes, releaseJobCount } from './schedule.mjs';
 import { sourceScopes } from './source-archive.mjs';
@@ -204,16 +205,16 @@ test('the web UI tests run in their own Wave-1 Linux job and nowhere else',()=>{
 test('every system runs each Node group exactly once',()=>{
  const jobs=jobsOf(workflowText('release.yml'));
  const linNode=stepsOf(jobs.get('test-node-linux')),linUi=stepsOf(jobs.get('test-node-ui')),linExtra=stepsOf(jobs.get('test-node-linux-extra'));
- const winNode=stepsOf(jobs.get('test-node-windows-x64')),winExtra=stepsOf(jobs.get('test-node-windows-extra')),e2e=stepsOf(jobs.get('test-e2e'));
+ const winNode=stepsOf(jobs.get('test-node-windows-x64')),winExtra=stepsOf(jobs.get('test-node-windows-extra')),e2e=stepsOf(jobs.get('test-e2e-linux'));
  const winSourceRestore='node dist/node-source/win32-${{ runner.arch == \'ARM64\' && \'arm64\' || \'x64\' }}/restore-source.mjs restore dist/node-source/win32-${{ runner.arch == \'ARM64\' && \'arm64\' || \'x64\' }} "${{ github.sha }}"';
  const winNativeName="native-win32-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}";
  const coversFolder=(folders,target)=>folders.some(folder=>target===folder||target.startsWith(folder+'/'));
  {
-  const target=jobs.get('target'),targetSteps=stepsOf(target),targetFolders=block(target,'sparse-checkout').trim().split(/\s+/);
+  const target=jobs.get('target-linux-x64'),targetSteps=stepsOf(target),targetFolders=block(target,'sparse-checkout').trim().split(/\s+/);
   for(const folder of sourceScopes.node)assert.ok(coversFolder(targetFolders,folder),`target sparse-checkout must cover node source folder ${folder}`);
-  const stage=targetSteps.find(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/source-archive.mjs stage dist/node-source/${{ matrix.platform }} node');
+  const stage=targetSteps.find(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/ci/source-archive.mjs stage dist/node-source/${{ env.CI_TARGET_PLATFORM }} node');
   assert.ok(stage,'target must stage the node source archive');
-  assert.equal(field(stage,'if'),"matrix.goos == 'windows'");
+  assert.equal(field(stage,'if'),"env.GOOS == 'windows'");
   assert.equal(field(stage,'timeout-minutes'),'1');
   const upload=targetSteps.find(step=>step.includes('actions/upload-artifact@'));
   assert.equal(field(upload,'path'),'dist');
@@ -270,7 +271,7 @@ test('every system runs each Node group exactly once',()=>{
   assert.equal(field(head,'name'),`test-node (${runner})`,job);
   assert.equal(field(head,'runs-on'),runner,job);assert.equal(field(text,'steps'),steps,job);assert.equal(field(head,'if'),undefined,job);
   assert.equal(field(head,'VECNET_BIN'),'${{ github.workspace }}/bin/vecnet.exe',job);
-  assert.ok(parseNeeds(head).includes('target'),job);
+  assert.deepEqual(parseNeeds(head),[job==='test-node-windows-x64'?'target-win32-x64':'target-win32-arm64'],job);
  }
  {
   assert.ok(!winNode.some(step=>step.includes('actions/checkout@')),'Windows test-node restores committed source instead of checking out');
@@ -295,7 +296,7 @@ test('every system runs each Node group exactly once',()=>{
   assert.equal(field(head,'fail-fast'),'false');
   assert.equal(field(head,'if'),undefined);
   assert.equal(field(head,'VECNET_BIN'),'${{ github.workspace }}/bin/vecnet.exe');
-  assert.deepEqual(parseNeeds(head),['build','target','test-go-queued']);
+  assert.deepEqual(parseNeeds(head),['build','test-go-queued']);
   for(const m of head.matchAll(/- \{runner: ([\w.-]+), part: (\d+), first: (\d+)\}/g))winExtraRows.push({runner:m[1],part:Number(m[2]),first:Number(m[3])});
   assert.equal(winExtraRows.length,5);
   assert.ok(!winExtra.some(step=>step.includes('actions/checkout@')),'Windows extra jobs restore committed source instead of checking out');
@@ -311,13 +312,15 @@ test('every system runs each Node group exactly once',()=>{
   assert.ok(download>=0&&restore>download&&temp>restore&&ownerOnly>temp&&nativeNode>ownerOnly&&nativeInstall>nativeNode&&firstSuite>nativeInstall,'Windows extra must download, restore source, stage temp/owner, select native Node and install native binary before suite.mjs');
   for(const step of winExtra)assert.equal(field(step,'timeout-minutes'),'1',step);
  }
- assert.equal(field(jobs.get('test-e2e'),'runner'),'[ubuntu-24.04, windows-2025, windows-11-arm]');
+ for(const [name,runner,target,steps] of [['test-e2e-linux','ubuntu-24.04','target-linux-x64','&e2e-steps'],['test-e2e-windows-x64','windows-2025','target-win32-x64','*e2e-steps'],['test-e2e-windows-arm','windows-11-arm','target-win32-arm64','*e2e-steps']]){
+  const text=jobs.get(name),head=text.slice(0,text.indexOf('\n    steps:'));
+  assert.equal(field(head,'name'),`test-e2e (${runner})`,name);
+  assert.equal(field(head,'runs-on'),runner,name);assert.equal(field(text,'steps'),steps,name);assert.equal(field(head,'if'),undefined,name);
+  assert.equal(field(head,'timeout-minutes'),'5',name);
+  assert.equal(field(head,'VECNET_BIN'),`\${{ github.workspace }}/bin/vecnet${runner.startsWith('windows')?'.exe':''}`,name);
+  assert.deepEqual(parseNeeds(head),[target],name);
+ }
  {
-  // Without a name GitHub calls the jobs "test-e2e (<runner>)", which is what the audit looks for.
-  const text=jobs.get('test-e2e'),head=text.slice(0,text.indexOf('\n    steps:'));
-  assert.equal(field(head,'name'),undefined);assert.equal(field(head,'if'),undefined);
-  assert.equal(field(head,'VECNET_BIN'),"${{ github.workspace }}/bin/vecnet${{ startsWith(matrix.runner, 'windows') && '.exe' || '' }}");
-  assert.ok(parseNeeds(head).includes('target'));
   const autocrlf=e2e.findIndex(step=>field(step,'run')==='git config --global core.autocrlf false'&&field(step,'if')==="runner.os == 'Windows'");
   const checkout=e2e.find(step=>step.includes('actions/checkout@'));
   assert.ok(checkout,'Linux test-e2e keeps its sparse checkout');
@@ -374,13 +377,14 @@ test('every system runs every scheduled Go lane and group exactly once and relea
  };
  const sharedLanes=matrixLanes(shared);
  const sharedFailFast=field(shared.slice(0,shared.indexOf('\n    steps:')),'fail-fast');
- for(const [job,compile,runner,platform,os] of [
-  ['test-go-linux','test-compile-linux','ubuntu-24.04','linux','Linux'],
-  ['test-go-windows-x64','test-compile-windows-x64','windows-2025','win32','Windows'],
-  ['test-go-windows-arm','test-compile-windows-arm','windows-11-arm','win32','Windows'],
+ for(const [job,compile,target,runner,platform,os] of [
+  ['test-go-linux','test-compile-linux','target-linux-x64','ubuntu-24.04','linux','Linux'],
+  ['test-go-windows-x64','test-compile-windows-x64','target-win32-x64','windows-2025','win32','Windows'],
+  ['test-go-windows-arm','test-compile-windows-arm','target-win32-arm64','windows-11-arm','win32','Windows'],
  ]){
   const text=jobs.get(job),head=text.slice(0,text.indexOf('\n    steps:'));
-  assert.equal(field(head,'needs'),compile,job);
+  // The long connector and e2e jobs of a platform enter GitHub's queue when its target is built. Its Go lanes come behind them.
+  assert.equal(field(head,'needs'),`[${compile}, ${target}]`,job);
   assert.equal(field(head,'name'),undefined,job);
   assert.equal(field(head,'runs-on'),runner,job);
   assert.equal(field(head,'if'),undefined,job);
@@ -561,6 +565,21 @@ test('each test of the packed release has a step of its own on every system',()=
  for(const step of runs){assert.equal(field(step,'timeout-minutes'),'1');assert.equal(field(step,'if'),undefined);}
 });
 
+test('each platform has a target job of its own, so that no test waits for the binaries of another platform',()=>{
+ const jobs=jobsOf(workflowText('release.yml')),targets=[...jobs.keys()].filter(name=>name.startsWith('target'));
+ assert.deepEqual(targets,nativeTargets.map(target=>`target-${target.platform}`));
+ for(const {platform,goos,goarch} of nativeTargets){
+  const text=jobs.get(`target-${platform}`),head=text.slice(0,text.indexOf('\n    steps:'));
+  for(const [name,value] of [['runs-on','ubuntu-24.04'],['timeout-minutes','5'],['GOOS',goos],['GOARCH',goarch],['CI_TARGET_PLATFORM',platform],['CI_GO_CACHE_ROLE','target'],['needs',undefined],['if',undefined]])assert.equal(field(head,name),value,`${platform} ${name}`);
+  assert.equal(field(text,'steps'),platform===nativeTargets[0].platform?'&target-steps':'*target-steps',platform);
+ }
+ const steps=stepsOf(jobs.get(targets[0]));
+ assert.ok(steps.some(step=>field(step,'run')==='node scripts/ci/budget.mjs 53000 node scripts/npm/target.mjs ${{ env.CI_TARGET_PLATFORM }}'));
+ assert.equal(field(steps.find(step=>step.includes('actions/upload-artifact@')),'name'),'native-${{ env.CI_TARGET_PLATFORM }}');
+ const build=jobs.get('build');
+ assert.deepEqual(field(build.slice(0,build.indexOf('\n    steps:')),'needs').replace(/^\[|\]$/g,'').split(', '),targets,'the package holds the binaries of every platform');
+});
+
 test('package tests and extra Windows jobs do not delay the Go test wave',()=>{
  const jobs=jobsOf(workflowText('release.yml'));
  const needs=name=>(field(jobs.get(name).slice(0,jobs.get(name).indexOf('\n    steps:')),'needs')??'').replace(/^\[|\]$/g,'').split(',').map(s=>s.trim()).filter(Boolean).sort();
@@ -592,7 +611,7 @@ test('package tests and extra Windows jobs do not delay the Go test wave',()=>{
  assert.deepEqual(needs('test-artifact-linux'),['build','test-go-linux']);
  // Windows package tests and extra connector jobs wait for the gate job (and build/target) instead of test-node-windows-x64.
  assert.deepEqual(needs('test-artifact-windows'),['build','test-go-queued']);
- assert.deepEqual(needs('test-node-windows-extra'),['build','target','test-go-queued']);
+ assert.deepEqual(needs('test-node-windows-extra'),['build','test-go-queued']);
 });
 
 test('the Go cache workflow runs only for a push to master or by hand on master',()=>{
@@ -658,10 +677,10 @@ test('the Go cache workflow uses only the default branch source and holds no sec
 
 test('the saved Go caches are the ones the Release producers look for',()=>{
  const {text,jobs,steps}=saver(),release=workflowText('release.yml'),producers=jobsOf(release);
- const tests=[...producers.values()].filter(job=>field(job,'CI_GO_CACHE_ROLE')==='tests');
+ const [tests,targets]=['tests','target'].map(role=>[...producers.values()].filter(job=>field(job,'CI_GO_CACHE_ROLE')===role));
  const expected=[
   ...tests.map(job=>['tests',field(job,'CI_GO_PLATFORM'),field(job,'GOOS'),field(job,'GOARCH')]),
-  ...[...producers.get('target').matchAll(/- platform: (.+)\n +goos: (.+)\n +goarch: (.+)\n/g)].map(m=>['target',...m.slice(1)]),
+  ...targets.map(job=>['target',field(job,'CI_TARGET_PLATFORM'),field(job,'GOOS'),field(job,'GOARCH')]),
  ].map(row=>row.join(' '));
  assert.equal(expected.length,7);
  const rows=[...text.matchAll(/- \{role: ([\w-]+), platform: ([\w-]+), goos: (\w+), goarch: (\w+)\}/g)].map(m=>m.slice(1).join(' '));
@@ -670,12 +689,12 @@ test('the saved Go caches are the ones the Release producers look for',()=>{
  assert.equal(jobs.size,1);
  assert.equal(field(text,'max-parallel'),'1');
  assert.equal(field(text,'fail-fast'),'false');
- for(const job of [...jobs.values(),producers.get('target'),...tests])assert.equal(field(job,'runs-on'),'ubuntu-24.04');
+ for(const job of [...jobs.values(),...targets,...tests])assert.equal(field(job,'runs-on'),'ubuntu-24.04');
  for(const [name,value] of [['GOOS','goos'],['GOARCH','goarch'],['CI_GO_PLATFORM','platform'],['CI_GO_CACHE_ROLE','role']])assert.equal(field(text,name),`\${{ matrix.${value} }}`);
  assert.equal(field(text,'CGO_ENABLED'),field(release,'CGO_ENABLED'));
  assert.doesNotMatch(release,/actions\/cache(?!\/restore@)/i,'a save in the Release run can stall it');
  const testSteps=stepsOf(tests.find(job=>job.includes('steps: &compile-go-steps')));
- const restoring={tests:testSteps,target:stepsOf(producers.get('target'))};
+ const restoring={tests:testSteps,target:stepsOf(targets.find(job=>job.includes('steps: &target-steps')))};
  const lookup=steps.find(step=>/^ *id: go-cache$/m.test(step)),stored=steps.filter(step=>step.includes('uses: actions/cache/'));
  for(const [role,wanted] of Object.entries(restoring)){
   const restore=wanted.find(step=>step.includes('uses: actions/cache/restore@'));

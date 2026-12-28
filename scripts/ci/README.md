@@ -209,8 +209,8 @@ Earlier isolated repair samples from diagnostic run 44282441492 used `1`,
 but were taken after other work in the same job. They support testing this
 policy, not assuming the cold Release bin will pass or meet the budget.
 
-Each platform's consumers wait only for its matching producer, not the
-slowest of all three compile jobs. YAML step/strategy anchors share identical
+Each platform's consumers wait only for its matching producers, not the
+slowest of all three compile jobs or all four target jobs. YAML step/strategy anchors share identical
 commands, not coverage exceptions. There are 46 executed jobs including acceptance
 (45 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
 in 351s, with a 60s Linux Node artifact download and a failing ARM Go group.
@@ -709,13 +709,21 @@ replacing `test-node-windows-x64` as the post-Go gate with a lightweight Ubuntu
 gate job `test-go-queued` (`name: go-queued`, avoiding `audit.mjs`'s
 `test-go-*` lane prefix, needs all three `test-compile-*` jobs, no checkout).
 Both `test-artifact-windows` (`needs: [build, test-go-queued]`) and
-`test-node-windows-extra` (`needs: [target, build, test-go-queued]`) wait for
+`test-node-windows-extra` (`needs: [build, test-go-queued]`) wait for
 that gate so all 15 Go lanes enter GitHub's queue before the seven post-Go
 Windows jobs even on cold-compile runs (eliminating the cold-compile tie where
 a fast `test-node (windows-2025)` finished before a 105s compile).
 
 Two hosted trials of the 46-job layout (`1022ace8`) began their preflight audit
 at 194s (run 52176812217) and 217s (run 52177382943).
+
+The four `target-*` jobs were one matrix until 2026-12-29, and a job that needs a
+matrix waits for all of it. In run 52303713134 the compile jobs were done first, so
+the 15 Go lanes entered the queue before the long Windows jobs did, and
+`test-e2e (windows-11-arm)`, 155s long, got its runner only at 101s and ended last.
+Now each connector and e2e job needs only the target of its own platform, and the Go
+lanes of a platform need that target too. They do not use it: this only puts them
+behind the long jobs in the queue. Only `build` needs all four targets.
 
 In random-speed queue simulations calibrated to the first two trials (4,000
 runs), tag runs refused at 20 runners / 19 runners / 20 runners with a cold Go
