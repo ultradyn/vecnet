@@ -540,6 +540,18 @@ test('Windows caps ordinary groups at 20s before overloading a lighter lane and 
  assert.equal(daclGroup.length,1,'ordinary work must not pile onto an exclusive >20s prefix while other groups stay <=20s');
 });
 
+test('Windows gives the other workers of a group work beside one root that is longer than the group target',()=>{
+ // 1800s of short tests: 60s for each lane, so the lane of TestLong needs more work too.
+ const names=Array.from({length:600},(_,i)=>`TestShort${i}`);
+ const plan=planGo([{pkg:'p',names:['TestLong',...names],binary:'p'}],
+  {packages:{p:1},roots:{p:{TestLong:30,...Object.fromEntries(names.map(name=>[name,3]))}}},{platform:'win32',lanes:5,groups:5});
+ const group=plan.find(tasks=>tasks.some(task=>task.selected.includes('TestLong')));
+ const beside=group.filter(task=>!task.selected.includes('TestLong')).reduce((n,task)=>n+task.cost,0);
+ // Five workers wait for TestLong. They were left without work for all its 30s.
+ assert.ok(beside>=5*20,`only ${beside}s of other tests beside TestLong`);
+ const ends=group.filter(task=>!task.selected.includes('TestLong')).reduce((loads,task)=>{loads[loads.indexOf(Math.min(...loads))]+=task.cost;return loads;},Array(5).fill(0));
+ assert.ok(Math.max(...ends)<=30.1,`the other tests end after TestLong: ${Math.max(...ends)}s`);
+});
 test('Windows headroom placement conserves finite mixed discovery, identities and bounded packets',()=>{
  const pkg='github.com/XertroV/vecnet/internal/cli';
  const exclusive=['TestCodexHookWindowsInstalledCommandPreservesArgv','TestLauncherWindowsInstallPreviewAndExplicitIntent',

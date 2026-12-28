@@ -119,7 +119,8 @@ export function planGo(inventory, profile = {}, {platform=process.platform,lanes
         // or queued remainder. Discovery still places every other root.
         // Balance whole lanes first while each group stays within the 20s target,
         // so Windows lanes finish together without pushing any step near 51.5s.
-        const excess=Math.max(0,elapsed-Math.max(windowsGroupTargetSeconds,item.cost+0.1));
+        // Work beside a long root, which does not make its group longer, is never excess.
+        const excess=elapsed<=bin.load?0:Math.max(0,elapsed-Math.max(windowsGroupTargetSeconds,item.cost+0.1));
         const together=candidate.tasks.filter(apart).length>1;
         const score=[Number(sharesReserved),Number(together),excess,laneLoad(i%lanes)+(elapsed-bin.load),elapsed,pressure];
         // Compare lexicographically; the first equal slot wins deterministically.
