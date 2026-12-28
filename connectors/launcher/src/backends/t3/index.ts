@@ -1,4 +1,4 @@
-import { definePlugin, LaunchAborted, SettleUnfinished } from '../../backend.ts';
+import { CommandRefusedError, definePlugin, LaunchAborted, SettleUnfinished } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, LaunchSpec, PermissionMode, PluginContext, SessionHandle,
   SessionHooks, SessionRef, SessionState, TurnCursor, TurnInput, SendMode, SendResult, ActivityReport, SettleMode, SettleResult, TurnEvent } from '../../backend.ts';
 import { createHash } from 'node:crypto';
@@ -55,9 +55,17 @@ class T3Session implements SessionHandle {
     if (Buffer.byteLength(message,'utf8') > 60_000) throw new Error('input_too_large');
     const batchId=input.batchId ?? createHash('sha256').update(JSON.stringify(input.items.map(x => x.deliveryId))).digest('hex');
     if (!batchId || input.items.length === 0) throw new Error('invalid_batch');
-    const response=await this.bridge.call<{messageId?: string; runId?: string}>('t3_thread_send',{
-      threadId:this.ref.id,message,mode:mode === 'start' ? 'auto' : mode,clientRequestId:`vl-${batchId}`,
-    });
+    let response: {messageId?: string; runId?: string};
+    try {
+      response=await this.bridge.call<{messageId?: string; runId?: string}>('t3_thread_send',{
+        threadId:this.ref.id,message,mode:mode === 'start' ? 'auto' : mode,clientRequestId:`vl-${batchId}`,
+      });
+    } catch (error) {
+      if (error instanceof CommandRefusedError) {
+        throw new Error(error.reason === 'too_long' ? 'input_too_large' : 'input_line_break_unsupported', { cause: error });
+      }
+      throw error;
+    }
     // Refresh state through read: send's status can describe queued work.
     await this.read();
     return {mode,backendInputId:response.messageId,turnId:response.runId};
@@ -187,7 +195,8 @@ class T3Backend implements Backend {
     const catalog=await this.catalog();
     const valid=Object.entries(this.config.presets).filter(([,p]) => this.modes(p,catalog).length > 0);
     return {steer:true,queue:'native',interrupt:true,approvals:'ui-only',questions:'text-only',resume:'transcript',backgroundTasks:'opaque',
-      attachments:false,workspace:'backend-worktree',branchName:'settable',maxInputBytes:process.platform === 'win32' ? 5_000 : 60_000,
+      // Measured through t3-bridge.cmd: 5,000 B of ordinary relayed prose crosses 8,000 quoted chars in 3 of 4 texts, while 4,000 B fits at ~6,400–6,700.
+      attachments:false,workspace:'backend-worktree',branchName:'settable',maxInputBytes:process.platform === 'win32' ? 4_000 : 60_000,
       permissionModes:offeredModes.filter(mode => valid.some(([,p]) => this.modes(p,catalog).includes(mode))),
       presets:valid.map(([id,p]) => ({id,provider:p.instance,model:p.model}))};
   }
@@ -195,9 +204,9 @@ class T3Backend implements Backend {
     const degraded: string[]=[];
     let catalog: Provider[]=[]; let ok=true;
     try { catalog=await this.catalog(signal); if (!catalog.length || catalog.some(x => x.stale || x.source !== 'live')) ok=false; }
-    catch { ok=false; degraded.push('models unavailable'); }
+    catch (error) { ok=false; degraded.push(error instanceof CommandRefusedError ? error.message : 'models unavailable'); }
     try { await this.bridge.call('t3_project_list',{},signal); }
-    catch { ok=false; degraded.push('projects unavailable'); }
+    catch (error) { ok=false; degraded.push(error instanceof CommandRefusedError ? error.message : 'projects unavailable'); }
     // All at once: checkRoute itself lets only a few of them run at a time.
     const routes=await Promise.all(Object.values(this.config.presets).map(async ({route}) => {
       if (!route) return true;
@@ -240,11 +249,17 @@ class T3Backend implements Backend {
     this.ctx.store.set(`resolved-project:${spec.project.alias}`,projectId);
     this.resolvedProjects.add(projectId);
     hooks.onPromptDispatched?.();
-    const launched=await this.bridge.call<{threadId: string}>('t3_thread_launch',{
-      projectId,title:spec.title,message:spec.prompt,runtimeMode:runtimeMode(spec.permissionMode),
-      modelSelection:{instanceId:preset.instance,model:preset.model,options:preset.options},
-      workspaceStrategy:{type:'worktree',baseRef:spec.project.baseRef,branch:spec.branch,startFromOrigin:false},
-    });
+    let launched: {threadId: string};
+    try {
+      launched=await this.bridge.call<{threadId: string}>('t3_thread_launch',{
+        projectId,title:spec.title,message:spec.prompt,runtimeMode:runtimeMode(spec.permissionMode),
+        modelSelection:{instanceId:preset.instance,model:preset.model,options:preset.options},
+        workspaceStrategy:{type:'worktree',baseRef:spec.project.baseRef,branch:spec.branch,startFromOrigin:false},
+      });
+    } catch (error) {
+      if (error instanceof CommandRefusedError) this.ctx.log.warn('launch refused by batch command limit', { jobId: spec.jobId, detail: error.message });
+      throw error;
+    }
     const snapshot=await this.read(launched.threadId);
     return new T3Session(refOf(snapshot.thread,this.ctx.host,spec.tag),snapshot,this.bridge,this.ctx,this.config,hooks);
   }

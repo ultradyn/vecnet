@@ -556,7 +556,7 @@ func (a *app) lastLocalRepair() (localRepairReport, error) {
 // digest stop this copy from scheduling the same repair again.
 func (a *app) reportKeptRuntime(kept *localruntime.KeptError) error {
 	last, _ := a.lastLocalRepair()
-	report := localRepairReport{Temporary: last.Temporary, Deferred: last.Deferred, Unasked: a.unaskedStill(last.Unasked), localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
+	report := localRepairReport{Temporary: last.Temporary, Deferred: last.Deferred, Stopped: a.stoppedStill(last.Stopped), Unasked: a.unaskedStill(last.Unasked), localSetupResult: localSetupResult{State: "ready", Reason: kept.Error()}, Version: kept.Installed.Version, BinarySHA256: kept.Installed.BinarySHA256, AttemptedAt: time.Now().UTC(),
 		Runtime: &localRepairRuntime{Version: kept.Installed.Version, Release: kept.Installed.Release, Unit: kept.Installed.Unit}}
 	if !kept.Active {
 		report.State = "pending"
@@ -756,6 +756,9 @@ func (a *app) repairRegisteredProjects(runtimeErr error, automatic bool) (deferr
 						}
 						noted[art.Path] = note
 						said = joinLocalReasons(said, note)
+						if a.repairStopped != nil {
+							a.repairStopped(launcherStoppedNote{Launcher: art.Path, Reason: note})
+						}
 						if a.repairNote != nil {
 							a.repairNote(note)
 						}
@@ -1081,6 +1084,7 @@ func (a *app) cmdLocalRepair(args []string) error {
 		if notes := a.hookRollbackNotes(); notes != "" {
 			report.Reason = joinLocalReasons(report.Reason, notes)
 		}
+		report.Stopped = a.stoppedStill(report.Stopped)
 		report.Unasked = a.unaskedStill(report.Unasked)
 		if a.json {
 			return a.emitValue(report)
@@ -1112,10 +1116,10 @@ func (a *app) cmdLocalRepair(args []string) error {
 	defer unlock()
 	a = &worker
 	a.launcherEnds = a.launcherEndsSessions(o.has("yes"))
-	var notes []string
-	a.repairNote = func(note string) {
-		if !slices.Contains(notes, note) {
-			notes = append(notes, note)
+	var stopped []launcherStoppedNote
+	a.repairStopped = func(note launcherStoppedNote) {
+		if !slices.ContainsFunc(stopped, func(have launcherStoppedNote) bool { return have.Launcher == note.Launcher }) {
+			stopped = append(stopped, note)
 		}
 	}
 	var unasked []launcherUnasked
@@ -1208,7 +1212,7 @@ func (a *app) cmdLocalRepair(args []string) error {
 	}
 	temporary := localTemporary()
 	last, _ := a.lastLocalRepair()
-	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: digest, AttemptedAt: attempted, Deferred: deferred, Temporary: last.Temporary, Unasked: a.unaskedStill(append(last.Unasked, unasked...))}
+	result := localRepairReport{localSetupResult: localSetupResult{State: "ready"}, Version: localSoftwareVersion(), BinarySHA256: digest, AttemptedAt: attempted, Deferred: deferred, Temporary: last.Temporary, Stopped: stopped, Unasked: a.unaskedStill(append(last.Unasked, unasked...))}
 	if installed, err := localruntime.Read(platform.Home(a.getenv)); err == nil {
 		result.Runtime = &localRepairRuntime{Version: installed.Version, Release: installed.Release, Unit: installed.Unit}
 	}
@@ -1228,9 +1232,6 @@ func (a *app) cmdLocalRepair(args []string) error {
 	if len(failures) > 0 {
 		result.State = "pending"
 		result.Reason = errors.Join(failures...).Error()
-	}
-	for _, note := range notes {
-		result.Reason = joinLocalReasons(result.Reason, note)
 	}
 	if automatic && temporary != "" && a.workForInstalledCopy() {
 		result.keepEarlier(last)
@@ -1262,6 +1263,9 @@ func (a *app) printLocalRepair(report localRepairReport) {
 	fmt.Fprintln(a.stdout)
 	for _, d := range report.Deferred {
 		fmt.Fprintf(a.stdout, "deferred: %s: %s\n", d.Root, d.Reason)
+	}
+	for _, s := range report.Stopped {
+		fmt.Fprintln(a.stdout, s.Reason)
 	}
 	for _, u := range report.Unasked {
 		fmt.Fprintln(a.stdout, u.Reason)
@@ -1468,9 +1472,16 @@ type localRepairReport struct {
 	// Earlier is the result of the last complete attempt, if this one left
 	// registered work alone. A failure in it is part of State and Reason.
 	Earlier *localSetupResult `json:"earlier,omitempty"`
+	// Stopped are launchers that the last repair left stopped. repair --status
+	// leaves out any whose unit is active now.
+	Stopped []launcherStoppedNote `json:"stopped,omitempty"`
 	// Unasked are launchers that were restarted although it was not known which
 	// sessions that ends. A user who misses one later finds the reason here.
 	Unasked []launcherUnasked `json:"unasked,omitempty"`
+}
+type launcherStoppedNote struct {
+	Launcher string `json:"launcher"` // path of its record
+	Reason   string `json:"reason"`
 }
 type localRepairAttempt struct {
 	Version      string    `json:"version"`

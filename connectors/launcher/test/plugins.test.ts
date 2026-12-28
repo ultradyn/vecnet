@@ -11,6 +11,7 @@ import { PassThrough } from 'node:stream';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CommandRefusedError } from '../../hub-client/src/platform.ts';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import type { PluginContext } from '../src/backend.ts';
 import { ConfigError } from '../src/config.ts';
@@ -154,6 +155,42 @@ test('exec keeps the answer of a command that ended before the limit and left su
   assert.deepEqual(await running, { code: 0, stdout: 'answer', stderr: '' });
 });
 
+test('exec does not signal a gone process group at its limit, but still kills a surviving in-group descendant', states, async t => {
+  const kill = process.kill.bind(process);
+  const sigkills: number[] = [];
+  const mocked = t.mock.method(process, 'kill', (pid: number, signal?: string | number) => {
+    if (pid < 0 && signal === 'SIGKILL') sigkills.push(pid);
+    return kill(pid, signal);
+  });
+  t.after(() => mocked.mock.restore());
+
+  // 1. Detached helper outside the process group: group is already empty when command exits, so limit must not SIGKILL -pid.
+  const f = execLab(t), running = f.start('process.exit(0);');
+  const cmdPid = await f.started();
+  while (process.getActiveResourcesInfo().includes('ProcessWrap')) await new Promise(resolve => setTimeout(resolve, 10));
+  f.clock.advance(1000);
+  assert.deepEqual(await running, { code: 0, stdout: 'answer', stderr: '' });
+  assert.deepEqual(sigkills, [], `expected no SIGKILL to gone group -${cmdPid}`);
+
+  // 2. Non-detached descendant still inside the process group: limit must still SIGKILL -pid to end it.
+  const clock = fakeClock(0), ledger = openLedger(':memory:', clock), dir = tmp(t), pidFile = join(dir, 'child.pid');
+  t.after(() => { clock.advance(1000); ledger.close(); });
+  const ctx = pluginContext({ host: 'h', log: memoryLog(), ledger, id: 'fake', clock });
+  const inGroup = ctx.exec([process.execPath, '-e', `const { spawn } = require('node:child_process'), fs = require('node:fs');
+    const worker = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: ['ignore', 'inherit', 'inherit'] });
+    fs.writeFileSync(${JSON.stringify(pidFile + '.new')}, process.pid + ' ' + worker.pid); fs.renameSync(${JSON.stringify(pidFile + '.new')}, ${JSON.stringify(pidFile)});
+    process.exit(0);`], { timeoutMs: 1000 });
+  for (let i = 0; i < 3000 && !existsSync(pidFile); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  const [leaderPid, workerPid] = readFileSync(pidFile, 'utf8').split(' ').map(Number);
+  t.after(() => { try { kill(workerPid, 'SIGKILL'); } catch { /* ended */ } });
+  while (process.getActiveResourcesInfo().includes('ProcessWrap')) await new Promise(resolve => setTimeout(resolve, 10));
+  clock.advance(1000);
+  assert.equal((await inGroup).code, 0);
+  assert.deepEqual(sigkills, [-leaderPid], 'surviving in-group member must still receive SIGKILL');
+  // Whoever adopts the worker may leave it as a zombie for a while, as the owner of a CI step does.
+  until(() => /^(Z|$)/.test(state(workerPid)));
+});
+
 test('exec keeps the answer of a command that ended in time when the launcher stood still past the limit', states, async t => {
   const f = execLab(t), running = f.start('process.exit(0);');
   until(() => existsSync(f.pids)); until(() => ended(Number(readFileSync(f.pids, 'utf8').split(' ')[0])));
@@ -276,4 +313,31 @@ test('pluginContext.sleep runs on the daemon Clock, never a real timer', async t
   clock.advance(3000);
   await sleeping;
   assert.equal(woke, true);
+});
+
+test('pluginContext.exec passes CommandRefusedError through unchanged without spawning, while spawn errors stay exec failed', async t => {
+  const dir = tmp(t), shim = join(dir, 'bridge.cmd');
+  writeFileSync(shim, '@echo off\r\n');
+  const clock = fakeClock(0), ledger = openLedger(':memory:', clock);
+  t.after(() => ledger.close());
+  const ctx = pluginContext({ host: 'h', log: memoryLog(), ledger, id: 'fake', clock });
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  const spawned = t.mock.method(childProcess, 'spawn');
+  syncBuiltinESMExports();
+  t.after(() => { Object.defineProperty(process, 'platform', platform); spawned.mock.restore(); syncBuiltinESMExports(); });
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  await assert.rejects(ctx.exec([shim, 'secret\nline'], { timeoutMs: 1000 }),
+    (err: unknown) => err instanceof CommandRefusedError && err.reason === 'line_break' && /bridge\.cmd/.test(err.message) && !err.message.includes('secret'));
+  await assert.rejects(ctx.exec([shim, 'secret '.repeat(1300)], { timeoutMs: 1000 }),
+    (err: unknown) => err instanceof CommandRefusedError && err.reason === 'too_long' && /bridge\.cmd/.test(err.message) && !err.message.includes('secret'));
+  assert.equal(spawned.mock.callCount(), 0, 'spawn must not run after CommandRefusedError');
+  Object.defineProperty(process, 'platform', platform);
+  spawned.mock.restore(); syncBuiltinESMExports();
+  await assert.rejects(ctx.exec([join(dir, 'missing-binary')], { timeoutMs: 1000 }),
+    (err: unknown) => err instanceof Error && !(err instanceof CommandRefusedError) && err.message === 'exec failed');
+  // store.tx commits and rolls back atomically on the ledger.
+  ctx.store.tx!(() => { ctx.store.set('a', '1'); ctx.store.set('b', '2'); });
+  assert.deepEqual([ctx.store.get('a'), ctx.store.get('b')], ['1', '2']);
+  assert.throws(() => ctx.store.tx!(() => { ctx.store.delete('a'); throw new Error('boom'); }), /boom/);
+  assert.deepEqual([ctx.store.get('a'), ctx.store.get('b')], ['1', '2']);
 });

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { access, constants } from 'node:fs/promises';
 import { isAbsolute, basename } from 'node:path';
-import { definePlugin, LaunchAborted, MAX_TURN_INPUT_BYTES, PermissionRefused } from '../../backend.ts';
+import { CommandRefusedError, definePlugin, LaunchAborted, MAX_TURN_INPUT_BYTES, PermissionRefused } from '../../backend.ts';
 import type { ActivityReport, Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks,
   SessionRef, SessionState, TurnCursor, TurnEvent, TurnInput, SendMode, SendResult, SettleMode, SettleResult } from '../../backend.ts';
 import { AcpRpc, object } from './rpc.ts';
@@ -150,7 +150,7 @@ class AcpBackend implements Backend {
       hooks.onPromptDispatched?.();
       h.initial(spec.prompt); // session/prompt returns at TURN END, not acceptance.
       return h;
-    } catch {
+    } catch (error) {
       owned.phase = 'lost';
       if (!processStarted) owned.noProcessConfirmed = true;
       // Teardown is mandatory even when a ledger write fails.
@@ -167,6 +167,10 @@ class AcpBackend implements Backend {
         }
       }
       if (signal?.aborted && (owned.noProcessConfirmed || owned.exitConfirmed)) throw new LaunchAborted('acp_launch_aborted');
+      if (!processStarted && error instanceof CommandRefusedError) {
+        this.ctx.log.warn('launch refused by batch command limit', { jobId: spec.jobId, detail: error.message });
+        throw error;
+      }
       throw new Error(!processStarted ? 'acp_launch_failed: agent process did not start; workspace retained'
         : 'acp_launch_failed: workspace retained; launch fence forbids respawn');
     }

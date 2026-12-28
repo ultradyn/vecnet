@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import type { Environment } from '../../../hub-client/src/platform.ts';
 import { closeAfterExit, terminateProcess } from '../../../hub-client/src/platform.ts';
 import type { Clock, Log } from '../../../hub-client/src/ports.ts';
 
@@ -35,14 +36,14 @@ const MAX_LINE_BYTES = 1_048_576;
  * stream never grows an unbounded buffer. Terminal classification follows the
  * watch's own last line (cursorless `watch_stopped` with a 2xx-4xx status). */
 export function spawnWatchChild(spec: {
-  command: { file: string; args: string[]; windowsVerbatimArguments?: boolean };
+  command: { file: string; args: string[]; windowsVerbatimArguments?: boolean; env?: Environment };
   env: Record<string, string>;
   log: Log;
   context?: Record<string, unknown>;
   /** Process port (node's spawn unless a test injects one). */
   spawnChild?: typeof spawn;
 }): WatchChild {
-  const child = (spec.spawnChild ?? spawn)(spec.command.file, spec.command.args, { ...spec.command, windowsHide: true, env: spec.env, stdio: ['ignore', 'pipe', 'ignore'] });
+  const child = (spec.spawnChild ?? spawn)(spec.command.file, spec.command.args, { env: spec.env, ...spec.command, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
   const listeners = new Set<(event: WakeEvent) => void>();
   let terminalStatus: number | undefined, reason: string | undefined, settled = false, fenced = false;
   let resolveEnded!: (end: WatchEnd) => void;

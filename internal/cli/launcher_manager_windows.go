@@ -26,6 +26,7 @@ import (
 type launcherScheduler struct {
 	powershell, sid string
 	observed        map[string]launcherSchedulerReply
+	run             func(ctx context.Context, op string, task launcherSchedulerTask, expected string, enabled bool) (launcherSchedulerReply, error)
 }
 type launcherSchedulerTask struct {
 	Name        string `json:"name"`
@@ -154,6 +155,9 @@ func (c *launcherScheduler) project(task launcherSchedulerTask) (launcherTaskDef
 	return def, nil
 }
 func (c *launcherScheduler) command(ctx context.Context, op string, task launcherSchedulerTask, expected string, enabled bool) (launcherSchedulerReply, error) {
+	if c.run != nil {
+		return c.run(ctx, op, task, expected, enabled)
+	}
 	data, _ := json.Marshal(struct {
 		Op       string                `json:"op"`
 		Task     launcherSchedulerTask `json:"task"`
@@ -240,7 +244,7 @@ func (c *launcherScheduler) Register(ctx context.Context, def launcherTaskDefini
 	if err != nil {
 		return err
 	}
-	if observed, ok := c.observed[def.Name]; ok && (observed.XML != before.XML || observed.State != before.State) {
+	if observed, ok := c.observed[def.Name]; ok && observed.XML != before.XML {
 		return errors.New("launcher task changed after inspection")
 	}
 	if before.Exists {
@@ -269,7 +273,7 @@ func (c *launcherScheduler) Restart(ctx context.Context, name string) error {
 	if !before.Exists {
 		return errors.New("launcher task is missing")
 	}
-	if observed, ok := c.observed[name]; ok && (observed.XML != before.XML || observed.State != before.State) {
+	if observed, ok := c.observed[name]; ok && observed.XML != before.XML {
 		return errors.New("launcher task changed before restart")
 	}
 	def, err := c.project(before.Task)

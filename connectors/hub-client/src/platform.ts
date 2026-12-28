@@ -6,7 +6,9 @@ import type { Writable } from 'node:stream';
 
 export type Environment = Readonly<Record<string, string | undefined>>;
 export function envValue(env: Environment, name: string, platform = process.platform): string | undefined {
-  return platform === 'win32' ? env[name] ?? Object.entries(env).reverse().find(([key]) => key.toUpperCase() === name.toUpperCase())?.[1] : env[name];
+  return platform === 'win32'
+    ? env[name] ?? Object.entries(env).reverse().find(([key, value]) => value !== undefined && key.toUpperCase() === name.toUpperCase())?.[1]
+    : env[name];
 }
 
 /** Match the CLI: explicit HOME, then USERPROFILE on Windows. Never
@@ -42,6 +44,51 @@ export function windowsPathEntries(path: string): string[] {
 export function isFixedPath(path: string, platform = sep === '\\' ? 'win32' : 'posix'): boolean {
   return platform === 'win32' ? win32.isAbsolute(path) && win32.parse(path).root.length > 1 : posix.isAbsolute(path);
 }
+/** Cleans a Windows PATH for cmd.exe: semicolons split entries unless between two double quotes,
+ * unclosed double quotes are ignored, double quotes and outer single quotes are removed, and only
+ * fixed non-empty entries remain (re-quoted if they contain a semicolon). */
+function cleanShimPath(raw: string): string {
+  const entries: string[] = [];
+  let entry = '', quoted = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '"') {
+      if (quoted) quoted = false;
+      else if (raw.indexOf('"', i + 1) !== -1) quoted = true;
+    } else if (ch === ';' && !quoted) {
+      entries.push(entry);
+      entry = '';
+    } else {
+      entry += ch;
+    }
+  }
+  entries.push(entry);
+  return entries
+    .map(part => part.replace(/^'|'$/g, ''))
+    .filter(part => part && isFixedPath(part))
+    .map(part => part.includes(';') ? `"${part}"` : part)
+    .join(';');
+}
+/** A copy of `env` with non-fixed and empty PATH entries removed for a Windows batch shim child,
+ * leaving at most one PATH key. Returns undefined when the environment can pass through unchanged. */
+function shimEnvironment(env: Environment): Record<string, string | undefined> | undefined {
+  const allPathKeys = Object.keys(env).filter(key => key.toUpperCase() === 'PATH');
+  const pathKeys = allPathKeys.filter(key => env[key] !== undefined);
+  const inherited = pathKeys.length === 0;
+  // Without a defined PATH in env, libuv gives the child this process's PATH unchanged.
+  const raw = envValue(inherited ? process.env : env, 'PATH', 'win32');
+  if (raw === undefined) return undefined;
+  const next = cleanShimPath(raw);
+  // Count undefined PATH spellings too: on Windows Node deduplicates keys case-insensitively
+  // before dropping undefined values, so an earlier undefined spelling drops a defined Path.
+  if (next === raw && (inherited || allPathKeys.length === 1)) return undefined;
+  const cleaned: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() !== 'PATH') cleaned[key] = value;
+  }
+  cleaned.PATH = next;
+  return cleaned;
+}
 function executable(command: string, env: Environment, cwd: string): string {
   const explicit = /[\\/]/.test(command) || win32.parse(command).root !== '';
   // A child without a PATH of its own gets the one of this process.
@@ -62,6 +109,17 @@ function executable(command: string, env: Environment, cwd: string): string {
   return explicit ? command : join(systemRoot(env), `<${command} is not in PATH${note}>`);
 }
 
+export type CommandRefusalReason = 'line_break' | 'too_long';
+/** Refusal before any process is started. Its message names the file only, never an argument. */
+export class CommandRefusedError extends Error {
+  readonly reason: CommandRefusalReason;
+  constructor(reason: CommandRefusalReason, message: string) {
+    super(message);
+    this.name = 'CommandRefusedError';
+    this.reason = reason;
+  }
+}
+
 // cmd parses metacharacters twice when invoking a batch/npm shim. Quote for
 // CommandLineToArgvW first, then escape cmd's syntax on each parse, with delayed
 // expansion disabled. Never concatenate unquoted user text or enable shell:true.
@@ -71,7 +129,7 @@ function batchArgument(value: string): string {
   return quoted.replace(cmdMeta, '^$1').replace(cmdMeta, '^$1');
 }
 export function commandInvocation(argv: readonly string[], env: Environment = process.env, cwd = process.cwd()): {
-  file: string; args: string[]; windowsVerbatimArguments?: boolean;
+  file: string; args: string[]; windowsVerbatimArguments?: boolean; env?: Environment;
 } {
   if (!argv[0] || argv.some(a => a.includes('\0'))) throw new Error('invalid_command');
   if (process.platform !== 'win32') return { file: argv[0], args: argv.slice(1) };
@@ -81,14 +139,15 @@ export function commandInvocation(argv: readonly string[], env: Environment = pr
   // Protocol payloads belong on stdin or in JSON-escaped argv, never shell lines.
   // The messages name the file only: an argument can hold a prompt.
   const name = win32.basename(file), instead = 'Use a native .exe, or node.exe with the path of the script.';
-  if (argv.some(arg => /[\r\n]/.test(arg))) throw new Error(`${name} is a batch file, which cannot take an argument with a line break. ${instead}`);
+  if (argv.some(arg => /[\r\n]/.test(arg))) throw new CommandRefusedError('line_break', `${name} is a batch file, which cannot take an argument with a line break. ${instead}`);
   const shell = join(systemRoot(env), 'System32', 'cmd.exe');
   const line = [file.replace(cmdMeta, '^$1'), ...argv.slice(1).map(batchArgument)].join(' ');
   // cmd's 8191-character limit includes its wrapper.
-  if (line.length > 8000) throw new Error(`The command with its quoting is too long for the batch file ${name}. ${instead}`);
+  if (line.length > 8000) throw new CommandRefusedError('too_long', `The command with its quoting is too long for the batch file ${name}. ${instead}`);
   // The shims of npm, pnpm and yarn start a bare "node", and cmd.exe would take one in the working directory before that of
-  // PATH. The variable must be there while the shim runs, so the program behind the shim inherits it.
-  return { file: shell, args: ['/d', '/s', '/v:off', '/c', `"set NoDefaultCurrentDirectoryInExePath=1&${line}"`], windowsVerbatimArguments: true };
+  // PATH, or in a relative entry of PATH. Both the variable and the cleaned PATH are inherited by the program behind the shim.
+  const shimEnv = shimEnvironment(env);
+  return { file: shell, args: ['/d', '/s', '/v:off', '/c', `"set NoDefaultCurrentDirectoryInExePath=1&${line}"`], windowsVerbatimArguments: true, ...(shimEnv ? { env: shimEnv } : {}) };
 }
 
 /** Let 'close' follow the end of the command itself. A process that it started, such as the

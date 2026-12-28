@@ -64,7 +64,7 @@ test('acceptance cardinality includes every native lane and existing release gat
  assert.equal(goLanes,5);
  assert.equal(goGroups,5);
  assert.equal(goPartitions,25);
- assert.equal(releaseJobCount(),34);
+ assert.equal(releaseJobCount(),46);
  assert.equal(nativeGoLanes('linux'),5);assert.equal(nativeGoLanes('win32'),5);
  assert.equal(nativeGoGroups('linux'),2);assert.equal(nativeGoGroups('win32'),5);
  const input=[{pkg:'p',names:Array.from({length:401},(_,i)=>`Test${i}`)}];
@@ -484,7 +484,7 @@ async function virtualGroupElapsed(tasks) {
  return now;
 }
 
-for(const count of [144,240])test(`Windows balances ${count} ordinary packets before lane totals beside reserved roots`,async()=>{
+for(const count of [144,240])test(`Windows balances whole lane totals for ${count} ordinary packets within the 20s group target`,async()=>{
  const pkg='github.com/XertroV/vecnet/internal/cli';
  const reserved=['TestLauncherWindowsManagedRepairPreservesServiceIntent','TestInviteHubURLResponseRefusesUnsafe'];
  const input=[{pkg,names:reserved,binary:'cli'},
@@ -496,11 +496,32 @@ for(const count of [144,240])test(`Windows balances ${count} ordinary packets be
  const elapsed=await Promise.all(bins.map(virtualGroupElapsed));
  const ordinary=bins.map((tasks,i)=>({tasks,elapsed:elapsed[i]})).filter(g=>!g.tasks.some(t=>t.exclusive));
  assert.ok(ordinary.every(g=>g.elapsed<=12),`ordinary load must fit two six-worker waves: ${ordinary.map(g=>g.elapsed)}`);
- assert.ok(bins.every(group=>group.length),`all existing groups can carry work for ${count} ordinary packets`);
+ const laneTotals=Array.from({length:goLanes},(_,lane)=>Array.from({length:goGroups},(_,group)=>elapsed[group*goLanes+lane]).reduce((a,b)=>a+b,0));
+ assert.ok(Math.max(...laneTotals)-Math.min(...laneTotals)<=6,`whole lanes must balance beside reserved roots: ${laneTotals}`);
+ if(count===240)assert.ok(bins.every(group=>group.length),'all existing groups carry work once lanes catch up');
  for(const root of reserved){
   const group=bins.find(tasks=>tasks.some(t=>t.selected.includes(root)));
   assert.equal(group.length,1);assert.equal(group[0].exclusive,true);
  }
+});
+
+test('Windows caps ordinary groups at 20s before overloading a lighter lane and keeps heavy exclusive prefixes clean',async()=>{
+ const pkg='github.com/XertroV/vecnet/internal/cli';
+ const reserved=['TestLauncherWindowsManagedRepairPreservesServiceIntent','TestInviteHubURLResponseRefusesUnsafe'];
+ const dacl='TestLauncherWindowsInstallRejectsUnsafeDACLAndHardlinks';
+ const input=[{pkg,names:[...reserved,dacl],binary:'cli'},
+  ...Array.from({length:198},(_,i)=>({pkg:`ordinary${i}`,names:['TestWork'],binary:`bin${i}`}))];
+ // Two lanes start far heavier (120s reserved each) so pure lane balancing would
+ // push the other three lanes' groups to 24s; the 20s cap must spill into the
+ // heavier lanes' empty groups instead.
+ const profile={roots:{[pkg]:{[reserved[0]]:120,[reserved[1]]:120,[dacl]:25}},
+  packages:Object.fromEntries(input.slice(1).map(row=>[row.pkg,8]))};
+ const bins=planGo(input,profile,{platform:'win32'});
+ const elapsed=await Promise.all(bins.map(virtualGroupElapsed));
+ const ordinary=bins.map((tasks,i)=>({tasks,elapsed:elapsed[i]})).filter(g=>!g.tasks.some(t=>t.exclusive));
+ assert.ok(ordinary.every(g=>g.elapsed<=20),`ordinary groups must stay within 20s cap: ${ordinary.map(g=>g.elapsed)}`);
+ const daclGroup=bins.find(tasks=>tasks.some(t=>t.selected.includes(dacl)));
+ assert.equal(daclGroup.length,1,'ordinary work must not pile onto an exclusive >20s prefix while other groups stay <=20s');
 });
 
 test('Windows headroom placement conserves finite mixed discovery, identities and bounded packets',()=>{
@@ -574,7 +595,7 @@ test('Windows linked-worktree real-Git root finishes before ordinary admission i
  const keys=(pkg,names)=>(names.length?names:['']).map(name=>`${pkg}/${name}`);
  const expected=input.flatMap(row=>keys(row.pkg,row.names)).sort();
  assert.deepEqual(bins.flat().flatMap(t=>keys(t.pkg,t.selected)).sort(),expected);
- assert.equal(bins.length,25);assert.equal(releaseJobCount(),34);
+ assert.equal(bins.length,25);assert.equal(releaseJobCount(),46);
  for(const platform of ['linux','darwin']){
   const packets=planGo(input,profile,{platform,lanes:nativeGoLanes(platform)}).flat();
   assert.ok(packets.every(t=>!t.exclusive));

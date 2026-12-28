@@ -12,7 +12,7 @@ import type { AcpConfig } from '../src/backends/acp/index.ts';
 import type { AcpLaunchSpec } from '../src/backends/acp/workspace.ts';
 import type { PluginContext, SessionHandle, SessionHooks, TurnEvent, TurnInput } from '../src/backend.ts';
 import * as backendMod from '../src/backend.ts';
-const { PermissionRefused } = backendMod;
+const { CommandRefusedError, PermissionRefused } = backendMod;
 import { redactText } from '../src/redact.ts';
 import { APPROVAL_WAIT } from '../src/session.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
@@ -593,4 +593,32 @@ test('acp launch checks abort directly before sending session/prompt', async t =
   const calls = await f.calls();
   assert.equal(calls.filter(c => c.method === 'session/set_mode').length, 1, 'session/set_mode completed before abort');
   assert.equal(calls.filter(c => c.method === 'session/prompt').length, 0, 'no session/prompt after abort');
+});
+
+test('Windows .cmd ACP launch refusal surfaces CommandRefusedError plain text, logs it without secrets, and marks noProcessConfirmed', async t => {
+  const f = await fixture(t);
+  const shim = join(f.dir, 'claude-agent-acp.cmd');
+  await writeFile(shim, '@echo off\r\n');
+  const logged: Array<[string, Record<string, unknown> | undefined]> = [];
+  f.ctx.log.warn = (msg, meta) => { logged.push([msg, meta]); };
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  t.after(() => { Object.defineProperty(process, 'platform', platform); });
+  for (const [jobId, arg, reason, pattern] of [
+    ['job_cmd_nl', 'secret\nline', 'line_break', /claude-agent-acp\.cmd is a batch file.*line break.*Use a native \.exe/],
+    ['job_cmd_big', 'secret '.repeat(1300), 'too_long', /too long for the batch file claude-agent-acp\.cmd.*Use a native \.exe/],
+  ] as const) {
+    const config: AcpConfig = { ...f.config, presets: { fake: { argv: [shim, arg], provider: 'fixture', mode_id: 'ask' } } };
+    const backend = await plugin.create(config, f.ctx);
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    try {
+      await assert.rejects(backend.launch(f.spec({ jobId, tag: `vl-${jobId}`, branch: `launch/${jobId}` }), f.hooks), (err: unknown) =>
+        err instanceof CommandRefusedError && err.reason === reason && pattern.test(err.message) && !err.message.includes('secret'));
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+    assert.equal(await backend.findByTag(`vl-${jobId}`), null, 'refused launch has noProcessConfirmed so findByTag returns null');
+    assert.deepEqual(await backend.cleanupWorkspace!({ backend: 'acp', host: 'test-host', id: '', extra: { tag: `vl-${jobId}` } }), { removed: true });
+  }
+  assert.equal(logged.length, 2);
+  assert.ok(logged.every(([, meta]) => typeof meta?.detail === 'string' && /Use a native \.exe/.test(meta.detail) && !meta.detail.includes('secret')));
 });

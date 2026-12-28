@@ -1,7 +1,8 @@
 import type { Log } from "../../hub-client/src/ports.ts";
 
 // Process utilities are part of the plugin boundary, not access to daemon internals.
-export { cliEnvironment, commandInvocation, isFixedPath, terminateProcess, userHome, windowsPathEntries } from '../../hub-client/src/platform.ts';
+export { cliEnvironment, commandInvocation, CommandRefusedError, isFixedPath, terminateProcess, userHome, windowsPathEntries } from '../../hub-client/src/platform.ts';
+export type { CommandRefusalReason } from '../../hub-client/src/platform.ts';
 export { localPlatform } from './private-files.ts';
 export { cleanupGit, hasMount, removeWorktree, unsavedInTemporary, unsavedWork } from './worktrees.ts';
 
@@ -270,6 +271,7 @@ export interface KeyValue {
   set(k: string, v: string): void;
   delete(k: string): void;
   keys(prefix?: string): string[];
+  tx?<T>(fn: () => T): T;
 }
 export type PermissionDraft = Omit<LaunchPermission,
   "v" | "machine_id" | "job_id" | "permission_mode" | "preset" | "backend" |

@@ -3,7 +3,7 @@ import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { cliEnvironment, closeAfterExit, commandInvocation, envValue } from '../../../hub-client/src/platform.ts';
+import { cliEnvironment, closeAfterExit, commandInvocation } from '../../../hub-client/src/platform.ts';
 import type { Environment } from '../../../hub-client/src/platform.ts';
 import { localPlatform } from '../private-files.ts';
 import type { Binding, Engine } from './engine.ts';
@@ -26,8 +26,9 @@ export function windowsLock(path: string, env: Environment, onLost: () => void):
   return new Promise(resolve => {
     let command, child: ChildProcess;
     try {
-      command = commandInvocation([envValue(env, 'VECNET_BIN') || 'vecnet', 'local-platform', 'lock', path], env);
-      child = spawn(command.file, command.args, { ...command, env: cliEnvironment(env), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+      const childEnv = cliEnvironment(env);
+      command = commandInvocation([childEnv.VECNET_BIN || 'vecnet', 'local-platform', 'lock', path], childEnv);
+      child = spawn(command.file, command.args, { env: childEnv, ...command, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
     } catch { resolve(undefined); return; }
     let ready = false, live = true, closing = false, output = '';
     const timeout = setTimeout(() => { child.kill(); resolve(undefined); }, 5000);

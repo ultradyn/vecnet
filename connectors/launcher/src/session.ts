@@ -3,6 +3,7 @@ import { HubError } from '../../hub-client/src/errors.ts';
 import { retryHub } from '../../hub-client/src/retry.ts';
 import type { Clock, HubApi, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, SendRequest } from '../../hub-client/src/wire.ts';
+import { CommandRefusedError } from '../../hub-client/src/platform.ts';
 import { MAX_TURN_INPUT_BYTES, SessionKept, SessionRefused, SettleUnfinished } from './backend.ts';
 import type { ActivityReport, BackendCapabilities, SessionHandle, SettleMode, SettleResult, SendMode, SendResult, TurnEvent, TurnInput } from './backend.ts';
 import type { Directory } from './directory.ts';
@@ -145,8 +146,9 @@ export function turnReply(job: JobRow, n: number, ev: Finished, consumed: string
 const UNCONFIRMED_MS = 600_000, UNCONFIRMED_STEP_MS = 60_000;
 const unresolved = (error: unknown): error is Error & { cursor?: string } => error instanceof Error && error.message === 'input_unresolved';
 /** The backend refused an input before it went out. After any other error the agent may have it. */
-const tooLarge = (error: unknown) => error instanceof Error && error.message === 'input_too_large';
-const neverSent = (error: unknown) => tooLarge(error) || error instanceof SessionRefused;
+const inputRefused = (error: unknown): error is Error =>
+  error instanceof Error && (error.message === 'input_too_large' || error.message === 'input_line_break_unsupported');
+const neverSent = (error: unknown) => inputRefused(error) || error instanceof SessionRefused;
 const ledgerFailure = (error: unknown) => !!error && typeof error === 'object' &&
   (typeof (error as { errcode?: unknown }).errcode === 'number' || (error as { code?: unknown }).code === 'ERR_SQLITE_ERROR');
 
@@ -292,7 +294,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   function failUnconfirmedBatch(batchId: string, rows: InputRow[], refusedReason?: string) {
     ledger.tx(() => {
       failUnconfirmed(batchId, rows, `Message ${rows.map(r => r.messageId).join(', ')}`, refusedReason);
-      store.set('awaitingTurn', awaitingNow());
+      store.set('awaitingTurn', awaitingNow() === '1' || ledger.inputs(jobId, ['sent']).length > 0 ? '1' : '0');
     });
     // After a restart the lane may wait for the turn of this input. None comes.
     if (!ledger.inputs(jobId, ['sent']).length) recovering = false;
@@ -367,7 +369,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (jobOver) return;
       // A deterministic pre-dispatch refusal is not uncertain backend I/O:
       // retrying the same batch would block the lane forever.
-      if (tooLarge(error)) { await rejectTooLarge(rows, mode, replay); return; }
+      if (inputRefused(error)) { await rejectTooLarge(rows, mode, replay, error); return; }
       if (error instanceof SessionRefused) {
         if (error.unconfirmed) { failUnconfirmedBatch(batchId, rows, error.message); refuseInputs(error.message); return; }
         refuseInputs(error.message, rows); return;
@@ -394,29 +396,36 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     });
     startPump();
   }
-  // The backend refused the batch before dispatch (t3 checks the serialized
-  // request size, which JSON escaping can push past the lane's byte cap).
-  // A batch of several inputs is split: the first is retried alone and the
-  // rest go back to the buffer. A single input that still does not fit fails
-  // with input_too_large, and dispatch continues with the next.
-  async function rejectTooLarge(rows: InputRow[], mode: SendMode, replay: boolean) {
-    const awaiting = awaitingNow();
+  // The backend refused the batch before dispatch (e.g. serialized/quoted
+  // command too long, or a batch shim rejecting line breaks). A batch of
+  // several inputs is split: the first is retried alone and the rest go back
+  // to the buffer. A single input that still cannot be sent fails with its
+  // receipt (and any fixed refusal text), and dispatch continues with the next.
+  async function rejectTooLarge(rows: InputRow[], mode: SendMode, replay: boolean, error: Error) {
+    const awaiting = awaitingNow() === '1' || ledger.inputs(jobId, ['sent']).length > 0 ? '1' : '0';
+    const code = error.message;
+    const detail = error.cause instanceof CommandRefusedError ? error.cause.message : undefined;
     if (rows.length > 1) {
       const first = rows[0];
       ledger.tx(() => {
         ledger.markInputs(rows.map(r => r.deliveryId), { state: 'buffered', mode: null, batchId: null, turnSeq: null });
         store.set('awaitingTurn', awaiting);
       });
-      log.warn('backend refused a batch as too large; splitting it', { jobId, inputs: rows.length });
+      log.warn('backend refused a batch; splitting it', { jobId, inputs: rows.length, reason: code, ...(detail ? { detail } : {}) });
+      if (replay) {
+        if (!ledger.inputs(jobId, ['sent']).length) recovering = false;
+        return;
+      }
       await sendBatch([ledger.inputs(jobId, ['buffered']).find(r => r.deliveryId === first.deliveryId)!], mode);
       return;
     }
     ledger.tx(() => {
-      receipt(rows[0].deliveryId, 'failed', 'input_too_large');
+      receipt(rows[0].deliveryId, 'failed', detail ? `${code}: ${detail}` : code);
       ledger.markInputs([rows[0].deliveryId], { state: 'failed' });
       store.set('awaitingTurn', awaiting);
     });
-    log.warn('backend refused an input as too large', { jobId });
+    if (!ledger.inputs(jobId, ['sent']).length) recovering = false;
+    log.warn('backend refused an input', { jobId, reason: code, ...(detail ? { detail } : {}) });
     // reconcile releases any held completion and re-drives the buffer itself.
     if (!replay) await flush(mode);
   }
@@ -962,6 +971,18 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   async function deliveryControl(id: string, command: ControlDecision['command'], from: string) {
     const key = `control:${id}`, saved = store.get(key);
+    const runInterrupt = async (decision: ControlDecision): Promise<boolean> => {
+      try { await control('interrupt', from); return true; }
+      catch (error) {
+        if (!(error instanceof CommandRefusedError)) throw error;
+        ledger.tx(() => {
+          store.set(key, JSON.stringify({ ...decision, state: 'done' }));
+          receipt(id, 'failed', error.message);
+        });
+        log.warn('session control refused', { jobId, command: 'interrupt', detail: error.message });
+        return false;
+      }
+    };
     if (saved) {
       const decision = JSON.parse(saved) as ControlDecision;
       if (decision.state === 'done') return;
@@ -971,7 +992,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       const state = handle?.state();
       if (decision.command === 'settle') await control('settle', from);
       else if (decision.command === 'interrupt' && decision.turnId && decision.turnSeq === job().turns &&
-          state?.kind === 'turn_running' && state.turnId === decision.turnId) await control('interrupt', from);
+          state?.kind === 'turn_running' && state.turnId === decision.turnId && !await runInterrupt(decision)) return;
       if (jobOver || decision.command === 'settle' && ending) return; // The end of the job answers it.
       ledger.tx(() => { store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed'); });
       return;
@@ -993,7 +1014,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       return;
     }
     store.set(key, JSON.stringify(decision));
-    await control(command, from);
+    if (command === 'settle') await control('settle', from);
+    else if (!await runInterrupt(decision)) return;
     if (jobOver || command === 'settle' && ending) return;
     ledger.tx(() => { store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed'); });
   }

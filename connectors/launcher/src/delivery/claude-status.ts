@@ -315,7 +315,7 @@ export function spawnClaudeSnapshot(sourceEnv: NodeJS.ProcessEnv): () => Promise
     let command, child: ChildProcess;
     try {
       command = commandInvocation([bin, 'claude', 'runtime-snapshot'], env);
-      child = spawn(command.file, command.args, { ...command, windowsHide: true, env, stdio: ['ignore', 'pipe', 'ignore'] });
+      child = spawn(command.file, command.args, { env, ...command, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     } catch { resolve(undefined); return; }
     let out = '', settled = false;
     const kill = () => terminateProcess(child);
