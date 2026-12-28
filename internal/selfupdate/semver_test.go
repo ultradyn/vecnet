@@ -27,6 +27,16 @@ func TestReleaseVersion(t *testing.T) {
 	}
 }
 
+func TestPrerelease(t *testing.T) {
+	for s, want := range map[string]bool{
+		"0.4.0-rc.1": true, "0.4.0": false, "0.4.0-rc.1+b": false, "0.4.0-01": false, "dev": false, "": false,
+	} {
+		if got := Prerelease(s); got != want {
+			t.Errorf("Prerelease(%q) = %v", s, got)
+		}
+	}
+}
+
 func TestCompareOrdersSemverPrecedence(t *testing.T) {
 	// SemVer 2.0.0 §11's example chain, plus multi-digit and huge numbers.
 	chain := []string{
