@@ -40,7 +40,9 @@ Unknown roots use the median complete PASS root cost for their package, or
 censored; a root that passed on x64 can still have a censored ARM64 record.
 Startup uses the median nonnegative package PASS elapsed minus summed root
 elapsed, excluding overlapping same-package processes because test2json does
-not identify which process emitted an event.
+not identify which process emitted an event. Go leaves parallel subtests out of a
+root's elapsed time, so the importer takes the time from the root's start to its end,
+less its pauses, where that is longer.
 
 Windows root weights retain the prior refreshes, including R31's measured
 replacement of the interrupted-publication root after its directory-walk fix.
@@ -194,7 +196,8 @@ original cases together, alone in its existing group slot: R16 recorded a
 Windows placement evaluates the serial prefix plus a six-worker packet
 makespan, balancing whole lane totals first while each group stays within a
 soft 20s target (`windowsGroupTargetSeconds`) so lanes finish together without
-pushing any step near the 51.5s Windows owner. This is not a limit
+pushing any step near the 51.5s Windows owner. A root longer than the target takes
+its group past it; work that fits beside that root still goes there. This is not a limit
 or a forecast. All-15 launcher-fixture caller serialization was rejected in
 replay because its stressed bins exceed the owner. Untested contention and
 native queue/acceptance remain open; Linux placement is unchanged. The R21
@@ -245,6 +248,15 @@ tests of page accounting and fault handling, therefore run without fsync, and
 testhub closes a finished store without fsync. Timing hints cannot show this
 cost, because the time is charged to the neighbours: a new fixture that writes
 tens of megabytes should not flush them.
+
+The tests of `internal/cli` and `internal/localruntime` do not flush at all: their
+`TestMain` replaces `platform.SyncFile` and clears `platform.ReplaceDurably`. They let
+a process die, but never the machine. `TestDurableWritersFlushBeforeTheyPublish` and
+`TestRuntimeWritersFlushBeforeTheyPublish` check that the product flushes; add a new
+durable writer there, and let it call `platform.SyncFile`, not `Sync`.
+
+Test processes get `-test.parallel=4`. Go's default is GOMAXPROCS, which is 1 on
+Windows, and parallel tests that only wait would run one after the other.
 
 The hosted Windows runners have a slow system disk (C:) and a faster work disk
 (D:). `windows-temp.mjs` points TEMP and TMP of the Windows Go, Node and e2e jobs
