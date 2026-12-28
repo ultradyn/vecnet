@@ -2572,6 +2572,12 @@ test('a settle directly behind the refusal of a queued cancel that had waited 9 
   const over = s.lane.settle('requested', 'settled').catch(() => {}); await seconds(s, 5); assert.deepEqual(s.statuses(), []);
   await s.emit(finished('one', 'the result')); await seconds(s, 5); await over; assert.deepEqual(results(s), ['the result']); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]);
 });
+test('a deadline that comes while a queued cancel has waited 8 s for an unread turn still waits for that turn when the cancel is refused', async t => {
+  const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('awaitingTurn', '1');
+  const cancel = queueCancel(s); s.lane.attach(s.handle); await seconds(s, 8); assert.deepEqual(s.statuses(), []);
+  const over = s.lane.settle('wrapup', 'deadline').catch(() => {}); await tick(); cancel.refuse(); await seconds(s, 4); assert.deepEqual(s.statuses(), []);
+  await s.emit(finished('one', 'the result')); await seconds(s, 5); await over; assert.deepEqual(results(s), ['the result']); assert.equal(s.statuses().length, 1);
+});
 test('a second settle does not lengthen the wait for a turn that never comes', async t => {
   const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('awaitingTurn', '1'); s.lane.attach(s.handle); await tick();
   void s.lane.settle('requested', 'settled').catch(() => {}); await seconds(s, 7); assert.deepEqual(s.statuses(), []);

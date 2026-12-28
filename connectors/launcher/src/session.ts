@@ -594,7 +594,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       const stored = store.get('ending') !== undefined;
       // The first end counts. An idle end gives way to a stronger end (cancel, settle, deadline, expired, requester_retired), never to another idle end or process exit.
       const again = ending !== undefined && (ending.result !== undefined || ended !== 'cancel' && (ending.ended !== 'idle_wrapup' || ended === 'idle_wrapup' || ended === 'session_exited'));
-      if (!ending && !closing()) unreadUntil = undefined; // That of a cancel which was refused since the last look.
+      if (!ending && !certain()) unreadUntil = undefined; // That of a cancel which was refused since the last look, or can still be.
       if (!again && ended !== 'cancel') ending = { ...(ending?.launching ? { launching: true } : {}), ...(ending?.accepted ? { accepted: true } : {}), mode, ended, extra };
       holdPrompt();
       if (job().state !== 'ended') adopt();
