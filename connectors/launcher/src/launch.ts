@@ -258,7 +258,7 @@ export async function startLaunch(job: JobRow, deps: LaunchDeps, signal?: AbortS
       // Keep the requested branch across a kill before recording a ref, including
       // plugins that cannot report the branch until their next backend read.
       deps.ledger.updateJob(job.jobId,{branch:branch || null});
-      handle = await backend.launch(spec,deps.hooks(deps.ledger.job(job.jobId)!),effectiveSignal);
+      handle = await backend.launch(spec,deps.hooks({...job,branch:branch || null}),effectiveSignal);
     } catch (err) {
       if (err instanceof LaunchAborted && deps.ledger.job(job.jobId)?.state === 'ended') {
         clearPending(job.jobId,deps);
