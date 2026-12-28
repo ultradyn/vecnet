@@ -130,6 +130,18 @@ func open(path, sync string) (*DB, error) {
 	return db, nil
 }
 
+// OpenReadOnly opens an existing database read-only: no migration and no
+// checkpoint, and hub.db and any existing -wal keep their bytes. On a WAL-mode
+// database SQLite may still create side files (an empty -wal and -shm) to read
+// it safely; the next open for writing removes them on close.
+func OpenReadOnly(path string) (*DB, error) {
+	db, err := sql.Open("sqlite", "file:"+uriPathEscaper.Replace(path)+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
+	return &DB{DB: db}, nil
+}
+
 // Close closes the connections for reads and the one for writes.
 func (db *DB) Close() error {
 	if db.Writer == nil {

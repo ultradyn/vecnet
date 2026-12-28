@@ -68,6 +68,43 @@ func Migrate(ctx context.Context, db *sql.DB) (applied []string, err error) {
 	return applied, nil
 }
 
+// UnknownMigrations returns the names of the migrations that db has and this
+// build does not, in order: a newer build has used db. One without tables has
+// none.
+func UnknownMigrations(ctx context.Context, db *sql.DB) ([]string, error) {
+	migs, err := loadMigrations()
+	if err != nil {
+		return nil, fmt.Errorf("store: load migrations: %w", err)
+	}
+	known := map[string]bool{}
+	for _, m := range migs {
+		known[m.name] = true
+	}
+	var tables int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`).Scan(&tables); err != nil {
+		return nil, fmt.Errorf("store: read schema_migrations: %w", err)
+	}
+	if tables == 0 {
+		return nil, nil
+	}
+	rows, err := db.QueryContext(ctx, `SELECT name FROM schema_migrations ORDER BY name`)
+	if err != nil {
+		return nil, fmt.Errorf("store: read schema_migrations: %w", err)
+	}
+	defer rows.Close()
+	var unknown []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("store: read schema_migrations: %w", err)
+		}
+		if !known[name] {
+			unknown = append(unknown, name)
+		}
+	}
+	return unknown, rows.Err()
+}
+
 func applyOne(ctx context.Context, db *sql.DB, m migration) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
