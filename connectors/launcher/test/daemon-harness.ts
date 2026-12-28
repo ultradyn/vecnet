@@ -22,6 +22,11 @@ import type { FakeBackend } from './fake-backend.ts';
 import { launchDelivery, threadDelivery } from './fixtures.ts';
 import { makePrivateDirectory, removeTree } from './fixtures/platform.ts';
 
+// The tests let a launcher die, but never the machine, and what a process has written stays without a sync. A new ledger syncs
+// often enough to take 0.1 to 0.5 s on a slow disk, which was most of the time of these tests.
+const execSql = DatabaseSync.prototype.exec;
+DatabaseSync.prototype.exec = function (sql) { execSql.call(this, sql); if (/journal_mode = WAL/.test(sql)) execSql.call(this, 'PRAGMA synchronous = OFF'); };
+
 // The fixture Delivery is addressed to …8A and sent by …8C.
 export const LAUNCHER = 'peer_01JD3Q2K8M4N6P8R0T2V4X6Z8A';
 export const REQUESTER = 'peer_01JD3Q2K8M4N6P8R0T2V4X6Z8C';
