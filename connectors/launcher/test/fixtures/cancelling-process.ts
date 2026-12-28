@@ -1,11 +1,12 @@
 // A process that starts a command, cancels it, and then has nothing left to do.
-// node cancelling-process.ts <report|exec|guard> <command> <file that the program writes> <bytes of input> [<ms> ...]
-// Without times it cancels once the program behind the command runs, and that one lives on. With times it starts one
-// command for each, and cancels it that long after its start with the real taskkill. At the end it says for how many
-// of its commands the output was closed before its end, because something still held it. exec closes it in any case.
+// node cancelling-process.ts <report|exec|guard> <command> <file or dir that the program writes> <bytes of input> [<ms|started> ...]
+// Without times it cancels once the program behind the command runs, and that one lives on. With times/started it uses
+// the real taskkill: each 'started' waits until that command's program has written a file into the directory, and each
+// number cancels that many ms after its start. At the end it says for how many of its commands the output was closed
+// before its end, because something still held it. exec closes it in any case.
 import childProcess from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { acquireGuard } from '../../src/codex/ownership.ts';
@@ -43,6 +44,18 @@ async function cancelled(when: () => Promise<unknown>): Promise<void> {
     await when(); clock.advance(32_000); await finished.catch(() => {});
   }
 }
-if (times.length) await Promise.all(times.map(ms => cancelled(() => new Promise(resolve => setTimeout(resolve, Number(ms))))));
+if (times.length) {
+  const waitStarts = times.filter(entry => entry === 'started');
+  const fixedMs = times.filter(entry => entry !== 'started');
+  // Run each 'started' command alone so it waits strictly for its own program's file before cancelling with real taskkill.
+  for (let i = 0; i < waitStarts.length; i++) {
+    const before = readdirSync(file).length;
+    await cancelled(async () => {
+      const deadline = Date.now() + 15_000;
+      while (readdirSync(file).length <= before && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    });
+  }
+  await Promise.all(fixedMs.map(ms => cancelled(() => new Promise(resolve => setTimeout(resolve, Number(ms))))));
+}
 else await cancelled(running);
 process.stdout.write(`answered, ${commands.filter(({ stdout }) => !stdout!.readableEnded).length} held\n`);

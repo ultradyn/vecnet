@@ -71,7 +71,7 @@ export function connectControlProxy(home: string, env: NodeJS.ProcessEnv = proce
   const childEnv = cliEnvironment(env);
   childEnv.CODEX_HOME = home;
   const command = commandInvocation([binary, 'app-server', 'proxy', '--sock', socket], childEnv);
-  const child = spawn(command.file, command.args, { ...command, env: childEnv, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(command.file, command.args, { env: childEnv, ...command, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   child.once('error', () => tunnel?.destroy(new Error('codex_proxy_failed')));
   // Proxy relays raw RFC6455 bytes, NOT JSONL. The same Upgrade, masked
   // frames, UTF-8 validation, ping/pong, limits and cancellation run on both OSes.

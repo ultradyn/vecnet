@@ -1058,6 +1058,7 @@ func (r *mcpRelay) post(ctx context.Context, raw []byte, msg mcpRelayMessage, em
 					r.waitAcks++
 					r.waitMu.Unlock()
 				}
+				payload = r.mcpAnnotateExpired(raw, payload, reply.Result)
 			case "resources/list":
 				if r.a.as != "" {
 					bound, err := r.boundResources(payload)
@@ -1097,6 +1098,118 @@ func (r *mcpRelay) post(ctx context.Context, raw []byte, msg mcpRelayMessage, em
 		return nil
 	}
 	return handle(payload)
+}
+
+// mcpAnnotateExpired adds closed-thread advice to a vecnet_reply or threaded
+// vecnet_send tool error by the code "expired", so older hubs give the same
+// next step without altering code, status or details.
+func (r *mcpRelay) mcpAnnotateExpired(raw, payload, result json.RawMessage) []byte {
+	var call struct {
+		Params struct {
+			Name      string `json:"name"`
+			Arguments struct {
+				ThreadID  string `json:"thread_id"`
+				InReplyTo string `json:"in_reply_to"`
+				ExpiresAt string `json:"expires_at"`
+			} `json:"arguments"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(raw, &call) != nil {
+		return payload
+	}
+	switch call.Params.Name {
+	case "vecnet_reply":
+	case "vecnet_send":
+		if call.Params.Arguments.ThreadID == "" && call.Params.Arguments.InReplyTo == "" {
+			return payload
+		}
+	default:
+		return payload
+	}
+	var res struct {
+		IsError           bool `json:"isError"`
+		StructuredContent struct {
+			Error *struct {
+				Code    string         `json:"code"`
+				Message string         `json:"message"`
+				Details map[string]any `json:"details"`
+			} `json:"error"`
+		} `json:"structuredContent"`
+	}
+	if json.Unmarshal(result, &res) != nil || !res.IsError || res.StructuredContent.Error == nil || res.StructuredContent.Error.Code != "expired" {
+		return payload
+	}
+	details := res.StructuredContent.Error.Details
+	if !expiredThreadClosed(call.Params.Arguments.ExpiresAt, details) {
+		return payload
+	}
+	if r.c.secret != "" {
+		if exp, ok := details["expires_at"].(string); ok && strings.Contains(exp, r.c.secret) {
+			details = nil
+		}
+	}
+	next := "start a new thread with vecnet_send (without thread_id)"
+	if call.Params.Arguments.InReplyTo != "" {
+		next = "start a new thread with vecnet_send (without thread_id or in_reply_to)"
+	}
+	advice, when := expiredThreadHint(details, next)
+	if expiredThreadAlreadyExplained(res.StructuredContent.Error.Message, when) {
+		return payload
+	}
+	var replyFields, resFields, scFields, errFields map[string]json.RawMessage
+	if json.Unmarshal(payload, &replyFields) != nil ||
+		json.Unmarshal(result, &resFields) != nil ||
+		json.Unmarshal(resFields["structuredContent"], &scFields) != nil ||
+		json.Unmarshal(scFields["error"], &errFields) != nil {
+		return payload
+	}
+	msg := res.StructuredContent.Error.Message
+	if msg == "" {
+		msg = advice
+	} else {
+		msg += "; " + advice
+	}
+	if b, err := json.Marshal(msg); err == nil {
+		errFields["message"] = b
+	}
+	scFields["error"] = mcpRelayEncodeFields(errFields)
+	resFields["structuredContent"] = mcpRelayEncodeFields(scFields)
+	var items []json.RawMessage
+	if json.Unmarshal(resFields["content"], &items) == nil {
+		updated := false
+		for i, item := range items {
+			var itemFields map[string]json.RawMessage
+			var typ, text string
+			if json.Unmarshal(item, &itemFields) != nil || json.Unmarshal(itemFields["type"], &typ) != nil || typ != "text" {
+				continue
+			}
+			_ = json.Unmarshal(itemFields["text"], &text)
+			if text == "" {
+				text = "expired: " + advice
+			} else {
+				text += "; " + advice
+			}
+			if b, err := json.Marshal(text); err == nil {
+				itemFields["text"] = b
+				items[i] = mcpRelayEncodeFields(itemFields)
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			if b, err := json.Marshal(map[string]string{"type": "text", "text": "expired: " + advice}); err == nil {
+				items = append(items, b)
+				updated = true
+			}
+		}
+		if updated {
+			if b, err := json.Marshal(items); err == nil {
+				resFields["content"] = b
+			}
+		}
+	}
+	replyFields["result"] = mcpRelayEncodeFields(resFields)
+	return mcpRelayEncodeFields(replyFields)
 }
 
 // mcpRelaySSE joins multi-line data fields within each frame, drops

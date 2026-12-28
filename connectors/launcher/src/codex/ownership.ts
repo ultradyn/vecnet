@@ -61,9 +61,10 @@ export interface Guard { finish(outcome: 'accepted' | 'rejected' | 'ambiguous'):
 export function acquireGuard(bin: string, env: Record<string, string>, b: Owner, claim: string, attempt: string, clock?: Pick<Clock, 'timer'>): Promise<Guard> {
   if (!validOwner(b) || !/^[a-f0-9]{32}$/.test(attempt)) return Promise.reject(new Error('ownership_guard_invalid_owner'));
   return new Promise((resolve, reject) => {
-    const command = commandInvocation([bin, '--net', b.profile, ...(b.as ? ['--as', b.as] : []), 'codex', 'guard', ...ownerArgs(b), '--claim', claim, '--attempt', attempt], env);
+    const childEnv = { ...cliEnvironment(env), VECNET_CONFIG: b.configPath ?? '' };
+    const command = commandInvocation([bin, '--net', b.profile, ...(b.as ? ['--as', b.as] : []), 'codex', 'guard', ...ownerArgs(b), '--claim', claim, '--attempt', attempt], childEnv);
     const child = spawn(command.file, command.args,
-      { ...command, windowsHide: true, env: { ...cliEnvironment(env), VECNET_CONFIG: b.configPath ?? '' }, stdio: ['pipe', 'pipe', 'ignore'] });
+      { env: childEnv, ...command, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
     let ready = false, live = true, settled = false, exitCode: number | null = null;
     const timer = clock?.timer(32_000, () => terminateProcess(child));
     const timeout = timer ? undefined : setTimeout(() => terminateProcess(child), 32_000);

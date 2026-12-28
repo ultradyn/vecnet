@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { userHome } from '../../backend.ts';
+import { CommandRefusedError, userHome } from '../../backend.ts';
 import type { PluginContext } from '../../backend.ts';
 import { parseWait } from './transcript.ts';
 
@@ -26,8 +26,9 @@ export class Bridge {
     try {
       return await this.ctx.exec(argv,
         { timeoutMs, signal: options.signal, env: options.env, cwd: options.cwd });
-    } catch {
+    } catch (error) {
       if (options.signal?.aborted) throw options.signal.reason;
+      if (error instanceof CommandRefusedError) throw error;
       // Never propagate an exec exception: it can quote argv, including --text.
       throw new Error('paseo_bridge_unreachable');
     }
@@ -49,7 +50,10 @@ export class Bridge {
   async git(args: string[], signal?: AbortSignal) {
     let result;
     try { result = await this.ctx.exec(['git', ...args], { timeoutMs: 90_000, signal }); }
-    catch { throw new Error('paseo_git_unreachable'); }
+    catch (error) {
+      if (error instanceof CommandRefusedError) throw error;
+      throw new Error('paseo_git_unreachable');
+    }
     if (result.code !== 0) throw new Error('paseo_git_failed');
     return result.stdout.replace(/\r?\n$/, ''); // A name can end with a space.
   }

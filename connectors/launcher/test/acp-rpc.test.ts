@@ -35,6 +35,9 @@ const text = (line: string) => (child: { stdout: PassThrough }) => { child.stdou
 const signs: Array<[string, (child: { stdin: PassThrough; stdout: PassThrough }) => void]> = [
   ['closes its stdout', child => { child.stdout.end(); }], ['closes its stdin', child => { child.stdin.destroy(new Error('EPIPE')); }],
   ['prints a line of text', text('Error: not logged in\n')], ['prints an empty line', text('\n')],
+  ['prints a JSON object without jsonrpc 2.0', text('{"error":"not logged in"}\n')],
+  ['prints a JSON primitive', text('null\n')],
+  ['prints a non-2.0 jsonrpc object', text('{"jsonrpc":"1.0"}\n')],
 ];
 
 for (const [does, show] of signs) for (const busy of [false, true]) {
@@ -63,10 +66,12 @@ test('nothing that an agent writes after a line of text is acted on while its en
   f.clock.advance(100); await turns(); assert.equal(f.ended.length, 1); f.exit(); await f.rpc.stop();
 });
 
-test('an agent whose frame breaks the protocol is ended at once', async t => {
-  const f = windowsAgent(t); f.child.stdout.write('{"jsonrpc":"1.0"}\n'); await turns();
-  assert.equal(f.ended.length, 1); f.exit(); await f.rpc.stop();
-});
+for (const [kind, frame] of [['empty frame', '{"jsonrpc":"2.0"}\n'], ['unknown response', '{"jsonrpc":"2.0","id":999,"result":{}}\n']] as const) {
+  test(`an agent whose frame breaks the protocol is ended at once: ${kind}`, async t => {
+    const f = windowsAgent(t); f.child.stdout.write(frame); await turns();
+    assert.equal(f.ended.length, 1); f.exit(); await f.rpc.stop();
+  });
+}
 
 test('an agent whose end this process sees late, after a standstill, is not ended by its id', async t => {
   const f = windowsAgent(t);

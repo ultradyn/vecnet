@@ -593,7 +593,10 @@ func (a *app) cmdProjects(args []string) error {
 			return json.NewEncoder(a.stdout).Encode(rows)
 		}
 		for _, p := range rows {
-			if _, err := fmt.Fprintf(a.stdout, "%q\t%s\t%s\n", p.Root, p.ObservedVersion, p.Status); err != nil {
+			applied := dash(strings.TrimSpace(displayText(p.AppliedVersion)))
+			observed := dash(strings.TrimSpace(displayText(p.ObservedVersion)))
+			status := dash(strings.TrimSpace(displayText(p.Status)))
+			if _, err := fmt.Fprintf(a.stdout, "%q\tapplied=%s\tobserved=%s\tstatus=%s\n", p.Root, applied, observed, status); err != nil {
 				return err
 			}
 		}
