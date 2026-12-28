@@ -2527,3 +2527,35 @@ test('expire at deadline on an accepted never-started job sets no pending mark',
   assert.equal(jobAfter.reattachPending, false, 'never-started accepted job must not set reattachPending at deadline');
   assert.equal(h.inspect(l => l.kv('reattach').get(jobId)), undefined);
 });
+
+/** Admits a delivery as the stream does, for a launcher that is not running or whose dispatcher is busy. */
+function admit(h: Harness, d: Delivery): void {
+  h.inspect(l => l.admit({ deliveryId: d.delivery_id, cursor: `c-${d.delivery_id}`, threadId: d.message.thread_id, messageId: d.message.message_id, sender: d.message.sender, delivery: d, receivedAt: h.clock.now() }));
+}
+const ends = (h: Harness, jobId: string) => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+/** Lets the retries of the lane run until the job has ended and everything is posted. */
+async function untilEnded(h: Harness, jobId: string): Promise<void> {
+  for (let i = 0; i < 10 && h.inspect(l => l.job(jobId)!.state !== 'ended'); i++) { h.clock.advance(5_000); await settle(30); }
+  await until(() => h.inspect(l => l.job(jobId)!.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'the end of the job');
+}
+
+for (const how of ['the launcher dies', 'the ledger refuses the end once'] as const) {
+  test(`a job whose branch is pushed ends as pushed although a cancel comes before its end is recorded and ${how}`, async t => {
+    const h = await harness(t), { jobId, thread } = await launched(h, { deliver: { push_branch: true } });
+    h.backend.finishTurn(jobId, 'done'); await until(() => h.replies(thread).length === 1, 'the reply');
+    h.daemon.crash();
+    // What the lane has stored once git push is through.
+    h.inspect(l => {
+      l.updateJob(jobId, { state: 'settling', branch: `launch/${jobId}` });
+      l.kv(`lane:${jobId}`).set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {}, pushed: true, result: { branch: `launch/${jobId}`, workspaceKept: true } }));
+    });
+    const cancel = control(thread, jobId, 'cancel'); let heal = () => {};
+    if (how === 'the launcher dies') admit(h, cancel);
+    else heal = failWrites(h, 'INSERT ON outbox', `NEW.kind = 'send' AND NEW.tag = '${jobId}'`);
+    await h.restart();
+    if (how !== 'the launcher dies') { await settle(); await h.push('delivery', cancel); await settle(); heal(); }
+    await untilEnded(h, jobId);
+    assert.deepEqual(ends(h, jobId).map(s => [s.state, (s.output as Record<string, unknown>).pushed]), [['succeeded', true]]);
+    assert.deepEqual(finals(h, cancel), ['processed undefined']);
+  });
+}

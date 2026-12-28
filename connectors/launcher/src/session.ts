@@ -594,7 +594,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (job().state === 'ended') { ending = undefined; return; }
     let e = begun();
     if (!e) return;
-    if (hasCancel() && e.ended !== 'cancel' && !(recoveredDeliver && e.result && e.pushed === undefined && job().input.deliver?.push_branch)) {
+    // A branch that is pushed cannot be taken back: the job then ends as it was to end, and says so.
+    if (hasCancel() && e.ended !== 'cancel' && !e.pushed && !(recoveredDeliver && e.result && e.pushed === undefined && job().input.deliver?.push_branch)) {
       e = ending = { ...e, mode: 'cancel', ended: 'cancel', extra: {} };
     }
     const { mode, ended, extra } = e;
@@ -643,7 +644,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     const result = e.result ?? { workspaceKept: true };
     // Look again directly before deliver() so a cancel that arrived during settle() stops the push and ends as cancelled.
     const checkRemote = recoveredDeliver && e.pushed === undefined;
-    let final = hasCancel() && e.ended !== 'cancel' && !checkRemote ? { ...e, mode: 'cancel' as const, ended: 'cancel' as const, extra: {} } : e;
+    let final = hasCancel() && e.ended !== 'cancel' && !e.pushed && !checkRemote ? { ...e, mode: 'cancel' as const, ended: 'cancel' as const, extra: {} } : e;
     if (final.pushed === undefined) {
       if (job().input.deliver?.push_branch && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(final.ended)) {
         const ac = deliverStop = new AbortController();
