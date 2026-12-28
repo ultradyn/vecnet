@@ -238,7 +238,7 @@ func (c *launcherScheduler) Inspect(ctx context.Context, name string) (launcherT
 }
 
 // last is what the scheduler said last about the task. Each look starts a PowerShell,
-// which takes 1 to 3 s, and the script itself refuses a task whose XML is no longer
+// which takes a second or more, and the script itself refuses a task whose XML is no longer
 // the one of that look.
 func (c *launcherScheduler) last(ctx context.Context, name string) (launcherSchedulerReply, error) {
 	if reply, ok := c.observed[name]; ok {
