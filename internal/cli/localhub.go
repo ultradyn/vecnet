@@ -86,7 +86,11 @@ var (
 			return bin, nil
 		}
 		why, _, _ := strings.Cut(cmp.Or(warning, "executable is not the vecnet command"), ";")
-		return "", &refusedError{msg: why + ": " + exe + ". Install vecnet first: npm install -g vecnet"}
+		install := ". Install vecnet first: npm install -g vecnet"
+		if v := buildinfo.Current().Version; selfupdate.Prerelease(v) { // the latest may not know this command
+			install += "@" + v
+		}
+		return "", &refusedError{msg: why + ": " + exe + install}
 	}
 
 	// localUpdateSystem is the machine that enable looks at to tell if the hub can
