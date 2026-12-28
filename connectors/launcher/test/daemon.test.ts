@@ -2512,7 +2512,7 @@ process.exit(r.status ?? 1);
 
 /** Settles a job whose git push hangs until its limit of 300 s, and returns how the job ended and which calls of git went to the origin.
  * `there`: what the origin has at the branch of the job by then. `push` and `look`: what git push and the git ls-remote behind it do instead. */
-async function pushCutOff(t: TestContext, o: { there: 'the head' | 'an older commit' | 'nothing'; push?: 'cannot start'; look?: 'hangs' | 'fails'; cancel?: 'push' | 'ls-remote' }) {
+async function pushCutOff(t: TestContext, o: { there: 'the head' | 'an older commit' | 'nothing'; push?: 'cannot start'; look?: 'hangs' | 'fails' | 'cannot start'; cancel?: 'push' | 'ls-remote' }) {
   const root = mkdtempSync(join(tmpdir(), 'launcher-push-')), bare = join(root, 'origin.git'), repo = join(root, 'repo'), go = join(root, 'go'); t.after(() => removeTree(root));
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
   git('init', '-q', '--bare', bare); git('init', '-q', '-b', 'master', repo); git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'base'); git('-C', repo, 'remote', 'add', 'origin', bare);
@@ -2526,7 +2526,7 @@ async function pushCutOff(t: TestContext, o: { there: 'the head' | 'an older com
   if (o.there !== 'nothing') git('-C', repo, 'push', '-q', bare, `${o.there === 'the head' ? branch : 'master'}:refs/heads/${branch}`);
   patch(((file: string, args: string[], opts: childProcess.SpawnOptions) => {
     const what = ['push', 'ls-remote'].find(name => args.includes(name)); if (!what) return spawn(file, args, opts);
-    calls.push(what); if (what === 'push' && o.push) return spawn(join(root, 'missing'), args, opts);
+    calls.push(what); if ((what === 'push' ? o.push : o.look) === 'cannot start') return spawn(join(root, 'missing'), args, opts);
     if (what === 'ls-remote' && !o.look && o.cancel !== what) return spawn(file, args, opts);
     // Hangs, or answers once `go` is there.
     const answer = what === 'push' || o.look ? '' : execFileSync(file, args, { encoding: 'utf8' });
@@ -2551,6 +2551,7 @@ for (const [what, o, result] of [
   ['left an older commit at the branch is not reported as pushed', { there: 'an older commit' }, ['succeeded', false, 'push', 'ls-remote']],
   ['reached only a branch with a similar name is not reported as pushed', { there: 'nothing' }, ['succeeded', false, 'push', 'ls-remote']],
   ['cannot be looked up is not reported as pushed', { there: 'the head', look: 'fails' }, ['succeeded', false, 'push', 'ls-remote']],
+  ['cannot be looked up because git does not start is not reported as pushed', { there: 'the head', look: 'cannot start' }, ['succeeded', false, 'push', 'ls-remote']],
   ['cannot be looked up within 30 s is not reported as pushed', { there: 'the head', look: 'hangs' }, ['succeeded', false, 'push', 'ls-remote']],
 ] as const) test(`a git push that is cut off at its limit and ${what}`, async t => { assert.deepEqual(await pushCutOff(t, o), result); });
 test('a git push that could not be started is not looked up at the origin', async t => {
