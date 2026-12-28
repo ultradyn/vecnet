@@ -25,6 +25,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/XertroV/vecnet/internal/buildinfo"
 	"github.com/XertroV/vecnet/internal/localapi"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
@@ -1004,6 +1005,30 @@ func TestLocalHubExecutable(t *testing.T) {
 	localExecutable = func() (string, error) { return "", errors.New("gone") }
 	if got, err := localHubExecutable(); got != "" || err == nil {
 		t.Errorf("%q, %v", got, err)
+	}
+}
+
+// While npm's latest is older than a prerelease, "npm install -g vecnet" goes back to a
+// version that may not know the command that gave the advice.
+func TestInstallAdviceOfAPrerelease(t *testing.T) {
+	find, version := localExecutable, buildinfo.Version
+	t.Cleanup(func() { localExecutable, buildinfo.Version = find, version })
+	localExecutable = func() (string, error) { return "/tmp/x/vecnet", nil }
+	p := localHome(t)
+	for v, want := range map[string]struct{ install, update string }{
+		"0.4.0-rc.1":               {"npm install -g vecnet@0.4.0-rc.1", "npm install -g vecnet, once a release is out that is newer than 0.4.0-rc.1"},
+		"0.4.0":                    {"npm install -g vecnet", "npm install -g vecnet"},
+		"dev":                      {"npm install -g vecnet", "npm install -g vecnet"},
+		"2026.1106.2049+8877c73":   {"npm install -g vecnet", "npm install -g vecnet"},
+		"2026.1106.2049-x+8877c73": {"npm install -g vecnet", "npm install -g vecnet"},
+	} {
+		buildinfo.Version = v
+		if _, err := localHubExecutable(); err == nil || !strings.HasSuffix(err.Error(), "Install vecnet first: "+want.install) {
+			t.Errorf("%s: %v", v, err)
+		}
+		if got := localLatest(p); got != want.update {
+			t.Errorf("%s: %s", v, got)
+		}
 	}
 }
 
