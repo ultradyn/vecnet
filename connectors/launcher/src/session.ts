@@ -938,8 +938,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       void serial(async () => {
         if (!owed || !handle || stopped || jobOver) return;
         if (closing() || upload || unrecorded || missed || streamBroken) { awaitFirst(); return; }
-        const a = await handle.activity(), running = a.turnRunning || a.openApprovals > 0;
+        const a = await handle.activity().catch(() => undefined);
         if (jobOver) return;
+        if (!a) { awaitFirst(); return; } // The backend is away, maybe for hours: no line for each look.
+        const running = a.turnRunning || a.openApprovals > 0;
         if (running) ledger.updateJob(jobId, { sessionKind: 'turn_running' }); // It had not begun when the session came.
         recovering = owed = false;
         await drive(running ? 'steer' : 'start');

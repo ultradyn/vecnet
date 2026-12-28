@@ -2599,7 +2599,7 @@ test('input waits for a first turn that a broken stream cannot give yet, also lo
 });
 test('input that waits for a first turn that never comes goes out once the backend answers', async t => {
   let away = true; const { s, d, sent } = await owedFirst(t, s => { const activity = s.handle.activity.bind(s.handle); s.handle.activity = async () => { if (away) throw new Error('away'); return activity(); }; });
-  await seconds(s, 60); assert.deepEqual(sent(), []); away = false; await seconds(s, 10); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+  await seconds(s, 60); assert.deepEqual(sent(), []); assert.equal(s.log.text(), ''); away = false; await seconds(s, 10); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
 });
 test('a first turn that begins only after the session came runs on: what waited goes out behind it, and new input steers it', async t => {
   const { s, d, sent } = await owedFirst(t), state = s.handle.state, activity = s.handle.activity.bind(s.handle);
