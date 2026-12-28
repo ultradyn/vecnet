@@ -3,7 +3,7 @@ import type { OwnedLaunchRefusal, SessionHandle } from './backend.ts';
 import type { JobRow } from './ledger.ts';
 import type { LaunchDeps } from './launch.ts';
 import { hasCancelFor, storedEnd } from './session.ts';
-import { clearPending, markPending, pendingDue, recordEndedLaunchMiss, recordRunning, recoverFailedLaunch, settleLateHandle, startLaunch } from './launch.ts';
+import { clearPending, launchMissed, markPending, pendingDue, recordRunning, recoverFailedLaunch, reportUnattached, settleLateHandle, startLaunch } from './launch.ts';
 
 export type ReattachOutcome =
   | { job: JobRow; outcome: 'live' | 'parked' | 'adopted'; handle: SessionHandle }
@@ -27,25 +27,11 @@ function resumingHandle(handle: SessionHandle, job: JobRow, deps: LaunchDeps): S
     ...(handle.promptTaken ? {promptTaken:() => handle.promptTaken!()} : {}),
   };
 }
-type StoredEnding = { ended: string; extra: Record<string, unknown>; accepted?: true };
 function lost(job: JobRow, deps: LaunchDeps, reason?: string, keepLaunchMark = false): ReattachOutcome {
   deps.ledger.tx(() => {
     const current = deps.ledger.job(job.jobId)!;
-    const store = deps.ledger.kv(`lane:${current.jobId}`);
-    const rawEnding = store.get('ending');
-    const ending = rawEnding ? JSON.parse(rawEnding) as StoredEnding : undefined;
-    if (keepLaunchMark) { if (recordEndedLaunchMiss(current.jobId,deps)) clearPending(current.jobId,deps); }
-    else clearPending(current.jobId,deps);
-    if (hasCancelFor(deps.ledger,current)) {
-      deps.jobs.report(current.jobId,'cancelled',{branch:current.branch,workspace_kept:true});
-    } else if (ending && !reason) {
-      const { ended, extra } = ending;
-      if (ended === 'expired' || ended === 'session_exited') deps.jobs.report(current.jobId,'failed',{...extra,error:ended});
-      else if (ended === 'requester_retired') deps.jobs.report(current.jobId,'cancelled',{reason:ended});
-      else if (ended === 'cancel') deps.jobs.report(current.jobId,'cancelled',{branch:current.branch,workspace_kept:true});
-      else deps.jobs.report(current.jobId,'succeeded',{...extra,ended,turns:current.turns,branch:current.branch,commits:[],pushed:false,summary:''});
-    } else deps.jobs.report(current.jobId,'failed',{error:'outcome_unknown',...(reason ? {reason} : {})});
-    store.delete('ending'); store.delete('cancel');
+    if (keepLaunchMark) launchMissed(current,deps); else clearPending(current.jobId,deps);
+    reportUnattached(current,deps,{error:'outcome_unknown',...(reason ? {reason} : {})},!reason);
   });
   return {job:deps.ledger.job(job.jobId)!,outcome:'lost'};
 }
@@ -89,12 +75,12 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
       if (wait) return unreachable(current,deps);
       const resumes = deps.resumes?.(current.backend) !== false;
       if (current.state === 'ended' && !current.sessionRef) {
-        if (resumes && !recordEndedLaunchMiss(current.jobId,deps)) return {job:deps.ledger.job(current.jobId)!,outcome:'unreachable'};
+        if (!launchMissed(current,deps)) return {job:deps.ledger.job(current.jobId)!,outcome:'unreachable'};
         return lost(current,deps);
       }
       if (!current.sessionRef && (current.state === 'launching' || current.state === 'settling')) {
         const rawEnding = deps.ledger.kv(`lane:${current.jobId}`).get('ending');
-        const ending = rawEnding ? JSON.parse(rawEnding) as StoredEnding : undefined;
+        const ending = rawEnding ? JSON.parse(rawEnding) as { accepted?: true } : undefined;
         // End the job on the first empty look so the requester gets its result right away,
         // while keeping the pending mark (counting this look as miss 1) for backends whose sessions outlive the launcher.
         return lost(current,deps,undefined,resumes && (current.state === 'launching' || !ending?.accepted));

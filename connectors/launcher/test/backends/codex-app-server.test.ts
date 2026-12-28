@@ -1882,8 +1882,8 @@ test('a Git allocation failure before native dispatch is safely absent and its c
   };
   assert.equal((await startLaunch(h.job(), h.deps)).ok, false);
   assert.equal(h.owned().phase, 'allocated'); assert.equal(h.job().terminal, 'failed');
-  assert.equal(f.methods('thread/start').length, 0); assert.equal(h.job().reattachPending, false);
-  f.clock.advance(2);
+  assert.equal(f.methods('thread/start').length, 0); assert.equal(h.job().reattachPending, true); // One search does not end the look for a session.
+  f.clock.advance(300_000); assert.equal((await retryPending(h.deps))[0].outcome, 'lost'); assert.equal(h.job().reattachPending, false);
   assert.equal((await h.sweep()).workspacesRemoved.length, 1);
   await assert.rejects(stat(join(f.workspaceRoot, h.job().jobId)), { code: 'ENOENT' });
 });
@@ -2968,8 +2968,9 @@ for (const restart of [false, true]) {
   test(`a thread/start that Codex never got ends the launch once a complete listing 60 s later does not have it${restart ? ', also after a restart' : ''}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
     const { f, h, look, workspace } = await lostStart(t, 'drop'), foreign = { id: 'foreign', cwd: workspace, threadSource: 'other', status: { type: 'idle' }, archived: false, turns: [] };
     f.daemon.threads.set(foreign.id, foreign); assert.equal(h.job().state, 'launching'); assert.deepEqual(h.reports(), ['accepted']); // Looked for during the first 30 s.
-    if (restart) await h.restart(); assert.equal(await look(), 'lost'); assert.equal(h.job().terminal, 'failed'); assert.equal(h.job().reattachPending, false);
-    assert.deepEqual(h.reports(), ['accepted', 'failed']); assert.equal(await look(), undefined); assert.equal(f.methods('thread/start').length, 1); assert.equal(foreign.archived, false);
+    if (restart) await h.restart(); assert.equal(await look(), 'lost'); assert.equal(h.job().terminal, 'failed'); assert.equal(h.job().reattachPending, true);
+    assert.deepEqual(h.reports(), ['accepted', 'failed']); for (let n = 0; n < 12 && h.job().reattachPending; n++) await look(); // The job has ended, and its mark goes after five minutes.
+    assert.equal(await look(), undefined); assert.deepEqual(h.reports(), ['accepted', 'failed']); assert.equal(f.methods('thread/start').length, 1); assert.equal(foreign.archived, false);
     f.clock.advance(2); assert.deepEqual((await h.sweep()).workspacesRemoved, [h.job().tag]);
   });
 }

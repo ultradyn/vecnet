@@ -493,3 +493,31 @@ test('reattachAll re-reads each job before reattach so an accepted job ended dur
   assert.equal(launchedSecond,0);
   assert.equal(outcomes.length,1,'ended accepted job with no pending mark skipped by reattachAll');
 });
+
+for (const waiting of ['nothing', 'a settle', 'a cancel'] as const) {
+  test(`a launch that failed, and whose launcher died in the search: one empty look ends the job (${waiting} waits) and keeps the mark, and a session that appears later is ended`, async t => {
+    const {deps,ledger,clock,job,backend,reports} = setup(t), id = job().jobId, lane = ledger.kv(`lane:${id}`);
+    backend.throwAfterLaunch(new Error('bridge timeout')); const find = backend.findByTag; backend.findByTag = async () => null;
+    void startLaunch(job(),deps); while (!ledger.kv('launch-failure').get(id)) await Promise.resolve();
+    if (waiting !== 'nothing') lane.set('ending',JSON.stringify({mode:'requested',ended:'settled',extra:{note:'kept'}}));
+    if (waiting === 'a cancel') lane.set('cancel','peer_requester');
+    // The search of the first launcher waits for the clock. This is the next one.
+    assert.equal((await reattachAll(deps))[0].outcome,'lost');
+    const end = reports().at(-1)!, output = end.output as Record<string,unknown>;
+    assert.deepEqual([end.state,output.error,output.reason,output.ended,output.note],waiting === 'nothing' ? ['failed','backend_error','bridge timeout',undefined,undefined] :
+      waiting === 'a settle' ? ['succeeded',undefined,undefined,'settled','kept'] : ['cancelled',undefined,undefined,undefined,undefined]);
+    assert.equal(job().reattachPending,true); assert.equal(ledger.kv('launch-failure').get(id),undefined); assert.deepEqual(lane.keys().filter(k => k === 'ending' || k === 'cancel'),[]);
+    clock.advance(240_000); assert.equal((await retryPending(deps))[0].outcome,'unreachable');
+    backend.findByTag = find; clock.advance(30_000); await retryPending(deps);
+    assert.equal(backend.sessions()[0].settles,1); assert.equal(job().reattachPending,false); assert.equal(reports().filter(r => ['succeeded','failed','cancelled'].includes(r.state)).length,1);
+  });
+}
+test('a launch that failed for good: its mark goes after five minutes of empty looks, and at once for a backend whose sessions end with the launcher', async t => {
+  for (const resumes of [true,false]) {
+    const {deps,ledger,clock,job,backend,reports} = setup(t); deps.resumes = () => resumes;
+    backend.failNextLaunch(new Error('no route')); await drain(startLaunch(job(),deps),clock);
+    assert.deepEqual([reports().at(-1)!.state,job().terminal,job().reattachPending],['failed','failed',resumes]);
+    if (resumes) { clock.advance(300_000); assert.equal((await retryPending(deps))[0].outcome,'lost'); }
+    assert.equal(job().reattachPending,false); assert.equal(ledger.kv('reattach').keys().length,0);
+  }
+});

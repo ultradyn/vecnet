@@ -55,7 +55,7 @@ async function fixture(t: TestContext, scenario: string, allocationFailure = fal
   const config = { workspace_root: join(dir, 'workspaces'), request_timeout_ms: 10000, presets: { fake: { provider: 'fixture', mode_id: 'ask', argv: [process.execPath,
     fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url)), scenario, wirePath] } } };
   const backend = await plugin.create(config, ctx);
-  const deps: LaunchDeps = { ledger, jobs, backends: new Map([['acp', backend]]), hooks: () => hooks, clock, log, host: 'test-host', cfg,
+  const deps: LaunchDeps = { ledger, jobs, backends: new Map([['acp', backend]]), hooks: () => hooks, clock, log, host: 'test-host', cfg, resumes: () => false,
     projects: () => ({ alias: 'repo', repoRoot: repo, baseRef: 'master' }) };
   const job = () => ledger.job(jobId)!;
   const calls = async (): Promise<Array<Record<string, any>>> => { try { return (await readFile(wirePath, 'utf8')).trim().split('\n').filter(Boolean).map(s => JSON.parse(s)); } catch { return []; } };
@@ -201,7 +201,7 @@ test('real EMFILE during ACP spawn confirms no process started, fails cleanly, a
       }
     };
     const hooks = { onEvent() {}, async onPermissionRequest(r) { return { optionId: r.defaultOnExpiry, decidedBy: 'expired' }; }, async onQuestion() { return { answers: {}, answeredBy: 'timeout' }; } };
-    const deps = { ledger, jobs, backends: new Map([['acp', backend]]), hooks: () => hooks, clock, log, host: 'test-host', cfg,
+    const deps = { ledger, jobs, backends: new Map([['acp', backend]]), hooks: () => hooks, clock, log, host: 'test-host', cfg, resumes: () => false,
       projects: () => ({ alias: 'repo', repoRoot: repo, baseRef: 'master', scratch: true }) };
     const launchPromise = startLaunch(ledger.job(jobId), deps);
     // Release FDs once launch settles (or after a short tick so spawn already saw EMFILE).

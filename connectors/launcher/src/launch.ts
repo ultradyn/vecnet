@@ -50,8 +50,8 @@ export function markPending(jobId: string, deps: Pick<LaunchDeps, 'ledger' | 'cl
     deps.ledger.updateJob(jobId,{reattachPending:true});
   });
 }
-/** Records an empty tag lookup for an ended job with no session ref. True only once the launch window is over and at least two empty looks have agreed. */
-export function recordEndedLaunchMiss(jobId: string, deps: Pick<LaunchDeps, 'ledger' | 'clock'>): boolean {
+/** Records an empty tag lookup for a launch without a session ref. True only once the launch window is over and at least two empty looks have agreed. */
+function recordEndedLaunchMiss(jobId: string, deps: Pick<LaunchDeps, 'ledger' | 'clock'>): boolean {
   return deps.ledger.tx(() => {
     const store = deps.ledger.kv('reattach');
     const old = store.get(jobId);
@@ -64,6 +64,12 @@ export function recordEndedLaunchMiss(jobId: string, deps: Pick<LaunchDeps, 'led
     deps.ledger.updateJob(jobId,{reattachPending:true});
     return false;
   });
+}
+/** Notes an empty search for the session of a launch. True: nobody looks for it any more, and the mark is gone. */
+export function launchMissed(job: JobRow, deps: LaunchDeps): boolean {
+  if (deps.resumes?.(job.backend) !== false && !recordEndedLaunchMiss(job.jobId,deps)) return false;
+  clearPending(job.jobId,deps);
+  return true;
 }
 export function clearPending(jobId: string, deps: Pick<LaunchDeps, 'ledger'>): void {
   deps.ledger.kv('reattach').delete(jobId);
@@ -167,25 +173,30 @@ export async function settleUnattached(jobId: string, handle: SessionHandle, dep
   await settleLateHandle(deps.ledger.job(jobId)!,handle,deps);
 }
 
+/** Inside a transaction: ends a job that has no session, as its requester wanted it. A cancel goes first, then with `stored` the end
+ * that the lane has begun, else it failed. */
+export function reportUnattached(job: JobRow, deps: Pick<LaunchDeps, 'ledger' | 'jobs'>, failed: Record<string, unknown>, stored: boolean): void {
+  const lane = deps.ledger.kv(`lane:${job.jobId}`), raw = stored ? lane.get('ending') : undefined;
+  const { ended, extra } = raw ? JSON.parse(raw) as { ended: string; extra: Record<string, unknown> } : {};
+  if (lane.get('cancel') !== undefined || queuedCancelFor(deps.ledger,job) || ended === 'cancel') deps.jobs.report(job.jobId,'cancelled',{branch:job.branch,workspace_kept:true});
+  else if (ended === undefined) deps.jobs.report(job.jobId,'failed',failed);
+  else if (ended === 'expired' || ended === 'session_exited') deps.jobs.report(job.jobId,'failed',{...extra,error:ended});
+  else if (ended === 'requester_retired') deps.jobs.report(job.jobId,'cancelled',{reason:ended});
+  else deps.jobs.report(job.jobId,'succeeded',{...extra,ended,turns:job.turns,branch:job.branch,commits:[],pushed:false,summary:''});
+  lane.delete('ending'); lane.delete('cancel');
+}
 // A failure fence is durable and distinct from a crash before recording the ref.
 // A session found for a failed call must be settled, never adopted as running.
 interface FailureFence { reason: string; branch?: string }
 export async function recoverFailedLaunch(job: JobRow, backend: Backend, deps: LaunchDeps, retryLookup: boolean): Promise<'lost' | 'unreachable'> {
   const store = deps.ledger.kv('launch-failure');
   const fence: FailureFence = JSON.parse(store.get(job.jobId)!);
-  let ref = job.sessionRef, missChecked = false;
+  let ref = job.sessionRef;
   try {
     if (!ref) {
       const found = retryLookup ? await findByTagWithRetry(backend,`vl-${job.jobId}`,deps) : await backend.findByTag(`vl-${job.jobId}`);
       if (found === 'unreachable') { markPending(job.jobId,deps); return 'unreachable'; }
-      const current = deps.ledger.job(job.jobId)!;
-      if (!found) {
-        if (current.sessionRef) ref = current.sessionRef;
-        else if (current.state === 'ended') {
-          missChecked = true;
-          if (deps.resumes?.(current.backend) !== false && !recordEndedLaunchMiss(job.jobId,deps)) return 'unreachable';
-        }
-      } else ref = found;
+      ref = found ?? deps.ledger.job(job.jobId)!.sessionRef;
     }
     let settled = false;
     if (ref) {
@@ -200,23 +211,13 @@ export async function recoverFailedLaunch(job: JobRow, backend: Backend, deps: L
         if (result.found !== 'none') { await result.handle.settle('lost'); settled = true; }
       }
     }
-    const beforeClear = deps.ledger.job(job.jobId)!;
-    if (!ref && beforeClear.sessionRef) { markPending(job.jobId,deps); return 'unreachable'; }
-    if (!ref && !missChecked && beforeClear.state === 'ended' && !beforeClear.sessionRef) {
-      missChecked = true;
-      if (deps.resumes?.(beforeClear.backend) !== false && !recordEndedLaunchMiss(job.jobId,deps)) return 'unreachable';
-    }
     return deps.ledger.tx(() => {
       const latest = deps.ledger.job(job.jobId)!;
       if (!ref && latest.sessionRef) { markPending(job.jobId,deps); return 'unreachable' as const; }
-      if (!ref && !missChecked && latest.state === 'ended' && !latest.sessionRef &&
-          deps.resumes?.(latest.backend) !== false && !recordEndedLaunchMiss(job.jobId,deps)) return 'unreachable' as const;
-      clearPending(job.jobId,deps);
-      const lane = deps.ledger.kv(`lane:${job.jobId}`);
-      if (lane.get('cancel') !== undefined || queuedCancelFor(deps.ledger,latest)) {
-        deps.jobs.report(job.jobId,'cancelled',{branch:latest.branch,workspace_kept:true});
-        lane.delete('ending'); lane.delete('cancel');
-      } else deps.jobs.report(job.jobId,'failed',{error:'backend_error',reason:fence.reason,...(settled ? {settled_orphan:true} : {})});
+      // One empty search does not say that there is no session: the job ends, and its mark stays for one that appears late.
+      if (ref) clearPending(job.jobId,deps);
+      else if (!launchMissed(latest,deps) && latest.state === 'ended') return 'unreachable' as const;
+      reportUnattached(latest,deps,{error:'backend_error',reason:fence.reason,...(settled ? {settled_orphan:true} : {})},!ref);
       store.delete(job.jobId);
       return 'lost' as const;
     });
