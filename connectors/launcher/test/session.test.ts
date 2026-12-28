@@ -2572,6 +2572,11 @@ test('a settle directly behind the refusal of a queued cancel that had waited 9 
   const over = s.lane.settle('requested', 'settled').catch(() => {}); await seconds(s, 5); assert.deepEqual(s.statuses(), []);
   await s.emit(finished('one', 'the result')); await seconds(s, 5); await over; assert.deepEqual(results(s), ['the result']); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]);
 });
+test('a second settle does not lengthen the wait for a turn that never comes', async t => {
+  const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('awaitingTurn', '1'); s.lane.attach(s.handle); await tick();
+  void s.lane.settle('requested', 'settled').catch(() => {}); await seconds(s, 7); assert.deepEqual(s.statuses(), []);
+  void s.lane.settle('requested', 'settled').catch(() => {}); await seconds(s, 5); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]);
+});
 test('a session that exits behind a queued cancel which the ledger did not take still ends its job, with the exit', async t => {
   const s = await setup(t, { kind: 'turn_running' }), cancel = queueCancel(s), heal = refuseCancel(t);
   await s.emit({ type: 'process_exited', at: 'now', code: 1, resumable: false }); assert.deepEqual(s.statuses(), []);
