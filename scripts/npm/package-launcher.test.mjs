@@ -81,6 +81,7 @@ test('packed npm installation installs a launcher from its own files', { timeout
     await assert.rejects(readFile(managerLog), { code: 'ENOENT' }, 'unsafe Node must not touch the manager');
     await assert.rejects(readFile(plan.unit_path), { code: 'ENOENT' }, 'unsafe Node must not publish a unit');
   }
+  phase('launcher preview');
   let taskName;
   if (windows) {
     taskName = JSON.parse(plan.unit).name;
@@ -94,7 +95,9 @@ test('packed npm installation installs a launcher from its own files', { timeout
   const writeArgs = [...installArgs, '--write', ...(windows ? [] : ['--enable', '--start'])];
   // Through the wrapper, as a user installs it. The other calls start the native
   // binary directly: the wrapper has its own tests in package.test.mjs.
-  const installed = JSON.parse(mustRun(cli, writeArgs, { env: launcherEnv }));
+  // On Windows the command gives one call of the Task Scheduler 20 s. It gets more than that here, so that it can say what was slow.
+  const installed = JSON.parse(mustRun(cli, writeArgs, { env: launcherEnv, timeout: 30_000 }));
+  phase('launcher install');
   assert.equal(installed.runtime.node, node);
   assert.ok(installed.runtime.entry.startsWith(launcherEnv.XDG_DATA_HOME + path.sep));
   if (windows) {
@@ -104,7 +107,7 @@ test('packed npm installation installs a launcher from its own files', { timeout
     assert.equal(state.active, 'inactive');
     assert.equal(state.enabled, 'disabled', 'package smoke must not enable a logon task');
   } else assert.match(await readFile(managerLog, 'utf8'), /--user daemon-reload\n--user enable vecnet-launcher-.*\.service\n--user restart vecnet-launcher-.*\.service\n/);
-  phase('launcher install');
+  phase('launcher status');
   const unit = await readFile(installed.unit_path, 'utf8');
   if (windows) {
     const task = JSON.parse(unit);
