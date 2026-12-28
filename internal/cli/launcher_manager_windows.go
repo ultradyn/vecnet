@@ -310,7 +310,8 @@ func (c *launcherScheduler) Restart(ctx context.Context, name string) error {
 }
 
 // Task values are transported as JSON data. No command, path, environment or
-// argument is interpolated as PowerShell code. Every mutation CASes inspected XML.
+// argument is interpolated as PowerShell code. Every mutation CASes inspected XML, by
+// String.Equals: -cne compares by language and takes some different texts for equal.
 var launcherSchedulerScript = localruntime.PowerShellStart("Microsoft.PowerShell.Utility") + `[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
 $i=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($launcherInput))|ConvertFrom-Json
 $d=$i.task
@@ -329,7 +330,7 @@ function ProjectTask($t){
 }
 $found=@($f.GetTasks(1)|Where-Object {$_.Name -eq $d.name});if($found.Count -gt 1){throw 'ambiguous task'};$t=$null;if($found.Count -eq 1){$t=$found[0]}
 if($i.op -ne 'inspect'){
- if($t){if(!(SafeTask $t) -or !(ProjectTask $t) -or $t.Xml -cne $i.expected){throw 'launcher task changed after inspection'}}elseif($i.expected -ne ''){throw 'launcher task disappeared'}
+ if($t){if(!(SafeTask $t) -or !(ProjectTask $t) -or ![string]::Equals([string]$t.Xml,[string]$i.expected)){throw 'launcher task changed after inspection'}}elseif($i.expected -ne ''){throw 'launcher task disappeared'}
  switch($i.op){
  'register'{
  $x=$s.NewTask(0);$x.RegistrationInfo.Author=$d.sid;$x.RegistrationInfo.Description=$d.description;$x.Principal.UserId=$d.sid;$x.Principal.LogonType=3;$x.Principal.RunLevel=0

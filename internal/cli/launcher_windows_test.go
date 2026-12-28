@@ -1408,8 +1408,9 @@ const dir=dirname(fileURLToPath(import.meta.url)),first=!existsSync(join(dir,'ru
 	if raw := launcherTestRead(t, filepath.Join(dir, "runs.txt")); strings.Count(string(raw), "\n") != 2 {
 		t.Fatalf("something started a stopped launcher: %q", raw)
 	}
-	// Register and Restart rely on this: the script refuses a task that is not the one of the last look.
-	if _, err := scheduler.command(ctx, "register", task, strings.Replace(state.XML, "<", "<!-- older --><", 1), true); ctx.Err() != nil {
+	// Register and Restart rely on this: the script refuses a task that is not the one of the last look,
+	// also when the texts differ only in a soft hyphen, which a comparison by language ignores.
+	if _, err := scheduler.command(ctx, "register", task, strings.Replace(state.XML, "<", "\u00ad<", 1), true); ctx.Err() != nil {
 		t.Log("no time left to ask with an older look")
 	} else if err == nil || !strings.Contains(err.Error(), "changed after inspection") {
 		t.Fatalf("a task that changed after the last look was registered again: %v", err)
@@ -2806,10 +2807,13 @@ func TestLauncherWindowsSchedulerComparesXMLNotState(t *testing.T) {
 				t.Fatalf("calls of the scheduler: %v", ops)
 			}
 			// What Register answered is the last look for a restart.
-			reply = launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: 3, XML: "<task>v2</task>", Task: task}
-			ops = nil
-			if err := scheduler.Restart(ctx, def.Name); err == nil || !strings.Contains(err.Error(), "unexpected op restart") || !slices.Equal(ops, []string{"restart"}) {
-				t.Fatalf("Restart behind Register: %v, calls %v", err, ops)
+			var sent []string
+			scheduler.run = func(_ context.Context, op string, _ launcherSchedulerTask, expected string, _ bool) (launcherSchedulerReply, error) {
+				sent = append(sent, op, expected)
+				return launcherSchedulerReply{}, errRestartReached
+			}
+			if err := scheduler.Restart(ctx, def.Name); !errors.Is(err, errRestartReached) || !slices.Equal(sent, []string{"restart", "<task>v2</task>"}) {
+				t.Fatalf("Restart behind Register: %v, sent %q", err, sent)
 			}
 		})
 
