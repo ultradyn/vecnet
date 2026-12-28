@@ -10,7 +10,7 @@ import { openLedger } from '../src/ledger.ts';
 import { createJobReporter } from '../src/jobs.ts';
 import { createOutbox } from '../src/outbox.ts';
 import { parseConfig } from '../src/config.ts';
-import { settleUnattached,startLaunch } from '../src/launch.ts';
+import { markPending,settleUnattached,startLaunch } from '../src/launch.ts';
 import type { LaunchDeps } from '../src/launch.ts';
 import { OWNED_LAUNCH_REFUSAL,SessionKept } from '../src/backend.ts';
 import type { SessionHandle,SessionHooks } from '../src/backend.ts';
@@ -520,4 +520,19 @@ test('a launch that failed for good: its mark goes after five minutes of empty l
     if (resumes) { clock.advance(300_000); assert.equal((await retryPending(deps))[0].outcome,'lost'); }
     assert.equal(job().reattachPending,false); assert.equal(ledger.kv('reattach').keys().length,0);
   }
+});
+
+test('the five minutes of a launch that ended without a session count from its start, not from the time in which the job waited for its backend', async t => {
+  const {deps,ledger,clock,job,backend} = setup(t), id = job().jobId; markPending(id,deps); clock.advance(360_000);
+  deps.beforeRecordRef = () => { throw new Error('kill'); }; await assert.rejects(startLaunch(job(),deps)); backend.findByTag = async () => null;
+  assert.equal(JSON.parse(ledger.kv('reattach').get(id)!).since,clock.now());
+  assert.equal((await reattachAll(deps))[0].outcome,'lost');
+  for (let n = 0; n < 9; n++) { clock.advance(30_000); await retryPending(deps); assert.equal(job().reattachPending,true,`${(n + 1) * 30} s`); }
+  clock.advance(30_000); await retryPending(deps); assert.equal(job().reattachPending,false);
+});
+test('the mark of a launch that was interrupted keeps its time over any number of restarts', async t => {
+  const {deps,ledger,clock,job,backend} = setup(t), id = job().jobId; deps.beforeRecordRef = () => { throw new Error('kill'); };
+  await assert.rejects(startLaunch(job(),deps)); markPending(id,deps); const began = clock.now(); backend.findByTag = async () => null;
+  for (let n = 1; n < 5; n++) { clock.advance(60_000); markPending(id,deps); await reattachAll(deps); assert.equal(JSON.parse(ledger.kv('reattach').get(id)!).since,began); assert.equal(job().reattachPending,true); }
+  clock.advance(60_000); await reattachAll(deps); await retryPending(deps); assert.equal(job().reattachPending,false);
 });

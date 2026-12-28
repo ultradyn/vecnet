@@ -240,6 +240,9 @@ export async function startLaunch(job: JobRow, deps: LaunchDeps, signal?: AbortS
       // Leave the job retryable in case dispatch later refuses this cancel on a failed write.
       if (queuedCancelFor(deps.ledger,current)) { markPending(job.jobId,deps); return false; }
       deps.ledger.updateJob(job.jobId,{state:'launching'});
+      // The mark counts from here: until now it counted how long the backend was away.
+      const marks = deps.ledger.kv('reattach'), mark = marks.get(job.jobId);
+      if (mark) marks.set(job.jobId,JSON.stringify({...JSON.parse(mark) as Pending,since:deps.clock.now()}));
       return true;
     });
     if (!claimed) return {ok:false,error:'outcome_unknown'};
