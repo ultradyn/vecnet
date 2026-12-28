@@ -226,6 +226,16 @@ func (c *launcherScheduler) Inspect(ctx context.Context, name string) (launcherT
 	}
 	return state, err
 }
+
+// last is what the scheduler said last about the task. Each look starts a PowerShell,
+// which takes 1 to 3 s, and the script itself refuses a task whose XML is no longer
+// the one of that look.
+func (c *launcherScheduler) last(ctx context.Context, name string) (launcherSchedulerReply, error) {
+	if reply, ok := c.observed[name]; ok {
+		return reply, nil
+	}
+	return c.inspect(ctx, name)
+}
 func (c *launcherScheduler) Register(ctx context.Context, def launcherTaskDefinition, enabled bool) error {
 	if err := launcherValidateTask(def); err != nil {
 		return err
@@ -240,12 +250,9 @@ func (c *launcherScheduler) Register(ctx context.Context, def launcherTaskDefini
 		return err
 	}
 	defer releaseBin()
-	before, err := c.inspect(ctx, def.Name)
+	before, err := c.last(ctx, def.Name)
 	if err != nil {
 		return err
-	}
-	if observed, ok := c.observed[def.Name]; ok && observed.XML != before.XML {
-		return errors.New("launcher task changed after inspection")
 	}
 	if before.Exists {
 		if _, err = c.project(before.Task); err != nil {
@@ -266,15 +273,12 @@ func (c *launcherScheduler) Register(ctx context.Context, def launcherTaskDefini
 	return nil
 }
 func (c *launcherScheduler) Restart(ctx context.Context, name string) error {
-	before, err := c.inspect(ctx, name)
+	before, err := c.last(ctx, name)
 	if err != nil {
 		return err
 	}
 	if !before.Exists {
 		return errors.New("launcher task is missing")
-	}
-	if observed, ok := c.observed[name]; ok && observed.XML != before.XML {
-		return errors.New("launcher task changed before restart")
 	}
 	def, err := c.project(before.Task)
 	if err != nil {

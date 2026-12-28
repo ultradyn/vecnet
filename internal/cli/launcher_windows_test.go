@@ -1408,6 +1408,12 @@ const dir=dirname(fileURLToPath(import.meta.url)),first=!existsSync(join(dir,'ru
 	if raw := launcherTestRead(t, filepath.Join(dir, "runs.txt")); strings.Count(string(raw), "\n") != 2 {
 		t.Fatalf("something started a stopped launcher: %q", raw)
 	}
+	// Register and Restart rely on this: the script refuses a task that is not the one of the last look.
+	if _, err := scheduler.command(ctx, "register", task, strings.Replace(state.XML, "<", "<!-- older --><", 1), true); ctx.Err() != nil {
+		t.Log("no time left to ask with an older look")
+	} else if err == nil || !strings.Contains(err.Error(), "changed after inspection") {
+		t.Fatalf("a task that changed after the last look was registered again: %v", err)
+	}
 }
 func launcherTestRuns(pid uint32) bool {
 	alive, known := procAlive(int(pid))
@@ -2735,8 +2741,9 @@ func launcherTestStandInScheduler(t *testing.T) (*launcherScheduler, launcherTas
 	return scheduler, def, dir
 }
 
-// Register and Restart must tolerate a task starting or ending between two looks
-// when the task XML is unchanged, while still refusing a changed XML/definition.
+// Register and Restart go by the last look, because each one starts a PowerShell. The
+// scheduler script compares its XML with the task before it changes anything, as the
+// stand-in here does. A task that starts or ends meanwhile has the same XML.
 func TestLauncherWindowsSchedulerComparesXMLNotState(t *testing.T) {
 	ctx := context.Background()
 	errRestartReached := errors.New("stand-in restart reached")
@@ -2750,7 +2757,7 @@ func TestLauncherWindowsSchedulerComparesXMLNotState(t *testing.T) {
 		{"ends between looks (4->3)", 4, 3, false, false},
 		{"starts between looks (3->4)", 3, 4, false, false},
 		{"XML changed with same state", 4, 4, true, false},
-		{"definition tampered with same XML", 4, 4, false, true},
+		{"somebody else's definition at the first look", 4, 4, false, true},
 	} {
 		t.Run("Register/"+tc.name, func(t *testing.T) {
 			scheduler, def, _ := launcherTestStandInScheduler(t)
@@ -2772,31 +2779,37 @@ func TestLauncherWindowsSchedulerComparesXMLNotState(t *testing.T) {
 				}
 			}
 
-			if _, err := scheduler.Inspect(ctx, def.Name); err != nil {
+			if tc.tamperTask {
+				reply.Task.Description = "edited by somebody else"
+			}
+			if _, err := scheduler.Inspect(ctx, def.Name); (err != nil) != tc.tamperTask {
 				t.Fatalf("Inspect: %v", err)
 			}
 			reply.State = tc.second
 			if tc.changeXML {
 				reply.XML = "<task>edited</task>"
 			}
-			if tc.tamperTask {
-				reply.Task.Description = "edited by somebody else"
-			}
 			err := scheduler.Register(ctx, def, true)
 			if tc.changeXML || tc.tamperTask {
 				if err == nil {
 					t.Fatal("Register accepted changed/tampered task")
 				}
-				if slices.Contains(ops, "register") {
-					t.Fatalf("Register overwrote changed/tampered task: %v", ops)
+				if tc.tamperTask && slices.Contains(ops, "register") {
+					t.Fatalf("Register asked to overwrite somebody else's task: %v", ops)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("Register refused state change %d->%d with unchanged XML: %v", tc.firstState, tc.second, err)
 			}
-			if !slices.Contains(ops, "register") {
-				t.Fatalf("Register did not invoke scheduler register: %v", ops)
+			if !slices.Equal(ops, []string{"inspect", "register"}) {
+				t.Fatalf("calls of the scheduler: %v", ops)
+			}
+			// What Register answered is the last look for a restart.
+			reply = launcherSchedulerReply{Exists: true, Safe: true, Enabled: true, State: 3, XML: "<task>v2</task>", Task: task}
+			ops = nil
+			if err := scheduler.Restart(ctx, def.Name); err == nil || !strings.Contains(err.Error(), "unexpected op restart") || !slices.Equal(ops, []string{"restart"}) {
+				t.Fatalf("Restart behind Register: %v, calls %v", err, ops)
 			}
 		})
 
@@ -2820,28 +2833,31 @@ func TestLauncherWindowsSchedulerComparesXMLNotState(t *testing.T) {
 				}
 			}
 
-			if _, err := scheduler.Inspect(ctx, def.Name); err != nil {
+			if tc.tamperTask {
+				reply.Task.Description = "edited by somebody else"
+			}
+			if _, err := scheduler.Inspect(ctx, def.Name); (err != nil) != tc.tamperTask {
 				t.Fatalf("Inspect: %v", err)
 			}
 			reply.State = tc.second
 			if tc.changeXML {
 				reply.XML = "<task>edited</task>"
 			}
-			if tc.tamperTask {
-				reply.Task.Description = "edited by somebody else"
-			}
 			err := scheduler.Restart(ctx, def.Name)
 			if tc.changeXML || tc.tamperTask {
 				if err == nil || errors.Is(err, errRestartReached) {
 					t.Fatalf("Restart accepted changed/tampered task: %v", err)
 				}
-				if slices.Contains(ops, "restart") {
-					t.Fatalf("Restart called scheduler restart on changed/tampered task: %v", ops)
+				if tc.tamperTask && slices.Contains(ops, "restart") {
+					t.Fatalf("Restart asked to restart somebody else's task: %v", ops)
 				}
 				return
 			}
 			if !errors.Is(err, errRestartReached) {
 				t.Fatalf("Restart refused state change %d->%d with unchanged XML: %v", tc.firstState, tc.second, err)
+			}
+			if !slices.Equal(ops, []string{"inspect", "restart"}) {
+				t.Fatalf("calls of the scheduler: %v", ops)
 			}
 		})
 	}
