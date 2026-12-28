@@ -1,5 +1,5 @@
 import type { Clock, Log } from '../../hub-client/src/ports.ts';
-import { LaunchAborted, LaunchNotStarted, SessionKept } from './backend.ts';
+import { beforeLaunch, LaunchAborted, LaunchNotStarted, SessionKept } from './backend.ts';
 import type { Backend, ResolvedProject, SessionHandle, SessionHooks, SessionRef } from './backend.ts';
 import type { LauncherConfig } from './config.ts';
 import type { JobReporter } from './jobs.ts';
@@ -257,7 +257,7 @@ export async function startLaunch(job: JobRow, deps: LaunchDeps, signal?: AbortS
     let branch: string | undefined;
     const effectiveSignal = signal && tracked ? AbortSignal.any([signal, tracked.signal]) : signal ?? tracked?.signal;
     try {
-      const spec = buildLaunchSpec(job,deps.projects(job),await backend.capabilities(),
+      const spec = buildLaunchSpec(job,deps.projects(job),await backend.capabilities().catch(error => { throw beforeLaunch(error); }),
         Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string,string] => entry[1] !== undefined)));
       branch = spec.branch;
       if (effectiveSignal?.aborted) throw new LaunchAborted('launch aborted');

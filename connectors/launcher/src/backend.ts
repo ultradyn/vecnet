@@ -1,3 +1,4 @@
+import { CommandRefusedError } from '../../hub-client/src/platform.ts';
 import type { Log } from "../../hub-client/src/ports.ts";
 
 // Process utilities are part of the plugin boundary, not access to daemon internals.
@@ -120,6 +121,8 @@ export class LaunchAborted extends Error {}
 /** What launch() throws when the request that makes the session was refused before it went out, so nothing was started and there is nothing
  * to look for. The message says why, for the requester. After any other error a session can exist, and the launcher searches for it. */
 export class LaunchNotStarted extends Error {}
+/** The error of a step that comes before that request. When its command was refused, the launch ends there and has started nothing. */
+export const beforeLaunch = (error: unknown): unknown => error instanceof CommandRefusedError ? new LaunchNotStarted(error.message) : error;
 export type SettleMode = "wrapup" | "requested" | "cancel" | "lost";
 export interface SettleResult {
   branch?: string; headSha?: string; commits?: string[];

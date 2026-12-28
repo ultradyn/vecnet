@@ -1,4 +1,4 @@
-import { CommandRefusedError, definePlugin, LaunchAborted, LaunchNotStarted, SettleUnfinished } from '../../backend.ts';
+import { beforeLaunch, CommandRefusedError, definePlugin, LaunchAborted, LaunchNotStarted, SettleUnfinished } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, LaunchSpec, PermissionMode, PluginContext, SessionHandle,
   SessionHooks, SessionRef, SessionState, TurnCursor, TurnInput, SendMode, SendResult, ActivityReport, SettleMode, SettleResult, TurnEvent } from '../../backend.ts';
 import { createHash } from 'node:crypto';
@@ -240,7 +240,7 @@ class T3Backend implements Backend {
       }
     } catch (error) {
       if (signal?.aborted) throw new LaunchAborted('t3_launch_aborted');
-      throw error;
+      throw beforeLaunch(error);
     }
     if (!projectId) throw new Error('project_not_found');
     // Nothing awaits between this check and t3_thread_launch. Once sent, do not

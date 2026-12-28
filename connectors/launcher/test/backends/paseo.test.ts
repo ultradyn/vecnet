@@ -1316,6 +1316,34 @@ test('a Paseo launch that the batch file refuses fails its job at once, with the
   assert.equal(h.inspect(l=>l.job(jobId)!.reattachPending),false); assert.equal(h.inspect(l=>l.kv('launch-failure').get(jobId)),undefined);
   assert.equal(p.calls.filter(c=>c.argv.includes('ls')).length,0);
 });
+test('a Paseo launch whose earlier step the batch file refuses fails its job at once, with the reason, and nobody searches for an agent', async t => {
+  const refusal='paseo-bridge.cmd is a batch file, which cannot take an argument with a line break. Use a native .exe, or node.exe with the path of the script.', steps:string[]=[];
+  for(let nth=1;;nth++) { // Refuses the nth look at the presets, or call of git, behind the acceptance of the job, once.
+    const p=await harness(t); let looks=-Infinity, refused:string|undefined;
+    const h=await daemonHarness(t,{cfg:{backends:[{id:'paseo',module:'unused',config:{}}],projects:{repo:{repo_root:p.repo,base_ref:'main'}},
+      policies:{default:{backends:['paseo'],permission_modes:['full-access'],projects:['repo'],max_sessions:3,max_open_sessions:5,launches_per_hour:30}}}});
+    const exec=p.ctx.exec; p.ctx.now=()=>new Date(h.clock.now()); p.ctx.sleep=(ms,signal)=>h.clock.sleep(ms,signal);
+    p.ctx.exec=async(argv,opts)=>{
+      const step=['preset','rev-parse','worktree'].find(x=>argv.includes(x)); if(step && ++looks===nth) { refused=step; throw new CommandRefusedError('line_break',refusal); }
+      return exec(argv,opts);
+    };
+    await h.restart({backends:new Map([['paseo',await p.create()]])}); looks=0;
+    const d=launchDelivery(h.clock.now(),{backend:'paseo',preset:'sol',permission_mode:'full-access'}), jobId=d.message.metadata['vecnet.job_id'] as string; await h.push('delivery',d);
+    await until(()=>h.statuses(jobId).length===2,'the start or the end of the job'); const last=h.statuses(jobId)[1]; if(!refused) { assert.equal(last.state,'running'); break; }
+    if(last.state==='running') continue; // The launcher goes on without that look.
+    steps.push(refused); assert.deepEqual([last.state,last.output],['failed',{error:'backend_error',reason:refusal}]);
+    assert.equal(h.inspect(l=>l.job(jobId)!.reattachPending),false); assert.equal(h.inspect(l=>l.kv('launch-failure').get(jobId)),undefined);
+    assert.equal(p.calls.filter(c=>c.argv.includes('ls') || c.argv[2]==='launch').length,0);
+  }
+  assert.deepEqual(steps,['preset','preset','rev-parse','worktree']); // The launcher asks for the capabilities, then the launch itself looks.
+});
+test('a Paseo launch that is aborted while the batch file refuses an earlier step counts as aborted', async t => {
+  for(const step of ['preset','rev-parse']) {
+    const h=await harness(t), b=await h.create(), exec=h.ctx.exec, stop=new AbortController();
+    h.ctx.exec=async(argv,opts)=>{ if(argv.includes(step)) { stop.abort(); throw new CommandRefusedError('line_break','a batch file'); } return exec(argv,opts); };
+    await assert.rejects(b.launch(h.spec,h.hooks,stop.signal),LaunchAborted);
+  }
+});
 test('a Paseo launch that is aborted while the batch file refuses it counts as aborted', async t => {
   const h=await harness(t), b=await h.create(), exec=h.ctx.exec, stop=new AbortController();
   h.ctx.exec=async(argv,opts)=>{ if(argv[0]==='fake-paseo-bridge' && argv[2]==='launch') { stop.abort(); throw new CommandRefusedError('line_break','paseo-bridge.cmd is a batch file'); } return exec(argv,opts); };

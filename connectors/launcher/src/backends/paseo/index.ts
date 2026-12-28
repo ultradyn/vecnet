@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, readdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve, relative, isAbsolute } from 'node:path';
-import { cleanupGit, CommandRefusedError, definePlugin, hasMount, LaunchAborted, LaunchNotStarted, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
+import { beforeLaunch, cleanupGit, CommandRefusedError, definePlugin, hasMount, LaunchAborted, LaunchNotStarted, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec } from '../../backend.ts';
 import { Bridge, fullAccessModes } from './bridge.ts';
 import type { PaseoConfig, Agent, Preset } from './bridge.ts';
@@ -85,7 +85,7 @@ class PaseoBackend implements Backend {
     try { caps = await this.capabilities(signal); }
     catch (error) {
       if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
-      throw error;
+      throw beforeLaunch(error);
     }
     if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted'); // First: an aborted route check leaves its preset out.
     if (!caps.presets.some(p => p.id === spec.preset)) throw new Error('preset_not_allowed');
@@ -105,7 +105,7 @@ class PaseoBackend implements Backend {
       await this.bridge.git(['-C', spec.project.repoRoot, 'worktree', 'add', '-b', branch, workspace, spec.project.baseRef], signal);
     } catch (error) {
       if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
-      throw error;
+      throw beforeLaunch(error);
     }
     if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
     const dir = await mkdtemp(join(tmpdir(), 'vl-paseo-'));
