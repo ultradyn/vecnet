@@ -70,7 +70,7 @@ func (a *app) cmdLocalPlatform(args []string) error {
 		tmp := f.Name()
 		defer os.Remove(tmp)
 		if _, e = f.Write(raw); e == nil {
-			e = platform.SyncFile(f)
+			e = f.Sync()
 		}
 		ce := f.Close()
 		if e != nil {

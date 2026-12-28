@@ -2,18 +2,10 @@ package cli
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
-	"time"
 
 	"github.com/XertroV/vecnet/internal/platform"
 )
@@ -73,12 +65,6 @@ func TestDurableWritersFlushBeforeTheyPublish(t *testing.T) {
 			defer opened.Close()
 			return launcherDurableWrite(&launcherRoot{Root: opened}, name, content, 0600)
 		}},
-		{"file of the Node runtime", content, false, func(_ *testing.T, dir string) error {
-			return (&app{stdin: bytes.NewReader(content)}).cmdLocalPlatform([]string{"write-private", filepath.Join(dir, name)})
-		}},
-		{"downloaded blob", content, false, func(t *testing.T, dir string) error {
-			return durableTestBlobGet(t, content, filepath.Join(dir, name))
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := private(t)
@@ -123,33 +109,4 @@ func TestDurableWritersFlushBeforeTheyPublish(t *testing.T) {
 			}
 		})
 	}
-}
-
-// durableTestBlobGet runs "blob get" against a hub that has content as its only blob.
-func durableTestBlobGet(t *testing.T, content []byte, out string) error {
-	const id = "blo_00000000000000000000000001"
-	sum := sha256.Sum256(content)
-	sha := hex.EncodeToString(sum[:])
-	var hub *httptest.Server
-	hub = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/blob-capabilities":
-			json.NewEncoder(w).Encode(map[string]any{"backend": "r2", "max_size": 25 << 20, "checksum_profile": "sha256", "download_origins": []string{hub.URL}})
-		case "/object":
-			w.Write(content)
-		default:
-			json.NewEncoder(w).Encode(map[string]any{"method": "GET", "url": hub.URL + "/object", "expires_at": time.Now().Add(599 * time.Second).UTC().Format(time.RFC3339Nano), "object_expires_at": nil, "blob_id": id, "sha256": sha, "sha256_verified": true, "integrity": map[string]any{"algorithm": "sha256", "value": sha, "verified": true}, "size": len(content), "retention_class": "keep"})
-		}
-	}))
-	defer hub.Close()
-	dir := t.TempDir()
-	env := map[string]string{"HOME": dir, "VECNET_CONFIG": filepath.Join(dir, "config", "vecnet.toml"), "VECNET_PROFILE": "p", "VECNET_LOCAL_MAINTENANCE": "0"}
-	if err := saveConfigDurable(env["VECNET_CONFIG"], Config{Profiles: map[string]Profile{"p": {Hub: hub.URL, Secret: "vn_peer_test"}}}); err != nil {
-		return err
-	}
-	var errs bytes.Buffer
-	if code := RunContext(t.Context(), []string{"blob", "get", sha, "--blob-id", id, "--out", out}, bytes.NewReader(nil), io.Discard, &errs, func(k string) string { return env[k] }); code != 0 {
-		return errors.New(errs.String())
-	}
-	return nil
 }

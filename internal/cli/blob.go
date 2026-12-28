@@ -105,7 +105,7 @@ func (a *app) cmdBlob(args []string) error {
 		// logical expiry/purge and local transfer validation 1.
 		return blobError(err)
 	}
-	if err = platform.SyncFile(tmp); err != nil {
+	if err = tmp.Sync(); err != nil {
 		return err
 	}
 	if err = tmp.Close(); err != nil {
