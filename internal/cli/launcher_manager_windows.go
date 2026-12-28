@@ -45,6 +45,7 @@ type launcherSchedulerReply struct {
 	Task      launcherSchedulerTask `json:"task"`
 	EnginePID uint32                `json:"engine_pid"`
 	Instance  string                `json:"instance"`
+	Refused   string                `json:"refused"` // why the script changed nothing, or could not go on
 }
 
 func launcherNativeTaskController(*app) (launcherTaskController, error) {
@@ -186,6 +187,12 @@ func (c *launcherScheduler) command(ctx context.Context, op string, task launche
 		}
 		return launcherSchedulerReply{}, fmt.Errorf("launcher Task Scheduler %s failed: %w: %s", op, err, strings.TrimSpace(stderr.String()))
 	}
+	return launcherSchedulerAnswer(raw, stderr.String())
+}
+
+// launcherSchedulerAnswer reads what the script printed. A refusal comes as an answer,
+// because PowerShell wraps the text of a throw in about 1,000 characters of XML.
+func launcherSchedulerAnswer(raw []byte, stderr string) (launcherSchedulerReply, error) {
 	var reply launcherSchedulerReply
 	raw = bytes.TrimPrefix(bytes.TrimSpace(raw), []byte("\xef\xbb\xbf"))
 	if len(raw) > 1<<20 {
@@ -194,8 +201,11 @@ func (c *launcherScheduler) command(ctx context.Context, op string, task launche
 	if err := launcherDecode(raw, &reply); err != nil {
 		return reply, fmt.Errorf("uncertain launcher Task Scheduler response: %w: %.500s", err, raw)
 	}
+	if reply.Refused != "" {
+		return reply, errors.New(reply.Refused)
+	}
 	if reply.Exists && !reply.Safe {
-		return reply, fmt.Errorf("foreign-owned, custom or unsafe launcher task; preserve task (projection=%t): %s", reply.Task.Name != "", stderr.String())
+		return reply, fmt.Errorf("foreign-owned, custom or unsafe launcher task; preserve task (projection=%t): %s", reply.Task.Name != "", stderr)
 	}
 	return reply, nil
 }
@@ -226,6 +236,16 @@ func (c *launcherScheduler) Inspect(ctx context.Context, name string) (launcherT
 	}
 	return state, err
 }
+
+// last is what the scheduler said last about the task. Each look starts a PowerShell,
+// which takes a second or more, and the script itself refuses a task whose XML is no longer
+// the one of that look.
+func (c *launcherScheduler) last(ctx context.Context, name string) (launcherSchedulerReply, error) {
+	if reply, ok := c.observed[name]; ok {
+		return reply, nil
+	}
+	return c.inspect(ctx, name)
+}
 func (c *launcherScheduler) Register(ctx context.Context, def launcherTaskDefinition, enabled bool) error {
 	if err := launcherValidateTask(def); err != nil {
 		return err
@@ -240,12 +260,9 @@ func (c *launcherScheduler) Register(ctx context.Context, def launcherTaskDefini
 		return err
 	}
 	defer releaseBin()
-	before, err := c.inspect(ctx, def.Name)
+	before, err := c.last(ctx, def.Name)
 	if err != nil {
 		return err
-	}
-	if observed, ok := c.observed[def.Name]; ok && observed.XML != before.XML {
-		return errors.New("launcher task changed after inspection")
 	}
 	if before.Exists {
 		if _, err = c.project(before.Task); err != nil {
@@ -266,15 +283,12 @@ func (c *launcherScheduler) Register(ctx context.Context, def launcherTaskDefini
 	return nil
 }
 func (c *launcherScheduler) Restart(ctx context.Context, name string) error {
-	before, err := c.inspect(ctx, name)
+	before, err := c.last(ctx, name)
 	if err != nil {
 		return err
 	}
 	if !before.Exists {
 		return errors.New("launcher task is missing")
-	}
-	if observed, ok := c.observed[name]; ok && observed.XML != before.XML {
-		return errors.New("launcher task changed before restart")
 	}
 	def, err := c.project(before.Task)
 	if err != nil {
@@ -306,8 +320,10 @@ func (c *launcherScheduler) Restart(ctx context.Context, name string) error {
 }
 
 // Task values are transported as JSON data. No command, path, environment or
-// argument is interpolated as PowerShell code. Every mutation CASes inspected XML.
+// argument is interpolated as PowerShell code. Every mutation CASes inspected XML, by
+// String.Equals: -cne compares by language and takes some different texts for equal.
 var launcherSchedulerScript = localruntime.PowerShellStart("Microsoft.PowerShell.Utility") + `[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
+function Refuse($why){[Console]::Out.Write((@{refused=$why}|ConvertTo-Json -Compress));exit 0}
 $i=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($launcherInput))|ConvertFrom-Json
 $d=$i.task
 $s=New-Object -ComObject Schedule.Service;$s.Connect();$f=$s.GetFolder('\')
@@ -323,9 +339,9 @@ function ProjectTask($t){
  $ok=$ok -and $z.MultipleInstances -eq 2 -and !$z.DisallowStartIfOnBatteries -and !$z.StopIfGoingOnBatteries -and $z.AllowHardTerminate -and $z.StartWhenAvailable -and !$z.RunOnlyIfNetworkAvailable -and $z.AllowDemandStart -and $z.Hidden -and !$z.RunOnlyIfIdle -and !$z.WakeToRun -and $z.ExecutionTimeLimit -eq 'PT0S' -and $z.RestartInterval -eq 'PT1M' -and $z.RestartCount -eq 999
  if(!$ok){return $null};return @{name=$t.Name;sid=(SIDValue $x.Principal.UserId);description=$x.RegistrationInfo.Description;command=$a.Path;arguments=$a.Arguments;directory=$a.WorkingDirectory}
 }
-$found=@($f.GetTasks(1)|Where-Object {$_.Name -eq $d.name});if($found.Count -gt 1){throw 'ambiguous task'};$t=$null;if($found.Count -eq 1){$t=$found[0]}
+$found=@($f.GetTasks(1)|Where-Object {$_.Name -eq $d.name});if($found.Count -gt 1){Refuse 'more than one launcher task has this name'};$t=$null;if($found.Count -eq 1){$t=$found[0]}
 if($i.op -ne 'inspect'){
- if($t){if(!(SafeTask $t) -or !(ProjectTask $t) -or $t.Xml -cne $i.expected){throw 'launcher task changed after inspection'}}elseif($i.expected -ne ''){throw 'launcher task disappeared'}
+ if($t){if(!(SafeTask $t) -or !(ProjectTask $t) -or ![string]::Equals([string]$t.Xml,[string]$i.expected)){Refuse 'launcher task changed after inspection'}}elseif($i.expected -ne ''){Refuse 'launcher task disappeared after inspection'}
  switch($i.op){
  'register'{
  $x=$s.NewTask(0);$x.RegistrationInfo.Author=$d.sid;$x.RegistrationInfo.Description=$d.description;$x.Principal.UserId=$d.sid;$x.Principal.LogonType=3;$x.Principal.RunLevel=0
@@ -336,7 +352,7 @@ if($i.op -ne 'inspect'){
  }
  'stop'{if($t){$t.Stop(0)}}
  'restart'{
- if(!$t){throw 'missing launcher task'};$t.Stop(0);$deadline=[DateTime]::UtcNow.AddSeconds(6);do{$t=$f.GetTask($d.name);if($t.State -ne 4 -and $t.State -ne 2){break};Start-Sleep -Milliseconds 100}while([DateTime]::UtcNow -lt $deadline);if($t.State -eq 4 -or $t.State -eq 2){throw 'launcher task did not stop'}
+ if(!$t){Refuse 'launcher task is missing'};$t.Stop(0);$deadline=[DateTime]::UtcNow.AddSeconds(6);do{$t=$f.GetTask($d.name);if($t.State -ne 4 -and $t.State -ne 2){break};Start-Sleep -Milliseconds 100}while([DateTime]::UtcNow -lt $deadline);if($t.State -eq 4 -or $t.State -eq 2){Refuse 'launcher task did not stop'}
  $wasEnabled=[bool]$t.Enabled;try{if(!$wasEnabled){$t.Enabled=$true};[void]$t.Run($null)}finally{if(!$wasEnabled){$t.Enabled=$false}}
  }
  default{throw 'unknown launcher operation'}
