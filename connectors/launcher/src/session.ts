@@ -642,7 +642,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         // The session can be over all the same: a backend notes that in the ledger too, and its answer can be lost.
         const state = handle!.state();
         let goesOn = !again && !(error instanceof SettleUnfinished) && !(state.kind === 'ended' && (state.reason === 'settled' || !state.resumable));
-        if (goesOn) try { store.delete('ending'); } catch { goesOn = false; }
+        // Not a job that ended at its deadline meanwhile.
+        if (goesOn) try { ledger.tx(() => { store.delete('ending'); if (job().state === 'settling') ledger.updateJob(jobId, { state: 'running' }); }); } catch { goesOn = false; }
         if (goesOn) {
           ending = undefined;
           startPump(); // It may have the launch prompt to send.

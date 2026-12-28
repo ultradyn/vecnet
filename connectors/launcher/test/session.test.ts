@@ -2091,6 +2091,20 @@ test('a backend that refuses the first settle keeps the session, and nothing of 
   assert.equal(await s.lane.handleMessage(s.message('go on')), 'relayed'); await s.lane.stop();
   const next = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick(); assert.deepEqual(s.statuses(), []);
 });
+test('a job whose session goes on behind a refused end is running again in the ledger, in the write that takes the end back', async t => {
+  const s = await setup(t), job = () => s.ledger.job('job_one')!, ending = () => s.ledger.kv('lane:job_one').get('ending'), end = s.handle.settle, seen: unknown[] = [];
+  s.handle.settle = async () => { seen.push(job().state); throw new Error('busy'); };
+  await assert.rejects(s.lane.settle('requested', 'settled')); assert.deepEqual([seen, job().state, ending()], [['settling'], 'running', undefined]);
+  // When the ledger fails from that write on, the end is still stored, and is tried again.
+  let refused = 0; const heal = gateWrites((run, sql, args) => { if (sql.startsWith('INSERT INTO jobs') && String(args[1]).includes('"state":"running"') || refused) { refused++; throw new Error('disk full'); } return run(); }); t.after(heal);
+  await s.lane.settle('requested', 'settled').catch(() => {}); assert.ok(refused > 0); assert.deepEqual([job().state, ending() !== undefined], ['settling', true]);
+  heal(); s.handle.settle = end; await seconds(s, 3); assert.deepEqual([job().state, lastEnd(s)], ['ended', [['succeeded', 'settled']]]);
+});
+test('a refusal that comes behind the end of the job at its deadline does not open the job again', async t => {
+  const s = await setup(t); let refuse!: () => void; s.handle.settle = () => new Promise((_resolve, reject) => { refuse = () => reject(new Error('busy')); });
+  const settling = s.lane.settle('requested', 'settled').catch(() => {}); await tick(); assert.equal(s.ledger.job('job_one')!.state, 'settling');
+  await s.lane.expire(); refuse(); await settling; await tick(); assert.equal(s.ledger.job('job_one')!.state, 'ended'); assert.equal(s.statuses().length, 1);
+});
 test('a turn that the ledger does not take is let go before the stream reads it again, and a settle meanwhile still posts it', async t => {
   const s = await setup(t, { kind: 'turn_running' }), record = s.ledger.recordTurn, turns = s.handle.turns.bind(s.handle), given: WeakRef<object>[] = []; let kept = -1;
   setFlagsFromString('--expose-gc'); const gc: () => void = runInNewContext('gc');
