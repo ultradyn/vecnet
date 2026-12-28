@@ -683,7 +683,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       // Its launch was already claimed; only this mark lets a later start of the launcher stop the agent.
       if (!handle && !e.result && job().sessionRef === null && (e.launching || job().state === 'launching')) markPending(jobId, deps);
       else if (!handle && !e.result && job().sessionRef === null && e.accepted) clearPending(jobId, deps);
-      const refusal = handle ? undefined : ledger.kv('launch-failure').get(jobId);
+      const refusal = ledger.kv('launch-failure').get(jobId);
       if (ended === 'expired' || ended === 'session_exited') deps.jobs.report(jobId, 'failed', { ...extra, error: ended });
       else if (ended === 'requester_retired') deps.jobs.report(jobId, 'cancelled', { reason: ended });
       else if (ended !== 'cancel' && refusal) deps.jobs.report(jobId, 'failed', { error: 'backend_error', reason: (JSON.parse(refusal) as { reason: string }).reason }); // Nothing ran that a settle could end.

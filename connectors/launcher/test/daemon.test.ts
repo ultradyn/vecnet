@@ -2623,14 +2623,14 @@ test('a message does not wait for good for a first turn that never comes', async
   for (let s = 0; s < 9; s++) await tick(h, 1000);
   assert.equal(sent(), 0); await tick(h, 2000); await until(() => sent() === 1, 'the prompt'); assert.match(JSON.stringify(h.backend.sessions()[0].sent), /the second task.*one more/);
 });
-for (const at of [2, 15]) {
-  test(`a settle ${at} s behind a launch that failed ends the job at once, with the reason`, async t => {
+for (const [what, at] of [['settle', 2], ['settle', 15], ['cancel', 2]] as const) {
+  test(`a ${what} ${at} s behind a launch that failed ends the job at once${what === 'settle' ? ', with the reason' : ' as cancelled'}`, async t => {
     const h = await harness(t); let looks = 0; const find = h.backend.findByTag.bind(h.backend); h.backend.findByTag = async tag => { looks++; return find(tag); };
     h.backend.launch = async (_spec, hooks) => { hooks.onPromptDispatched?.(); throw new Error('runtime_mode_escalation_denied'); };
-    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, stop = control(d.message.thread_id, jobId, 'settle'); await h.push('delivery', d); await until(() => looks > 0, 'the search');
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, stop = control(d.message.thread_id, jobId, what); await h.push('delivery', d); await until(() => looks > 0, 'the search');
     for (let s = 0; s < at; s++) await tick(h, 1000);
-    await h.push('delivery', stop); await until(() => ends(h, jobId).length > 0, 'the end of the job'); await until(() => finals(h, stop).length > 0, 'the answer to the settle');
-    const [end] = ends(h, jobId), output = end.output as Record<string, unknown>; assert.deepEqual([end.state, output.error, output.reason], ['failed', 'backend_error', 'runtime_mode_escalation_denied']);
+    await h.push('delivery', stop); await until(() => ends(h, jobId).length > 0, 'the end of the job'); await until(() => finals(h, stop).length > 0, 'the answer');
+    const [end] = ends(h, jobId), output = end.output as Record<string, unknown>; assert.deepEqual([end.state, output.error, output.reason], what === 'cancel' ? ['cancelled', undefined, undefined] : ['failed', 'backend_error', 'runtime_mode_escalation_denied']);
     assert.deepEqual(finals(h, stop), ['processed undefined']); assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true); // The search goes on: the session can appear late.
   });
 }

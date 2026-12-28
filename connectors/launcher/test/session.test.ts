@@ -2582,6 +2582,38 @@ test('a session that is idle when it comes owes the turn of its launch prompt: a
   const read = await setup(t, { attach: false }); launchInput(read); read.lane.attach(read.handle); await read.emit(finished('one', 'the result')); assert.deepEqual(results(read), ['the result']); await read.lane.stop();
   const next = createLane(read.ledger.job('job_one')!, read.deps); t.after(() => next.stop()); next.attach(read.handle); await tick(); await next.settle('requested', 'settled'); assert.deepEqual(lastEnd(read), [['succeeded', 'settled']]);
 });
+/** A session that is at rest when it comes, whose first turn the stream has yet to give, and a message that came meanwhile. */
+async function owedFirst(t: TestContext, change: (s: Awaited<ReturnType<typeof setup>>) => void = () => {}) {
+  const s = await setup(t, { attach: false }); launchInput(s); change(s); s.lane.attach(s.handle); await tick();
+  const d = s.message('the second task'); assert.equal(await s.lane.handleMessage(d), 'buffered'); assert.equal(s.sends.length, 0);
+  return { s, d, sent: () => s.sends.map(x => [x.mode, x.input.items.map(i => i.deliveryId)]), consumed: () => s.replies().filter(r => r.metadata?.['launch.turn_id']).map(r => r.metadata!['launch.consumed']) };
+}
+test('input that waits for the first turn goes out behind it, and is not credited to it', async t => {
+  const { s, d, sent, consumed } = await owedFirst(t); await seconds(s, 9); assert.deepEqual(sent(), []);
+  await s.emit(finished('one', 'the result')); assert.deepEqual(consumed(), [['msg_launch']]); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('input waits for a first turn that a broken stream cannot give yet, also longer than 10 s', async t => {
+  let broken = true; const { s, d, sent, consumed } = await owedFirst(t, s => { const turns = s.handle.turns.bind(s.handle); s.handle.turns = async function* (...args) { if (broken) throw new Error('stream'); yield* turns(...args); }; });
+  s.publish(finished('one', 'the result')); await seconds(s, 40); assert.deepEqual(sent(), []);
+  broken = false; await seconds(s, 60); assert.deepEqual(results(s), ['the result']); assert.deepEqual(consumed(), [['msg_launch']]); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('input that waits for a first turn that never comes goes out once the backend answers', async t => {
+  let away = true; const { s, d, sent } = await owedFirst(t, s => { const activity = s.handle.activity.bind(s.handle); s.handle.activity = async () => { if (away) throw new Error('away'); return activity(); }; });
+  await seconds(s, 60); assert.deepEqual(sent(), []); away = false; await seconds(s, 10); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('a first turn that begins only after the session came runs on: what waited goes out behind it, and new input steers it', async t => {
+  const { s, d, sent } = await owedFirst(t), state = s.handle.state, activity = s.handle.activity.bind(s.handle);
+  s.handle.state = () => ({ kind: 'turn_running' }) as SessionState; s.handle.activity = async () => ({ ...await activity(), turnRunning: true });
+  await seconds(s, 11); assert.deepEqual(sent(), []); const steer = s.message('steer'); assert.equal(await s.lane.handleMessage(steer), 'relayed'); assert.deepEqual(sent(), [['steer', [steer.delivery_id]]]);
+  s.handle.state = state; s.handle.activity = activity; await s.emit(finished('one', 'the result')); assert.deepEqual(sent(), [['steer', [steer.delivery_id]], ['start', [d.delivery_id]]]);
+});
+test('a session whose process exits before its first turn was given takes the input that waits', async t => {
+  const { s, d, sent } = await owedFirst(t); await s.emit({ type: 'process_exited', at: 'now', code: 0, resumable: true }); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('a first turn that runs when the session comes can be steered at once', async t => {
+  const s = await setup(t, { attach: false, kind: 'turn_running' }); launchInput(s); s.lane.attach(s.handle); await tick();
+  assert.equal(await s.lane.handleMessage(s.message('steer')), 'relayed'); assert.deepEqual(s.sends.map(x => x.mode), ['steer']);
+});
 test('a settle waits for a session that was found but cannot be reached yet, when nobody has read its first turn', async t => {
   const s = await setup(t, { attach: false }); launchInput(s); s.ledger.updateJob('job_one', { sessionRef: s.handle.ref }); s.publish(finished('one', 'the result'));
   await s.lane.settle('requested', 'settled'); await seconds(s, 60); assert.deepEqual(s.statuses(), []);
