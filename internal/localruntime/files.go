@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 const unitBackupSuffix = ".service"
@@ -113,7 +115,7 @@ func atomicWrite(path string, b []byte, mode fs.FileMode) error {
 		_, e = f.Write(b)
 	}
 	if e == nil {
-		e = f.Sync()
+		e = platform.SyncFile(f)
 	}
 	closeErr := f.Close()
 	if e != nil {
@@ -137,7 +139,7 @@ func syncDir(path string) error {
 		return e
 	}
 	defer f.Close()
-	return f.Sync()
+	return platform.SyncFile(f)
 }
 func optionalManifest(home, name string) (*manifest, error) {
 	m, e := readManifest(home, name)
@@ -244,7 +246,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		}
 		_, e = f.Write(b)
 		if e == nil {
-			e = f.Sync()
+			e = platform.SyncFile(f)
 		}
 		closeErr := f.Close()
 		if e != nil {
