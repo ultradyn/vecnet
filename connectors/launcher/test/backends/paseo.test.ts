@@ -1052,7 +1052,7 @@ test('paseo settle during paseo launch + crash during 20s wait ends soon on firs
   assert.equal(h.inspect(l => l.job(jobId)!.state), 'launching');
   b1Dead = true; h.daemon.crash(); releaseLaunch(); await settleWait(30);
   await h.restart({ backends: new Map([['paseo', await plugin.create(p.config, p.ctx)]]) });
-  await settleWait(40);
+  await until(() => h.statuses(jobId).some(s => ['succeeded', 'failed', 'cancelled'].includes(s.state)), 'the result soon after the restart');
   const terminals = h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
   assert.deepEqual(terminals.map(s => s.state), ['succeeded'], 'requester gets one result soon');
   assert.equal((terminals[0].output as Record<string, unknown>).ended, 'settled');

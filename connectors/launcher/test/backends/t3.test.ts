@@ -682,7 +682,7 @@ for (const stopKind of ['crash', 'stop'] as const) {
     // Restart before the remote thread appears in t3_thread_list.
     f.ctx.exec = execOrig;
     await h.restart({ backends: new Map([['t3', await f.backend()]]) });
-    await settle(40);
+    await until(() => h.statuses(jobId).some(s => ['succeeded', 'failed', 'cancelled'].includes(s.state)), 'the result soon after the restart');
     // First empty look ends the job immediately with what settle asked for, NOT after 5 minutes.
     const terminals = h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
     assert.deepEqual(terminals.map(s => s.state), ['succeeded'], 'requester gets one result soon after restart');
