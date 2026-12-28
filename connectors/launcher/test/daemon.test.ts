@@ -2641,6 +2641,22 @@ for (const waits of ['nothing', 'a settle', 'a cancel'] as const) {
   });
 }
 
+test('a cancel at any moment around the end of a launch that started nothing leaves no mark, no stored cancel and one result', async t => {
+  const h = await harness(t), start = h.backend.launch.bind(h.backend), left: unknown[] = []; let enter!: () => void, refuse!: () => void;
+  h.backend.launch = async () => { enter(); await new Promise<void>(r => { refuse = r; }); throw new LaunchNotStarted('refused'); };
+  // The cancel gets so many turns of the queue of promises ahead of the refusal, or the other way round.
+  for (let n = -12; n <= 12; n++) {
+    const entered = new Promise<void>(r => { enter = r; }), d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, cancel = control(d.message.thread_id, jobId, 'cancel');
+    await h.push('delivery', d); await entered; const wait = async () => { for (let i = Math.abs(n); i > 0; i--) await Promise.resolve(); };
+    if (n < 0) { refuse(); await wait(); void h.push('delivery', cancel); } else { void h.push('delivery', cancel); await wait(); refuse(); }
+    await until(() => ends(h, jobId).length > 0 && finals(h, cancel).length > 0, 'the end of the job and the answer to the cancel'); await until(() => h.inspect(l => l.pendingOutbox(9, 1e15).length === 0), 'the posts');
+    const [state, mark, stored] = h.inspect(l => [l.job(jobId)!.state, l.job(jobId)!.reattachPending, l.kv(`lane:${jobId}`).keys().filter(k => k === 'ending' || k === 'cancel')]);
+    if (state !== 'ended' || mark || (stored as string[]).length || ends(h, jobId).length !== 1 || finals(h, cancel).length !== 1) left.push([n, state, mark, stored, ends(h, jobId).length, finals(h, cancel)]);
+    h.clock.advance(3_600_000);
+  }
+  assert.deepEqual(left, []); h.backend.launch = start;
+});
+
 /** A launch whose first turn ends before launch() returns, and a message that comes meanwhile. As with T3, no "turn started" is reported. */
 async function messageDuringLaunch(t: TestContext, o: { restart?: boolean; mute?: boolean } = {}) {
   const h = await harness(t), start = h.backend.launch.bind(h.backend), again = h.backend.reattach.bind(h.backend), late = { ms: 0 }; let enter!: () => void, go!: () => void;

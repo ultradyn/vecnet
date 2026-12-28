@@ -203,6 +203,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   const job = () => ledger.job(jobId)!;
   /** For timers: a job that cannot be read counts as open, and what follows is tried again. */
   const known = () => { try { return ledger.job(jobId); } catch { return undefined; } };
+  /** Also a job that ended outside the lane, as behind a launch that started nothing. An end looks behind each wait: it must not open the job again. */
+  const isOver = () => jobOver || job().state === 'ended';
   /** The turn stream logs its own failures, until its signal ends it. */
   function serial<T>(fn: () => Promise<T> | T, stream?: AbortSignal): Promise<T> {
     const before = chain, failed = () => new Error('session lane operation failed'); let next!: () => void;
@@ -624,7 +626,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (w?.state === 'sent' && handle) { running(); return; } // the wrap-up turn is still running
     const cut = await endWait(again);
     const asked = !jobOver && asks && !w && !hasCancel() && await startWrapup(extra);
-    if (jobOver) return; // Its deadline came meanwhile, and nothing opens it again.
+    if (isOver()) return; // Its deadline came meanwhile, and nothing opens it again.
     if (asked) { running(); return; }
     if (!e.result) {
       ledger.tx(() => {
@@ -683,7 +685,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         final.pushed = false;
       }
     }
-    if (!jobOver) recordEnd(final, result);
+    if (!isOver()) recordEnd(final, result);
   }
   /** The end of the job, its result and its receipts, in one commit. */
   function recordEnd(e: Ending, result: SettleResult) {
@@ -1087,7 +1089,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       const over = begun()?.result !== undefined;
       const cancelled = hasCancel();
       if (!over && await unread(cancelled ? 'cancel' : begun()!.ended)) waitUnread();
-      else if (jobOver) return;
+      else if (isOver()) return;
       else if (!over && cancelled) {
         if (store.get('cancel') === undefined) store.set('cancel', job().requester); // Nothing is done for one that can still be refused.
         await endWait(true); // The reply does not wait for a backend that cannot be reached.
