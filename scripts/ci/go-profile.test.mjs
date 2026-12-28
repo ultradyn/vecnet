@@ -21,6 +21,17 @@ test('only completed PASS roots and packages are measurements; failed and unfini
   ['p','TestB','fail'],['p',null,'fail'],['q','TestPending','unfinished'],['q',null,'unfinished']
  ]);
 });
+test('a root with parallel subtests costs the time until they end, without the time in which it was paused',()=>{
+ // Go leaves the parallel subtests out of the root's Elapsed: one of 20s was planned as 0.01s.
+ const at=(second,e)=>`x ${JSON.stringify({Time:new Date(Date.UTC(2026,0,1)+second*1000).toISOString(),Package:'p',...e})}`;
+ const obs=observeGo([
+  at(0,{Action:'start'}),at(0,{Action:'run',Test:'TestSubtests'}),at(1,{Action:'run',Test:'TestSubtests/a'}),at(1,{Action:'pause',Test:'TestSubtests/a'}),
+  at(1,{Action:'cont',Test:'TestSubtests/a'}),at(21,{Action:'pass',Test:'TestSubtests/a',Elapsed:20}),at(21,{Action:'pass',Test:'TestSubtests',Elapsed:0}),
+  at(21,{Action:'run',Test:'TestPaused'}),at(22,{Action:'pause',Test:'TestPaused'}),at(52,{Action:'cont',Test:'TestPaused'}),at(54,{Action:'pass',Test:'TestPaused',Elapsed:3}),
+  at(54,{Action:'pass',Elapsed:54}),
+ ].join('\n'));
+ assert.deepEqual(obs.roots,{p:{TestSubtests:21,TestPaused:3}});
+});
 test('Windows combines native complete maxima, never stale or subtest durations',()=>{
  const sample=(n)=>[{Action:'start',Package:'p'},{Action:'run',Package:'p',Test:'TestA'},
   {Action:'pass',Package:'p',Test:'TestA',Elapsed:n},{Action:'pass',Package:'p',Elapsed:n+0.1}].map(event).join('\n');
