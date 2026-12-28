@@ -152,7 +152,7 @@ func atomicWriteIf(path string, b []byte, mode fs.FileMode, check func() error) 
 	defer os.Remove(tmp)
 	_, e = f.Write(b)
 	if e == nil {
-		e = platform.SyncFile(f)
+		e = f.Sync()
 	}
 	ce := f.Close()
 	if e != nil {
@@ -328,7 +328,7 @@ func stage(ctx context.Context, home, release string, files map[string][]byte, r
 		}
 		_, e = f.Write(b)
 		if e == nil {
-			e = platform.SyncFile(f)
+			e = f.Sync()
 		}
 		ce := f.Close()
 		if e != nil {
