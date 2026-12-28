@@ -1139,7 +1139,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     startPump();
     const kind = job().sessionKind!;
     if (!held && kind !== 'ended') await flush(['idle', 'parked'].includes(kind) ? 'start' : 'steer');
-    if (later) scheduleRecovery(); else recoveryAttempts = 0;
+    if (later) scheduleRecovery(); else if (!recovery) recoveryAttempts = 0; // Something held back keeps the pauses growing.
   }
   /** Reads what the job was doing when its session came, until the ledger has answered once. */
   function adopt() {

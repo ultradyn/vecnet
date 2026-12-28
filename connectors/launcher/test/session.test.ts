@@ -2499,6 +2499,13 @@ test('a message that a queued cancel held back goes out once that cancel is refu
   await s.emit(finished('one', 'the result')); await seconds(s, 40); assert.equal(s.sends.length, 0);
   cancel.refuse(); await seconds(s, 40); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]);
 });
+test('while a cancel stays queued the lane looks less and less often, and at the latest 30 s after its refusal the message goes out', async t => {
+  const s = await setup(t, { kind: 'turn_running' }), d = s.message('the second task', 'wake_idle'); s.ledger.updateJob('job_one', { deadlineAt: 86_400_000 }); let looks = 0;
+  const timer = s.clock.timer; s.clock.timer = (ms, fn) => { if (/scheduleRecovery/.test(new Error().stack ?? '')) looks++; return timer(ms, fn); };
+  await s.lane.handleMessage(d); const cancel = queueCancel(s); await s.emit(finished('one', 'the result')); await seconds(s, 600); assert.ok(looks >= 15 && looks <= 30, `${looks} looks in 10 minutes`); assert.equal(s.sends.length, 0);
+  cancel.refuse(); await seconds(s, 30); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]);
+  s.handle.send = async () => { throw new Error('the connection was lost'); }; await s.emit(finished('two')); looks = 0; await s.lane.handleMessage(s.message('the third task')).catch(() => {}); await seconds(s, 3); assert.ok(looks >= 2, 'the pauses begin anew');
+});
 test('a turn whose record failed is read again once the cancel that was queued meanwhile is refused', async t => {
   const s = await setup(t, { kind: 'turn_running' }), record = s.ledger.recordTurn;
   s.ledger.recordTurn = () => { s.ledger.recordTurn = record; throw new Error('disk full'); };
