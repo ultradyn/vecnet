@@ -90,9 +90,12 @@ export async function until(cond: () => boolean, what: string, ms = 5000): Promi
   }
 }
 /** Runs what it is given one after the other. The stand-in bridges read and write a state file at each call, and the launcher makes several at once. */
-export function oneByOne(): <T>(run: () => Promise<T> | T) => Promise<T> {
-  let last: Promise<unknown> = Promise.resolve();
-  return run => { const work = last.then(run); last = work.catch(() => {}); return work; };
+export function oneByOne(): { <T>(run: () => Promise<T> | T): Promise<T>; quiet(ms: number): Promise<void> } {
+  let last: Promise<unknown> = Promise.resolve(), runs = 0;
+  const inTurn = <T>(run: () => Promise<T> | T): Promise<T> => { runs++; const work = last.then(run); last = work.catch(() => {}); return work; };
+  /** settle(), and as long as something still runs or has begun meanwhile: a process can take longer than any fixed time. */
+  const quiet = async (ms: number) => { for (let seen = -1; seen !== runs;) { seen = runs; await last; await settle(ms); } };
+  return Object.assign(inTurn, { quiet });
 }
 /** Let pending I/O and microtasks settle without waiting on a condition. */
 export async function settle(ms = 60): Promise<void> { await new Promise(resolve => setTimeout(resolve, ms)); }
@@ -220,7 +223,7 @@ export async function launched(h: Harness, extra: Record<string, unknown> = {}):
 export type EndBehindFirstTurn = 'settle' | 'idle clock' | 'cancel';
 /** Launches a job whose first turn ends before launch() returns, and ends the job right behind "running": the stream gives that turn only 3 s later.
  * With `restart` the launcher dies before launch() returns, and the next one finds the session. Returns how the job ended, its replies and the time it took. */
-export async function endBehindFirstTurn(h: Harness, id: string, o: { make(): Promise<Backend>; input: Record<string, unknown>; turnEnds(handle: SessionHandle): Promise<unknown>; how: EndBehindFirstTurn; restart?: boolean }) {
+export async function endBehindFirstTurn(h: Harness, id: string, o: { make(): Promise<Backend>; input: Record<string, unknown>; turnEnds(handle: SessionHandle): Promise<unknown>; how: EndBehindFirstTurn; restart?: boolean; quiet?(ms: number): Promise<void> }) {
   let ended!: () => void; const turnEnded = new Promise<void>(resolve => { ended = resolve; });
   const late = (handle: SessionHandle) => {
     const turns = handle.turns.bind(handle);
@@ -243,7 +246,8 @@ export async function endBehindFirstTurn(h: Harness, id: string, o: { make(): Pr
   else Object.assign(control.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
   if (o.how !== 'idle clock') await h.push('delivery', control);
   // Real time for the stand-in processes between the steps of the clock, which stands still for a cancel.
-  await until(() => { if (o.how !== 'cancel' && h.inspect(l => l.job(jobId)!.state !== 'ended')) h.clock.advance(250); return over().length > 0; }, 'the end of the job', 15_000); const ms = h.clock.now() - began;
+  for (const end = Date.now() + 30_000; o.how !== 'cancel' && over().length === 0 && Date.now() < end;) { if (h.inspect(l => l.job(jobId)!.state !== 'ended')) h.clock.advance(250); await (o.quiet ?? settle)(5); }
+  await until(() => over().length > 0, 'the end of the job', 15_000); const ms = h.clock.now() - began;
   await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the posts');
   return { ms, ends: over().map(s => [s.state, (s.output as Record<string, unknown>).ended, (s.output as Record<string, unknown>).turns]), texts: h.replies(thread).map(r => r.content.text) };
 }

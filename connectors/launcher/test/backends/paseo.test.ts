@@ -20,7 +20,7 @@ import { validateSchema } from '../../src/contract/metadata.ts';
 import type { Schema } from '../../src/contract/metadata.ts';
 import { LaunchAborted, LaunchNotStarted } from '../../src/backend.ts';
 import type { PluginContext, SessionHooks, LaunchSpec, TurnEvent, SessionHandle, TurnCursor } from '../../src/backend.ts';
-import { abortedAt, assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, oneByOne, settle as settleWait, until, REQUESTER } from '../daemon-harness.ts';
+import { abortedAt, assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, oneByOne, until, REQUESTER } from '../daemon-harness.ts';
 const fixture = fileURLToPath(new URL('../fixtures/fake-paseo-bridge.mjs', import.meta.url));
 async function run(argv: string[], env?: Record<string, string>, signal?: AbortSignal, timeout = 10_000, cwd?: string) {
   return new Promise<{code:number; stdout:string; stderr:string}>((resolve, reject) => {
@@ -83,7 +83,7 @@ async function harness(t: TestContext) {
   const agents = ():Promise<Array<{id:string; name:string; cwd:string; status:string; archived:boolean}>> => inTurn(async () => (await now()).agents);
   // As a settle leaves the directory of the bridge.
   const ended = () => change(now => { for (const agent of now.agents) agent.archived = true; });
-  return {root, repo, ws, base, state, ctx, config, spec, hooks, calls, saved, events, logs, sleeps, git, save, change, agents, ended, entries, create, healthUnits:(units:string[], active=true)=>{failed=units; botActive=active;}};
+  return {root, repo, ws, base, state, ctx, config, spec, hooks, calls, saved, events, logs, sleeps, git, save, change, agents, quiet:(ms:number) => inTurn.quiet(ms), ended, entries, create, healthUnits:(units:string[], active=true)=>{failed=units; botActive=active;}};
 }
 async function take(handle:SessionHandle, count:number, after?:TurnCursor) {
   const it = handle.turns(after)[Symbol.asyncIterator](); const out=[];
@@ -866,13 +866,13 @@ for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash'
     b1Dead = true;
     h.daemon.crash();
     releaseLaunch();
-    await settleWait(30);
+    await p.quiet(30);
     await h.restart({ backends: new Map([['paseo', await plugin.create(p.config, p.ctx)]]) });
-    h.clock.advance(30_000); await settleWait(60);
+    h.clock.advance(30_000); await p.quiet(60);
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'mark kept after first empty look');
     // Now the remote Paseo daemon finishes creating the agent (no first-launcher code runs).
     await p.change(s => { s.agents.push({ id: 'ag-late-1', name: launchTitle, cwd: launchCwd, status: 'running', archived: false }); });
-    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settleWait(80); }
+    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await p.quiet(80); }
     assert.equal((await p.agents())[0]?.archived, true, 'paseo agent settled after restart');
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
     assert.equal(JSON.parse(p.saved.get(`ref:vl-${jobId}`)!).id, 'ag-late-1', 'merged ref saved under tag');
@@ -919,7 +919,7 @@ test('paseo cancel during failing paseo launch with late agent settles the disco
   await h.push('delivery', ctrl);
   await until(() => h.statuses(jobId).some(s => s.state === 'cancelled'), 'cancelled during failing paseo launch');
   releaseLaunch();
-  for (let n = 0; n < 20 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(10_000); await settleWait(40); }
+  for (let n = 0; n < 20 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(10_000); await p.quiet(40); }
   assert.equal((await p.agents())[0]?.archived, true, 'late agent discovered by recoverFailedLaunch must be archived');
   assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
   assert.equal(JSON.parse(p.saved.get(`ref:vl-${jobId}`)!).id, 'ag-delayed-1', 'merged ref saved under tag');
@@ -962,7 +962,7 @@ for (const how of ['cancel', 'settle'] as const) {
     await until(() => h.statuses(jobId).some(s => s.state === wanted), 'paseo job ended during worktree add');
     await until(() => wtAborted, 'git worktree add aborted by launch signal');
     await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'pending mark cleared once backend confirms no session');
-    await settleWait(60);
+    await p.quiet(60);
     assert.equal((await p.entries()).filter(e => e.args[1] === 'launch').length, 0, 'no paseo launch behind recorded end');
   });
 
@@ -1045,9 +1045,9 @@ test('paseo settle during paseo launch + crash during 20s wait ends soon on firs
   await h.push('delivery', d); await launchEntered;
   const ctrl = message(thread, REQUESTER, 'settle');
   ctrl.message.metadata = { 'launch.control': 'settle' };
-  await h.push('delivery', ctrl); await settleWait(40);
+  await h.push('delivery', ctrl); await p.quiet(40);
   assert.equal(h.inspect(l => l.job(jobId)!.state), 'launching');
-  b1Dead = true; h.daemon.crash(); releaseLaunch(); await settleWait(30);
+  b1Dead = true; h.daemon.crash(); releaseLaunch(); await p.quiet(30);
   await h.restart({ backends: new Map([['paseo', await plugin.create(p.config, p.ctx)]]) });
   await until(() => h.statuses(jobId).some(s => ['succeeded', 'failed', 'cancelled'].includes(s.state)), 'the result soon after the restart');
   const terminals = h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
@@ -1055,7 +1055,7 @@ test('paseo settle during paseo launch + crash during 20s wait ends soon on firs
   assert.equal((terminals[0].output as Record<string, unknown>).ended, 'settled');
   assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'pending mark stays as miss 1');
   await p.change(s => { s.agents.push({ id: 'ag-late-f2b', name: launchTitle, cwd: launchCwd, status: 'running', archived: false }); });
-  for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settleWait(60); }
+  for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await p.quiet(60); }
   assert.equal((await p.agents())[0]?.archived, true, 'late Paseo agent archived');
   assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
 });
@@ -1304,6 +1304,6 @@ for (const how of ['settle','idle clock','cancel'] as const) for (const restart 
       policies:{default:{backends:['paseo'],permission_modes:['full-access'],projects:['repo'],max_sessions:3,max_open_sessions:5,launches_per_hour:30}}}});
     p.ctx.now=()=>new Date(h.clock.now()); p.ctx.sleep=(ms,signal)=>h.clock.sleep(ms,signal);
     const turnEnds=()=>p.change(s=>{ s.agents[0].status='idle'; s.reads=[['first result']]; });
-    assertFirstTurnKept(await endBehindFirstTurn(h,'paseo',{make:()=>plugin.create(p.config,p.ctx),input:{backend:'paseo',preset:'sol',permission_mode:'full-access'},turnEnds,how,restart}),how,'first result');
+    assertFirstTurnKept(await endBehindFirstTurn(h,'paseo',{make:()=>plugin.create(p.config,p.ctx),input:{backend:'paseo',preset:'sol',permission_mode:'full-access'},turnEnds,how,restart,quiet:p.quiet}),how,'first result');
   });
 }

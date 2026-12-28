@@ -21,7 +21,7 @@ import { createLane } from '../../src/session.ts';
 import { createUploadGate } from '../../src/uploads.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { removeTree } from '../fixtures/platform.ts';
-import { abortedAt, assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, oneByOne, settle, until, REQUESTER } from '../daemon-harness.ts';
+import { abortedAt, assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, oneByOne, until, REQUESTER } from '../daemon-harness.ts';
 import { threadDelivery } from '../fixtures.ts';
 
 const time = '2026-11-05T00:00:00Z';
@@ -76,9 +76,10 @@ async function fixture(t: TestContext) {
   const backend = () => plugin.create(config,ctx);
   const state = async () => JSON.parse(await readFile(statePath,'utf8')) as typeof initial & Record<string,any>;
   const update = (fn:(value: Awaited<ReturnType<typeof state>>) => void) => inTurn(async () => {const value=await state();fn(value);await writeFile(statePath,JSON.stringify(value));});
+  const quiet = (ms: number) => inTurn.quiet(ms);
   const calls = async (): Promise<string[][]> => (await readFile(logPath,'utf8')).trim().split('\n').filter(Boolean).map(x => JSON.parse(x));
   const live = async () => { const b=await backend(); const found=await b.reattach({backend:'t3',host:'test-host',id:'existing',extra:{tag:'vl-job_test'}},hooks); assert.equal(found.found,'live'); return found.handle; };
-  return {config,ctx,backend,live,hooks,events,env,state,update,calls,clock};
+  return {config,ctx,backend,live,hooks,events,env,state,update,quiet,calls,clock};
 }
 
 test('launch calls t3_thread_launch with workspaceStrategy worktree branch launch/<job> and the vl- title; never the launch subcommand; ref.extra branch/workspace come from a read',async t => {
@@ -485,13 +486,13 @@ for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash'
     // Restart before t3_thread_launch finishes: first retryPending look finds no thread yet.
     f.ctx.exec = execOrig;
     await startWithT3();
-    h.clock.advance(30_000); await settle(60);
+    h.clock.advance(30_000); await f.quiet(60);
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'mark kept after first empty look');
     // Now T3 finishes creating the thread.
     releaseLaunch();
     await launchFinished;
     assert.equal((await f.state()).threads.length, 1, 't3 thread created');
-    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settle(60); }
+    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await f.quiet(60); }
     assert.equal((await f.state()).threads[0].thread.settled, true, 't3 thread settled after restart');
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
   });
@@ -538,7 +539,7 @@ for (const how of ['cancel', 'settle'] as const) {
     await until(() => h.statuses(jobId).some(s => s.state === wanted), 't3 job ended during models');
     await until(() => modelsAborted, 'models aborted by launch signal');
     await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'pending mark cleared once backend confirms no session');
-    await settle(60);
+    await f.quiet(60);
     assert.equal((await f.calls()).filter(c => c[3] === 't3_thread_launch').length, 0, 'no t3_thread_launch behind recorded end');
     assert.equal((await f.state()).threads.length, 0);
   });
@@ -626,10 +627,10 @@ test('settle while t3_thread_launch is in flight waits up to 20s and posts a fir
   const ctrl = message(thread, REQUESTER, 'settle');
   ctrl.message.metadata = { 'launch.control': 'settle' };
   await h.push('delivery', ctrl);
-  await settle(40);
+  await f.quiet(40);
   assert.equal(h.statuses(jobId).some(s => s.state === 'succeeded'), false, 'settle waits while t3_thread_launch is in flight');
   releaseLaunch();
-  for (let n = 0; n < 20 && !h.statuses(jobId).some(s => s.state === 'succeeded'); n++) { h.clock.advance(1000); await settle(40); }
+  for (let n = 0; n < 20 && !h.statuses(jobId).some(s => s.state === 'succeeded'); n++) { h.clock.advance(1000); await f.quiet(40); }
   const terminal = h.statuses(jobId).find(s => s.state === 'succeeded');
   assert.ok(terminal, 't3 job ended as succeeded');
   assert.equal((terminal.output as Record<string, unknown>).turns, 1, 'first turn posted');
@@ -673,12 +674,12 @@ for (const stopKind of ['crash', 'stop'] as const) {
     const ctrl = message(thread, REQUESTER, 'settle');
     ctrl.message.metadata = { 'launch.control': 'settle' };
     await h.push('delivery', ctrl);
-    await settle(40);
+    await f.quiet(40);
     // Still launching in the 20s settle wait.
     assert.equal(h.inspect(l => l.job(jobId)!.state), 'launching');
     if (stopKind === 'stop') await h.daemon.stop();
     b1Dead = true; h.daemon.crash(); releaseLaunch();
-    await settle(30);
+    await f.quiet(30);
     // Restart before the remote thread appears in t3_thread_list.
     f.ctx.exec = execOrig;
     await h.restart({ backends: new Map([['t3', await f.backend()]]) });
@@ -690,7 +691,7 @@ for (const stopKind of ['crash', 'stop'] as const) {
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'pending mark stays as miss 1');
     // Now the remote thread appears within the 5-minute window: it is settled and never readopted.
     await spawnRemote();
-    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settle(40); }
+    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await f.quiet(40); }
     assert.equal((await f.state()).threads[0]?.thread.settled, true, 'late T3 thread settled');
     assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
     assert.equal(h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state)).length, 1, 'still exactly one terminal result');
@@ -737,12 +738,12 @@ test('t3 settle during t3_thread_launch + restart during 20s wait after turn 1 c
     await h.push('delivery', d); await launchEntered;
     const ctrl = message(thread, REQUESTER, 'settle');
     ctrl.message.metadata = { 'launch.control': 'settle' };
-    await h.push('delivery', ctrl); await settle(40);
+    await h.push('delivery', ctrl); await f.quiet(40);
     assert.equal(h.inspect(l => l.kv(`lane:${jobId}`).get('awaitingTurn')), '1', 'awaitingTurn persisted with ending');
-    b1Dead = true; h.daemon.crash(); releaseLaunch(); await settle(30);
+    b1Dead = true; h.daemon.crash(); releaseLaunch(); await f.quiet(30);
     f.ctx.exec = execOrig;
     await h.restart({ backends: new Map([['t3', await f.backend()]]) });
-    for (let n = 0; n < 20 && !h.statuses(jobId).some(s => s.state === 'succeeded'); n++) { h.clock.advance(1000); await settle(30); }
+    for (let n = 0; n < 20 && !h.statuses(jobId).some(s => s.state === 'succeeded'); n++) { h.clock.advance(1000); await f.quiet(30); }
     const terminal = h.statuses(jobId).find(s => s.state === 'succeeded');
     assert.ok(terminal, 'job ended as succeeded');
     assert.equal((terminal.output as Record<string, unknown>).turns, 1, 'turn 1 counted');
@@ -826,11 +827,11 @@ test('recoverFailedLaunch re-reads job state after findByTagWithRetry so an expi
   await h.push('delivery', d); await launchEntered;
   const ctrl = message(thread, REQUESTER, 'settle');
   ctrl.message.metadata = { 'launch.control': 'settle' };
-  await h.push('delivery', ctrl); await settle(40);
+  await h.push('delivery', ctrl); await f.quiet(40);
   // Launch fails while settle is waiting in its 20 s launch window; thread appears on the 6th list look.
   releaseLaunch();
-  for (let i = 0; i < 20; i++) { h.clock.advance(2_000); await settle(40); }
-  for (let i = 0; i < 20 && h.inspect(l => l.job(jobId)!.reattachPending); i++) { h.clock.advance(30_000); await settle(40); }
+  for (let i = 0; i < 20; i++) { h.clock.advance(2_000); await f.quiet(40); }
+  for (let i = 0; i < 20 && h.inspect(l => l.job(jobId)!.reattachPending); i++) { h.clock.advance(30_000); await f.quiet(40); }
   const after = await f.state();
   const job = h.inspect(l => l.job(jobId)!);
   assert.equal(delayedArgv, undefined, `late thread must be discovered (listLooks=${listLooks}, reattachPending=${job.reattachPending})`);
@@ -1031,6 +1032,6 @@ for (const how of ['settle','idle clock','cancel'] as const) for (const restart 
       if (argv.includes('t3_thread_launch')) await f.update(s => { const e=s.threads[0]; e.thread.status='completed'; e.thread.activeRunId=null; e.recentRuns[0].status='completed'; e.items=[{itemId:'final',position:1,runId:'run-1',createdBy:'agent',type:'assistant_message',text:'first result'}]; });
       return r;
     };
-    assertFirstTurnKept(await endBehindFirstTurn(h,'t3',{make:f.backend,input:{backend:'t3',preset:'good'},turnEnds:async () => {},how,restart}),how,'first result');
+    assertFirstTurnKept(await endBehindFirstTurn(h,'t3',{make:f.backend,input:{backend:'t3',preset:'good'},turnEnds:async () => {},how,restart,quiet:f.quiet}),how,'first result');
   });
 }
