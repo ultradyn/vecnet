@@ -946,13 +946,16 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   async function askFirst() {
     if (!owed || !handle || stopped || jobOver) return;
+    if (closing()) { awaitFirst(); return; } // Nothing goes out meanwhile, and with T3 and Paseo each question starts a program.
     // Asked, not read from state(), which can still say what it was when the session came. The lane does not wait for a slow answer.
     const said = await handle.activity().then(a => a.turnRunning || a.openApprovals > 0, () => undefined);
     await serial(async () => {
       if (!owed || !handle || stopped || jobOver) return;
       answered = said === undefined || missed || !pump ? undefined : answered ?? clock.now();
       const left = answered === undefined ? 5000 : Math.max(answered, pumpSince) + UNREAD_MS - clock.now();
-      if (closing() || inHand || left > 0 && clock.now() - owedSince < UNCONFIRMED_MS) { awaitFirst(Math.max(1000, left)); return; }
+      if (closing() || inHand || !said && left > 0 && clock.now() - owedSince < UNCONFIRMED_MS) {
+        awaitFirst(answered === undefined ? left : Math.max(1000, Math.min(2500, left))); return; // A turn that runs meanwhile is seen.
+      }
       const running = said ?? ['turn_running', 'waiting_approval'].includes(handle.state().kind); // It had not begun when the session came.
       if (running) ledger.tx(() => { store.delete('owed'); ledger.updateJob(jobId, { sessionKind: 'turn_running' }); });
       owed = false;

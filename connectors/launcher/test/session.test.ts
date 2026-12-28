@@ -2639,6 +2639,21 @@ test('the 10 s in which input waits for the first turn begin anew when the strea
   let fail!: () => void, calls = 0; const { s, d, sent } = await owedFirst(t, s => { const turns = s.handle.turns.bind(s.handle); s.handle.turns = async function* (after, signal) { if (++calls === 1) await new Promise((_r, reject) => { fail = () => reject(new Error('stream')); }); yield* turns(after, signal); }; });
   await seconds(s, 6); fail(); await tick(); await seconds(s, 9); assert.equal(calls, 2); assert.deepEqual(sent(), []); await seconds(s, 4); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
 });
+const busyWith = (turnRunning: boolean) => ({ turnRunning, openApprovals: 0, queuedInputs: 0, backgroundTasks: { known: 0, observable: true }, lastActivityAt: '' });
+for (const [from, to] of [[0, 8], [4, 8]]) test(`a first turn that ran only from ${from} s to ${to} s, and that the stream gives at 14 s, is waited for`, async t => {
+  let runs = false; const { s, d, sent, consumed } = await owedFirst(t, s => { runs = from === 0; s.handle.activity = async () => busyWith(runs); });
+  await seconds(s, from); runs = true; await seconds(s, to - from); runs = false; await seconds(s, 14 - to); assert.deepEqual(sent(), []);
+  await s.emit(finished('one', 'the result')); assert.deepEqual(consumed(), [['msg_launch']]); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+for (const away of [false, true]) test(`the backend is not asked for the first turn while an end waits for ${away ? 'a backend that is away' : 'one that refuses it'}`, async t => {
+  let asked = 0; const { s, sent } = await owedFirst(t, s => { s.handle.activity = async () => { if (/askFirst/.test(new Error().stack ?? '')) asked++; if (away) throw new Error('away'); return busyWith(false); }; s.handle.settle = async () => { throw new SettleUnfinished('refused'); }; });
+  await seconds(s, 2); assert.equal(asked, 1); await s.lane.settle('requested', 'settled').catch(() => {}); await seconds(s, 60); assert.equal(asked, 1); assert.deepEqual(sent(), []); // The end has questions of its own.
+});
+test('input that waits for the first turn stays when a queued cancel comes while the backend is asked, and goes out when it is not taken', async t => {
+  let slow = false; const { s, d, sent } = await owedFirst(t, s => { s.handle.activity = async () => { if (slow) await s.clock.sleep(3000); return busyWith(false); }; });
+  await seconds(s, 9); slow = true; await seconds(s, 3); const cancel = queueCancel(s); await seconds(s, 4); assert.deepEqual(sent(), []);
+  slow = false; cancel.refuse(); await seconds(s, 6); assert.deepEqual(s.statuses(), []); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
 test('input that waits for a first turn that never comes goes out behind a queued cancel that the ledger did not take', async t => {
   const { s, d, sent } = await owedFirst(t); await seconds(s, 8); const cancel = queueCancel(s); await seconds(s, 8); assert.deepEqual(sent(), []);
   cancel.refuse(); await seconds(s, 5); assert.deepEqual(s.statuses(), []); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
