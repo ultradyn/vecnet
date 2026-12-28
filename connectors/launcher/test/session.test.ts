@@ -2519,6 +2519,40 @@ test('a batch of unknown fate that a queued cancel held back is sent again once 
   const d = s.message('a task'); await s.lane.handleMessage(d).catch(() => {}); assert.ok(cancel); await seconds(s, 40); assert.equal(s.sends.length, 0);
   cancel.refuse(); await seconds(s, 40); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]);
 });
+/** The backend takes the message, and its answer is lost. A message that it has already is not taken again. */
+function loseAnswer(s: Awaited<ReturnType<typeof setup>>) {
+  const has: string[] = [], send = s.handle.send.bind(s.handle); let lost = true;
+  s.handle.send = async (input, mode) => {
+    const id = input.items[0].deliveryId, again = has.includes(id); if (!again) has.push(id);
+    const result = again ? { mode } : await send(input, mode); if (lost) { lost = false; throw new Error('the connection was lost'); } return result;
+  };
+  return has;
+}
+for (const how of ['is refused', 'cannot be stored'] as const) test(`a turn that ends behind a message of unknown fate names it, also when it ends beside a cancel that ${how}`, async t => {
+  const s = await setup(t), has = loseAnswer(s), d = s.message('a task'); await s.lane.handleMessage(d).catch(() => {});
+  const cancel = how === 'is refused' ? queueCancel(s) : undefined; let go: (() => void) | undefined, said: Promise<unknown> | undefined;
+  if (!cancel) { // It waits in the chain behind a control while the turn ends.
+    s.handle.interrupt = () => new Promise<void>(r => { go = r; }); const hold = s.message('hold'); hold.message.metadata = { 'launch.control': 'interrupt' };
+    refuseCancel(t); void s.lane.handleMessage(hold); await tick(); assert.ok(go); s.publish(finished('one', 'the result')); await tick(); said = s.lane.cancel('req').then(() => 'taken', () => 'refused'); go(); await tick();
+  } else await s.emit(finished('one', 'the result'));
+  await seconds(s, 5); if (said) assert.equal(await said, 'refused'); cancel?.refuse(); await seconds(s, 60);
+  assert.deepEqual(s.replies().filter(r => r.metadata?.['launch.turn_id']).map(r => r.metadata!['launch.consumed']), [[d.message.message_id]]);
+  const next = s.message('the next task', 'wake_idle'); await s.lane.handleMessage(next); await seconds(s, 5); assert.deepEqual(has, [d.delivery_id, next.delivery_id]); assert.deepEqual(s.statuses(), []);
+});
+for (const what of ['a message that waits', 'a message of unknown fate'] as const) test(`${what} goes out when the session comes back behind a queued cancel that is not taken and then refused`, async t => {
+  const s = await setup(t, { attach: false }), d = s.message('a task'), store = s.ledger.kv('lane:job_one');
+  s.ledger.addInput({ deliveryId: d.delivery_id, jobId: 'job_one', messageId: d.message.message_id, sender: 'req', text: 'a task', priority: 'wake', createdAt: 100 }); store.set(`plan:${d.delivery_id}`, 'buffer');
+  if (what === 'a message of unknown fate') { s.ledger.markInputs([d.delivery_id], { state: 'sending', mode: 'start', batchId: 'b1', turnSeq: 0 }); store.set('awaitingTurn', '1'); }
+  const cancel = queueCancel(s), heal = refuseCancel(t); s.lane.attach(s.handle); await tick(); await seconds(s, 3); assert.equal(s.sends.length, 0);
+  cancel.refuse(); heal(); await seconds(s, 60); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]); assert.deepEqual(s.statuses(), []);
+});
+for (const cancelled of [false, true]) test(`a settle waits for a turn that is not read yet${cancelled ? ', also a minute behind a queued cancel that waited for it and was refused' : ''}`, async t => {
+  const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('awaitingTurn', '1');
+  const cancel = cancelled ? queueCancel(s) : undefined; s.lane.attach(s.handle); await seconds(s, 3); cancel?.refuse();
+  await seconds(s, 60); assert.equal(store.get('cancel'), undefined); assert.deepEqual(s.statuses(), []);
+  const over = s.lane.settle('requested', 'settled').catch(() => {}); await seconds(s, 3); assert.deepEqual(s.statuses(), []);
+  await s.emit(finished('one', 'the result')); await seconds(s, 5); await over; assert.deepEqual(results(s), ['the result']); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]);
+});
 test('a session that exits behind a queued cancel which the ledger did not take still ends its job, with the exit', async t => {
   const s = await setup(t, { kind: 'turn_running' }), cancel = queueCancel(s), heal = refuseCancel(t);
   await s.emit({ type: 'process_exited', at: 'now', code: 1, resumable: false }); assert.deepEqual(s.statuses(), []);

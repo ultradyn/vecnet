@@ -246,10 +246,12 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   const hasCancel = () => cancelling > 0 || store.get('cancel') !== undefined || queuedCancel();
   /** Nothing goes to the agent any more: the job is cancelled, or its end has begun. */
   const closing = () => hasCancel() || begun() !== undefined;
-  /** closing(), for what is held back and has nobody to take it up again: a cancel that is only queued can still be refused, without a word to the lane. */
+  /** closing(), and it stays so. A cancel that is not stored can still be refused, and one that is only queued without a word to the lane. */
+  const certain = () => store.get('cancel') !== undefined || begun() !== undefined;
+  /** closing(), for what is held back and has nobody to take it up again. */
   function heldBack(): boolean {
     if (!closing()) return false;
-    if (!cancelling && store.get('cancel') === undefined && begun() === undefined) scheduleRecovery();
+    if (!certain()) scheduleRecovery();
     return true;
   }
   /** The process has exited for good, and the stream has yet to say so. Not for a session that somebody settled: T3 reports no exit
@@ -852,7 +854,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (stopped || job().state === 'ended') return;
     if (ev.type === 'turn_finished') {
       // What was sent while the text waited is for a later turn. Once nothing is sent any more, nobody asks what became of the batch.
-      if (!upload && uncertain() && !store.get(`turn:${hash(ev.turnId)}`) && !closing() && !exited()) {
+      if (!upload && uncertain() && !store.get(`turn:${hash(ev.turnId)}`) && !certain() && !exited()) {
         // The completion may have consumed the uncertain batch. Hold it,
         // unprocessed, until reconcile restores that batch to `sent`.
         held = true;
@@ -1078,7 +1080,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (stopped) return;
     cancelRetry?.cancel(); cancelRetry = undefined;
     try {
-      if (job().state === 'ended' || !closing()) return;
+      if (job().state === 'ended') return;
+      if (!closing()) { unreadUntil = undefined; return; } // The cancel that waited was refused. The next end has its own 10 s.
       adopt();
       const over = begun()?.result !== undefined;
       const cancelled = hasCancel();
@@ -1175,7 +1178,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     adopt();
     // A cancel or an end recorded before a restart (or a failed attempt) goes first.
     // Its tries can take long, and a turn can end meanwhile.
-    if (closing()) { await endNow(); startPump(); return; }
+    if (closing()) { await endNow(); if (!jobOver && !certain()) scheduleRecovery(); startPump(); return; }
     await reconcile();
   }
   const noActivity = (): ActivityReport => ({ turnRunning: false, openApprovals: 0, queuedInputs: 0, backgroundTasks: { known: 0, observable: false }, lastActivityAt: new Date(job().lastActivityAt).toISOString() });
