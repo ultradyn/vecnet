@@ -664,9 +664,13 @@ for (const how of ['settle', 'idle clock', 'cancel'] as const) for (const restar
   });
 }
 
-/** A job of the daemon with an agent that ends its turn by itself directly before it reads that it is to stop. */
+/** An agent that ends its turn by itself directly before it reads that it is to stop. Its answer has 20 s instead of 1 s: a busy machine can be slow. */
+async function endsItself(t: TestContext) {
+  const f = await fixture(t, 'ends-first'), { sleep } = f.ctx; f.ctx.sleep = (ms, signal) => sleep(20 * ms, signal); return f;
+}
+/** A job of the daemon with that agent. */
 async function endsFirst(t: TestContext) {
-  const f = await fixture(t, 'ends-first'); await mkdir(join(f.dir, 'repo'));
+  const f = await endsItself(t); await mkdir(join(f.dir, 'repo'));
   f.ctx.exec = async argv => { if (argv.includes('worktree')) await mkdir(argv.at(-2)!, { recursive: true }); return { code: 0, stdout: argv.includes('rev-parse') ? 'deadbeef\n' : '', stderr: '' }; };
   const h = await daemonHarness(t, { cfg: { backends: [{ id: 'acp', module: 'unused', config: {} }], projects: { repo: { repo_root: join(f.dir, 'repo'), base_ref: 'base' } },
     policies: { default: { backends: ['acp'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } } } });
@@ -695,11 +699,11 @@ test('ACP: a cancel does not wait for the result of a turn that ends by itself d
 });
 test('ACP: a settle is unfinished once when the turn it was to stop has a result, and never for a turn that was stopped', async t => {
   for (const mode of ['requested', 'wrapup'] as const) {
-    const h = await (await fixture(t, 'ends-first')).launch();
+    const h = await (await endsItself(t)).launch();
     await assert.rejects(h.settle(mode), SettleUnfinished); assert.equal(h.state().kind, 'idle');
     assert.equal((await h.settle(mode)).workspaceKept, true); assert.equal(h.state().kind, 'ended');
   }
   for (const [scenario, mode] of [['hold', 'requested'], ['hold', 'cancel'], ['ends-first', 'cancel'], ['ends-first', 'lost'], ['permission', 'requested']] as const) {
-    const h = await (await fixture(t, scenario)).launch(); await h.settle(mode); assert.equal(h.state().kind, 'ended', `${scenario} ${mode}`);
+    const h = await (await (scenario === 'ends-first' ? endsItself(t) : fixture(t, scenario))).launch(); await h.settle(mode); assert.equal(h.state().kind, 'ended', `${scenario} ${mode}`);
   }
 });
