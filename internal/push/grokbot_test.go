@@ -646,8 +646,7 @@ func TestGrokbotOutcomes(t *testing.T) {
 	})
 	t.Run("network error retries", func(t *testing.T) {
 		f := setup(t, nil)
-		f.addGrokbot(started)
-		f.rcv.srv.Close()
+		f.addGrokbot(dropped)
 		dly := f.send(f.aSec, f.msg("wake")).Deliveries[0].DeliveryID
 		f.step()
 		if r := f.row(dly); r.State != "queued" || r.Attempt != 1 || r.LastStatus != nil {
@@ -918,8 +917,7 @@ func TestGrokbotBudgetCountsRunsNotAttempts(t *testing.T) {
 	})
 	t.Run("network error may have started one", func(t *testing.T) {
 		f := setup(t, nil)
-		f.addGrokbot(started)
-		f.rcv.srv.Close()
+		f.addGrokbot(dropped)
 		f.send(f.aSec, f.msg("wake"))
 		f.step()
 		if got := f.routeRuns(); got != 1 {
