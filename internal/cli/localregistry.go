@@ -375,7 +375,8 @@ func (a *app) localProjectIdentity() (localProject, error) {
 		return localProject{}, usageErr("inventory project must be an existing directory")
 	}
 	p := localProject{Root: dir, Directory: dir, Artifacts: []localArtifact{}}
-	ctx, cancel := context.WithTimeout(a.localRegistryContext(), localGitProbeBudget)
+	caller := a.localRegistryContext()
+	ctx, cancel := context.WithTimeout(caller, localGitProbeBudget)
 	defer cancel()
 	cmd := gitProbe(ctx, "-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir")
 	// A caller's GIT_DIR/GIT_WORK_TREE must not redirect inventory discovery; its
@@ -404,8 +405,10 @@ func (a *app) localProjectIdentity() (localProject, error) {
 		if err != nil {
 			return p, err
 		}
-	} else if ctx.Err() != nil {
-		return p, fmt.Errorf("local project Git discovery: %w", ctx.Err())
+	} else if err := caller.Err(); err != nil {
+		return p, fmt.Errorf("local project Git discovery: %w", err)
+	} else if err := ctx.Err(); err != nil {
+		return p, fmt.Errorf("git did not answer within %s in %s (%w), perhaps because the machine is busy; run the command again", localGitProbeBudget, dir, err)
 	} // Non-Git directories also work without git installed.
 	return p, nil
 }
