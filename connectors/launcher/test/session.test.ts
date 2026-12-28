@@ -2649,6 +2649,10 @@ for (const away of [false, true]) test(`the backend is not asked for the first t
   let asked = 0; const { s, sent } = await owedFirst(t, s => { s.handle.activity = async () => { if (/askFirst/.test(new Error().stack ?? '')) asked++; if (away) throw new Error('away'); return busyWith(false); }; s.handle.settle = async () => { throw new SettleUnfinished('refused'); }; });
   await seconds(s, 2); assert.equal(asked, 1); await s.lane.settle('requested', 'settled').catch(() => {}); await seconds(s, 60); assert.equal(asked, 1); assert.deepEqual(sent(), []); // The end has questions of its own.
 });
+test('a backend that is away is asked for the first turn every 5 s', async t => {
+  let asked = 0; const { s } = await owedFirst(t, s => { s.handle.activity = async () => { asked++; throw new Error('away'); }; });
+  await seconds(s, 61); assert.equal(asked, 13);
+});
 test('input that waits for the first turn stays when a queued cancel comes while the backend is asked, and goes out when it is not taken', async t => {
   let slow = false; const { s, d, sent } = await owedFirst(t, s => { s.handle.activity = async () => { if (slow) await s.clock.sleep(3000); return busyWith(false); }; });
   await seconds(s, 9); slow = true; await seconds(s, 3); const cancel = queueCancel(s); await seconds(s, 4); assert.deepEqual(sent(), []);
