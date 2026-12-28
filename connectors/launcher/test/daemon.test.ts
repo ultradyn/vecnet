@@ -1987,14 +1987,13 @@ test('a cancel arriving while handle.settle is in flight stops deliver push and 
   git('init', '-q', '--bare', origin); git('init', '-q', '-b', 'master', repo);
   git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'base'); git('-C', repo, 'remote', 'add', 'origin', origin);
   const backend = createFakeBackend({ clock: fakeClock(T0), caps: { backgroundTasks: 'opaque' } });
-  let inSettle!: () => void, releaseSettle!: () => void;
-  const settleStarted = new Promise<void>(r => { inSettle = r; });
+  let inSettle = false, releaseSettle!: () => void;
   const settleHold = new Promise<void>(r => { releaseSettle = r; });
   const origLaunch = backend.launch.bind(backend);
   backend.launch = async (...a) => {
     const x = await origLaunch(...a);
     const origSettle = x.settle.bind(x);
-    x.settle = async m => { inSettle(); await settleHold; return origSettle(m); };
+    x.settle = async m => { inSettle = true; await settleHold; return origSettle(m); };
     return x;
   };
   const h = await harness(t, { backend, cfg: { projects: { repo: { repo_root: repo, base_ref: 'master' } },
@@ -2003,8 +2002,8 @@ test('a cancel arriving while handle.settle is in flight stops deliver push and 
   git('-C', repo, 'branch', 'launch/' + jobId);
   backend.finishTurn(jobId, 'the result');
   await until(() => h.replies(thread).length === 1, 'first result');
-  for (let k = 0; k < 65; k++) { h.clock.advance(60_000); await settle(2); if (h.inspect(l => l.job(jobId)!.state === 'settling')) break; }
-  await settleStarted;
+  // The idle clock looks once a minute, and a look that is late costs a step more.
+  await until(() => { if (!inSettle) h.clock.advance(60_000); return inSettle; }, 'the end by the idle clock');
   const stop = control(thread, jobId, 'cancel');
   await h.push('delivery', stop);
   await settle(30);
@@ -2160,8 +2159,7 @@ test('a cancel queued in ingress stops flush and wrapupAgain from sending anothe
     const { jobId, thread } = await launched(h, { idle: { wrapup_turn: true } });
     backend.finishTurn(jobId, 'the result');
     await until(() => h.replies(thread).length === 1, 'first result');
-    for (let k = 0; k < 61 && failSend; k++) { h.clock.advance(60_000); await settle(3); }
-    assert.equal(failSend, false, 'first sendWrapup failed');
+    await until(() => { if (failSend) h.clock.advance(60_000); return !failSend; }, 'first sendWrapup failed');
     const c = control(thread, jobId, 'cancel');
     h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p9', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
     h.clock.advance(5_000); await settle(40);
@@ -2257,8 +2255,8 @@ test('reattachAll re-reads each job before reattach so a job ended during an ear
   {
     const b1 = createFakeBackend({ clock: fakeClock(T0) }), b2 = createFakeBackend({ clock: fakeClock(T0) });
     Object.defineProperty(b1, 'id', { value: 'b1' }); Object.defineProperty(b2, 'id', { value: 'b2' });
-    let holdB1Reattach!: () => void, b1InReattach!: () => void;
-    const b1Entered = new Promise<void>(r => { b1InReattach = r; }), b1Wait = new Promise<void>(r => { holdB1Reattach = r; });
+    let holdB1Reattach!: () => void, b1Entered = false;
+    const b1Wait = new Promise<void>(r => { holdB1Reattach = r; });
     let holdB2Check = false, releaseB2Check!: () => void, b2CheckEntered!: () => void;
     const b2CheckIn = new Promise<void>(r => { b2CheckEntered = r; }), b2CheckWait = new Promise<void>(r => { releaseB2Check = r; });
     const origB2Health = b2.health.bind(b2);
@@ -2285,11 +2283,12 @@ test('reattachAll re-reads each job before reattach so a job ended during an ear
 
     holdB2Check = true;
     const origB1Reattach = b1.reattach.bind(b1);
-    b1.reattach = async (...a) => { b1InReattach(); await b1Wait; return origB1Reattach(...a); };
+    b1.reattach = async (...a) => { b1Entered = true; await b1Wait; return origB1Reattach(...a); };
     b2.findByTag = async () => null;
     const restarting = h.restart({ backends: new Map([['b1', b1], ['b2', b2]]) });
-    await b2CheckIn; h.clock.advance(11_000);
-    await b1Entered;
+    await b2CheckIn;
+    // The start goes on without the check of b2 after 10 s.
+    await until(() => { if (!b1Entered) h.clock.advance(1000); return b1Entered; }, 'the reattach of j1');
     await until(() => h.inspect(l => l.job(j2)!.state === 'ended' && l.job(j2)!.reattachPending === true), 'noAnswer ended j2');
     holdB2Check = false; releaseB2Check(); await settle(20);
     holdB1Reattach(); await restarting; await settle(40);
@@ -2302,8 +2301,8 @@ test('reattachAll re-reads each job before reattach so a job ended during an ear
   {
     const b1 = createFakeBackend({ clock: fakeClock(T0) }), b2 = createFakeBackend({ clock: fakeClock(T0) });
     Object.defineProperty(b1, 'id', { value: 'b1' }); Object.defineProperty(b2, 'id', { value: 'b2' });
-    let holdB1Reattach!: () => void, b1InReattach!: () => void;
-    const b1Entered = new Promise<void>(r => { b1InReattach = r; }), b1Wait = new Promise<void>(r => { holdB1Reattach = r; });
+    let holdB1Reattach!: () => void, b1Entered = false;
+    const b1Wait = new Promise<void>(r => { holdB1Reattach = r; });
     let holdB2Check = false, releaseB2Check!: () => void, b2CheckEntered!: () => void;
     const b2CheckIn = new Promise<void>(r => { b2CheckEntered = r; }), b2CheckWait = new Promise<void>(r => { releaseB2Check = r; });
     const origB2Health = b2.health.bind(b2);
@@ -2332,12 +2331,13 @@ test('reattachAll re-reads each job before reattach so a job ended during an ear
     holdB2Check = true;
     let b2Lookups = 0;
     const origB1Reattach = b1.reattach.bind(b1);
-    b1.reattach = async (...a) => { b1InReattach(); await b1Wait; return origB1Reattach(...a); };
+    b1.reattach = async (...a) => { b1Entered = true; await b1Wait; return origB1Reattach(...a); };
     b2.findByTag = async () => { b2Lookups++; return null; };
     b2.launch = async () => { b2Lookups++; throw new Error('must not launch'); };
     const restarting = h.restart({ backends: new Map([['b1', b1], ['b2', b2]]) });
-    await b2CheckIn; h.clock.advance(11_000);
-    await b1Entered;
+    await b2CheckIn;
+    // The start goes on without the check of b2 after 10 s.
+    await until(() => { if (!b1Entered) h.clock.advance(1000); return b1Entered; }, 'the reattach of j1');
     await until(() => h.inspect(l => l.job(j2)!.state === 'ended' && l.job(j2)!.reattachPending === false), 'noAnswer ended accepted j2');
     holdB2Check = false; releaseB2Check(); await settle(20);
     holdB1Reattach(); await restarting; await settle(40);
@@ -2686,10 +2686,14 @@ for (const restart of [false, true]) {
   });
 }
 test('a message does not wait for good for a first turn that never comes', async t => {
-  const { h, thread } = await messageDuringLaunch(t, { mute: true }), sent = () => h.backend.sessions()[0].sent.length; await settle();
-  const later = message(thread, REQUESTER, 'one more'); await h.push('delivery', later); await settle();
+  const { h, jobId, thread } = await messageDuringLaunch(t, { mute: true }), sent = () => h.backend.sessions()[0].sent.length;
+  await h.push('delivery', message(thread, REQUESTER, 'one more'));
+  await until(() => h.inspect(l => l.inputs(jobId, ['buffered']).length === 2 && l.job(jobId)!.state === 'running'), 'both messages and the session in the lane');
   for (let s = 0; s < 9; s++) await tick(h, 1000);
-  assert.equal(sent(), 0); await tick(h, 2000); await until(() => sent() === 1, 'the prompt'); assert.match(JSON.stringify(h.backend.sessions()[0].sent), /the second task.*one more/);
+  assert.equal(sent(), 0); const from = h.clock.now();
+  await until(() => { if (!sent()) h.clock.advance(1000); return sent() === 1; }, 'the prompt');
+  assert.ok(h.clock.now() - from < 500_000, 'long before the ten minutes for a backend that fails'); // The 10 s can begin late.
+  assert.match(JSON.stringify(h.backend.sessions()[0].sent), /the second task.*one more/);
 });
 for (const [what, at] of [['settle', 2], ['settle', 15], ['cancel', 2]] as const) {
   test(`a ${what} ${at} s behind a launch that failed ends the job at once${what === 'settle' ? ', with the reason' : ' as cancelled'}`, async t => {

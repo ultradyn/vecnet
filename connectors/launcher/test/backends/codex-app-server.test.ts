@@ -3467,6 +3467,8 @@ test('settle during turn/start gives up after 20s and marks pending, while a can
     await h.push('delivery', first);
     await hold.received;
     await askEnd(s, 'settle', { jobId, thread });
+    // The lane stores the end and starts its 20 s in one go. Before that the clock must not move.
+    await until(() => h.inspect(l => l.kv(`lane:${jobId}`).get('ending')) !== undefined, 'the settle that waits for the launch');
     h.clock.advance(19_000); await settle(30);
     assert.equal(h.statuses(jobId).some(x => x.state === 'succeeded'), false, 'still waiting before 20s');
     h.clock.advance(1_000);
