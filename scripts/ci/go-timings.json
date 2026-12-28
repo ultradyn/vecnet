@@ -2115,7 +2115,8 @@
         "TestTrustText": 0.01,
         "TestUnknownKindErrorsNameAllowedValues": 0.37,
         "TestWaiterOfAnotherVersion": 0.29,
-        "TestDurableWritersFlushBeforeTheyPublish": 0.05
+        "TestInstallAdviceOfAPrerelease": 0.01,
+        "TestLocalProjectIdentityIsWhatGitSays": 0.2
       },
       "github.com/XertroV/vecnet/internal/httpapi": {
         "TestDrainInterruptsBackpressuredSend": 1,
@@ -4050,8 +4051,7 @@
         "TestHubUnitPath": 0.22,
         "TestPreviewHub": 0.01,
         "TestRemoveHub": 0.01,
-        "TestRestartHub": 0.01,
-        "TestRuntimeWritersFlushBeforeTheyPublish": 0.05
+        "TestRestartHub": 0.01
       },
       "github.com/XertroV/vecnet/internal/blobclient": {
         "TestDirectTransportErrorsAreNotHubErrors": 0.01,
@@ -4175,8 +4175,7 @@
         "TestMkdirTempCreatesPrivateUniqueDirectories": 0.01,
         "TestHomePrecedence": 0.01,
         "TestReplaceIfAsksCheck": 0.03,
-        "TestReplaceIfLimitCountsTheCheck": 0.01,
-        "TestFlushesReachTheDiskByDefault": 0.05
+        "TestReplaceIfLimitCountsTheCheck": 0.01
       },
       "github.com/XertroV/vecnet/internal/eventpayload": {
         "TestExactCompositionNestedEscapedAndLegacyBytes": 0.14,
@@ -4525,7 +4524,8 @@
         "TestVerifyFiles": 0.06,
         "TestVerifyFilesClosesFiles": 0.01,
         "TestVerifyFilesEndsWithItsContext": 0.01,
-        "TestWholePackageIsNotRenamedOver": 0.01
+        "TestWholePackageIsNotRenamedOver": 0.01,
+        "TestPrerelease": 0.01
       },
       "github.com/XertroV/vecnet/cmd/vecnet": {
         "TestHTTP2PingsReplaceDeadConnection": 4.42,
@@ -4955,7 +4955,7 @@
         "TestLauncherWindowsManagedRepairPreservesServiceIntent": 11.63,
         "TestLauncherWindowsRepairPendingDriftManifest": 5.25,
         "TestBlobTransfersResponseBodyFailures": 7.45,
-        "TestAutomaticEnrollmentWaitsForNextConnectorStatus": 1.5,
+        "TestAutomaticEnrollmentWaitsForNextConnectorStatus": 0.44,
         "TestWatchRestartGraceNoFallback": 4.16,
         "TestCodexVerifyAuthenticatesWithoutDelivery": 0.18,
         "TestHookMCPNameInvalidFallsBack": 0.14,
@@ -4981,7 +4981,7 @@
         "TestInboxStripsTerminalControls": 0.38,
         "TestHookTwoSessionsVecnetProfile": 0.48,
         "TestHubURLBoundaries": 1.25,
-        "TestLocalRegistryGitWorktreesAndSubdirectories": 0.71,
+        "TestLocalRegistryGitWorktreesAndSubdirectories": 2.87,
         "TestHookVecnetProfile": 0.17,
         "TestGuideNamesMCPTools": 0.01,
         "TestReceivedEnrolRelocation": 0.79,
@@ -5599,7 +5599,7 @@
         "TestClaudeCanaryNeverClearsOptOut": 0.18,
         "TestHookInstallPiRefusals": 0.74,
         "TestClaudeSetupReplacementProfileStaysUntouched": 0.5,
-        "TestHookAgyPipeOutputCapped": 0.66,
+        "TestHookAgyPipeOutputCapped": 2.651,
         "TestHookInstallAgyIdempotent": 1.58,
         "TestHookPiNeverRegistersClaude": 0.06,
         "TestClaudeStatusDisableEnableLeavesLegacy": 0.54,
@@ -5612,7 +5612,7 @@
         "TestHookAgyForeignNoticeIsSystemMessage": 0.07,
         "TestHookInstallAgyMCPWriteFailureNamesBothPaths": 0.46,
         "TestInboxNoDisplayProofMachineRead": 0.3,
-        "TestHookInstallAgyWorktreeOwnInstall": 1.1,
+        "TestHookInstallAgyWorktreeOwnInstall": 4.135,
         "TestHookInstallPiExtensionShutdownDrain": 0.01,
         "TestInboxCursorRefusalStderr": 0.25,
         "TestMonitorLineHubNoticeWholeTextNeverCut": 0.01,
@@ -6181,7 +6181,7 @@
         "TestLauncherWindowsRepairSupersedesAFailedUpgrade": 6.78,
         "TestLauncherWindowsRepairTakesOverWhetherTheTaskIsEnabled": 4.64,
         "TestLauncherWindowsStatusAndDrainWithARealNode": 0.65,
-        "TestLocalDigestCacheKeepsSeveralExecutables": 0.87,
+        "TestLocalDigestCacheKeepsSeveralExecutables": 2.366,
         "TestLocalDigestCacheMissesReplacedExecutable": 0.46,
         "TestLocalDigestEntryRoundTrip": 0.01,
         "TestLocalDigestIdentityTellsFilesApart": 0.01,
@@ -6309,7 +6309,7 @@
         "TestAgentAddWriteErrCommandsWorkAsPrinted": 2.04,
         "TestWatchMonitorPaceRealWallClockLockContention": 2.08,
         "TestWatchMonitorPaceClockSetBack": 0.01,
-        "TestWatchMonitorPaceRandomDelaysBothSimModes": 4,
+        "TestWatchMonitorPaceRandomDelaysBothSimModes": 10.884,
         "TestHookPollFiredTimerCountsAsLate": 0.04,
         "TestHookAppServerFirstRunPurgedCursor": 0.92,
         "TestHookAppServerCutReplayStopsUnderCoarseClock": 3.18,
@@ -6367,7 +6367,7 @@
         "TestLauncherWindowsFailedRestartWhileActiveKeepsRestarting": 18.21,
         "TestLauncherWindowsInstallSurvivesLateRegistration": 2.08,
         "TestLauncherWindowsRepairPrunesStaleTempFiles": 5.11,
-        "TestLauncherWindowsRepairStatusOmitsActiveLauncherNotes": 8.17,
+        "TestLauncherWindowsRepairStatusOmitsActiveLauncherNotes": 17.38,
         "TestLauncherWindowsSchedulerComparesXMLNotState": 0.66,
         "TestLauncherWindowsSchedulerInspectReportsWaiting": 0.19,
         "TestMCPExpiredCallerExpiresAt": 0.35,
@@ -6382,7 +6382,8 @@
         "TestWindowsHookPipeWaitingReader": 0.06,
         "TestSlowGitDiscoveryAsksForAnotherTry": 0.014,
         "TestLauncherFixtureRemovalWaitsForABusyFile": 2.721,
-        "TestDurableWritersFlushBeforeTheyPublish": 0.1
+        "TestLauncherWindowsSchedulerAnswer": 0.01,
+        "TestLocalProjectIdentityIsWhatGitSays": 4.0
       },
       "github.com/XertroV/vecnet/internal/hub": {
         "TestHistoryGCImplicitLoopParent": 1.93,
@@ -6390,7 +6391,7 @@
         "TestHistoryRetentionDependenciesAndArchiveStopsNextSlice": 0.83,
         "TestCreatePeerOnlyPrincipals": 0.08,
         "TestGrokTTLProvenanceMatrix": 1.8,
-        "TestRetentionOneRowSliceIndependentOfPolicyHistory": 10.0,
+        "TestRetentionOneRowSliceIndependentOfPolicyHistory": 16.99,
         "TestBackfillCapacityWALLocksAndFull": 2.57,
         "TestHandledUntouchedAndLegacyControls": 0.52,
         "TestBackfillBudgetsDryRunAndCancellation": 0.31,
@@ -7024,7 +7025,7 @@
         "TestPruneLocalReactionOps": 0.79,
         "TestPruneLocalRecords": 0.05,
         "TestPruneLocalRefusesMainHub": 0.03,
-        "TestPruneLocalSendInBetween": 1.22,
+        "TestPruneLocalSendInBetween": 3.005,
         "TestPruneLocalThreadInUse": 0.04
       },
       "github.com/XertroV/vecnet/internal/localruntime": {
@@ -7086,8 +7087,7 @@
         "TestWindowsScheduledTaskStartsDeliveryAgain": 11.62,
         "TestWindowsScriptsImportTheirCommands": 16.63,
         "TestWindowsTaskSchedulerWithoutAnAnswer": 0.01,
-        "TestWindowsFindExecutableRelativePathHint": 0.02,
-        "TestRuntimeWritersFlushBeforeTheyPublish": 0.1
+        "TestWindowsFindExecutableRelativePathHint": 0.02
       },
       "github.com/XertroV/vecnet/internal/blob": {
         "TestR2HeadDownloadPersistedGrant": 0.26,
@@ -7245,7 +7245,7 @@
         "TestCompactionBoundedReclaimAndDiskPressure": 1.14,
         "TestCompactionMigrationsFreshAndUpgradeFromMaster0026": 1.03,
         "TestMigration0007KeepsRoutes": 0.3,
-        "TestReadSnapshotDeferredConsistentDuringDelete": 0.56,
+        "TestReadSnapshotDeferredConsistentDuringDelete": 2.182,
         "TestOpenMigratesAndIsIdempotent": 0.6,
         "TestMessageReplacementGuardCutoverAndIdenticalBytes": 0.2,
         "TestCompactionPhysicalPageCapAcrossPointerMaps": 1.53,
@@ -7707,7 +7707,7 @@
         "TestUpdateCheckIntervalFlag": 0.01,
         "TestVersionFlag": 0.01,
         "TestUpdateCheckDisabledMakesNoRequests": 0.41,
-        "TestStopSignalDuringRestartDrainExits": 0.8,
+        "TestStopSignalDuringRestartDrainExits": 2.49,
         "TestUpdateCheckEnabledReportsLatest": 0.48,
         "TestEphemeralListenNotOneClick": 0.42,
         "TestOneClickUpdateDrainsAndRequestsRestart": 0.94,
@@ -8426,7 +8426,7 @@
         "TestAbandonedFetchesKeepTheirSlots": 0.46,
         "TestShutdownBeforeFirstFetchEndsIt": 0.26,
         "TestOneFetchForEachClient": 0.05,
-        "TestLinkCodeLockoutOutlastsTheWriteLock": 10.1,
+        "TestLinkCodeLockoutOutlastsTheWriteLock": 10.355,
         "TestShutdownLetsAWaitedFetchFinish": 0.55,
         "TestOnlySpentGrantsAuditedAsReuse": 0.33,
         "TestAbandonedAuthorizeKeepsClientKnown": 0.31,
@@ -8754,7 +8754,7 @@
         "TestReplaceWaitsForReader": 0.03,
         "TestReplaceIfAsksCheck": 0.06,
         "TestSharedKernelLock": 0.06,
-        "TestFlushesReachTheDiskByDefault": 0.1
+        "TestNewObjectsArePrivateBelowAnOpenParent": 0.1
       },
       "github.com/XertroV/vecnet/internal/hubid": {
         "TestNoticeBytesGolden": 0.01,
@@ -9020,7 +9020,8 @@
         "TestVerifyFiles": 0.2,
         "TestVerifyFilesClosesFiles": 0.13,
         "TestVerifyFilesEndsWithItsContext": 0.01,
-        "TestWholePackageIsNotRenamedOver": 0.01
+        "TestWholePackageIsNotRenamedOver": 0.01,
+        "TestPrerelease": 0.01
       },
       "github.com/XertroV/vecnet/cmd/vecnet": {
         "TestHTTP2PingsReplaceDeadConnection": 4.43,
@@ -11239,6 +11240,68 @@
       "windows": {
         "added": 3
       }
+    },
+    {
+      "rule": "Windows roots without a hint take the maximum complete PASS time of this run; a hint is raised to it when that is more than twice the hint and 2 s; the hints that were estimates are replaced by it; times include parallel subtests; tests that no longer exist are dropped; no other field changed",
+      "windows": {
+        "added": 0,
+        "raised": 9,
+        "reset": 3
+      },
+      "dropped": [
+        "TestDurableWritersFlushBeforeTheyPublish",
+        "TestFlushesReachTheDiskByDefault",
+        "TestRuntimeWritersFlushBeforeTheyPublish"
+      ],
+      "sources": [
+        {
+          "sha": "012881977ecc6c9abfe6d8693099f70e059808bf",
+          "run": 52322201065,
+          "attempt": 1,
+          "logs": [
+            {
+              "id": 161820482457,
+              "name": "test-go-windows-arm (0)",
+              "sha256": "9acd569c8f21e6fd45098e68efd6901747a43678abfef639fe6a657b238b2f78"
+            },
+            {
+              "id": 161820482525,
+              "name": "test-go-windows-arm (1)",
+              "sha256": "1fd20b7221eedd009ca4b3f654f8418b4600d158e391843257057726fafc3262"
+            },
+            {
+              "id": 161820482694,
+              "name": "test-go-windows-arm (2)",
+              "sha256": "2f085ac828b17e9e5e6fa2ced952c1973745f5da01f99bb7a9ba8390fbd57e49"
+            },
+            {
+              "id": 161820482661,
+              "name": "test-go-windows-arm (3)",
+              "sha256": "2a9480ab6a097d68e3510aee83f9473183a040cf85d372e0198630f7057f1e90"
+            },
+            {
+              "id": 161820445219,
+              "name": "test-go-windows-x64 (0)",
+              "sha256": "b646deb64ff155b86d1f0cd02eb171b94eec467daecfc1bce69bd80eb9f006fe"
+            },
+            {
+              "id": 161820445234,
+              "name": "test-go-windows-x64 (1)",
+              "sha256": "9a4d7409835432bb0d71dad86b7c97f0d35113de0874e6ede60d6d9ff47cb3e3"
+            },
+            {
+              "id": 161820445271,
+              "name": "test-go-windows-x64 (2)",
+              "sha256": "5931203ef7d651c656c46184c4f654f316194d3033370975ae21aee15812bde7"
+            },
+            {
+              "id": 161820445129,
+              "name": "test-go-windows-x64 (3)",
+              "sha256": "9a47ae276a076c3cf0cb29d24f8d4d0044a1f024051f75af23be6271fb1894db"
+            }
+          ]
+        }
+      ]
     }
   ]
 }
