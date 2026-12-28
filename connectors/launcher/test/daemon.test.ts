@@ -2,7 +2,7 @@ import { writePrivate, makePublicReadable, removeTree, symlinkSync } from './fix
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import childProcess, { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -2508,6 +2508,52 @@ process.exit(r.status ?? 1);
       assert.equal((terminal?.output as Record<string, unknown>)?.pushed, true);
     } finally { process.env.PATH = origPath; }
   }
+});
+
+/** Settles a job whose git push hangs until its limit of 300 s, and returns how the job ended and which calls of git went to the origin.
+ * `there`: what the origin has at the branch of the job by then. `push` and `look`: what git push and the git ls-remote behind it do instead. */
+async function pushCutOff(t: TestContext, o: { there: 'the head' | 'an older commit' | 'nothing'; push?: 'cannot start'; look?: 'hangs' | 'fails'; cancel?: 'push' | 'ls-remote' }) {
+  const root = mkdtempSync(join(tmpdir(), 'launcher-push-')), bare = join(root, 'origin.git'), repo = join(root, 'repo'), go = join(root, 'go'); t.after(() => removeTree(root));
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q', '--bare', bare); git('init', '-q', '-b', 'master', repo); git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'base'); git('-C', repo, 'remote', 'add', 'origin', bare);
+  const h = await harness(t, { cfg: { projects: { repo: { repo_root: repo, base_ref: 'master' } } } }), { jobId, thread } = await launched(h, { deliver: { push_branch: true } }), branch = `launch/${jobId}`;
+  h.inspect(l => l.updateJob(jobId, { workspace: repo, branch })); git('-C', repo, 'checkout', '-q', '-b', branch); git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'work');
+  // git ls-remote names this branch too when it is asked for that of the job.
+  git('-C', repo, 'push', '-q', bare, `${branch}:refs/heads/other/refs/heads/${branch}`);
+  if (o.there !== 'nothing') git('-C', repo, 'push', '-q', bare, `${o.there === 'the head' ? branch : 'master'}:refs/heads/${branch}`);
+  const { spawn } = childProcess, calls: string[] = [], children: childProcess.ChildProcess[] = [], patch = (fn: typeof spawn) => { childProcess.spawn = fn; syncBuiltinESMExports(); };
+  t.after(() => { patch(spawn); for (const child of children) child.kill('SIGKILL'); });
+  patch(((file: string, args: string[], opts: childProcess.SpawnOptions) => {
+    const what = ['push', 'ls-remote'].find(name => args.includes(name)); if (!what) return spawn(file, args, opts);
+    calls.push(what); if (what === 'push' && o.push) return spawn(join(root, 'missing'), args, opts);
+    if (what === 'ls-remote' && !o.look && o.cancel !== what) return spawn(file, args, opts);
+    // Hangs, or answers once `go` is there.
+    const answer = what === 'push' || o.look ? '' : execFileSync(file, args, { encoding: 'utf8' });
+    const child = spawn(process.execPath, ['-e', what === 'ls-remote' && o.look === 'fails' ? 'process.exit(128)' :
+      `setInterval(() => { if (require('node:fs').existsSync(${JSON.stringify(go)})) process.stdout.write(${JSON.stringify(answer)}, () => process.exit()); }, 10)`], opts);
+    children.push(child); return child;
+  }) as typeof spawn);
+  const called = (what: string) => until(() => calls.includes(what), `git ${what}`, GIT_MS), stop = async () => { await h.push('delivery', control(thread, jobId, 'cancel')); await settle(); };
+  void h.push('delivery', control(thread, jobId, 'settle')).catch(() => {}); await called('push');
+  if (o.cancel === 'push') await stop();
+  if (!o.push) h.clock.advance(300_000);
+  if (o.cancel === 'ls-remote') { await called('ls-remote'); await stop(); writeFileSync(go, ''); }
+  if (o.look === 'hangs') { await called('ls-remote'); h.clock.advance(29_000); await settle(); assert.equal(ends(h, jobId).length, 0); h.clock.advance(1000); }
+  await until(() => ends(h, jobId).length > 0, 'the end of the job', GIT_MS); const [end] = ends(h, jobId);
+  return [end.state, (end.output as Record<string, unknown>).pushed, ...calls];
+}
+for (const [what, o, result] of [
+  ['has arrived is reported as pushed', { there: 'the head' }, ['succeeded', true, 'push', 'ls-remote']],
+  ['has arrived is reported as pushed although a cancel came during it', { there: 'the head', cancel: 'push' }, ['succeeded', true, 'push', 'ls-remote']],
+  ['has arrived is reported as pushed although a cancel came during the look at the origin', { there: 'the head', cancel: 'ls-remote' }, ['succeeded', true, 'push', 'ls-remote']],
+  ['has not arrived, with a cancel during the look at the origin, ends the job as cancelled', { there: 'nothing', cancel: 'ls-remote' }, ['cancelled', undefined, 'push', 'ls-remote']],
+  ['left an older commit at the branch is not reported as pushed', { there: 'an older commit' }, ['succeeded', false, 'push', 'ls-remote']],
+  ['reached only a branch with a similar name is not reported as pushed', { there: 'nothing' }, ['succeeded', false, 'push', 'ls-remote']],
+  ['cannot be looked up is not reported as pushed', { there: 'the head', look: 'fails' }, ['succeeded', false, 'push', 'ls-remote']],
+  ['cannot be looked up within 30 s is not reported as pushed', { there: 'the head', look: 'hangs' }, ['succeeded', false, 'push', 'ls-remote']],
+] as const) test(`a git push that is cut off at its limit and ${what}`, async t => { assert.deepEqual(await pushCutOff(t, o), result); });
+test('a git push that could not be started is not looked up at the origin', async t => {
+  assert.deepEqual(await pushCutOff(t, { there: 'the head', push: 'cannot start' }), ['succeeded', false, 'push']);
 });
 
 test('expire at deadline on an accepted never-started job sets no pending mark', async t => {

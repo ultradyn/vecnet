@@ -74,6 +74,8 @@ const HOURLY_MS = 3_600_000;
 const RETIRE_GRACE_MS = 600_000;
 const SWEEP_GRACE_MS = 86_400_000;
 const PUSH_TIMEOUT_MS = 300_000;
+/** How long the look at the origin behind a push that failed may take. */
+const LOOK_TIMEOUT_MS = 30_000;
 const READY_MS = 10_000;
 /** A job whose backend has not let it end is given up so long before its deadline: the hub takes no post into its thread after that. */
 const LAST_CALL_MS = 15_000;
@@ -342,6 +344,23 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       }),
     };
     const exec = pluginContext({ host: cfg.host, log, ledger, id: 'daemon', clock }).exec;
+    /** One look with git ls-remote: whether the origin has the job's head at the job's branch. */
+    async function landed(job: JobRow, r: SettleResult, branch: string, repoRoot: string, url: string, timeoutMs: number): Promise<boolean> {
+      let head = r.headSha;
+      if (!head) {
+        const rev = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', job.workspace!,
+          'rev-parse', '--verify', `refs/heads/${branch}^{commit}`], { timeoutMs: 30_000, env: { GIT_CONFIG_NOSYSTEM: '1' } });
+        if (rev.code === 0) head = rev.stdout.trim();
+      }
+      if (!head || !/^[0-9a-f]{40,64}$/i.test(head)) return false;
+      const listed = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.sshCommand=ssh', '-c', 'core.fsmonitor=false',
+        '-c', 'protocol.ext.allow=never', '-C', repoRoot, 'ls-remote', '--heads', url, `refs/heads/${branch}`],
+        { timeoutMs, env: { GIT_CONFIG_NOSYSTEM: '1' } });
+      return listed.code === 0 && listed.stdout.split(/\r?\n/).some(line => {
+        const [sha, ref] = line.trim().split(/\s+/);
+        return sha?.toLowerCase() === head!.toLowerCase() && ref === `refs/heads/${branch}`;
+      });
+    }
     // The launcher, never the agent, pushes the launch branch, and only that branch.
     async function deliver(job: JobRow, r: SettleResult, opts?: { signal?: AbortSignal; checkRemote?: boolean; checkOnly?: boolean }): Promise<{ pushed: boolean; started?: boolean }> {
       const branch = r.branch ?? job.branch;
@@ -361,25 +380,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         const url = remote.stdout.trim();
         if (remote.code !== 0 || !url || /\s/.test(url) || url.startsWith('-') || /^ext::/i.test(url)) { log.warn('launch branch push skipped: no usable origin', { jobId: job.jobId }); return { pushed: false }; }
         if (opts?.checkRemote) {
-          // After a crash inside deliver(), one git ls-remote look tells whether the job's head already landed at origin.
-          let head = r.headSha;
-          if (!head) {
-            const rev = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', job.workspace,
-              'rev-parse', '--verify', `refs/heads/${branch}^{commit}`], { timeoutMs: 30_000, env: { GIT_CONFIG_NOSYSTEM: '1' } });
-            if (rev.code === 0) head = rev.stdout.trim();
-          }
-          if (head && /^[0-9a-f]{40,64}$/i.test(head)) {
-            const listed = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.sshCommand=ssh', '-c', 'core.fsmonitor=false',
-              '-c', 'protocol.ext.allow=never', '-C', project.repo_root, 'ls-remote', '--heads', url, `refs/heads/${branch}`],
-              { timeoutMs: PUSH_TIMEOUT_MS, env: { GIT_CONFIG_NOSYSTEM: '1' } });
-            if (listed.code === 0) {
-              const found = listed.stdout.split(/\r?\n/).some(line => {
-                const [sha, ref] = line.trim().split(/\s+/);
-                return sha?.toLowerCase() === head!.toLowerCase() && ref === `refs/heads/${branch}`;
-              });
-              if (found) return { pushed: true, started: true };
-            }
-          }
+          // After a crash inside deliver() the branch may be at the origin already.
+          if (await landed(job, r, branch, project.repo_root, url, PUSH_TIMEOUT_MS)) return { pushed: true, started: true };
           if (opts.checkOnly) return { pushed: false };
         }
         // Nothing awaits between this check and starting git push. Once push has started, it is not interrupted so the result stays truthful.
@@ -387,8 +389,10 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         const res = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.sshCommand=ssh', '-c', 'core.fsmonitor=false',
           '-c', 'protocol.ext.allow=never', '-C', job.workspace,
           'push', '--no-verify', url, `refs/heads/${branch}:refs/heads/${branch}`], { timeoutMs: PUSH_TIMEOUT_MS, env: { GIT_CONFIG_NOSYSTEM: '1' } });
-        if (res.code !== 0) log.warn('launch branch push failed', { jobId: job.jobId, code: res.code });
-        return { pushed: res.code === 0, started: true };
+        // One that was cut off, or lost its connection, can have arrived. A cancel waits for this look as it does for the push.
+        const pushed = res.code === 0 || await landed(job, r, branch, project.repo_root, url, LOOK_TIMEOUT_MS).catch(() => false);
+        if (!pushed) log.warn('launch branch push failed', { jobId: job.jobId, code: res.code });
+        return { pushed, started: true };
       } catch (error) {
         if (unread) throw error; // The ledger failed, not git: the end is tried again, and the push with it.
         if (!deliverSignal?.aborted) log.warn('launch branch push failed', { jobId: job.jobId });
