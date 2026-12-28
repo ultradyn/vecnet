@@ -21,7 +21,7 @@ import { createLane } from '../../src/session.ts';
 import { createUploadGate } from '../../src/uploads.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { removeTree } from '../fixtures/platform.ts';
-import { abortedAt, harness as daemonHarness, launch as launchDelivery, message, settle, until, REQUESTER } from '../daemon-harness.ts';
+import { abortedAt, assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, settle, until, REQUESTER } from '../daemon-harness.ts';
 import { threadDelivery } from '../fixtures.ts';
 
 const time = '2026-11-05T00:00:00Z';
@@ -1027,3 +1027,17 @@ test('a T3 launch looks at its signal directly before t3_thread_launch: whicheve
   }
   assert.ok(n>2);
 });
+for (const how of ['settle','idle clock','cancel'] as const) for (const restart of [false,true]) {
+  test(`T3: the first turn ends before launch() returns${restart ? ' and the launcher dies there' : ''}, then ${how} ends the job`, async t => {
+    const f=await fixture(t), exec=f.ctx.exec; await f.update(s => { s.threads=[]; });
+    const h=await daemonHarness(t,{cfg:{backends:[{id:'t3',module:'unused',config:{}}],projects:{repo:{repo_root:'/repo',base_ref:'master'}},
+      policies:{default:{backends:['t3'],permission_modes:['ask'],projects:['repo'],max_sessions:3,max_open_sessions:5,launches_per_hour:30}}}});
+    f.ctx.now=() => new Date(h.clock.now()); f.ctx.sleep=(ms,signal) => h.clock.sleep(ms,signal); f.config.poll_ms=250;
+    f.ctx.exec=async (argv,opts) => {
+      const r=await exec(argv,opts);
+      if (argv.includes('t3_thread_launch')) await f.update(s => { const e=s.threads[0]; e.thread.status='completed'; e.thread.activeRunId=null; e.recentRuns[0].status='completed'; e.items=[{itemId:'final',position:1,runId:'run-1',createdBy:'agent',type:'assistant_message',text:'first result'}]; });
+      return r;
+    };
+    assertFirstTurnKept(await endBehindFirstTurn(h,'t3',{make:f.backend,input:{backend:'t3',preset:'good'},turnEnds:async () => {},how,restart}),how,'first result');
+  });
+}

@@ -19,7 +19,7 @@ import { validateSchema } from '../../src/contract/metadata.ts';
 import type { Schema } from '../../src/contract/metadata.ts';
 import { LaunchAborted, LaunchNotStarted } from '../../src/backend.ts';
 import type { PluginContext, SessionHooks, LaunchSpec, TurnEvent, SessionHandle, TurnCursor } from '../../src/backend.ts';
-import { abortedAt, harness as daemonHarness, launch as launchDelivery, message, settle as settleWait, until, REQUESTER } from '../daemon-harness.ts';
+import { abortedAt, assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, settle as settleWait, until, REQUESTER } from '../daemon-harness.ts';
 const fixture = fileURLToPath(new URL('../fixtures/fake-paseo-bridge.mjs', import.meta.url));
 async function run(argv: string[], env?: Record<string, string>, signal?: AbortSignal, timeout = 10_000, cwd?: string) {
   return new Promise<{code:number; stdout:string; stderr:string}>((resolve, reject) => {
@@ -1299,3 +1299,13 @@ test('a Paseo launch looks at its signal directly before the bridge launches: wh
   }
   assert.ok(n>5);
 });
+for (const how of ['settle','idle clock','cancel'] as const) for (const restart of [false,true]) {
+  test(`Paseo: the first turn ends before launch() returns${restart?' and the launcher dies there':''}, then ${how} ends the job`, async t => {
+    const p=await harness(t), stateFile=join(p.root,'state.json'); await p.save();
+    const h=await daemonHarness(t,{cfg:{backends:[{id:'paseo',module:'unused',config:{}}],projects:{repo:{repo_root:p.repo,base_ref:'main'}},
+      policies:{default:{backends:['paseo'],permission_modes:['full-access'],projects:['repo'],max_sessions:3,max_open_sessions:5,launches_per_hour:30}}}});
+    p.ctx.now=()=>new Date(h.clock.now()); p.ctx.sleep=(ms,signal)=>h.clock.sleep(ms,signal);
+    const turnEnds=async()=>{ const s=JSON.parse(await readFile(stateFile,'utf8')); s.agents[0].status='idle'; s.reads=[['first result']]; await writeFile(stateFile,JSON.stringify(s)); };
+    assertFirstTurnKept(await endBehindFirstTurn(h,'paseo',{make:()=>plugin.create(p.config,p.ctx),input:{backend:'paseo',preset:'sol',permission_mode:'full-access'},turnEnds,how,restart}),how,'first result');
+  });
+}

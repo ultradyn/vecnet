@@ -17,7 +17,7 @@ import { redactText } from '../src/redact.ts';
 import { APPROVAL_WAIT } from '../src/session.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
 import { acpTestDir, acpTestParent } from './fixtures/acp-test-root.ts';
-import { harness as daemonHarness, launch as launchDelivery, message, settle, until, REQUESTER } from './daemon-harness.ts';
+import { assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, settle, until, REQUESTER } from './daemon-harness.ts';
 
 const fixtureHandles = new WeakMap<TestContext, Set<SessionHandle>>();
 const fixturePath = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
@@ -648,3 +648,17 @@ test('an ACP launch says once, directly before session/prompt, that its prompt g
   await f.launch({}, { ...f.hooks, onPromptDispatched() { seen.push(f.ctx.store.keys('sent:')); } });
   assert.deepEqual(seen, [[]]); assert.equal(f.ctx.store.keys('sent:').length, 1); // The note about the prompt is stored behind it.
 });
+for (const how of ['settle', 'idle clock', 'cancel'] as const) for (const restart of [false, true]) {
+  if (restart && how === 'idle clock') continue; // No launcher gets an ACP session back, so nothing is idle.
+  test(`ACP: the first turn ends before launch() returns${restart ? ' and the launcher dies there' : ''}, then ${how} ends the job`, async t => {
+    const f = await fixture(t); await mkdir(join(f.dir, 'repo'));
+    f.ctx.exec = async argv => { if (argv.includes('worktree')) await mkdir(argv.at(-2)!, { recursive: true }); return { code: 0, stdout: argv.includes('rev-parse') ? 'deadbeef\n' : '', stderr: '' }; };
+    const h = await daemonHarness(t, { cfg: { backends: [{ id: 'acp', module: 'unused', config: {} }], projects: { repo: { repo_root: join(f.dir, 'repo'), base_ref: 'base' } },
+      policies: { default: { backends: ['acp'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } } } });
+    f.ctx.now = () => new Date(h.clock.now()); const handles: SessionHandle[] = []; t.after(async () => { for (const x of handles) await x.settle('cancel').catch(() => {}); });
+    const turnEnds = async (handle: SessionHandle) => { handles.push(handle); await until(() => handle.state().kind === 'idle', 'the end of the turn'); };
+    const ending = endBehindFirstTurn(h, 'acp', { make: () => plugin.create(f.config, f.ctx), input: { backend: 'acp', preset: 'fake' }, turnEnds, how, restart });
+    if (!restart) { assertFirstTurnKept(await ending, how, 'Hi 🌊 there'); return; }
+    const r = await ending; assert.deepEqual([r.texts, r.ends.map(e => e[0])], [[], [how === 'cancel' ? 'cancelled' : 'succeeded']]); assert.ok(r.ms < 1000, `waited ${r.ms} ms for a session that cannot come back`);
+  });
+}

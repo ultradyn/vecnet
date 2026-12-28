@@ -33,7 +33,7 @@ import type { LaunchPermission } from '../../src/backend.ts';
 import type { SessionRef, SettleMode } from '../../src/backend.ts';
 import type { SendRequest } from '../../../hub-client/src/wire.ts';
 import { threadDelivery } from '../fixtures.ts';
-import { failWrites, harness, launch, launched, message, settle, until, REQUESTER, T0 } from '../daemon-harness.ts';
+import { assertFirstTurnKept, endBehindFirstTurn, failWrites, harness, launch, launched, message, settle, until, REQUESTER, T0 } from '../daemon-harness.ts';
 import type { LaunchSpec, PluginContext, SessionHooks, SessionHandle, TurnCursor, TurnInput, PermissionMode, PermissionRequest, AgentQuestion } from '../../src/backend.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { startFakeNativeCodex } from '../fake-native-codex.ts';
@@ -3652,3 +3652,9 @@ test('cancel overtaking a failed recordEnd during codex launch keeps launching f
   hold.release();
   await until(() => s.thread().archived === true && !h.inspect(l => l.job(jobId)!.reattachPending), 'late handle archived and mark cleared');
 });
+for (const how of ['settle', 'idle clock', 'cancel'] as const) for (const restart of [false, true]) {
+  test(`Codex: the first turn ends before launch() returns${restart ? ' and the launcher dies there' : ''}, then ${how} ends the job`, { timeout: 20_000, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), turnEnds = async (handle: SessionHandle) => { s.f.daemon.complete(s.thread().turns[0].id, [final('first result')]); await until(() => handle.state().kind === 'idle', 'the end of the turn'); };
+    assertFirstTurnKept(await endBehindFirstTurn(s.h, 'codex-app-server', { make: async () => { s.f.daemon.disconnect(); return s.f.create(); }, input: s.input, turnEnds, how, restart }), how, 'first result');
+  });
+}

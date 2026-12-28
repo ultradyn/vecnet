@@ -2557,3 +2557,18 @@ for (const how of ['fresh', 'again behind a restart'] as const) {
     assert.deepEqual(s.receipts().filter(r => r.delivery_id === d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed' }]);
   });
 }
+/** The input row that the dispatcher makes for the launch message: open until the turn of the launch prompt is recorded. */
+function launchInput(s: Awaited<ReturnType<typeof setup>>) {
+  s.ledger.addInput({ deliveryId: 'dly_launch', jobId: 'job_one', messageId: 'msg_launch', sender: 'req', text: '', priority: 'wake', createdAt: 100 }); s.ledger.markInputs(['dly_launch'], { state: 'sent', mode: 'start', turnSeq: 0 });
+}
+test('a session that is idle when it comes owes the turn of its launch prompt: a settle waits 10 s for one that never comes, and not at all once it was read', async t => {
+  const s = await setup(t, { attach: false }); launchInput(s); s.lane.attach(s.handle); await tick(); await s.lane.settle('requested', 'settled');
+  await seconds(s, 9); assert.deepEqual(s.statuses(), []); await seconds(s, 1); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]);
+  const read = await setup(t, { attach: false }); launchInput(read); read.lane.attach(read.handle); await read.emit(finished('one', 'the result')); assert.deepEqual(results(read), ['the result']); await read.lane.stop();
+  const next = createLane(read.ledger.job('job_one')!, read.deps); t.after(() => next.stop()); next.attach(read.handle); await tick(); await next.settle('requested', 'settled'); assert.deepEqual(lastEnd(read), [['succeeded', 'settled']]);
+});
+test('a settle waits for a session that was found but cannot be reached yet, when nobody has read its first turn', async t => {
+  const s = await setup(t, { attach: false }); launchInput(s); s.ledger.updateJob('job_one', { sessionRef: s.handle.ref }); s.publish(finished('one', 'the result'));
+  await s.lane.settle('requested', 'settled'); await seconds(s, 60); assert.deepEqual(s.statuses(), []);
+  s.lane.attach(s.handle); await tick(); await seconds(s, 2); assert.deepEqual(results(s), ['the result']); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]);
+});

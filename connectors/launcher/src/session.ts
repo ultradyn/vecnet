@@ -311,6 +311,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     });
     log.warn('session input refused: the session has other permissions', { jobId, inputs: rows.length });
   }
+  /** The stream has read nothing yet, and the input of the launch message is open: the turn of the launch prompt is owed, whatever the session does by now. */
+  const firstOwed = () => !job().turnCursor && ledger.inputs(jobId, ['sent']).some(r => r.messageId === job().launchMessageId);
   const awaitingNow = () => ['turn_running', 'waiting_approval', 'starting'].includes(job().sessionKind ?? '') ? '1' : '0';
   const cap = Math.min(MAX_TURN_INPUT_BYTES, deps.caps.maxInputBytes ?? Infinity);
   // Each continuation must fit its quote prefix plus one four-byte UTF-8 character.
@@ -537,7 +539,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         launchWaitUntil ??= clock.now() + LAUNCH_SETTLE_WAIT_MS;
         return clock.now() < launchWaitUntil;
       }
-      return deps.caps.resume !== 'none' && job().sessionRef !== null && store.get('awaitingTurn') === '1';
+      return deps.caps.resume !== 'none' && job().sessionRef !== null && (store.get('awaitingTurn') === '1' || firstOwed());
     }
     if (ended === 'idle_wrapup' && wrapup()?.state === 'sent') return false; // That end gives way to the wrap-up turn.
     if (promptOpen) {
@@ -1099,8 +1101,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         (state.kind === 'idle' || state.kind === 'parked' || (state.kind === 'ended' && state.resumable));
       // A stored cursor says that the prompt arrived or was given up.
       const arrival = current.turnCursor || promptOpen ? undefined : handle.promptArrival?.();
-      // A backend that can tell says that the prompt is no longer open: its turn is there, and nobody has read it.
-      if (awaitingTurn || !arrival && !promptOpen && !current.turnCursor && (handle.promptTaken || launchWaitUntil !== undefined)) store.set('awaitingTurn', '1');
+      if (awaitingTurn || !arrival && !promptOpen && firstOwed()) store.set('awaitingTurn', '1');
       launchWaitUntil = undefined;
       if (arrival) {
         promptOpen = true;
