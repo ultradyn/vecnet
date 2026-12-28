@@ -653,12 +653,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         }
         if (jobOver) return;
         recoveredDeliver = false;
-        final.pushed = res.pushed;
-        if (res.pushed) {
-          e.pushed = true;
-          try { store.set('ending', JSON.stringify(e)); } catch { /* It is in memory, and the next try stores it. */ }
-        }
-        if (!res.pushed && !res.started && hasCancel()) final = { ...final, mode: 'cancel', ended: 'cancel', extra: {} };
+        // Not noted in e: the cancel that stopped the push can still be refused, and then the branch is pushed after all.
+        if (!res.pushed && !res.started && hasCancel()) final = { ...e, mode: 'cancel', ended: 'cancel', extra: {}, pushed: false };
+        else e.pushed = res.pushed;
+        if (res.pushed) try { store.set('ending', JSON.stringify(e)); } catch { /* It is in memory, and the next try stores it. */ }
       } else {
         final.pushed = false;
       }

@@ -2512,3 +2512,13 @@ test('a cancel that is stored ends the job as cancelled, whichever write behind 
     if (left !== 0) { assert.ok(nth > 4, `${nth} writes`); break; }
   }
 });
+test('a cancel that stops the push and is then refused leaves the push to the end that goes on', async t => {
+  const s = await setup(t, { input: { deliver: { push_branch: true } } }), heal = refuseCancel(t), record = refuseEnd(s); let tries = 0, enter!: () => void; const pushing = new Promise<void>(r => { enter = r; });
+  s.deps.deliver = async (_job, _r, opts) => {
+    if (tries++) return { pushed: true, started: true };
+    enter(); await new Promise<void>(r => opts!.signal!.addEventListener('abort', () => r(), { once: true })); return { pushed: false };
+  };
+  const settling = s.lane.settle('requested', 'settled'); await pushing; const cancel = queueCancel(s), refused = assert.rejects(s.lane.cancel('req')); await settling; await refused;
+  assert.deepEqual(s.statuses(), []); cancel.refuse(); heal(); record(); await seconds(s, 5);
+  assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).pushed]), [['succeeded', true]]); assert.equal(tries, 2);
+});
