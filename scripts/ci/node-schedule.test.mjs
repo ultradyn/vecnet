@@ -87,11 +87,12 @@ test('discovered inventory splits only the measured large files, each shard in i
  const windowsFile='connectors/launcher/test/windows-platform.test.ts';
  const paseo='connectors/launcher/test/backends/paseo.test.ts';
  const daemon='connectors/launcher/test/daemon.test.ts';
+ const t3='connectors/launcher/test/backends/t3.test.ts';
  const split={
-  windows:{[paseo]:9,[windowsFile]:4,[daemon]:12,'connectors/launcher/test/deadline.test.ts':6,'connectors/launcher/test/dispatch.test.ts':2,
+  windows:{[paseo]:10,[t3]:6,'connectors/launcher/test/acp-backend.test.ts':2,[windowsFile]:4,[daemon]:12,'connectors/launcher/test/deadline.test.ts':6,'connectors/launcher/test/dispatch.test.ts':2,
    'connectors/launcher/test/acp-workspace.test.ts':4,'connectors/launcher/test/worktrees.test.ts':7},
   // Windows skips the tests of the Codex engine files.
-  linux:{[paseo]:4,[daemon]:6,'connectors/launcher/test/backends/codex-app-server.test.ts':8,'connectors/launcher/test/codex-engine-3.test.ts':2,'connectors/launcher/test/codex-engine-4.test.ts':12,
+  linux:{[paseo]:4,[t3]:3,[daemon]:6,'connectors/launcher/test/backends/codex-app-server.test.ts':8,'connectors/launcher/test/codex-engine-3.test.ts':2,'connectors/launcher/test/codex-engine-4.test.ts':12,
    'connectors/launcher/test/codex-engine-system-error.test.ts':8},
  };
  const added='connectors/launcher/test/new-unprofiled-file.test.ts';
