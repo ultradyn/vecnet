@@ -1102,10 +1102,11 @@ for (const stage of ['preset', 'route'] as const) {
           inLaunch = false;
           sawSignal = signal !== undefined;
           inStage();
-          return new Promise((_res, rej) => {
-            release = () => rej(new Error('cleanup'));
-            if (signal?.aborted) { stageAborted = true; rej(new Error('aborted')); return; }
-            signal?.addEventListener('abort', () => { stageAborted = true; rej(new Error('aborted')); }, { once: true });
+          // createRouteChecks() answers an aborted check, it does not throw.
+          return new Promise(res => {
+            const aborted = () => { stageAborted = true; res({ ok: false, models: [], detail: 'aborted' }); };
+            release = aborted;
+            if (signal?.aborted) aborted(); else signal?.addEventListener('abort', aborted, { once: true });
           });
         }
         return { ok: true, models: ['gpt'] };

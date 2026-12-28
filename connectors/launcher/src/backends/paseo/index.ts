@@ -87,8 +87,8 @@ class PaseoBackend implements Backend {
       if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
       throw error;
     }
+    if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted'); // First: an aborted route check leaves its preset out.
     if (!caps.presets.some(p => p.id === spec.preset)) throw new Error('preset_not_allowed');
-    if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(spec.jobId) || spec.tag !== `vl-${spec.jobId}`) throw new Error('invalid_paseo_job');
     await mkdir(this.config.workspace_root, { recursive: true });
     if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
