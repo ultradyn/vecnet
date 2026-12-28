@@ -294,7 +294,9 @@ func TestEnrollmentRejectedInvitationCannotReplayOldCredential(t *testing.T) {
 	if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Chdir(t.TempDir())
+	project := t.TempDir()
+	deadlineErrorsAskGit(t, project) // Project discovery comes before the redemption.
+	t.Chdir(project)
 	f.env["CODEX_THREAD_ID"] = bindT1
 	var redemptions atomic.Int32
 	rejected := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -354,6 +354,26 @@ func (a *app) mutateLocalRegistry(create bool, fn func(*localRegistryDocument) e
 	}
 	return localRegistryAtomic(dir, "inventory.json", append(raw, '\n'))
 }
+
+// localGitCanAnswer reports whether Git could name a work tree for dir. Git looks
+// for .git in dir and above it, and a folder with a HEAD can be a Git directory
+// itself, which core.worktree gives a work tree. Only names that surely do not
+// exist rule that out: anything else is for Git to judge.
+func localGitCanAnswer(dir string) bool {
+	for {
+		for _, name := range []string{".git", "HEAD"} {
+			if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+				return true
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+}
+
 func (a *app) localProjectIdentity() (localProject, error) {
 	dir := a.localProjectRoot
 	if dir == "" {
@@ -376,6 +396,12 @@ func (a *app) localProjectIdentity() (localProject, error) {
 	}
 	p := localProject{Root: dir, Directory: dir, Artifacts: []localArtifact{}}
 	caller := a.localRegistryContext()
+	if !localGitCanAnswer(dir) { // On Windows a start of Git takes some 25 to 45 ms.
+		if err := caller.Err(); err != nil {
+			return p, fmt.Errorf("local project Git discovery: %w", err)
+		}
+		return p, nil
+	}
 	ctx, cancel := context.WithTimeout(caller, localGitProbeBudget)
 	defer cancel()
 	cmd := gitProbe(ctx, "-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir")
