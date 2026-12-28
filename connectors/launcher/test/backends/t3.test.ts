@@ -6,14 +6,22 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { commandInvocation, CommandRefusedError } from '../../../hub-client/src/platform.ts';
+import type { ReceiptBody } from '../../../hub-client/src/wire.ts';
 import plugin from '../../src/backends/t3/index.ts';
 import type { T3Config } from '../../src/backends/t3/index.ts';
 import { SettleUnfinished } from '../../src/backend.ts';
 import type { LaunchSpec, PluginContext, SessionHooks, TurnEvent, TurnInput, TurnCursor } from '../../src/backend.ts';
+import { createJobReporter } from '../../src/jobs.ts';
+import { openLedger } from '../../src/ledger.ts';
+import { createOutbox } from '../../src/outbox.ts';
 import { redactText } from '../../src/redact.ts';
 import { checkRoute } from '../../src/route-check.ts';
-import { fakeClock } from '../../../hub-client/testing/fixtures.ts';
+import { createLane } from '../../src/session.ts';
+import { createUploadGate } from '../../src/uploads.ts';
+import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { removeTree } from '../fixtures/platform.ts';
+import { threadDelivery } from '../fixtures.ts';
 
 const time = '2026-11-05T00:00:00Z';
 function catalog() {
@@ -279,7 +287,7 @@ test('capabilities presets exclude a disabled instance, a hidden model, a stale 
   f.config.presets={good,disabled:{...good,instance:'disabled'},hidden:{...good,model:'hidden'},stale:{...good,instance:'stale'},mode:{...good,instance:'limited',runtime_modes:['full-access']},option:{...good,options:[{id:'effort',value:'impossible'}]},missing:{...good,model:'absent'},readonly:{...good,runtime_modes:['read-only']}};
   await f.update(s => {const p=s.models[0];p.models.push({...p.models[0],id:'hidden',hidden:true});s.models.push({...p,providerInstanceId:'disabled',enabled:false},{...p,providerInstanceId:'stale',stale:true},{...p,providerInstanceId:'limited',runtimeModes:['auto']});});
   const b=await f.backend(); const c=await b.capabilities();
-  assert.deepEqual(c,{steer:true,queue:'native',interrupt:true,approvals:'ui-only',questions:'text-only',resume:'transcript',backgroundTasks:'opaque',attachments:false,workspace:'backend-worktree',branchName:'settable',maxInputBytes:process.platform === 'win32' ? 5_000 : 60_000,permissionModes:['ask','auto','full-access'],presets:[{id:'good',provider:'provider',model:'model'}]});
+  assert.deepEqual(c,{steer:true,queue:'native',interrupt:true,approvals:'ui-only',questions:'text-only',resume:'transcript',backgroundTasks:'opaque',attachments:false,workspace:'backend-worktree',branchName:'settable',maxInputBytes:process.platform === 'win32' ? 4_000 : 60_000,permissionModes:['ask','auto','full-access'],presets:[{id:'good',provider:'provider',model:'model'}]});
   await assert.rejects(b.launch(spec({preset:'option'}),f.hooks),/preset/);
   await assert.rejects(b.launch(spec({permissionMode:'read-only'}),f.hooks),/permission_mode/);
 });
@@ -429,4 +437,160 @@ test('exec rejection cannot expose argv bodies in an exception',async t => {
   const f=await fixture(t);const h=await f.live();
   f.ctx.exec=async () => {throw new Error('Command failed: prompt-private-body Bearer raw-secret');};
   await assert.rejects(h.send(input(),'start'),{message:'t3-bridge execution_failed'});
+});
+
+test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large with way-out text, stops lane retries, and passes launch/interrupt/settle refusals through', async t => {
+  const f=await fixture(t);
+  const binDir=await mkdtemp(join(tmpdir(),'vl-t3-win-')); t.after(() => removeTree(binDir));
+  const shim=join(binDir,'t3-bridge.cmd'); await writeFile(shim,'@echo off\r\n');
+  await f.update(s => { s.threads[0].thread.status='idle'; s.threads[0].thread.activeRunId=null; });
+  const originalExec=f.ctx.exec;
+  let spawned=0, sendSpawns=0;
+  let stateLock: Promise<void>=Promise.resolve();
+  const locked=<T>(fn: () => Promise<T>): Promise<T> => {
+    const run=stateLock.then(fn,fn);
+    stateLock=run.then(() => {},() => {});
+    return run;
+  };
+  const updateState=(fn: Parameters<typeof f.update>[0]) => locked(() => f.update(fn));
+  f.config.bridge_bin=shim;
+  f.ctx.exec=async (argv,opts) => {
+    const platform=Object.getOwnPropertyDescriptor(process,'platform')!;
+    Object.defineProperty(process,'platform',{...platform,value:'win32'});
+    try { commandInvocation(argv,{PATH:binDir,PATHEXT:'.COM;.EXE;.BAT;.CMD',SystemRoot:'C:\\Windows'},binDir); }
+    finally { Object.defineProperty(process,'platform',platform); }
+    spawned++;
+    if (argv.includes('t3_thread_send')) sendSpawns++;
+    return locked(() => originalExec([fileURLToPath(new URL('../fixtures/fake-t3-bridge.mjs',import.meta.url)),...argv.slice(1)],opts));
+  };
+  const b=await f.backend();
+  const winPlatform=Object.getOwnPropertyDescriptor(process,'platform')!;
+  Object.defineProperty(process,'platform',{...winPlatform,value:'win32'});
+  let winCaps;
+  try { winCaps=await b.capabilities(); }
+  finally { Object.defineProperty(process,'platform',winPlatform); }
+  assert.equal(winCaps.maxInputBytes,4_000);
+  const h=await f.live();
+  const beforeSend=spawned;
+  // Under 4,000 bytes (within win32 maxInputBytes and 12,000 JSON chars), but over 8,000 chars after cmd.exe double-quoting of spaces/quotes.
+  const prose='secret "a" '.repeat(300); // 3,300 bytes
+  assert.ok(Buffer.byteLength(prose,'utf8') < 4_000);
+  await assert.rejects(h.send(input(prose),'start'), (err: unknown) => {
+    assert.ok(err instanceof Error);
+    assert.equal(err.message,'input_too_large');
+    assert.ok(err.cause instanceof CommandRefusedError && err.cause.reason==='too_long');
+    assert.match(err.cause.message,/too long for the batch file t3-bridge\.cmd.*Use a native \.exe/);
+    assert.ok(!err.cause.message.includes('secret'));
+    return true;
+  });
+  assert.equal(spawned,beforeSend,'no process may start on a refused send');
+
+  // Through a real SessionLane: an oversized 3,300-byte heavily quoted input fails once with the fixed text in receipt and log and is never retried,
+  // a 5,000-byte ordinary prose message chunks at 4,000 bytes and dispatches part 1 cleanly, and a batch of two smaller inputs that together exceed 8,000 quoted chars is split and sent.
+  const ledger=openLedger(':memory:',f.clock); t.after(() => ledger.close());
+  const log=memoryLog();
+  const outbox=createOutbox({
+    ledger, clock:f.clock, log,
+    hub:{
+      send:async () => { throw new Error('not dispatched'); },
+      receipt:async () => {},
+    },
+  });
+  const jobs=createJobReporter({ledger,outbox});
+  ledger.createJob({
+    jobId:'job_t3win', threadId:'thr_1', launchMessageId:'msg_launch', requester:'req', policyKey:'default',
+    backend:'t3', preset:'good', permissionMode:'ask', project:'repo', title:'win test', tag:'vl-job_t3win',
+    state:'running', sessionRef:h.ref, sessionKind:'idle', turnCursor:null, branch:'launch/job_t3win', workspace:'/repo',
+    lastActivityAt:f.clock.now(), parkedAt:null, deadlineAt:f.clock.now()+3_600_000, createdAt:f.clock.now(),
+    input:{backend:'t3',project:'repo',preset:'good',permission_mode:'ask'},
+  });
+  const lane=createLane(ledger.job('job_t3win')!,{
+    ledger, outbox, jobs, clock:f.clock, log, self:'launcher',
+    caps:winCaps,
+    dir:{name:id => id, isOperator:() => false, operatorPeerId:() => undefined},
+    hub:{fetchBlob:async () => new Uint8Array(), putBlob:async () => { throw new Error('no blob'); }},
+    uploads:createUploadGate(),
+    deliver:async () => ({pushed:false}), onActivity() {}, onEnded() {},
+  });
+  t.after(() => lane.stop());
+  lane.attach(h);
+  await new Promise(r => setImmediate(r));
+  const sendsBeforeLane=sendSpawns;
+  const d=threadDelivery('thr_1','req',prose,'wake');
+  await lane.handleMessage(d);
+  const receipts=() => ledger.pendingOutbox(100,f.clock.now()).filter(r => r.kind==='receipt').map(r => r.payload as ReceiptBody);
+  assert.equal(sendSpawns,sendsBeforeLane,'refused message must never spawn the bridge');
+  assert.equal(receipts().length,1);
+  assert.equal(receipts()[0].delivery_id,d.delivery_id);
+  assert.equal(receipts()[0].state,'failed');
+  assert.match(receipts()[0].note ?? '',/^input_too_large: The command with its quoting is too long for the batch file t3-bridge\.cmd\. Use a native \.exe/);
+  assert.ok(!(receipts()[0].note ?? '').includes('secret'));
+  assert.match(log.text(),/too long for the batch file t3-bridge\.cmd.*Use a native \.exe/);
+  assert.ok(!log.text().includes('secret'));
+  // Advancing the clock never retries the refused message.
+  f.clock.advance(120_000);
+  await new Promise(r => setImmediate(r));
+  assert.equal(sendSpawns,sendsBeforeLane);
+  // A 5,000-byte ordinary prose message chunks under the 4,000-byte win32 cap and dispatches part 1 cleanly instead of hitting the 8,000-char .cmd limit.
+  const ordinary='The launcher forwards messages from the requester to the running session and waits for the turn to finish. '.repeat(50);
+  assert.ok(Buffer.byteLength(ordinary,'utf8') > 5_000);
+  const longOk=threadDelivery('thr_1','req',ordinary,'wake');
+  await lane.handleMessage(longOk);
+  assert.equal(sendSpawns,sendsBeforeLane+1);
+  assert.equal(receipts().some(r => r.delivery_id===longOk.delivery_id && r.state==='failed'),false);
+
+  // Two smaller messages (< 4,000 bytes together, so flushed as one batch) that exceed 8,000 quoted chars together are split and sent individually.
+  const half='a "b" '.repeat(220); // 1,320 bytes (~4,400 quoted chars each; ~8,800 together > 8,000)
+  assert.ok(Buffer.byteLength(half,'utf8') * 2 < 4_000);
+  await updateState(s => { s.threads[0].thread.status='running'; s.threads[0].thread.activeRunId='run-2'; });
+  await h.activity(); // updates handle state to turn_running
+  ledger.updateJob('job_t3win',{sessionKind:'turn_running'});
+  const b1=threadDelivery('thr_1','req',half,'wake_idle'), b2=threadDelivery('thr_1','req',half,'wake_idle');
+  await lane.handleMessage(b1);
+  await lane.handleMessage(b2);
+  const sendsBeforeSplit=(await f.calls()).filter(x => x[3]==='t3_thread_send').length;
+  // Transition idle to flush both as one batch, which exceeds 8,000 quoted chars and splits so b1 sends alone while b2 stays buffered.
+  await lane.stop();
+  await updateState(s => { s.threads[0].thread.status='idle'; s.threads[0].thread.activeRunId=null; });
+  await h.activity();
+  ledger.updateJob('job_t3win',{sessionKind:'idle'});
+  ledger.kv('lane:job_t3win').set('awaitingTurn','0');
+  const lane2=createLane(ledger.job('job_t3win')!,{
+    ledger, outbox, jobs, clock:f.clock, log, self:'launcher',
+    caps:winCaps,
+    dir:{name:id => id, isOperator:() => false, operatorPeerId:() => undefined},
+    hub:{fetchBlob:async () => new Uint8Array(), putBlob:async () => { throw new Error('no blob'); }},
+    uploads:createUploadGate(),
+    deliver:async () => ({pushed:false}), onActivity() {}, onEnded() {},
+  });
+  t.after(() => lane2.stop());
+  lane2.attach(h);
+  for (let i=0;i<100 && !ledger.inputs('job_t3win',['sent']).some(r => r.deliveryId===b1.delivery_id);i++) await new Promise(r => setTimeout(r,10));
+  const sendsAfterSplit=(await f.calls()).filter(x => x[3]==='t3_thread_send').length;
+  assert.equal(sendsAfterSplit,sendsBeforeSplit+1,'first item of split batch must dispatch alone');
+  assert.equal(ledger.inputs('job_t3win',['sent']).some(r => r.deliveryId===b1.delivery_id),true);
+  assert.equal(ledger.inputs('job_t3win',['buffered']).some(r => r.deliveryId===b2.delivery_id),true);
+  assert.equal(receipts().some(r => r.delivery_id===b1.delivery_id || r.delivery_id===b2.delivery_id),false,'split batch items must not be failed');
+  await lane2.stop();
+
+  // Launch, interrupt and settle pass CommandRefusedError directly (settle does not wrap it in SettleUnfinished).
+  await assert.rejects(b.launch(spec({prompt:prose}),f.hooks),
+    (err: unknown) => err instanceof CommandRefusedError && err.reason==='too_long' && /t3-bridge\.cmd/.test(err.message) && !err.message.includes('secret'));
+  await assert.rejects(h.interrupt(prose),
+    (err: unknown) => err instanceof CommandRefusedError && err.reason==='too_long' && /t3-bridge\.cmd/.test(err.message));
+  const longThread=await b.reattach({...h.ref,id:'existing'},f.hooks);
+  assert.equal(longThread.found,'live');
+  const prevExec=f.ctx.exec;
+  f.ctx.exec=async (argv,opts) => {
+    if (argv.includes('t3_thread_organize')) throw new CommandRefusedError('too_long','The command with its quoting is too long for the batch file t3-bridge.cmd. Use a native .exe, or node.exe with the path of the script.');
+    return prevExec(argv,opts);
+  };
+  await assert.rejects(longThread.handle.settle('requested'),
+    (err: unknown) => err instanceof CommandRefusedError && !(err instanceof SettleUnfinished));
+  // If t3_thread_send succeeded and only the follow-up read throws CommandRefusedError, send must NOT misreport input_too_large.
+  f.ctx.exec=async (argv,opts) => {
+    if (argv.includes('t3_thread_read')) throw new CommandRefusedError('too_long','The command with its quoting is too long for the batch file t3-bridge.cmd. Use a native .exe, or node.exe with the path of the script.');
+    return prevExec(argv,opts);
+  };
+  await assert.rejects(h.send(input('short ok'),'start'), (err: unknown) => err instanceof CommandRefusedError && err.message !== 'input_too_large');
 });

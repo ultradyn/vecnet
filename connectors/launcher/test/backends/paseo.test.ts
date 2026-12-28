@@ -10,7 +10,10 @@ import { createHash } from 'node:crypto';
 import { getEventListeners } from 'node:events';
 import { nodeCommand, removeTree, symlink } from '../fixtures/platform.ts';
 import { standInMounts } from '../fixtures/mounts.ts';
-import { commandInvocation, envValue } from '../../../hub-client/src/platform.ts';
+import { commandInvocation, CommandRefusedError, envValue } from '../../../hub-client/src/platform.ts';
+import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
+import { openLedger } from '../../src/ledger.ts';
+import { pluginContext } from '../../src/plugins.ts';
 import plugin from '../../src/backends/paseo/index.ts';
 import { validateSchema } from '../../src/contract/metadata.ts';
 import type { Schema } from '../../src/contract/metadata.ts';
@@ -769,7 +772,7 @@ for (const kind of ['relative', 'PATH'] as const) test(`launch preserves real ${
       PATH:binDir+delimiter+(envValue(process.env,'PATH') ?? '')};
     const command=commandInvocation(argv,env,cwd);
     return new Promise((resolve,reject) => {
-      const child=spawn(command.file,command.args,{...command,env,cwd,signal:opts.signal,timeout:opts.timeoutMs,windowsHide:true});
+      const child=spawn(command.file,command.args,{env,...command,cwd,signal:opts.signal,timeout:opts.timeoutMs,windowsHide:true});
       let stdout='', stderr='';
       child.stdout.on('data',x=>stdout+=x); child.stderr.on('data',x=>stderr+=x);
       child.on('error',error=>{
@@ -794,4 +797,142 @@ for (const kind of ['relative', 'PATH'] as const) test(`launch preserves real ${
   await s.settle('requested');
   assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});
   await assert.rejects(access(workspace)); await assert.rejects(access(launch.messageFile!));
+});
+
+test('Windows .cmd bridge refusal rolls back Paseo send keys atomically and refuses line breaks and oversized inputs without marking them sent', async t => {
+  const h=await harness(t), binDir=join(h.root,'win-bin'), shim=join(binDir,'paseo-bridge.cmd');
+  await mkdir(binDir); await writeFile(shim,'@echo off\r\n');
+  const b=await h.create(), s=await b.launch(h.spec,h.hooks);
+  h.config.bridge_bin=shim;
+  let txDepth=0; const txCounts:number[]=[];
+  const baseStore=h.ctx.store;
+  h.ctx.store={
+    ...baseStore,
+    tx<T>(fn:()=>T):T {
+      txDepth++;
+      try { const res=fn(); txCounts.push(txDepth); return res; }
+      finally { txDepth--; }
+    },
+    set(k,v) { assert.ok(!k.startsWith('batch:') && !k.startsWith('delivery:') || txDepth>0,'send keys must be written inside a transaction'); baseStore.set(k,v); },
+    delete(k) { assert.ok(!k.startsWith('batch:') && !k.startsWith('delivery:') || txDepth>0,'send keys must be rolled back inside a transaction'); baseStore.delete(k); },
+  };
+  let spawned=0;
+  const originalExec=h.ctx.exec;
+  h.ctx.exec=async(argv,opts)=>{
+    if(argv[0]===shim) {
+      const platform=Object.getOwnPropertyDescriptor(process,'platform')!;
+      Object.defineProperty(process,'platform',{...platform,value:'win32'});
+      try { commandInvocation(argv,{PATH:binDir,PATHEXT:'.COM;.EXE;.BAT;.CMD',SystemRoot:'C:\\Windows'},h.root); }
+      finally { Object.defineProperty(process,'platform',platform); }
+      spawned++;
+      return originalExec(['fake-paseo-bridge',...argv.slice(1)],opts);
+    }
+    return originalExec(argv,opts);
+  };
+  const item=(id:string,text:string)=>({deliveryId:id,messageId:`msg_${id}`,from:'peer_1',text,attachments:[]});
+  // A single text with a line break is refused before start, keys are rolled back, and a retry does not count as sent.
+  const multiline={items:[item('d_nl','first secret line\nsecond line')]};
+  for (let attempt=0;attempt<2;attempt++) {
+    await assert.rejects(s.send(multiline,'start'),(error:unknown)=>{
+      assert.ok(error instanceof Error);
+      assert.equal(error.message,'input_line_break_unsupported');
+      assert.ok(error.cause instanceof CommandRefusedError && error.cause.reason==='line_break');
+      assert.match(error.cause.message,/paseo-bridge\.cmd is a batch file.*line break.*Use a native \.exe/);
+      assert.ok(!error.cause.message.includes('secret'));
+      return true;
+    });
+  }
+  assert.equal(spawned,0,'no bridge process may start on a refused send');
+  assert.equal(h.saved.get(`delivery:${h.spec.tag}:d_nl`),undefined,'delivery key must be rolled back');
+  assert.equal([...h.saved.keys()].filter(k=>k.startsWith(`batch:${h.spec.tag}:`)).length,0,'batch key must be rolled back');
+
+  // A batch of two single-line texts fails with line_break when joined by empty lines; keys are rolled back so sending each alone really dispatches.
+  const one=item('d_one','hello one'), two=item('d_two','hello two');
+  await assert.rejects(s.send({items:[one,two]},'start'),{message:'input_line_break_unsupported'});
+  assert.equal(spawned,0);
+  assert.equal(h.saved.get(`delivery:${h.spec.tag}:d_one`),undefined);
+  assert.equal(h.saved.get(`delivery:${h.spec.tag}:d_two`),undefined);
+  await s.send({items:[one]},'start');
+  await s.send({items:[two]},'start');
+  assert.equal(spawned,2,'both single-line items must actually dispatch after batch rollback');
+
+  // An oversized single-line text throws input_too_large with the batch refusal cause, and rolls back its keys.
+  const huge={items:[item('d_big','secret '.repeat(1200))]};
+  await assert.rejects(s.send(huge,'start'),(error:unknown)=>{
+    assert.ok(error instanceof Error);
+    assert.equal(error.message,'input_too_large');
+    assert.ok(error.cause instanceof CommandRefusedError && error.cause.reason==='too_long');
+    assert.match(error.cause.message,/too long for the batch file paseo-bridge\.cmd.*Use a native \.exe/);
+    assert.ok(!error.cause.message.includes('secret'));
+    return true;
+  });
+  assert.equal(spawned,2);
+  assert.equal(h.saved.get(`delivery:${h.spec.tag}:d_big`),undefined);
+  assert.ok(txCounts.length>=4);
+
+  // Launch and interrupt pass CommandRefusedError through directly without findByTag cleanup or unreachable masking.
+  const lsCallsBefore=h.calls.filter(c=>c.argv.includes('ls')).length;
+  await assert.rejects(b.launch({...h.spec,jobId:'job_nl',tag:'vl-job_nl',title:'line1\nsecret2'},h.hooks),
+    (error:unknown)=>error instanceof CommandRefusedError && error.reason==='line_break' && /paseo-bridge\.cmd/.test(error.message) && !error.message.includes('secret2'));
+  assert.equal(h.calls.filter(c=>c.argv.includes('ls')).length,lsCallsBefore,'refused launch did not start a process so must not call findByTag');
+  s.ref.id='a'.repeat(8100);
+  await assert.rejects(s.interrupt('requested'),
+    (error:unknown)=>error instanceof CommandRefusedError && error.reason==='too_long' && /paseo-bridge\.cmd/.test(error.message));
+});
+
+test('Paseo send rollback is atomic in a real SQLite ledger via pluginContext, while spawn errors retain dedupe keys', async t => {
+  const dir=await mkdtemp(join(tmpdir(),'paseo-ledger-')); t.after(()=>removeTree(dir));
+  const shim=join(dir,'paseo-bridge.cmd'); await writeFile(shim,'@echo off\r\n');
+  const clock=fakeClock(1000), ledger=openLedger(':memory:',clock); t.after(()=>ledger.close());
+  const ctx=pluginContext({host:'test-host',log:memoryLog(),ledger,id:'paseo',clock});
+  const realExec=ctx.exec;
+  ctx.exec=async(argv,opts)=>argv.includes('ls')
+    ? {code:0,stdout:JSON.stringify([{id:'a1',name:'vl-job_sql',status:'idle',archived:false}]),stderr:''}
+    : realExec(argv,opts);
+  const platform=Object.getOwnPropertyDescriptor(process,'platform')!;
+  t.after(()=>{ Object.defineProperty(process,'platform',platform); });
+  Object.defineProperty(process,'platform',{...platform,value:'win32'});
+  const b=await plugin.create({bridge_bin:shim,workspace_root:dir,presets:{}},ctx);
+  const att=await b.reattach({backend:'paseo',host:'test-host',id:'a1',extra:{tag:'vl-job_sql'}},{
+    onEvent(){}, onPermissionRequest:async()=>{throw new Error();}, onQuestion:async()=>{throw new Error();},
+  });
+  assert.equal(att.found,'live'); if(att.found!=='live') throw Error();
+  const nlInput={items:[{deliveryId:'d_nl',messageId:'m_nl',from:'peer',text:'a\nb',attachments:[]}]};
+  await assert.rejects(att.handle.send(nlInput,'start'),{message:'input_line_break_unsupported'});
+  assert.deepEqual(ctx.store.keys('batch:'),[]);
+  assert.deepEqual(ctx.store.keys('delivery:'),[]);
+  // Retry still refuses instead of returning { mode: 'start' }.
+  await assert.rejects(att.handle.send(nlInput,'start'),{message:'input_line_break_unsupported'});
+
+  // A spawn failure (non-CommandRefusedError) keeps the keys as today.
+  Object.defineProperty(process,'platform',platform);
+  const missingBackend=await plugin.create({bridge_bin:join(dir,'missing-bridge'),workspace_root:dir,presets:{}},ctx);
+  const att2=await missingBackend.reattach({backend:'paseo',host:'test-host',id:'a1',extra:{tag:'vl-job_sql'}},{
+    onEvent(){}, onPermissionRequest:async()=>{throw new Error();}, onQuestion:async()=>{throw new Error();},
+  });
+  assert.equal(att2.found,'live'); if(att2.found!=='live') throw Error();
+  const failInput={items:[{deliveryId:'d_fail',messageId:'m_fail',from:'peer',text:'plain',attachments:[]}]};
+  await assert.rejects(att2.handle.send(failInput,'start'),{message:'paseo_bridge_unreachable'});
+  assert.equal(ctx.store.keys('delivery:vl-job_sql:d_fail').length,1,'non-CommandRefusedError keeps dedupe keys');
+});
+
+test('Paseo launch treats CommandRefusedError after agent_id is returned as post-start, not a pre-start refusal', async t => {
+  const h=await harness(t);
+  h.state.launch={agent_id:'a1',preset:'other-preset',mode:'full-access'};
+  const warns: string[]=[];
+  h.ctx.log={...h.ctx.log, warn(msg) { warns.push(msg); }};
+  const b=await h.create(), original=h.ctx.exec;
+  let settleAttempts=0;
+  h.ctx.exec=async(argv,opts)=>{
+    if(argv.includes('settle')) {
+      settleAttempts++;
+      if(settleAttempts===1) throw new CommandRefusedError('too_long','The command with its quoting is too long for the batch file paseo-bridge.cmd. Use a native .exe, or node.exe with the path of the script.');
+    }
+    return original(argv,opts);
+  };
+  await assert.rejects(b.launch(h.spec,h.hooks),CommandRefusedError);
+  assert.equal(warns.some(m=>m.includes('launch refused by batch command limit')),false,'must not log pre-start refusal after agent started');
+  assert.equal(settleAttempts,2,'catch block must still settle the started agent by ref.id');
+  const state=JSON.parse(await readFile(join(h.root,'state.json'),'utf8'));
+  assert.equal(state.agents[0].archived,true,'started agent was settled during cleanup');
 });

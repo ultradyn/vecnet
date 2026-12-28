@@ -223,7 +223,11 @@ installation fails while it registers the task, run the same command again.
 
 The task contains the `PATH` of the shell that installed the launcher, and Windows limits
 its length. With a `PATH` of more than about 4,000 characters the installation is refused:
-run it from a shell with a shorter one.
+run it from a shell with a shorter one. When the launcher or delivery connector runs a
+`.cmd` or `.bat` shim through `cmd.exe`, it sets `NoDefaultCurrentDirectoryInExePath=1`
+and removes relative, drive-relative and empty entries (such as `.`, `bin` or `\tools`) from the
+child's `PATH` so the shim cannot run a `node` from the workspace. The agent behind the
+shim inherits both.
 
 vecnet 0.3.0 and older refuse a task that a later version registered. To go back to one of
 them, end the launcher's task in Task Scheduler and delete it, then run

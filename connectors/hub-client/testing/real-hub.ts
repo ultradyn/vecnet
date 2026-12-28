@@ -31,7 +31,7 @@ function tail(chunks: string[]): string { return chunks.join('').slice(-2000); }
 function runInit(bin: string, dataDir: string, env: NodeJS.ProcessEnv): Promise<{ peerId: string; secret: string }> {
   return new Promise((resolve, reject) => {
     const command = commandInvocation([bin, 'init', '--data-dir', dataDir, '--operator-name', 'Max'], env);
-    const child = spawn(command.file, command.args, { ...command, windowsHide: true, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command.file, command.args, { env, ...command, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const out: string[] = [], err: string[] = [];
     child.stdout.setEncoding('utf8').on('data', (c: string) => out.push(c));
     child.stderr.setEncoding('utf8').on('data', (c: string) => err.push(c));
@@ -49,7 +49,7 @@ function runInit(bin: string, dataDir: string, env: NodeJS.ProcessEnv): Promise<
 function serve(bin: string, dataDir: string, env: NodeJS.ProcessEnv): Promise<{ child: ChildProcess; url: string; exited: Promise<void> }> {
   return new Promise((resolve, reject) => {
     const command = commandInvocation([bin, '--listen', '127.0.0.1:0', '--data-dir', dataDir], env);
-    const child = spawn(command.file, command.args, { ...command, windowsHide: true, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command.file, command.args, { env, ...command, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const err: string[] = [];
     let buffered = '', done = false;
     const exited = new Promise<void>(r => child.once('exit', () => r()));

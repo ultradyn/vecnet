@@ -39,10 +39,11 @@ export function runtimeStatusPost(bin: string, sourceEnv: Record<string, string>
     const body = JSON.stringify({ state: snapshot.state, delivery: snapshot.delivery, reason: snapshot.reason, version: snapshot.version });
     let command, child: ChildProcess;
     try {
+      const childEnv = { ...env, VECNET_CONFIG: binding.configPath! };
       command = commandInvocation([bin, '--net', binding.profile, ...(binding.as ? ['--as', binding.as] : []),
-        'codex', 'report-status', ...ownerArgs(binding)], env);
+        'codex', 'report-status', ...ownerArgs(binding)], childEnv);
       child = spawn(command.file, command.args,
-        { ...command, windowsHide: true, env: { ...env, VECNET_CONFIG: binding.configPath! }, stdio: ['pipe', 'pipe', 'ignore'] });
+        { env: childEnv, ...command, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
     } catch { resolve(false); return; }
     let settled = false, output = '';
     const kill = () => { terminateProcess(child); };

@@ -11,9 +11,10 @@ import { dirname, isAbsolute } from 'node:path';
 function fixturePlatform(command: string, path: string, input?: string, directory = false): void {
   const inputBytes = Buffer.byteLength(input ?? '');
   if (!isAbsolute(path) || path.includes('\0') || inputBytes > MAX_PRIVATE_BYTES) throw new Error('invalid private fixture input');
-  const binary = envValue(process.env, 'VECNET_BIN') || 'vecnet';
-  const invocation = commandInvocation([binary, 'local-platform', command, path, ...(directory ? ['--directory'] : [])]);
-  const result = spawnSync(invocation.file, invocation.args, { ...invocation, env: cliEnvironment(process.env), input,
+  const childEnv = cliEnvironment(process.env);
+  const binary = childEnv.VECNET_BIN || 'vecnet';
+  const invocation = commandInvocation([binary, 'local-platform', command, path, ...(directory ? ['--directory'] : [])], childEnv);
+  const result = spawnSync(invocation.file, invocation.args, { env: childEnv, ...invocation, input,
     encoding: 'utf8', timeout: 5000, maxBuffer: MAX_PRIVATE_BYTES + 1, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
   const outputBytes = Buffer.byteLength(result.stdout ?? '');
   if (result.error || result.status !== 0 || outputBytes > MAX_PRIVATE_BYTES) {
