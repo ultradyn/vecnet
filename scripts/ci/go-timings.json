@@ -401,7 +401,7 @@
         "TestReceivedTransportClassification": 0.01,
         "TestSendAdvisoryMalformedMetadataNeverFailsSuccessfulSend": 0.01,
         "TestWatchMovingRejectionOmitsHubURL": 0.02,
-        "TestAutomaticEnrollmentWaitsForNextConnectorStatus": 18.19,
+        "TestAutomaticEnrollmentWaitsForNextConnectorStatus": 1.0,
         "TestCodexAuthorityRejectsUnverifiableRows": 0.2,
         "TestInboxDisplayPreservesUnknownOrForeignState": 0.17,
         "TestLauncherFixtureNodeReadOnlyBorrow": 0.22,
@@ -2114,7 +2114,8 @@
         "TestThreadJSONMoreHintOnStderr": 0.05,
         "TestTrustText": 0.01,
         "TestUnknownKindErrorsNameAllowedValues": 0.37,
-        "TestWaiterOfAnotherVersion": 0.29
+        "TestWaiterOfAnotherVersion": 0.29,
+        "TestDurableWritersFlushBeforeTheyPublish": 0.05
       },
       "github.com/XertroV/vecnet/internal/httpapi": {
         "TestDrainInterruptsBackpressuredSend": 1,
@@ -2769,7 +2770,7 @@
         "TestRequesterCancelTerminalStillRefused": 0.03,
         "TestOperatorViewOnRead": 0.04,
         "TestRuntimeStatusPrincipalReportRacesIdleSweep": 0.03,
-        "TestRetentionOneRowSliceIndependentOfPolicyHistory": 34.81,
+        "TestRetentionOneRowSliceIndependentOfPolicyHistory": 12.0,
         "TestR2OAuthDownloadRevalidatesAfterProviderWait": 1.21,
         "TestDeliveryReferenceGuards": 1.29,
         "TestDeliveryReferenceSendRollback": 0.18,
@@ -3685,7 +3686,7 @@
         "TestWaitersShareAFailedFetch": 0.03,
         "TestShutdownEndsAbandonedFetch": 0.03,
         "TestAbandonedFetchesKeepTheirSlots": 0.27,
-        "TestLinkCodeLockoutOutlastsTheWriteLock": 0.01,
+        "TestLinkCodeLockoutOutlastsTheWriteLock": 10.1,
         "TestShutdownBeforeFirstFetchEndsIt": 0.18,
         "TestStaleClientNotServedWhenRefreshFails": 0.18,
         "TestOnlySpentGrantsAuditedAsReuse": 0.22,
@@ -4049,7 +4050,8 @@
         "TestHubUnitPath": 0.22,
         "TestPreviewHub": 0.01,
         "TestRemoveHub": 0.01,
-        "TestRestartHub": 0.01
+        "TestRestartHub": 0.01,
+        "TestRuntimeWritersFlushBeforeTheyPublish": 0.05
       },
       "github.com/XertroV/vecnet/internal/blobclient": {
         "TestDirectTransportErrorsAreNotHubErrors": 0.01,
@@ -4173,7 +4175,8 @@
         "TestMkdirTempCreatesPrivateUniqueDirectories": 0.01,
         "TestHomePrecedence": 0.01,
         "TestReplaceIfAsksCheck": 0.03,
-        "TestReplaceIfLimitCountsTheCheck": 0.01
+        "TestReplaceIfLimitCountsTheCheck": 0.01,
+        "TestFlushesReachTheDiskByDefault": 0.05
       },
       "github.com/XertroV/vecnet/internal/eventpayload": {
         "TestExactCompositionNestedEscapedAndLegacyBytes": 0.14,
@@ -4952,7 +4955,7 @@
         "TestLauncherWindowsManagedRepairPreservesServiceIntent": 11.63,
         "TestLauncherWindowsRepairPendingDriftManifest": 5.25,
         "TestBlobTransfersResponseBodyFailures": 7.45,
-        "TestAutomaticEnrollmentWaitsForNextConnectorStatus": 18.54,
+        "TestAutomaticEnrollmentWaitsForNextConnectorStatus": 1.5,
         "TestWatchRestartGraceNoFallback": 4.16,
         "TestCodexVerifyAuthenticatesWithoutDelivery": 0.18,
         "TestHookMCPNameInvalidFallsBack": 0.14,
@@ -6018,7 +6021,7 @@
         "TestCodexHookBackupLeftoverIsRemoved": 0.71,
         "TestCodexHookBackupStaysOutOfTheProject": 0.31,
         "TestCodexHookBackupsKeepTheFirstAndTheNewestFour": 1.19,
-        "TestCodexHookBackupsKeepTheFirstFileOfTheUser": 0.01,
+        "TestCodexHookBackupsKeepTheFirstFileOfTheUser": 7.915,
         "TestCodexHookBackupsOfARenamedExecutableGiveWay": 16.64,
         "TestCodexHookBackupsOfVecnetsHandlersKeepFour": 1.18,
         "TestCodexHookFirstBackupIsTheFirstWithForeignContent": 1.11,
@@ -6028,11 +6031,11 @@
         "TestCodexHookInstallNeedsItsBackup": 0.02,
         "TestCodexHookInstallRefusesToWriteWithoutHome": 0.01,
         "TestCodexHookInstallWaitsForBothLocks": 0.82,
-        "TestCodexHookRollbackKeepsAnEdit": 0.01,
-        "TestCodexHookRollbackKeepsAnEditAfterARollback": 0.01,
+        "TestCodexHookRollbackKeepsAnEdit": 2.255,
+        "TestCodexHookRollbackKeepsAnEditAfterARollback": 5.107,
         "TestCodexHookRollbackPassesABackupWithoutItsInstallation": 0.97,
-        "TestCodexHookRollbackReachesTheFirstBackup": 0.01,
-        "TestCodexHookRollbackReachesTheFirstBackupAfterARollback": 0.01,
+        "TestCodexHookRollbackReachesTheFirstBackup": 4.07,
+        "TestCodexHookRollbackReachesTheFirstBackupAfterARollback": 8.359,
         "TestCodexHookRollbackReachesTheFirstBackupAfterAStepBack": 1.32,
         "TestCodexHookRollbackReachesTheFirstBackupAfterAnInterruption": 0.01,
         "TestCodexHooksKeepASaveBeforeTheRename": 0.51,
@@ -6299,7 +6302,7 @@
         "TestPrintedCommandsOnWindows": 0.01,
         "TestShellQuoteForPOSIX": 0.01,
         "TestShellQuoteForWindows": 0.01,
-        "TestShellQuoteInBothShellsOfWindows": 1.24,
+        "TestShellQuoteInBothShellsOfWindows": 5.121,
         "TestUnwrittenOutputExitsOneAndExplainsWorkDone": 1.36,
         "TestHookAppServerStickyLateStopsUnderCoarseClock": 4.64,
         "TestWatchMonitorOversizedSingleLineAndSurrogatePairs": 0.01,
@@ -6376,7 +6379,10 @@
         "TestWindowsHookPipeCapacity": 0.01,
         "TestWindowsHookPipeTooSmall": 0.01,
         "TestWindowsHookPipeUnreadBytes": 0.04,
-        "TestWindowsHookPipeWaitingReader": 0.06
+        "TestWindowsHookPipeWaitingReader": 0.06,
+        "TestSlowGitDiscoveryAsksForAnotherTry": 0.014,
+        "TestLauncherFixtureRemovalWaitsForABusyFile": 2.721,
+        "TestDurableWritersFlushBeforeTheyPublish": 0.1
       },
       "github.com/XertroV/vecnet/internal/hub": {
         "TestHistoryGCImplicitLoopParent": 1.93,
@@ -6384,7 +6390,7 @@
         "TestHistoryRetentionDependenciesAndArchiveStopsNextSlice": 0.83,
         "TestCreatePeerOnlyPrincipals": 0.08,
         "TestGrokTTLProvenanceMatrix": 1.8,
-        "TestRetentionOneRowSliceIndependentOfPolicyHistory": 30.19,
+        "TestRetentionOneRowSliceIndependentOfPolicyHistory": 10.0,
         "TestBackfillCapacityWALLocksAndFull": 2.57,
         "TestHandledUntouchedAndLegacyControls": 0.52,
         "TestBackfillBudgetsDryRunAndCancellation": 0.31,
@@ -7078,9 +7084,10 @@
         "TestWindowsRepairLeavesAStartingTaskAlone": 0.97,
         "TestWindowsRepairOfDeliveryThatKeepsEnding": 0.68,
         "TestWindowsScheduledTaskStartsDeliveryAgain": 11.62,
-        "TestWindowsScriptsImportTheirCommands": 6.48,
+        "TestWindowsScriptsImportTheirCommands": 16.63,
         "TestWindowsTaskSchedulerWithoutAnAnswer": 0.01,
-        "TestWindowsFindExecutableRelativePathHint": 0.02
+        "TestWindowsFindExecutableRelativePathHint": 0.02,
+        "TestRuntimeWritersFlushBeforeTheyPublish": 0.1
       },
       "github.com/XertroV/vecnet/internal/blob": {
         "TestR2HeadDownloadPersistedGrant": 0.26,
@@ -8328,7 +8335,7 @@
         "TestPushHeldForDisabledRecipient": 0.81,
         "TestPushToDisabledRecipientExpires": 0.3,
         "TestRequeueCutShortLeavesMovedDeliveries": 0.15,
-        "TestStopStoresEveryOutcome": 1.17,
+        "TestStopStoresEveryOutcome": 2.44,
         "TestMovedPeerTakesItsDeliveriesAlong": 1.35,
         "TestRemovedRouteHandsItsDeliveriesOn": 1.14,
         "TestStopNearlyOverSkipsStatistics": 0.11,
@@ -8419,7 +8426,7 @@
         "TestAbandonedFetchesKeepTheirSlots": 0.46,
         "TestShutdownBeforeFirstFetchEndsIt": 0.26,
         "TestOneFetchForEachClient": 0.05,
-        "TestLinkCodeLockoutOutlastsTheWriteLock": 0.01,
+        "TestLinkCodeLockoutOutlastsTheWriteLock": 10.1,
         "TestShutdownLetsAWaitedFetchFinish": 0.55,
         "TestOnlySpentGrantsAuditedAsReuse": 0.33,
         "TestAbandonedAuthorizeKeepsClientKnown": 0.31,
@@ -8746,7 +8753,8 @@
         "TestNTPath": 0.01,
         "TestReplaceWaitsForReader": 0.03,
         "TestReplaceIfAsksCheck": 0.06,
-        "TestSharedKernelLock": 0.06
+        "TestSharedKernelLock": 0.06,
+        "TestFlushesReachTheDiskByDefault": 0.1
       },
       "github.com/XertroV/vecnet/internal/hubid": {
         "TestNoticeBytesGolden": 0.01,
@@ -11115,6 +11123,122 @@
           ]
         }
       ]
+    },
+    {
+      "rule": "Windows roots without a hint take the maximum complete PASS time of this run; a hint is raised to it when that is more than twice the hint and 2 s; times include parallel subtests; no other field changed",
+      "windows": {
+        "added": 2,
+        "raised": 9
+      },
+      "sources": [
+        {
+          "sha": "b507df0a46abc03a93b706482a6ca1f2543bf274",
+          "run": 52303713134,
+          "attempt": 1,
+          "logs": [
+            {
+              "id": 161757023753,
+              "name": "test-go-windows-x64 (0)",
+              "sha256": "e849c2bfa75f3495a9a7a5de2a7ae6aa13717642ebf2aaeb18ccc083502218ce"
+            },
+            {
+              "id": 161757023843,
+              "name": "test-go-windows-x64 (1)",
+              "sha256": "3c7fad76c23c88209453590c17bdf7f51b0334a1ce4d55058851ec66c033294a"
+            },
+            {
+              "id": 161757023879,
+              "name": "test-go-windows-x64 (2)",
+              "sha256": "524387b9e1a42457fa4e4e3868a2f73341c416ac365f8fbcd728517748758643"
+            },
+            {
+              "id": 161757024027,
+              "name": "test-go-windows-x64 (3)",
+              "sha256": "b10413241f10898cc87b0d929938d35d562cf2f0e237fdddc2815bb937ad87e1"
+            },
+            {
+              "id": 161757023746,
+              "name": "test-go-windows-x64 (4)",
+              "sha256": "f204557e4f6fd6611049e5215fef1536bff7f45eec1ce58910ab923b219004db"
+            },
+            {
+              "id": 161757090643,
+              "name": "test-go-windows-arm (0)",
+              "sha256": "fdfdaffead2cc1baf22e7d472ded6aa5d351a6803cd793f741737877c954ba9b"
+            },
+            {
+              "id": 161757090743,
+              "name": "test-go-windows-arm (1)",
+              "sha256": "4c75291adfba651648e9bbcba84004988f32487343951eacc358be4c3ca04c16"
+            },
+            {
+              "id": 161757090652,
+              "name": "test-go-windows-arm (2)",
+              "sha256": "23a6f100257ec80a9480915d49506e1ebddc99271f40174712f743bd59035c6c"
+            },
+            {
+              "id": 161757090684,
+              "name": "test-go-windows-arm (3)",
+              "sha256": "9d33a1d55bc8ece5e34a5e10f474ac2709337b16d6114c2ea46abe71c6152c56"
+            },
+            {
+              "id": 161757090660,
+              "name": "test-go-windows-arm (4)",
+              "sha256": "c0acc1e71f021157827ad6634ad4e862da063a0bb3b5d82daca3ca454f9e9195"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "roots of changed and new tests only, estimated from times on a development machine and the earlier hints; reset them from a native run",
+      "changed": [
+        {
+          "package": "github.com/XertroV/vecnet/internal/cli",
+          "root": "TestAutomaticEnrollmentWaitsForNextConnectorStatus",
+          "previousSeconds": {
+            "windows": 18.54,
+            "linux": 18.19
+          },
+          "seconds": {
+            "windows": 1.5,
+            "linux": 1.0
+          },
+          "reason": "the 18 s now pass in virtual time"
+        },
+        {
+          "package": "github.com/XertroV/vecnet/internal/oauth",
+          "root": "TestLinkCodeLockoutOutlastsTheWriteLock",
+          "previousSeconds": {
+            "windows": 20.103,
+            "linux": 0.01
+          },
+          "seconds": {
+            "windows": 10.1,
+            "linux": 10.1
+          },
+          "reason": "its two parallel subtests of 10 s now overlap, and Go had left them out of the time"
+        },
+        {
+          "package": "github.com/XertroV/vecnet/internal/hub",
+          "root": "TestRetentionOneRowSliceIndependentOfPolicyHistory",
+          "previousSeconds": {
+            "windows": 30.19,
+            "linux": 34.81
+          },
+          "seconds": {
+            "windows": 10.0,
+            "linux": 12.0
+          },
+          "reason": "3,000 in place of 10,000 boundaries, about a third of the time on a development machine"
+        }
+      ],
+      "linux": {
+        "added": 3
+      },
+      "windows": {
+        "added": 3
+      }
     }
   ]
 }

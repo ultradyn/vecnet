@@ -103,6 +103,11 @@ lane totals. Together with lane-first Windows placement (`windowsGroupTargetSeco
 longest Windows x64 lane from 79, 79, 71, 74, 100s to 62, 59, 58, 59, 68s and ARM64
 from 81, 84, 82, 80, 67s to 57, 62, 55, 60, 56s, with the longest single Windows
 group unchanged at 36s (48.5s at 1.35x, below the 51.5s step owner).
+The latest refresh is small and for Windows only, from run 52303713134 (`b507df0a`):
+2 roots without a hint, and 9 that took more than twice their hint and 2s, most of
+them because their parallel subtests had not been counted. The hints of three tests
+that became shorter and of three new ones are estimates from a development machine;
+reset them from a native run.
 The file retains source/run/attempt, log SHA256 and metadata receipts. Placement
 estimates do not establish native throughput or waive the strict acceptance gates.
 
