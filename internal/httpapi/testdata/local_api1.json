@@ -1,0 +1,390 @@
+[
+  {
+    "name": "hook",
+    "method": "POST",
+    "path": "/v1/local/hook",
+    "pid": 200,
+    "caller": "",
+    "body": {
+      "client": "claude",
+      "event": "prompt",
+      "session_id": "bbbbbbbb-0000-4000-8000-000000000002",
+      "source": "",
+      "client_dir": "/home/u/.claude",
+      "cwd": "/work/app",
+      "title": "",
+      "model": "",
+      "tmux_pane": "",
+      "continuation": false,
+      "termination": "",
+      "launch_token": ""
+    },
+    "status": 200,
+    "answer": {
+      "api": 1,
+      "registered": true,
+      "peer": "<string>",
+      "address": "claude:bbbbbbbb-0000-4000-8000-000000000002",
+      "name": "<string>",
+      "lease": "<string>",
+      "messages": [
+        {
+          "message_id": "<string>",
+          "thread_id": "<string>",
+          "delivery_id": "<string>",
+          "in_reply_to": null,
+          "from": "claude:aaaaaaaa-0000-4000-8000-000000000001",
+          "from_name": "<string>",
+          "to": "claude:bbbbbbbb-0000-4000-8000-000000000002",
+          "hold": false,
+          "sent_at": "<string>",
+          "text": "Can you check the migration?",
+          "truncated": false,
+          "status": "waiting"
+        }
+      ],
+      "more": 0,
+      "notices": [],
+      "ask_wait": false
+    }
+  },
+  {
+    "name": "shown",
+    "method": "POST",
+    "path": "/v1/local/shown",
+    "pid": 200,
+    "caller": "",
+    "body": {
+      "peer": "<hook.peer>",
+      "lease": "<hook.lease>",
+      "items": [{"delivery_id": "<hook.messages.0.delivery_id>", "full": true}],
+      "notices": []
+    },
+    "status": 204
+  },
+  {
+    "name": "whoami",
+    "method": "GET",
+    "path": "/v1/local/whoami",
+    "pid": 200,
+    "caller": "shell",
+    "status": 200,
+    "answer": {
+      "api": 1,
+      "address": "claude:bbbbbbbb-0000-4000-8000-000000000002",
+      "name": "<string>",
+      "client": "claude",
+      "parent": null,
+      "wake": false
+    }
+  },
+  {
+    "name": "send",
+    "method": "POST",
+    "path": "/v1/local/send",
+    "pid": 200,
+    "caller": "mcp claude",
+    "body": {"to": "claude:aaaaaaaa", "text": "A new thread.", "hold": true, "key": "5f2b7c0e9a"},
+    "status": 200,
+    "answer": {
+      "api": 1,
+      "message_id": "<string>",
+      "thread_id": "<string>",
+      "to": "claude:aaaaaaaa-0000-4000-8000-000000000001",
+      "to_name": "<string>",
+      "stored": true,
+      "next": "waiting for its next prompt"
+    }
+  },
+  {
+    "name": "reply",
+    "method": "POST",
+    "path": "/v1/local/reply",
+    "pid": 200,
+    "caller": "shell",
+    "body": {"message_id": "<hook.messages.0.message_id>", "text": "Done.", "hold": false, "key": "91c4e07ab2"},
+    "status": 200,
+    "answer": {
+      "api": 1,
+      "message_id": "<string>",
+      "thread_id": "<string>",
+      "to": "claude:aaaaaaaa-0000-4000-8000-000000000001",
+      "to_name": "<string>",
+      "stored": true,
+      "next": "waiting for its next prompt"
+    }
+  },
+  {
+    "name": "waiter",
+    "method": "POST",
+    "path": "/v1/local/waiter",
+    "pid": 100,
+    "caller": "",
+    "body": {
+      "client": "claude",
+      "event": "stop",
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+      "source": "",
+      "client_dir": "",
+      "cwd": "",
+      "title": "",
+      "model": "",
+      "tmux_pane": "",
+      "continuation": false,
+      "termination": "",
+      "launch_token": ""
+    },
+    "status": 200,
+    "answer": {"api": 1, "result": "wake", "retry_ms": 0}
+  },
+  {
+    "name": "another",
+    "method": "POST",
+    "path": "/v1/local/send",
+    "pid": 200,
+    "caller": "shell",
+    "body": {"to": "claude:aaaaaaaa", "text": "One more.", "hold": false, "key": "c02d51ee7b"},
+    "status": 200,
+    "answer": {"api": 1, "stored": true, "next": "<string>"}
+  },
+  {
+    "name": "retry",
+    "method": "POST",
+    "path": "/v1/local/waiter",
+    "pid": 100,
+    "caller": "",
+    "body": {
+      "client": "claude",
+      "event": "stop",
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+      "source": "",
+      "client_dir": "",
+      "cwd": "",
+      "title": "",
+      "model": "",
+      "tmux_pane": "",
+      "continuation": false,
+      "termination": "",
+      "launch_token": "",
+      "retry": true
+    },
+    "status": 200,
+    "answer": {"api": 1, "result": "wake", "retry_ms": 0}
+  },
+  {
+    "name": "background",
+    "method": "POST",
+    "path": "/v1/local/hook",
+    "pid": 100,
+    "caller": "",
+    "body": {
+      "client": "claude",
+      "event": "stop",
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+      "source": "",
+      "client_dir": "",
+      "cwd": "",
+      "title": "",
+      "model": "",
+      "tmux_pane": "",
+      "continuation": false,
+      "termination": "",
+      "launch_token": "",
+      "background": true,
+      "retry": false
+    },
+    "status": 200,
+    "answer": {"api": 1, "registered": true, "messages": [], "ask_wait": false}
+  },
+  {
+    "name": "teammate",
+    "method": "POST",
+    "path": "/v1/local/hook",
+    "pid": 100,
+    "caller": "",
+    "body": {
+      "client": "claude",
+      "event": "stop",
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+      "source": "",
+      "client_dir": "",
+      "cwd": "",
+      "title": "",
+      "model": "",
+      "tmux_pane": "",
+      "continuation": false,
+      "termination": "",
+      "launch_token": "",
+      "background": true,
+      "teammate": true,
+      "retry": false
+    },
+    "status": 200,
+    "answer": {"api": 1, "registered": true, "messages": [], "ask_wait": false}
+  },
+  {
+    "name": "wait",
+    "method": "POST",
+    "path": "/v1/local/wait",
+    "pid": 300,
+    "caller": "mcp agy cccccccc-0000-4000-8000-000000000003 cccccccc-0000-4000-8000-000000000003",
+    "body": {},
+    "status": 200,
+    "answer": {"api": 1, "result": "not_needed", "retry_ms": 0}
+  },
+  {
+    "name": "inbox",
+    "method": "GET",
+    "path": "/v1/local/inbox",
+    "pid": 100,
+    "caller": "shell",
+    "status": 200,
+    "answer": {
+      "api": 1,
+      "peer": "<string>",
+      "lease": "<string>",
+      "messages": [
+        {
+          "message_id": "<string>",
+          "thread_id": "<string>",
+          "delivery_id": "<string>",
+          "in_reply_to": null,
+          "from": "claude:bbbbbbbb-0000-4000-8000-000000000002",
+          "from_name": "<string>",
+          "to": "claude:aaaaaaaa-0000-4000-8000-000000000001",
+          "hold": true,
+          "sent_at": "<string>",
+          "text": "A new thread.",
+          "truncated": false,
+          "status": "waiting"
+        }
+      ],
+      "more": 0
+    }
+  },
+  {
+    "name": "thread",
+    "method": "GET",
+    "path": "/v1/local/thread?id=<reply.message_id>&after=<hook.messages.0.message_id>",
+    "pid": 200,
+    "caller": "mcp claude",
+    "status": 200,
+    "answer": {
+      "api": 1,
+      "thread_id": "<string>",
+      "messages": [
+        {
+          "message_id": "<string>",
+          "thread_id": "<string>",
+          "in_reply_to": "<string>",
+          "from": "claude:bbbbbbbb-0000-4000-8000-000000000002",
+          "from_name": "<string>",
+          "to": "claude:aaaaaaaa-0000-4000-8000-000000000001",
+          "hold": false,
+          "sent_at": "<string>",
+          "text": "Done.",
+          "truncated": false,
+          "status": "waiting"
+        }
+      ],
+      "next_after": null
+    }
+  },
+  {
+    "name": "sessions",
+    "method": "GET",
+    "path": "/v1/local/sessions?all=1",
+    "pid": 200,
+    "caller": "shell",
+    "status": 200,
+    "answer": {
+      "api": 1,
+      "you": "claude:bbbbbbbb-0000-4000-8000-000000000002",
+      "sessions": [
+        {
+          "address": "<string>",
+          "client": "claude",
+          "id": "<string>",
+          "name": "<string>",
+          "unnamed": true,
+          "title": "<string>",
+          "state": "<string>",
+          "wake": false,
+          "headless": false,
+          "addressable": true,
+          "ambiguous": false,
+          "cwd": "<string>",
+          "model": "",
+          "version": "<string>",
+          "pid": "<number>",
+          "tmux_pane": "<string>",
+          "parent": null,
+          "last_active_at": "<string>",
+          "ended_at": null
+        }
+      ]
+    }
+  },
+  {
+    "name": "status",
+    "method": "GET",
+    "path": "/v1/local/status",
+    "pid": 200,
+    "caller": "",
+    "status": 200,
+    "answer": {
+      "api": 1,
+      "version": "<string>",
+      "started_at": "<string>",
+      "sessions": {"running": 2, "listed": 2},
+      "formats": {"claude": "ok", "agy": ""},
+      "updates": {
+        "auto": false,
+        "state": "<string>",
+        "latest": "<string>",
+        "checked_at": "<string>",
+        "reason": "<string>",
+        "failed_version": "",
+        "failed_reason": ""
+      },
+      "web": {"list": false, "state": "off", "hub_url": "", "host_id": "", "last_report_at": null},
+      "config_error": "",
+      "storage_error": ""
+    }
+  },
+  {
+    "name": "log",
+    "method": "GET",
+    "path": "/v1/local/log?limit=50",
+    "pid": 200,
+    "caller": "",
+    "status": 200,
+    "answer": {
+      "api": 1,
+      "messages": [
+        {
+          "message_id": "<string>",
+          "thread_id": "<string>",
+          "in_reply_to": null,
+          "from": "claude:aaaaaaaa-0000-4000-8000-000000000001",
+          "from_name": "<string>",
+          "to": "claude:bbbbbbbb-0000-4000-8000-000000000002",
+          "hold": false,
+          "sent_at": "<string>",
+          "text": "Can you check the migration?",
+          "truncated": false,
+          "status": "shown"
+        }
+      ]
+    }
+  },
+  {
+    "name": "exclude",
+    "method": "POST",
+    "path": "/v1/local/exclude",
+    "pid": 200,
+    "caller": "",
+    "body": {"client": "claude", "session_id": "bbbbbbbb-0000-4000-8000-000000000002"},
+    "status": 204
+  }
+]

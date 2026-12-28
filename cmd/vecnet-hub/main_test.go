@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -15,6 +18,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -256,6 +261,316 @@ func TestInitPreservesLiveState(t *testing.T) {
 		if after := state(); after != before {
 			t.Errorf("%s init changed live state\nbefore: %s\nafter:  %s", step.name, before, after)
 		}
+	}
+}
+
+// A local hub's database has no operator, and its peers are the sessions of one
+// machine. Every main mode of the program must leave it as it is.
+func TestMainCommandsRefuseALocalDatabase(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := testhub.FreshStore(t, filepath.Join(dir, "hub.db"))
+	if err := db.SetMeta(ctx, "hub_mode", "local"); err != nil {
+		t.Fatal(err)
+	}
+	state := func() string {
+		t.Helper()
+		var peers, credentials int
+		if err := db.QueryRow(`SELECT (SELECT count(*) FROM peers), (SELECT count(*) FROM credentials)`).Scan(&peers, &credentials); err != nil {
+			t.Fatal(err)
+		}
+		seed, err := db.Meta(ctx, "hub_identity_seed")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%d peers, %d credentials, identity %s", peers, credentials, seed)
+	}
+	before := state()
+	stopped, cancel := context.WithCancel(ctx) // a server that did start would stop at once
+	cancel()
+	for _, c := range []struct {
+		name string
+		ctx  context.Context
+		args []string
+	}{
+		{"serve", stopped, []string{"--data-dir", dir, "--listen", "127.0.0.1:0"}},
+		{"init", ctx, []string{"init", "--data-dir", dir, "--operator-name", "Someone"}},
+		{"identity show", ctx, []string{"identity", "show", "--data-dir", dir}},
+		{"identity rotate", ctx, []string{"identity", "rotate", "--data-dir", dir, "--yes"}},
+	} {
+		var out bytes.Buffer
+		if err := run(c.ctx, c.args, &out, noEnv); err == nil || !strings.Contains(err.Error(), "belongs to a local hub") {
+			t.Errorf("%s: %v, want an error containing \"belongs to a local hub\"", c.name, err)
+		}
+		if out.Len() != 0 {
+			t.Errorf("%s printed %d bytes", c.name, out.Len())
+		}
+		if state() != before {
+			t.Errorf("%s changed the database", c.name)
+		}
+	}
+}
+
+// makeSchema030DB writes a closed WAL-mode SQLite database migrated only
+// through 0042 (as v0.3.0 leaves it), then runs setupSQL if non-empty.
+func makeSchema030DB(t *testing.T, path string, setupSQL string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(OFF)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var mode string
+	if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil || !strings.EqualFold(mode, "wal") {
+		t.Fatalf("journal_mode = %q, %v; want wal", mode, err)
+	}
+	if _, err := db.Exec(`CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at TEXT NOT NULL) STRICT`); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := filepath.Glob(filepath.Join("..", "..", "internal", "store", "migrations", "*.sql"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("glob migrations: %d, %v", len(paths), err)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		name := filepath.Base(p)
+		if name > "0042_" && !strings.HasPrefix(name, "0042_") {
+			break
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(string(raw)); err != nil {
+			t.Fatalf("apply %s: %v", name, err)
+		}
+		sum := sha256.Sum256(raw)
+		if _, err := db.Exec(`INSERT INTO schema_migrations(name, sha256, applied_at) VALUES (?, ?, '2026-01-01T00:00:00.000Z')`,
+			name, hex.EncodeToString(sum[:])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if setupSQL != "" {
+		if _, err := db.Exec(setupSQL); err != nil {
+			t.Fatalf("setup sql: %v", err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func migrationList(t *testing.T, path string) []string {
+	t.Helper()
+	db, err := store.OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.Query(`SELECT name FROM schema_migrations ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestMainCommandsRefuseALocalDatabaseWithoutWriting(t *testing.T) {
+	ctx := context.Background()
+	checkRefused := func(t *testing.T, dir string, wantMigs int, checkWal bool) {
+		t.Helper()
+		dbPath := filepath.Join(dir, "hub.db")
+		beforeBytes, err := os.ReadFile(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var beforeWal []byte
+		if checkWal {
+			beforeWal, err = os.ReadFile(dbPath + "-wal")
+			if err != nil || len(beforeWal) == 0 {
+				t.Fatalf("hub.db-wal: %d bytes, %v; want non-empty wal", len(beforeWal), err)
+			}
+		}
+		beforeMigs := migrationList(t, dbPath)
+		if wantMigs > 0 && len(beforeMigs) != wantMigs {
+			t.Fatalf("got %d migrations, want %d", len(beforeMigs), wantMigs)
+		}
+		stopped, cancel := context.WithCancel(ctx)
+		cancel()
+		for _, c := range []struct {
+			name string
+			ctx  context.Context
+			args []string
+		}{
+			{"serve", stopped, []string{"--data-dir", dir, "--listen", "127.0.0.1:0"}},
+			{"init", ctx, []string{"init", "--data-dir", dir, "--operator-name", "Someone"}},
+			{"identity show", ctx, []string{"identity", "show", "--data-dir", dir}},
+			{"identity rotate", ctx, []string{"identity", "rotate", "--data-dir", dir, "--yes"}},
+		} {
+			var out bytes.Buffer
+			if err := run(c.ctx, c.args, &out, noEnv); err == nil || !strings.Contains(err.Error(), "belongs to a local hub") {
+				t.Errorf("%s: %v, want an error containing \"belongs to a local hub\"", c.name, err)
+			}
+			afterBytes, err := os.ReadFile(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(afterBytes, beforeBytes) {
+				t.Errorf("%s modified hub.db bytes (%d -> %d)", c.name, len(beforeBytes), len(afterBytes))
+			}
+			if checkWal {
+				afterWal, err := os.ReadFile(dbPath + "-wal")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(afterWal, beforeWal) {
+					t.Errorf("%s modified hub.db-wal bytes (%d -> %d)", c.name, len(beforeWal), len(afterWal))
+				}
+			}
+			if afterMigs := migrationList(t, dbPath); !slices.Equal(afterMigs, beforeMigs) {
+				t.Errorf("%s changed migrations (%d -> %d)", c.name, len(beforeMigs), len(afterMigs))
+			}
+		}
+	}
+	t.Run("closed 0.3.0 WAL local database", func(t *testing.T) {
+		dir := t.TempDir()
+		makeSchema030DB(t, filepath.Join(dir, "hub.db"), `INSERT INTO meta(key, value) VALUES ('hub_mode', 'local')`)
+		checkRefused(t, dir, 42, false)
+	})
+	t.Run("local database with existing wal", func(t *testing.T) {
+		srcDir, dstDir := t.TempDir(), t.TempDir()
+		srcPath := filepath.Join(srcDir, "hub.db")
+		db, err := store.Open(srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := hub.CheckMode(ctx, db, true); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		for _, suf := range []string{"", "-wal"} {
+			raw, err := os.ReadFile(srcPath + suf)
+			if err != nil || len(raw) == 0 {
+				db.Close()
+				t.Fatalf("hub.db%s: %d bytes, %v", suf, len(raw), err)
+			}
+			if err := os.WriteFile(filepath.Join(dstDir, "hub.db"+suf), raw, 0o600); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+		}
+		db.Close()
+		checkRefused(t, dstDir, 0, true)
+	})
+}
+
+func TestMainCommandsAcceptMissingEmptyAnd030Databases(t *testing.T) {
+	t.Run("missing", func(t *testing.T) {
+		dir := t.TempDir()
+		var out bytes.Buffer
+		if err := run(context.Background(), []string{"init", "--data-dir", dir, "--operator-name", "Someone"}, &out, noEnv); err != nil {
+			t.Fatalf("init on missing db: %v", err)
+		}
+	})
+	t.Run("zero-byte file without tables", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "hub.db"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := run(context.Background(), []string{"init", "--data-dir", dir, "--operator-name", "Someone"}, &out, noEnv); err != nil {
+			t.Fatalf("init on empty file: %v", err)
+		}
+	})
+	t.Run("sqlite file without tables", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "hub.db")
+		raw, err := sql.Open("sqlite", "file:"+dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.Exec(`CREATE TABLE tmp_x (id INT); DROP TABLE tmp_x;`); err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := run(context.Background(), []string{"init", "--data-dir", dir, "--operator-name", "Someone"}, &out, noEnv); err != nil {
+			t.Fatalf("init on tableless sqlite db: %v", err)
+		}
+	})
+	t.Run("0.3.0 main database", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "hub.db")
+		makeSchema030DB(t, dbPath, `INSERT INTO principals(prn_id, name, created_at) VALUES ('prn_030', 'op', '2026-01-01T00:00:00.000Z')`)
+		var out bytes.Buffer
+		if err := run(context.Background(), []string{"init", "--data-dir", dir, "--operator-name", "Someone"}, &out, noEnv); err != nil {
+			t.Fatalf("init on 0.3.0 main db: %v", err)
+		}
+		if migs := migrationList(t, dbPath); len(migs) <= 42 {
+			t.Errorf("0.3.0 main db did not upgrade: %d migrations", len(migs))
+		}
+	})
+}
+
+// A local hub can mark the database after openHub has looked for the mark. The
+// trigger puts the mark there while hub.New runs.
+func TestOpenHubRefusesALocalStartDuringNew(t *testing.T) {
+	dir := t.TempDir()
+	db := testhub.FreshStore(t, filepath.Join(dir, "hub.db"))
+	if _, err := db.Exec(`CREATE TRIGGER local_start BEFORE INSERT ON meta WHEN NEW.key = 'event_retention_bootstrap_v1'
+		BEGIN INSERT INTO meta(key, value) VALUES ('hub_mode', 'local'); END`); err != nil {
+		t.Fatal(err)
+	}
+	h, opened, err := openHub(dir, "", false)
+	if err == nil {
+		opened.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "belongs to a local hub") || h != nil {
+		t.Fatalf("openHub: %v, want an error containing \"belongs to a local hub\"", err)
+	}
+	if mode, err := db.Meta(context.Background(), "hub_mode"); err != nil || mode != "local" {
+		t.Fatalf("hub_mode = %q, %v; the trigger did not run", mode, err)
+	}
+}
+
+func TestOpenStorePolicy(t *testing.T) {
+	t.Setenv("VECNET_SQLITE_SYNCHRONOUS", "full")
+	synchronous := func(open func(dir string) (*store.DB, error)) (n int) {
+		t.Helper()
+		dir := t.TempDir()
+		prepareHubSchema(t, dir)
+		db, err := open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if err := db.QueryRow(`PRAGMA synchronous`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	const full, normal = 2, 1
+	if got := synchronous(openStore); got != full {
+		t.Errorf("openStore: synchronous = %d, want %d from the environment", got, full)
+	}
+	if got := synchronous(func(dir string) (*store.DB, error) { return openStoreWith(dir, "normal") }); got != normal {
+		t.Errorf("openStoreWith normal: synchronous = %d, want %d", got, normal)
 	}
 }
 

@@ -113,7 +113,6 @@ func (h *Hub) Ack(ctx context.Context, c auth.Caller, peerFilter string, cur eve
 		if err != nil {
 			return err
 		}
-		notify = nil
 		if cur.Epoch != h.Log.Epoch() {
 			floor, err := h.Log.OldestForTx(ctx, tx, owners)
 			if err != nil {
@@ -140,23 +139,8 @@ func (h *Hub) Ack(ctx context.Context, c auth.Caller, peerFilter string, cur eve
 		if err != nil {
 			return err
 		}
-		nowT := h.Now()
-		at := envelope.FormatTime(nowT)
-		for _, d := range accepted {
-			if err := coverHandledGrokbotDelivery(ctx, tx, d.dly, at); err != nil {
-				return err
-			}
-			if !d.senderIsPeer {
-				continue // a hub-authored message: no peer log to receive it
-			}
-			r := envelope.Receipt{
-				DeliveryID: d.dly, MessageID: d.msg, ThreadID: d.thr,
-				State: "accepted", By: d.recipient, At: at,
-			}
-			if _, err := h.Log.Append(ctx, tx, d.sender, "receipt", nowT, r); err != nil {
-				return err
-			}
-			notify = append(notify, d.sender)
+		if notify, err = h.appendAccepted(ctx, tx, accepted); err != nil {
+			return err
 		}
 		return audit.Record(ctx, tx, callerID(c), "ack", []string{ackOwner},
 			map[string]any{"scope": ackScope, "cursor": cur.String(), "accepted": len(accepted)})
@@ -168,6 +152,30 @@ func (h *Hub) Ack(ctx context.Context, c auth.Caller, peerFilter string, cur eve
 		h.Log.Notify(notify...)
 	}
 	return nil
+}
+
+// appendAccepted appends the accepted receipt of each delivery to its
+// sender's log inside tx and returns the peers to notify after commit.
+func (h *Hub) appendAccepted(ctx context.Context, tx *sql.Tx, accepted []acceptedDelivery) (notify []string, err error) {
+	now := h.Now()
+	at := envelope.FormatTime(now)
+	for _, d := range accepted {
+		if err := coverHandledGrokbotDelivery(ctx, tx, d.dly, at); err != nil {
+			return nil, err
+		}
+		if !d.senderIsPeer {
+			continue // a hub-authored message: no peer log to receive it
+		}
+		r := envelope.Receipt{
+			DeliveryID: d.dly, MessageID: d.msg, ThreadID: d.thr,
+			State: "accepted", By: d.recipient, At: at,
+		}
+		if _, err := h.Log.Append(ctx, tx, d.sender, "receipt", now, r); err != nil {
+			return nil, err
+		}
+		notify = append(notify, d.sender)
+	}
+	return notify, nil
 }
 
 // credentialStands refuses a request whose credential has ended since it was let
@@ -203,16 +211,21 @@ func acceptDeliveries(ctx context.Context, tx *sql.Tx, owners []string, seq int6
 	if len(owners) == 0 {
 		return nil, nil
 	}
-	args := make([]any, 0, len(owners)+2)
-	args = append(args, now)
+	args := make([]any, 0, len(owners)+1)
 	for _, o := range owners {
 		args = append(args, o)
 	}
 	args = append(args, seq)
+	return acceptWhere(ctx, tx, now, `recipient IN (`+strings.TrimSuffix(strings.Repeat("?,", len(owners)), ",")+`) AND event_seq <= ?`, args...)
+}
+
+// acceptWhere moves the queued or pushed deliveries that match where, whose
+// parameters are args, to accepted and returns them with their senders.
+func acceptWhere(ctx context.Context, tx *sql.Tx, now, where string, args ...any) ([]acceptedDelivery, error) {
 	rows, err := tx.QueryContext(ctx,
 		`UPDATE deliveries SET state = 'accepted', updated_at = ?, held = 0
-		 WHERE recipient IN (`+strings.TrimSuffix(strings.Repeat("?,", len(owners)), ",")+`) AND event_seq <= ? AND state IN ('queued', 'pushed')
-		 RETURNING dly_id, msg_id, thr_id, recipient, event_seq`, args...)
+		 WHERE `+where+` AND state IN ('queued', 'pushed')
+		 RETURNING dly_id, msg_id, thr_id, recipient, event_seq`, append([]any{now}, args...)...)
 	if err != nil {
 		return nil, fmt.Errorf("hub: accept deliveries: %w", err)
 	}

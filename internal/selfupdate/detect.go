@@ -14,8 +14,11 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/platform"
 )
 
 // Install is a global npm installation of vecnet that this process runs
@@ -45,6 +48,7 @@ const (
 	ReasonNotWritable   = "not_writable"        // the npm prefix is not ours to write
 	ReasonDetectFailed  = "detect_failed"       // something else went wrong
 	ReasonEphemeralPort = "ephemeral_port"      // listening on port 0: a restart would move it
+	ReasonDevelopment   = "development_build"   // not a release; only a local hub says so
 )
 
 // System is everything Detect reads from the host. DefaultSystem is the
@@ -57,7 +61,9 @@ type System struct {
 	Getenv       func(string) string
 	Stat         func(string) (fs.FileInfo, error)
 	ReadFile     func(string) ([]byte, error)
-	LookPath     func(string) (string, error)
+	// Open reads a file that is too large for ReadFile.
+	Open     func(string) (io.ReadCloser, error)
+	LookPath func(string) (string, error)
 	// Writable reports whether the current user may create and remove
 	// entries in a directory.
 	Writable func(string) bool
@@ -69,6 +75,13 @@ type System struct {
 	// apart (the update self-check); nil means Run, its output read as
 	// standard output.
 	RunStdout func(ctx context.Context, name string, args, env []string) (stdout, stderr []byte, err error)
+	// LockDir locks a directory against other hubs until unlock runs; busy means
+	// that one of them holds it. nil means no lock.
+	LockDir func(path string) (unlock func(), busy bool, err error)
+	// ReadDir returns the names in a directory.
+	ReadDir   func(path string) ([]string, error)
+	Rename    func(from, to string) error
+	RemoveAll func(path string) error
 }
 
 // Runner runs name with args and the given environment and returns its
@@ -79,20 +92,39 @@ type Runner func(ctx context.Context, name string, args, env []string) ([]byte, 
 // MaxCommandOutput caps what a Runner keeps of a command's output.
 const MaxCommandOutput = 64 << 10
 
+// StopGrace is how long a cancelled command's process group has, after
+// SIGTERM, to finish (npm to stop between file operations) before SIGKILL.
+const StopGrace = 5 * time.Second
+
 // ExecRunner runs a real command, without a shell, from the filesystem
 // root (outside any project, so no project .npmrc applies). On Unix the
 // command gets its own process group, and ctx ending kills the whole group,
 // so npm's children die with it. Output past MaxCommandOutput is dropped.
 func ExecRunner(ctx context.Context, name string, args, env []string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = env
-	cmd.Dir = string(filepath.Separator)
-	cmd.WaitDelay = 5 * time.Second
-	ownProcessGroup(cmd)
-	out := &cappedBuffer{max: MaxCommandOutput}
-	cmd.Stdout, cmd.Stderr = out, out
-	err := cmd.Run()
-	return out.Bytes(), err
+	return execRunner(StopGrace)(ctx, name, args, env)
+}
+
+// execRunner is ExecRunner with another time between SIGTERM and SIGKILL.
+func execRunner(grace time.Duration) Runner {
+	return func(ctx context.Context, name string, args, env []string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, name, args...)
+		cmd.Env = env
+		cmd.Dir = string(filepath.Separator)
+		cmd.WaitDelay = 5 * time.Second
+		ownProcessGroup(cmd, grace)
+		out := &cappedBuffer{max: MaxCommandOutput}
+		cmd.Stdout, cmd.Stderr = out, out
+		err := cmd.Run()
+		return out.Bytes(), err
+	}
+}
+
+// WithoutNotifier is run for npm without its question for a newer npm. Once a week any
+// npm command asks that, also one that needs no network.
+func WithoutNotifier(run Runner) Runner {
+	return func(ctx context.Context, name string, args, env []string) ([]byte, error) {
+		return run(ctx, name, args, append(slices.Clone(env), "npm_config_update_notifier=false"))
+	}
 }
 
 // ExecStdout is ExecRunner with standard output and standard error kept
@@ -102,7 +134,7 @@ func ExecStdout(ctx context.Context, name string, args, env []string) (stdout, s
 	cmd.Env = env
 	cmd.Dir = string(filepath.Separator)
 	cmd.WaitDelay = 5 * time.Second
-	ownProcessGroup(cmd)
+	ownProcessGroup(cmd, StopGrace)
 	out, errOut := &cappedBuffer{max: MaxCommandOutput}, &cappedBuffer{max: MaxCommandOutput}
 	cmd.Stdout, cmd.Stderr = out, errOut
 	err = cmd.Run()
@@ -128,7 +160,9 @@ func DefaultSystem() System {
 		GOOS: runtime.GOOS, GOARCH: runtime.GOARCH,
 		Executable: os.Executable, EvalSymlinks: evalSymlinks, Getenv: os.Getenv,
 		Stat: os.Stat, ReadFile: os.ReadFile, LookPath: exec.LookPath, Writable: writable,
+		Open:     func(path string) (io.ReadCloser, error) { return os.Open(path) },
 		ReadHead: readHead, Run: ExecRunner, RunStdout: ExecStdout,
+		LockDir: lockDir, ReadDir: readDir, Rename: os.Rename, RemoveAll: os.RemoveAll,
 	}
 }
 
@@ -208,7 +242,7 @@ var npmPlatform = map[string]string{"amd64": "x64", "arm64": "arm64"}
 //     this very package and not another copy.
 //  6. The current user can write <prefix>/lib/node_modules and <prefix>/bin.
 func Detect(ctx context.Context, sys System, current string) (*Install, string) {
-	return detect(ctx, sys, current, false)
+	return detect(ctx, sys, "", false, current)
 }
 
 // Redetect is Detect at the start of an update job: the same checks, read
@@ -217,10 +251,12 @@ func Detect(ctx context.Context, sys System, current string) (*Install, string) 
 // the running version, so a version installed by hand since the hub started
 // is never replaced, and never downgraded.
 func Redetect(ctx context.Context, sys System, current string) (*Install, string) {
-	return detect(ctx, sys, current, true)
+	return detect(ctx, sys, "", true, current)
 }
 
-func detect(ctx context.Context, sys System, current string, allowMissing bool) (*Install, string) {
+// detect looks at the installation that exe belongs to, "" for the running
+// program, and accepts the given versions of the package.
+func detect(ctx context.Context, sys System, exe string, allowMissing bool, versions ...string) (*Install, string) {
 	if sys.GOOS != "linux" {
 		return nil, ReasonUnsupportedOS
 	}
@@ -231,14 +267,16 @@ func detect(ctx context.Context, sys System, current string, allowMissing bool) 
 	if !ok {
 		return nil, ReasonUnsupportedOS
 	}
-	exe, err := sys.Executable()
-	if err != nil {
-		return nil, ReasonDetectFailed
+	if exe == "" {
+		var err error
+		if exe, err = sys.Executable(); err != nil {
+			return nil, ReasonDetectFailed
+		}
+		if exe, err = sys.EvalSymlinks(exe); err != nil || !path.IsAbs(exe) {
+			return nil, ReasonDetectFailed
+		}
+		exe = path.Clean(exe)
 	}
-	if exe, err = sys.EvalSymlinks(exe); err != nil || !path.IsAbs(exe) {
-		return nil, ReasonDetectFailed
-	}
-	exe = path.Clean(exe)
 	// exe = <prefix>/lib/node_modules/vecnet/native/linux-<arch>/vecnet-hub
 	platformDir := path.Dir(exe)
 	native := path.Dir(platformDir)
@@ -255,7 +293,7 @@ func detect(ctx context.Context, sys System, current string, allowMissing bool) 
 		// A half-finished install; the job reinstalls the package.
 	} else if err != nil {
 		return nil, ReasonNotNPMGlobal
-	} else if v != current {
+	} else if !slices.Contains(versions, v) {
 		return nil, ReasonVersion
 	}
 	npm := path.Join(prefix, "bin", "npm")
@@ -299,11 +337,8 @@ func packageVersion(read func(string) ([]byte, error), root string) (string, err
 		Name    string `json:"name"`
 		Version string `json:"version"`
 	}
-	if err := json.Unmarshal(raw, &pkg); err != nil {
-		return "", err
-	}
-	if pkg.Name != PackageName {
-		return "", errors.New("not the vecnet package")
+	if json.Unmarshal(raw, &pkg) != nil || pkg.Name != PackageName {
+		return "", errDamaged
 	}
 	return pkg.Version, nil
 }
@@ -341,18 +376,18 @@ func NPMEnv(getenv func(string) string, inst *Install) []string {
 func VerifyInstalled(sys System, inst *Install, version string) error {
 	v, err := packageVersion(sys.ReadFile, inst.Root)
 	if err != nil {
-		return errors.New("installed package.json is unreadable")
+		return &fileError{"installed package.json is unreadable", err}
 	}
 	if v != version {
 		return errors.New("installed package is not the expected version")
 	}
 	fi, err := sys.Stat(inst.Exe)
 	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
-		return errors.New("installed vecnet-hub binary is missing or not executable")
+		return &fileError{"installed vecnet-hub binary is missing or not executable", err}
 	}
 	head, err := sys.ReadHead(inst.Exe, 64)
 	if err != nil || !bytes.HasPrefix(head, []byte("\x7fELF")) {
-		return errors.New("installed vecnet-hub binary is not a Linux executable")
+		return &fileError{"installed vecnet-hub binary is not a Linux executable", err}
 	}
 	if m, ok := elfMachine(head); !ok || m != wantMachine[sys.GOARCH] {
 		return errors.New("installed vecnet-hub binary is for another CPU architecture")
@@ -380,6 +415,9 @@ func elfMachine(head []byte) (elf.Machine, bool) {
 // SelfCheckTimeout bounds the new binary's --version run.
 const SelfCheckTimeout = 15 * time.Second
 
+// tooSlow is the error of a SelfCheck whose time ended.
+type tooSlow struct{ error }
+
 // SelfCheck runs the installed binary's `vecnet-hub --version` with only
 // PATH=/usr/bin:/bin in its environment and requires its standard output to
 // be exactly "vecnet-hub <version>"; standard error goes into the error. It
@@ -396,7 +434,11 @@ func SelfCheck(ctx context.Context, sys System, inst *Install, version string) e
 	}
 	out, errOut, err := run(ctx, inst.Exe, []string{"--version"}, []string{"PATH=/usr/bin:/bin"})
 	if err != nil {
-		return fmt.Errorf("installed vecnet-hub binary did not run%s", stderrNote(errOut))
+		err = fmt.Errorf("installed vecnet-hub binary did not run%s", stderrNote(errOut))
+		if ctx.Err() == context.DeadlineExceeded {
+			return tooSlow{err}
+		}
+		return err
 	}
 	if strings.TrimSpace(string(out)) != "vecnet-hub "+version {
 		return fmt.Errorf("installed vecnet-hub binary reported an unexpected version%s", stderrNote(errOut))
@@ -437,4 +479,28 @@ func readHead(path string, n int) ([]byte, error) {
 		return nil, err
 	}
 	return buf[:k], nil
+}
+
+// lockDir takes the lock on the opened directory itself, so it leaves no file
+// behind and ends with the process.
+func lockDir(path string) (unlock func(), busy bool, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	ok, err := platform.TryLock(f)
+	if err != nil || !ok {
+		f.Close()
+		return nil, err == nil, err
+	}
+	return func() { f.Close() }, false, nil
+}
+
+func readDir(path string) ([]string, error) {
+	entries, err := os.ReadDir(path)
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name()
+	}
+	return names, err
 }

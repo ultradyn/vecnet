@@ -96,6 +96,8 @@ type Checker struct {
 	mu        sync.Mutex
 	latest    string
 	checkedAt time.Time
+	failed    error // of the last check
+	failedAt  time.Time
 	inflight  *call
 }
 
@@ -120,6 +122,17 @@ func (c *Checker) Latest() (string, time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.latest, c.checkedAt
+}
+
+// Failing returns the error of the last check, one of fetch's fixed texts, and when
+// the first check since the last good one failed. The error is nil after a good one.
+func (c *Checker) Failing() (since time.Time, err error) {
+	if c == nil {
+		return time.Time{}, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.failedAt, c.failed
 }
 
 // Check fetches the latest version now and caches it. Concurrent callers
@@ -147,7 +160,10 @@ func (c *Checker) Check(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	if f.err == nil {
 		c.latest, c.checkedAt = f.latest, c.now()
+	} else if c.failed == nil {
+		c.failedAt = c.now()
 	}
+	c.failed = f.err
 	c.inflight = nil
 	c.mu.Unlock()
 	close(f.done)
@@ -209,12 +225,7 @@ func (c *Checker) Run(ctx context.Context, onResult func(latest string, err erro
 	if !c.Enabled() {
 		return
 	}
-	// The first check waits 30 s to 3 min, so a restart loop or a fleet
-	// booting together does not hit the registry in step.
-	wait := 30*time.Second + time.Duration(c.rand()*float64(150*time.Second))
-	if c.InitialDelay > 0 {
-		wait = c.InitialDelay
-	}
+	wait := c.firstDelay()
 	for {
 		t := time.NewTimer(wait)
 		select {
@@ -229,6 +240,15 @@ func (c *Checker) Run(ctx context.Context, onResult func(latest string, err erro
 		}
 		wait = c.next()
 	}
+}
+
+// firstDelay is 30 s to 3 min, so a restart loop or a fleet booting together
+// does not hit the registry in step.
+func (c *Checker) firstDelay() time.Duration {
+	if c.InitialDelay > 0 {
+		return c.InitialDelay
+	}
+	return 30*time.Second + time.Duration(c.rand()*float64(150*time.Second))
 }
 
 // next is Interval (capped at MaxInterval) scaled by a factor in
