@@ -1,14 +1,13 @@
 import {availableParallelism} from 'node:os';
 // Scheduling policy only. Discovery, not timing observations, determines coverage.
-export const goLanes = 5;
+// A Windows lane spends some 25s on its setup and holds a runner that later jobs wait for.
+export const nativeGoLanes = platform => platform==='win32'?4:5;
 export const goGroups = 5;
-export const nativeGoLanes = () => goLanes;
 export const nativeGoGroups = platform => platform==='linux'?2:goGroups;
 // Only the hosted native Go execution step opts into the wider pool.
 export const nativeGoWorkers = platform => platform==='win32'?6:platform==='linux'?4:2;
-export const goPartitions = goLanes * goGroups;
-// target4 + compile3 + gate1 + build1 + Go(5+5+5) + Node14 + E2E3 + artifact4 + accept1.
-export const releaseJobCount = () => 4 + 3 + 1 + 1 + nativeGoLanes('linux') + 2 * nativeGoLanes('win32') + 14 + 3 + 4 + 1;
+// target4 + compile3 + gate1 + build1 + Go(5+4+4) + Node15 + E2E3 + artifact4 + accept1.
+export const releaseJobCount = () => 4 + 3 + 1 + 1 + nativeGoLanes('linux') + 2 * nativeGoLanes('win32') + 15 + 3 + 4 + 1;
 // Explicit producer opt-in only; unrelated callers retain the two-job default.
 export function goCompileJobs(value, available=availableParallelism()) {
   if(value===undefined)return '2';
@@ -46,11 +45,12 @@ const invitationMatrixRoot = 'TestInviteHubURLResponseRefusesUnsafe';
 const reservedWindowsRoots = new Set([repairRoot, invitationMatrixRoot]);
 // Both register a task with the real Task Scheduler. Side by side they had to wait for
 // each other, and once one of them had no answer after 20 s.
-const apartWindowsRoots = new Set([
-  'github.com/XertroV/vecnet/internal/cli/TestLauncherWindowsScheduledTaskStartsTheLauncherAgain',
-  'github.com/XertroV/vecnet/internal/localruntime/TestWindowsScheduledTaskStartsDeliveryAgain',
+const apartWindowsRoots = new Map([
+  ['github.com/XertroV/vecnet/internal/cli','TestLauncherWindowsScheduledTaskStartsTheLauncherAgain'],
+  ['github.com/XertroV/vecnet/internal/localruntime','TestWindowsScheduledTaskStartsDeliveryAgain'],
 ]);
-const apart = task => task.selected.some(name => apartWindowsRoots.has(`${task.pkg}/${name}`));
+// planGo asks this for every packet of every group and each root it places.
+const apart = task => {const root=apartWindowsRoots.get(task.pkg);return root!==undefined&&task.selected.includes(root);};
 const exclusiveGoRoots = new Map([
   ['github.com/XertroV/vecnet/internal/httpapi',['TestSlowSSEConsumerDoesNotBlockSend']],
   ['github.com/XertroV/vecnet/internal/cli',[
@@ -118,7 +118,8 @@ export function planGo(inventory, profile = {}, {platform=process.platform,lanes
         // or queued remainder. Discovery still places every other root.
         // Balance whole lanes first while each group stays within the 20s target,
         // so Windows lanes finish together without pushing any step near 51.5s.
-        const excess=Math.max(0,elapsed-Math.max(windowsGroupTargetSeconds,item.cost+0.1));
+        // Work beside a long root, which does not make its group longer, is never excess.
+        const excess=elapsed<=bin.load?0:Math.max(0,elapsed-Math.max(windowsGroupTargetSeconds,item.cost+0.1));
         const together=candidate.tasks.filter(apart).length>1;
         const score=[Number(sharesReserved),Number(together),excess,laneLoad(i%lanes)+(elapsed-bin.load),elapsed,pressure];
         // Compare lexicographically; the first equal slot wins deterministically.

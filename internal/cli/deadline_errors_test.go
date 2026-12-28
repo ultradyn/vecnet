@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -36,16 +37,19 @@ func TestContextErrorExitOutput(t *testing.T) {
 
 func TestLocalRegistryContextErrorLabels(t *testing.T) {
 	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
-		for _, operation := range []string{"git-discovery", "inventory-update"} {
+		for _, operation := range []string{"git-discovery", "discovery-without-git", "inventory-update"} {
 			t.Run(operation+"/"+cause.Error(), func(t *testing.T) {
 				searchPath := os.Getenv("PATH")
-				a, _, home := localRegistryFixture(t)
+				a, root, home := localRegistryFixture(t)
 				a.ctx = deadlineErrorsContext(t, cause)
 				var err error
 				label := "local inventory update"
-				if operation == "git-discovery" {
+				if operation != "inventory-update" {
 					// Keep the executable discoverable when testing Git context errors.
 					t.Setenv("PATH", searchPath)
+					if operation == "git-discovery" {
+						deadlineErrorsAskGit(t, root)
+					}
 					label = "local project Git discovery"
 					_, err = a.localProjectIdentity()
 				} else {
@@ -112,6 +116,7 @@ func TestLocalRegistryContextErrorLabels(t *testing.T) {
 // Git's own time limit is no fault of the project: the message says what to do.
 func TestSlowGitDiscoveryAsksForAnotherTry(t *testing.T) {
 	a, root, _ := localRegistryFixture(t)
+	deadlineErrorsAskGit(t, root)
 	ExtendLocalGitProbeBudget(t, 0)
 	_, err := a.localProjectIdentity()
 	want := "git did not answer within 0s in " + root + " (context deadline exceeded), perhaps because the machine is busy; run the command again"
@@ -138,6 +143,14 @@ func TestLauncherSchedulerContextErrorLabels(t *testing.T) {
 			_, err := ctl.Inspect(deadlineErrorsContext(t, cause), "vecnet-launcher-p-0123456789abcdef")
 			deadlineErrorsRequireLabel(t, err, cause, "launcher Task Scheduler inspect")
 		})
+	}
+}
+
+// Project discovery starts Git only below an entry .git of any kind, or a HEAD.
+func deadlineErrorsAskGit(t *testing.T, root string) {
+	t.Helper()
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o700); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -43,13 +43,14 @@ test('nodeJobGroups partitions every connector group exactly once on every platf
  assert.equal(nodeGroups,12);
  for(const name of [
   'test-node (ubuntu-24.04)','test-node-ui (ubuntu-24.04)',
-  'test-node-extra-1 (ubuntu-24.04)','test-node-extra-2 (ubuntu-24.04)','test-node-extra-3 (ubuntu-24.04)','test-node-extra-4 (ubuntu-24.04)','test-node-extra-5 (ubuntu-24.04)',
+  'test-node-extra-1 (ubuntu-24.04)','test-node-extra-2 (ubuntu-24.04)','test-node-extra-3 (ubuntu-24.04)','test-node-extra-4 (ubuntu-24.04)','test-node-extra-5 (ubuntu-24.04)','test-node-extra-6 (ubuntu-24.04)',
   'test-node-extra-1 (windows-2025)','test-node-extra-2 (windows-2025)','test-node-extra-3 (windows-2025)',
   'test-node-extra-1 (windows-11-arm)','test-node-extra-2 (windows-11-arm)',
  ])assert.ok(Object.hasOwn(nodeJobGroups,name),name);
  assert.deepEqual(nodeJobGroups['test-node (ubuntu-24.04)'],[]);
  assert.deepEqual(nodeJobGroups['test-node-ui (ubuntu-24.04)'],[]);
- assert.deepEqual(nodeJobGroups['test-e2e (ubuntu-24.04)'],[10,11]);
+ assert.deepEqual(nodeJobGroups['test-node-extra-6 (ubuntu-24.04)'],[10]);
+ assert.deepEqual(nodeJobGroups['test-e2e (ubuntu-24.04)'],[11]);
  assert.deepEqual(nodeJobGroups['test-node (windows-2025)'],[0,1]);
  assert.deepEqual(nodeJobGroups['test-node (windows-11-arm)'],[0,1,2,3]);
  for(const runner of ['ubuntu-24.04','windows-2025','windows-11-arm']){

@@ -2,8 +2,8 @@
 
 The workflow preserves full native Linux x64 / Windows x64 / Windows ARM64
 Go, Node and E2E coverage. Five Linux lanes execute two complete whole-root
-groups each (10 Linux partitions) and five Windows lanes per platform execute
-five complete whole-root groups each (25 Windows partitions per platform). Three independent
+groups each (10 Linux partitions) and four Windows lanes per platform execute
+five complete whole-root groups each (20 Windows partitions per platform). Three independent
 Linux producer jobs cross-compile platform-selected test packages once in six
 bounded groups, after cold-dependency stages; source/hash-bound bundles include
 native test2json. Consumers validate/copy to private physical temp, discover
@@ -19,7 +19,7 @@ packet caps are scheduling policy,
 not a measured speedup or a claim that the native budget passes.
 
 Finalized Go test bundles travel as one solid `go-tests.tar.zst` archive of the
-contents of `dist/go-tests`, encoded on Linux with `zstd -9 --long=27 -T2`
+contents of `dist/go-tests`, encoded on Linux with `zstd -9 --long=27 -T4`
 inside the existing 53s command owner. Artifact upload uses compression level 0
 to avoid recompressing it. Consumers download to `dist/go-test-archive`, then
 expand with native `tar` in a separate one-minute step before source restore;
@@ -40,7 +40,9 @@ Unknown roots use the median complete PASS root cost for their package, or
 censored; a root that passed on x64 can still have a censored ARM64 record.
 Startup uses the median nonnegative package PASS elapsed minus summed root
 elapsed, excluding overlapping same-package processes because test2json does
-not identify which process emitted an event.
+not identify which process emitted an event. Go leaves parallel subtests out of a
+root's elapsed time, so the importer takes the time from the root's start to its end,
+less its pauses, where that is longer.
 
 Windows root weights retain the prior refreshes, including R31's measured
 replacement of the interrupted-publication root after its directory-walk fix.
@@ -101,6 +103,17 @@ lane totals. Together with lane-first Windows placement (`windowsGroupTargetSeco
 longest Windows x64 lane from 79, 79, 71, 74, 100s to 62, 59, 58, 59, 68s and ARM64
 from 81, 84, 82, 80, 67s to 57, 62, 55, 60, 56s, with the longest single Windows
 group unchanged at 36s (48.5s at 1.35x, below the 51.5s step owner).
+The last two refreshes are small and take times of native runs for Windows only. Run
+52303713134 (`b507df0a`) gave 2 roots without a hint, and 9 that took more than twice
+their hint and 2s, most of them because their parallel subtests had not been counted.
+Run 52322201065 raised 9 more by the same rule and replaced the estimates of three
+tests, two of which had become shorter. Tests that were newer than that run have
+estimates from a development machine. Six Linux hints are such estimates as well: the
+changed ones of `TestAutomaticEnrollmentWaitsForNextConnectorStatus`,
+`TestRetentionOneRowSliceIndependentOfPolicyHistory` and
+`TestLinkCodeLockoutOutlastsTheWriteLock`, and the new ones of
+`TestLocalProjectIdentityIsWhatGitSays`, `TestInstallAdviceOfAPrerelease` and
+`TestPrerelease`. Reset them all from a native run.
 The file retains source/run/attempt, log SHA256 and metadata receipts. Placement
 estimates do not establish native throughput or waive the strict acceptance gates.
 
@@ -116,7 +129,7 @@ ATTEMPT [INVENTORY_JSON]`. Without inventory the importer emits root costs only,
 not whole-package elapsed. Inventory JSON binds `sha`, `run`, `attempt` and a
 `platforms` map (`linux`, `windows-x64`, `windows-arm` → package/root arrays).
 The importer requires the exact Go lane names and unique job IDs of
-one complete geometry: historical 6+6+6, historical 2+6+6 or current 5+5+5. Job metadata must
+one complete geometry: historical 6+6+6, 2+6+6 and 5+5+5 or current 5+4+4. Job metadata must
 match source/run/attempt and completion; the current archive also requires
 matching `run.json` and each indexed log's SHA256 and byte length. The output
 retains the raw log hashes. R12 supplies 2,557 Linux and 2,548 Windows observed
@@ -194,7 +207,8 @@ original cases together, alone in its existing group slot: R16 recorded a
 Windows placement evaluates the serial prefix plus a six-worker packet
 makespan, balancing whole lane totals first while each group stays within a
 soft 20s target (`windowsGroupTargetSeconds`) so lanes finish together without
-pushing any step near the 51.5s Windows owner. This is not a limit
+pushing any step near the 51.5s Windows owner. A root longer than the target takes
+its group past it; work that fits beside that root still goes there. This is not a limit
 or a forecast. All-15 launcher-fixture caller serialization was rejected in
 replay because its stressed bins exceed the owner. Untested contention and
 native queue/acceptance remain open; Linux placement is unchanged. The R21
@@ -209,10 +223,10 @@ Earlier isolated repair samples from diagnostic run 44282441492 used `1`,
 but were taken after other work in the same job. They support testing this
 policy, not assuming the cold Release bin will pass or meet the budget.
 
-Each platform's consumers wait only for its matching producer, not the
-slowest of all three compile jobs. YAML step/strategy anchors share identical
-commands, not coverage exceptions. There are 46 executed jobs including acceptance
-(45 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
+Each platform's consumers wait only for its matching producers, not the
+slowest of all three compile jobs or all four target jobs. YAML step/strategy anchors share identical
+commands, not coverage exceptions. There are 45 executed jobs including acceptance
+(44 before it); `schedule.mjs` supplies the audit cardinality. R12 completed
 in 351s, with a 60s Linux Node artifact download and a failing ARM Go group.
 The critical path was ARM Go lane 4, then acceptance; Linux Go started up to
 49s after its producer and also finished late. Replaying the same R12 PASS
@@ -245,6 +259,9 @@ tests of page accounting and fault handling, therefore run without fsync, and
 testhub closes a finished store without fsync. Timing hints cannot show this
 cost, because the time is charged to the neighbours: a new fixture that writes
 tens of megabytes should not flush them.
+
+Test processes get `-test.parallel=4`. Go's default is GOMAXPROCS, which is 1 on
+Windows, and parallel tests that only wait would run one after the other.
 
 The hosted Windows runners have a slow system disk (C:) and a faster work disk
 (D:). `windows-temp.mjs` points TEMP and TMP of the Windows Go, Node and e2e jobs
@@ -280,7 +297,8 @@ nested assertions and hooks stay with the selected root. No source-name parser,
 case allowlist, connector edits or suite timeout changes. A future suite-shaped
 registration fails closed for review, not silently losing coverage. Each child
 reports registered/selected counts and file elapsed time; all errors drain the
-other worker and propagate. E2E files retain original whole-file grouping.
+other worker and propagate. E2E files stay whole, two at
+a time in each of two groups: one file in a group left a worker without work.
 
 The web UI tests (`internal/ui/jstest/`) run in their own Linux job
 (`test-node-ui (ubuntu-24.04)`) with no upstream dependency, using the idle
@@ -666,12 +684,12 @@ does not establish a median speedup or a successful overall budget.
 
 On Linux, `test-node-linux` (helper guards, offline Codex busy tests and the
 compiled Go execution conservation tests moved from `test-compile-linux`),
-`test-node-ui` (web UI tests) and five two-group `test-node-linux-extra` jobs
-(groups 0 to 9) run with no upstream dependency, using runners that otherwise
+`test-node-ui` (web UI tests) and six `test-node-linux-extra` jobs
+(groups 0 to 10) run with no upstream dependency, using runners that otherwise
 sit idle beside `target` and `test-compile-*`. Only
 `connectors/launcher/test/windows-platform.test.ts` invokes `vecnet` during
-Linux connector unit tests; `node-schedule.mjs` pins it on Linux to the groups
-of `test-e2e (ubuntu-24.04)` (groups 10 and 11), which still installs the fresh
+Linux connector unit tests; `node-schedule.mjs` pins it on Linux to the group
+of `test-e2e (ubuntu-24.04)` (group 11), which still installs the fresh
 `native-linux-x64` binary. On Windows x64, groups 0 and 1 run in
 `test-node (windows-2025)` with the guards, groups 2 to 7 run in three
 two-group `test-node-windows-extra` jobs, and groups 8 to 11 follow E2E. On
@@ -709,13 +727,30 @@ replacing `test-node-windows-x64` as the post-Go gate with a lightweight Ubuntu
 gate job `test-go-queued` (`name: go-queued`, avoiding `audit.mjs`'s
 `test-go-*` lane prefix, needs all three `test-compile-*` jobs, no checkout).
 Both `test-artifact-windows` (`needs: [build, test-go-queued]`) and
-`test-node-windows-extra` (`needs: [target, build, test-go-queued]`) wait for
-that gate so all 15 Go lanes enter GitHub's queue before the seven post-Go
+`test-node-windows-extra` (`needs: [build, test-go-queued]`) wait for
+that gate so all Go lanes enter GitHub's queue before the seven post-Go
 Windows jobs even on cold-compile runs (eliminating the cold-compile tie where
 a fast `test-node (windows-2025)` finished before a 105s compile).
 
 Two hosted trials of the 46-job layout (`1022ace8`) began their preflight audit
 at 194s (run 52176812217) and 217s (run 52177382943).
+
+The four `target-*` jobs were one matrix until 2026-12-29, and a job that needs a
+matrix waits for all of it. In run 52303713134 the compile jobs were done first, so
+the 15 Go lanes entered the queue before the long Windows jobs did, and
+`test-e2e (windows-11-arm)`, 155s long, got its runner only at 101s and ended last.
+Now each connector and e2e job needs only the target of its own platform, and the Go
+lanes of a platform need that target too. They do not use it: this only puts them
+behind the long jobs in the queue. Only `build` needs all four targets. Connector
+group 10 moved from `test-e2e (ubuntu-24.04)` to a sixth `test-node-linux-extra` job,
+which runs while runners are still free.
+
+With the shorter Go tests each Windows platform has four lanes in place of five (45
+jobs). A lane takes some 25s to set up, and in the queue model the runners that two
+lanes held go to the last wave: with 19 runners and a full Go cache a tag run is
+refused in 7% of the cases with four lanes and in 19% with five. With three lanes it
+is 11%, and the Go jobs end last. The model has the job times of seven runs, two of
+them with four lanes.
 
 In random-speed queue simulations calibrated to the first two trials (4,000
 runs), tag runs refused at 20 runners / 19 runners / 20 runners with a cold Go
