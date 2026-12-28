@@ -316,9 +316,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     });
     log.warn('session input refused: the session has other permissions', { jobId, inputs: rows.length });
   }
-  /** The stream has read nothing yet, and the input of the launch message is open: the turn of the launch prompt is owed, whatever the session does by now. */
   /** Why the launch call failed. Its session, if there is one, is ended and never comes. */
   const launchFailed = (): string | undefined => { const saved = ledger.kv('launch-failure').get(jobId); return saved === undefined ? undefined : (JSON.parse(saved) as { reason: string }).reason; };
+  /** The stream has read nothing yet, and the input of the launch message is open: the turn of the launch prompt is owed, whatever the session does by now. */
   const firstOwed = () => !job().turnCursor && ledger.inputs(jobId, ['sent']).some(r => r.messageId === job().launchMessageId);
   const awaitingNow = () => ['turn_running', 'waiting_approval', 'starting'].includes(job().sessionKind ?? '') ? '1' : '0';
   const cap = Math.min(MAX_TURN_INPUT_BYTES, deps.caps.maxInputBytes ?? Infinity);
@@ -952,7 +952,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (!owed || !handle || stopped || jobOver) return;
       answered = said === undefined || missed || !pump ? undefined : answered ?? clock.now();
       const left = answered === undefined ? 5000 : Math.max(answered, pumpSince) + UNREAD_MS - clock.now();
-      if (closing() || upload || unrecorded || inHand || left > 0 && clock.now() - owedSince < UNCONFIRMED_MS) { awaitFirst(Math.max(1000, left)); return; }
+      if (closing() || inHand || left > 0 && clock.now() - owedSince < UNCONFIRMED_MS) { awaitFirst(Math.max(1000, left)); return; }
       const running = said ?? ['turn_running', 'waiting_approval'].includes(handle.state().kind); // It had not begun when the session came.
       if (running) ledger.tx(() => { store.delete('owed'); ledger.updateJob(jobId, { sessionKind: 'turn_running' }); });
       owed = false;

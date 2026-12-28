@@ -2629,6 +2629,24 @@ test('a first turn that only activity() knows of runs on, and what waited goes o
   await seconds(s, 30); assert.deepEqual(sent(), []); assert.equal(s.ledger.job('job_one')!.sessionKind, 'turn_running');
   await s.emit(finished('one', 'the result')); assert.deepEqual(consumed(), [['msg_launch']]); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
 });
+test('input that waits for the first turn is not credited to one that the stream gives while the lane is busy', async t => {
+  const { s, d, sent, consumed } = await owedFirst(t); let go!: () => void; s.handle.interrupt = () => new Promise<void>(r => { go = r; });
+  await seconds(s, 8); const stop = s.message('stop'); stop.message.metadata = { 'launch.control': 'interrupt' }; const handled = s.lane.handleMessage(stop); await tick();
+  s.publish(finished('one', 'the result')); await seconds(s, 7); assert.deepEqual(sent(), []); go(); await handled; await seconds(s, 2);
+  assert.deepEqual(consumed(), [['msg_launch']]); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('input waits for a first turn that the stream has given and has to give again, also when that takes 40 s', async t => {
+  let calls = 0; const { s, d, sent, consumed } = await owedFirst(t, s => { const turns = s.handle.turns.bind(s.handle); s.handle.turns = async function* (after, signal) { if (++calls > 1) await s.clock.sleep(40_000, signal); yield* turns(after, signal); }; });
+  const record = s.ledger.recordTurn; s.ledger.recordTurn = () => { s.ledger.recordTurn = record; throw new Error('disk I/O error'); };
+  await s.emit(finished('one', 'the result')); await seconds(s, 35); assert.equal(calls, 2); assert.deepEqual(sent(), []);
+  await seconds(s, 10); assert.deepEqual(consumed(), [['msg_launch']]); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('input that waits for a first turn that never comes goes out a little later when the ledger fails at the end of the wait', async t => {
+  const { s, d, sent } = await owedFirst(t); s.handle.activity = async () => { throw new Error('away'); }; s.handle.state = () => ({ kind: 'turn_running' }) as SessionState; await seconds(s, 595);
+  const tx = s.ledger.tx; let failed = 0; s.ledger.tx = () => { failed++; s.ledger.tx = tx; throw new Error('disk I/O error'); };
+  await seconds(s, 6); assert.equal(failed, 1); assert.equal(s.ledger.job('job_one')!.sessionKind, 'idle'); await seconds(s, 6); assert.equal(s.ledger.job('job_one')!.sessionKind, 'turn_running');
+  await s.emit(finished('one', 'the result')); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
 test('input for Codex does not wait for the first turn: Codex names the turn of each input', async t => {
   const s = await setup(t, { attach: false }); launchInput(s); s.ledger.updateJob('job_one', { backend: 'codex-app-server' } as Partial<JobRow>); s.lane.attach(s.handle); await tick();
   assert.equal(await s.lane.handleMessage(s.message('the second task')), 'relayed'); assert.equal(s.sends.length, 1);

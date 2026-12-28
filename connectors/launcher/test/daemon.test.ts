@@ -2634,6 +2634,15 @@ for (const [what, at] of [['settle', 2], ['settle', 15], ['cancel', 2]] as const
     assert.deepEqual(finals(h, stop), ['processed undefined']); assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true); // The search goes on: the session can appear late.
   });
 }
+for (const what of ['settle', 'cancel'] as const) test(`the session of a failed launch is ended by the next launcher when a ${what} ended the job and the launcher died before the call that ends it was answered`, async t => {
+  const h = await harness(t), start = h.backend.launch.bind(h.backend), again = h.backend.reattach.bind(h.backend); let hangs = true, tries = 0;
+  h.backend.launch = async (spec, hooks, signal) => { hooks.onPromptDispatched?.(); await start(spec, hooks, signal); throw new Error('bridge timeout'); };
+  h.backend.reattach = async (...a) => { const r = await again(...a); if (r.found !== 'none') { const end = r.handle.settle.bind(r.handle); r.handle.settle = async mode => { tries++; if (hangs) await new Promise(() => {}); return end(mode); }; } return r; };
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d); await until(() => tries > 0, 'the call that ends it');
+  await h.push('delivery', control(d.message.thread_id, jobId, what)); await until(() => ends(h, jobId).length > 0, 'the end of the job'); h.daemon.crash(); hangs = false; await h.restart();
+  for (let n = 0; n < 60 && h.backend.sessions()[0].state.kind !== 'ended'; n++) await tick(h, 10_000);
+  assert.equal(h.backend.sessions()[0].state.kind, 'ended'); assert.equal(ends(h, jobId).length, 1);
+});
 test('a ledger read that fails directly before git push does not lose the push', async t => {
   const root = mkdtempSync(join(tmpdir(), 'launcher-push-')); t.after(() => removeTree(root));
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();

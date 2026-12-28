@@ -72,8 +72,10 @@ export function launchMissed(job: JobRow, deps: LaunchDeps): boolean {
   return true;
 }
 export function clearPending(jobId: string, deps: Pick<LaunchDeps, 'ledger'>): void {
-  deps.ledger.kv('reattach').delete(jobId);
-  deps.ledger.updateJob(jobId,{reattachPending:false});
+  deps.ledger.tx(() => { // Nobody looks for a mark without its record.
+    deps.ledger.kv('reattach').delete(jobId);
+    deps.ledger.updateJob(jobId,{reattachPending:false});
+  });
 }
 export function pendingDue(job: JobRow, deps: LaunchDeps): boolean {
   const store = deps.ledger.kv('reattach'), raw = store.get(job.jobId);

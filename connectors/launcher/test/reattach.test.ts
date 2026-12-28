@@ -10,7 +10,7 @@ import { openLedger } from '../src/ledger.ts';
 import { createJobReporter } from '../src/jobs.ts';
 import { createOutbox } from '../src/outbox.ts';
 import { parseConfig } from '../src/config.ts';
-import { markPending,settleUnattached,startLaunch } from '../src/launch.ts';
+import { clearPending,markPending,settleUnattached,startLaunch } from '../src/launch.ts';
 import type { LaunchDeps } from '../src/launch.ts';
 import { OWNED_LAUNCH_REFUSAL,SessionKept } from '../src/backend.ts';
 import type { SessionHandle,SessionHooks } from '../src/backend.ts';
@@ -535,4 +535,10 @@ test('the mark of a launch that was interrupted keeps its time over any number o
   await assert.rejects(startLaunch(job(),deps)); markPending(id,deps); const began = clock.now(); backend.findByTag = async () => null;
   for (let n = 1; n < 5; n++) { clock.advance(60_000); markPending(id,deps); await reattachAll(deps); assert.equal(JSON.parse(ledger.kv('reattach').get(id)!).since,began); assert.equal(job().reattachPending,true); }
   clock.advance(60_000); await reattachAll(deps); await retryPending(deps); assert.equal(job().reattachPending,false);
+});
+test('the mark of a job and its record go together: a launcher that dies between the two writes leaves both', async t => {
+  const {deps,ledger,job} = setup(t), id = job().jobId; markPending(id,deps);
+  assert.throws(() => clearPending(id,{ledger:{...ledger,updateJob() { throw new Error('disk I/O error'); }}}));
+  assert.deepEqual([job().reattachPending,ledger.kv('reattach').get(id) !== undefined],[true,true]);
+  clearPending(id,deps); assert.deepEqual([job().reattachPending,ledger.kv('reattach').get(id)],[false,undefined]);
 });
