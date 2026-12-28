@@ -634,6 +634,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         if (!handle && job().state === 'accepted') e.accepted = true;
         ledger.updateJob(jobId, { state: 'settling' });
         store.set('ending', JSON.stringify(e));
+        // A turn that is still held, as it would be posted: the backend does not give it again once the session is over. It is not
+        // recorded yet, because the backend can refuse this end, and then the turn waits for its message again.
+        if (unrecorded) store.set('held', JSON.stringify({ ev: { ...unrecorded.ev, finalText: turnReply(job(), 0, unrecorded.ev, [], redactText, false).req.content.text }, cursor: unrecorded.cursor }));
         if (e.ended === 'cancel' && store.get('cancel') === undefined) store.set('cancel', job().requester);
       });
       ending = e;
@@ -643,7 +646,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         const state = handle!.state();
         let goesOn = !again && !(error instanceof SettleUnfinished) && !(state.kind === 'ended' && (state.reason === 'settled' || !state.resumable));
         // Not a job that ended at its deadline meanwhile.
-        if (goesOn) try { ledger.tx(() => { store.delete('ending'); if (job().state === 'settling') ledger.updateJob(jobId, { state: 'running' }); }); } catch { goesOn = false; }
+        if (goesOn) try { ledger.tx(() => { store.delete('ending'); store.delete('held'); if (job().state === 'settling') ledger.updateJob(jobId, { state: 'running' }); }); } catch { goesOn = false; }
         if (goesOn) {
           ending = undefined;
           startPump(); // It may have the launch prompt to send.
@@ -827,6 +830,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         if (w) store.set('wrapup', JSON.stringify({ ...w, state: 'done', summary: w.state === 'sent' && !pending().length ? prefix(reply.req.content.text, 4096) : undefined }));
       }
       ledger.updateJob(jobId, { turnCursor: cursor });
+      if (store.get('held') !== undefined) store.delete('held');
     });
     unrecorded = unreadUntil = undefined; missed = false;
     if (unattached) log.warn('turn text attachment upload failed', { jobId });
@@ -1321,7 +1325,12 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   };
   // After a restart no handle comes for a session that is over.
   const resume = () => {
-    try { if (begun()?.result) void serial(endNow).catch(() => {}); }
+    try {
+      // The launcher died while it ended the session. Nothing waits before this write: a job whose session is gone can end outside the lane.
+      const saved = store.get('held');
+      if (saved !== undefined) { unrecorded = JSON.parse(saved) as { ev: Finished; cursor: string }; void endWait(true).catch(() => {}); } // Else the end records it.
+      if (begun()?.result) void serial(endNow).catch(() => {});
+    }
     catch { if (!stopped) cancelRetry ??= clock.timer(backoff(cancelAttempts++), () => { cancelRetry = undefined; resume(); }); }
   };
   resume();

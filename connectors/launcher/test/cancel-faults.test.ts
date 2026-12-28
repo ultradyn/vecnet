@@ -1,4 +1,5 @@
 import test from 'node:test';
+import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import type { Delivery, ReceiptBody, SendRequest } from '../../hub-client/src/wire.ts';
@@ -24,7 +25,9 @@ const CANCELS = ['queued', 'in flight'] as const, POINTS = ['before the end begi
 // Twice: the write that failed fails again when it is tried again. And the cancel: the ledger does not take that either.
 const FAULTS = ['one write fails', 'two writes fail', 'a write fails twice', 'one write and the cancel fail', 'a write fails twice, and the cancel', 'crash'] as const;
 const PUSHES = [false, true, 'refused'] as const; // Of the branch, and one that the remote refuses.
-interface Case { trigger: typeof TRIGGERS[number]; push: typeof PUSHES[number]; cancel: typeof CANCELS[number]; at: typeof POINTS[number]; fault: typeof FAULTS[number]; nth: number }
+interface Case { trigger: typeof TRIGGERS[number]; push: typeof PUSHES[number]; cancel: typeof CANCELS[number]; at: typeof POINTS[number]; fault: typeof FAULTS[number]; nth: number;
+  /** It begins with a turn that has ended behind a message whose answer was lost. */
+  held?: true }
 
 const JOB = 'job_01JD3Q5H2A4C6E8G0J2M4N6P8R', THREAD = 'thr_01JD3Q5H2A4C6E8G0J2M4N6P8R', BRANCH = `launch/${JOB}`;
 const turns = async (n = 6) => { for (let i = 0; i < n; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
@@ -44,7 +47,7 @@ async function run(c: Case): Promise<{ reached: boolean; problems: string[] }> {
 
   // The process: a crash ends what it does, at once and for good.
   interface Life { dead: boolean; stop: AbortController; ledger: Ledger; lanes: Map<string, SessionLane>; kick(): void }
-  let life!: Life, seen = 0, armed = false, cancelled = false, endedBefore = false, hung = false;
+  let life!: Life, seen = 0, armed = false, cancelled = false, endedBefore = false, hung = false, lost = false;
   const never = () => new Promise<never>(() => {});
   const guard = <T extends object>(own: Life, target: T): T => new Proxy(target, { get(from, key) {
     const value = Reflect.get(from, key) as unknown;
@@ -63,7 +66,10 @@ async function run(c: Case): Promise<{ reached: boolean; problems: string[] }> {
   };
   const handleFor = (own: Life): SessionHandle => ({
     ref, state: () => ({ kind, turnId: 'summary', since: '', reason: 'settled', resumable: false }) as unknown as SessionState,
-    async send() { if (own.dead) return never(); summarySent = true; kind = 'turn_running'; return { mode: 'start', turnId: 'summary' }; },
+    async send(input) {
+      if (own.dead) return never(); if (input.items[0].deliveryId === 'dly_task') { if (!lost) { lost = true; throw new Error('no answer'); } return { mode: 'start' }; }
+      summarySent = true; kind = 'turn_running'; return { mode: 'start', turnId: 'summary' };
+    },
     async *turns(after, signal) {
       for (let i = Number(after?.value ?? 0); !signal?.aborted && !own.dead;) {
         if (i < events.length) { yield { cursor: { value: String(i + 1) }, event: events[i++] }; continue; }
@@ -141,13 +147,20 @@ async function run(c: Case): Promise<{ reached: boolean; problems: string[] }> {
     return write();
   });
   try {
-    await start(); await turns(); armed = true;
+    await start(); await turns();
+    if (c.held) {
+      await life.lanes.get(JOB)!.handleMessage(threadDelivery(THREAD, REQUESTER, 'the second task', 'wake', { delivery_id: 'dly_task' })).catch(() => {}); publish(finished('second', 'the second result')); await turns();
+      if (base.job(JOB)!.turns !== 1) problems.push('the turn was not held');
+    }
+    armed = true;
     if (c.trigger === 'settle') admit(deliveryOf('dly_settle', 'settle'));
     cancelComes('before the end begins'); if (c.trigger === 'settle') life.kick(); else trigger();
     await pass(30); armed = false;
     cancelComes(); life.kick(); await pass(12); // One whose moment did not come arrives now.
     const late = open(); if (late) { void life.lanes.get(JOB)?.settle('wrapup', 'deadline').catch(() => {}); await pass(12); }
     if (open()) { void life.lanes.get(JOB)?.expire().catch(() => {}); await pass(12); }
+    const posts = base.pendingOutbox(1000, 1e15).filter(r => r.kind === 'send' && (r.payload as SendRequest).content.text === 'the second result').length;
+    if (posts !== (c.held ? 1 : 0)) problems.push(`the held turn was posted ${posts} times`);
     const ends = base.pendingOutbox(1000, 1e15).map(r => (r.payload as SendRequest).job_status).filter(s => s && ['succeeded', 'failed', 'cancelled'].includes(s.state)), end = ends[0], output = (end?.output ?? {}) as Record<string, unknown>;
     if (ends.length !== 1) problems.push(`${ends.length} results`);
     const answers = receipts('dly_cancel').map(r => r.state); if (answers.length !== 1) problems.push(`${answers.length} receipts for the cancel`);
@@ -163,17 +176,19 @@ async function run(c: Case): Promise<{ reached: boolean; problems: string[] }> {
 }
 
 /** All cases, or with `every` only each so many of them. FAULTS_ALL=1 runs all and prints the numbers. One test for each other end, so that CI can divide them. */
-for (const trigger of TRIGGERS) test(`a cancel, ${trigger} and a failing ledger: one result, one receipt, and the two agree`, { timeout: 1_800_000 }, async t => {
+async function runAll(t: TestContext, triggers: readonly Case['trigger'][], faults: readonly Case['fault'][], held?: true): Promise<void> {
   const every = process.env.FAULTS_ALL ? 1 : 7, bad: string[] = []; let runs = 0, at = 0;
-  for (const push of PUSHES) for (const cancel of CANCELS) for (const point of POINTS) for (const fault of FAULTS) {
+  for (const trigger of triggers) for (const push of PUSHES) for (const cancel of CANCELS) for (const point of POINTS) for (const fault of faults) {
     if ((!push || trigger === 'last call') && point.endsWith('the push') || trigger !== 'summary' && point === 'with the summary') continue;
     for (let nth = 1; ; nth++) {
       if (at++ % every) { if (nth > 60) break; continue; }
-      const c: Case = { trigger, push, cancel, at: point, fault, nth }, { reached, problems } = await run(c);
+      const c: Case = { trigger, push, cancel, at: point, fault, nth, held }, { reached, problems } = await run(c);
       if (!reached) break;
       runs++; if (problems.length) bad.push(`${trigger}, ${push === true ? 'with' : push || 'no'} push, cancel ${cancel} ${point}, ${fault} at ${nth}: ${problems.join('; ')}`);
     }
   }
   t.diagnostic(`${runs} runs, ${bad.length} violations`); if (process.env.FAULTS_ALL) for (const line of bad) console.log(line);
   assert.ok(runs > 100, `${runs} runs`); assert.deepEqual(bad.slice(0, 20), []);
-});
+}
+for (const trigger of TRIGGERS) test(`a cancel, ${trigger} and a failing ledger: one result, one receipt, and the two agree`, { timeout: 1_800_000 }, t => runAll(t, [trigger], FAULTS));
+test('a held turn is posted once, also when the launcher dies at any write of the end', { timeout: 1_800_000 }, t => runAll(t, TRIGGERS, ['crash'], true));

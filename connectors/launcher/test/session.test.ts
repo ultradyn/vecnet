@@ -1886,6 +1886,31 @@ function refuseEnd(s: Awaited<ReturnType<typeof setup>>, times = Infinity) {
   s.ledger.updateJob = (id, patch) => { if (patch.sessionKind === 'ended' && left-- > 0) throw new Error('disk full'); update(id, patch); };
   return () => { left = 0; };
 }
+/** A turn that has ended is held for a message whose answer was lost. */
+async function heldTurn(t: TestContext, text = 'the result') {
+  const s = await setup(t, { kind: 'turn_running' }), send = s.handle.send.bind(s.handle), d = s.message('go on'); let lost = true;
+  s.handle.send = async (...args) => { if (lost) throw new Error('answer lost'); return send(...args); };
+  await assert.rejects(s.lane.handleMessage(d)); s.publish(finished('T', text)); await tick(); assert.equal(s.ledger.job('job_one')!.turns, 0);
+  return { ...s, d, answers: () => { lost = false; }, stored: () => s.ledger.kv('lane:job_one').get('held') };
+}
+for (const alive of [false, true]) test(`a launcher that dies while it ends the session has stored a held turn: the next one posts it once, ${alive ? 'and the stream gives it again' : 'although the session is gone'}`, async t => {
+  let letGo = () => {}; t.after(() => letGo()); // Before the hook that stops the lane, which waits for the settle.
+  const key = 'a1B2c3D4'.repeat(6), s = await heldTurn(t, `the result Bearer ${key} ${'x'.repeat(200_000)}`), end = s.handle.settle; let asked!: () => void; const ending = new Promise<void>(r => { asked = r; });
+  s.handle.settle = () => { asked(); return new Promise((_resolve, reject) => { letGo = () => reject(new SettleUnfinished('dead')); }); }; void s.lane.settle('requested', 'settled').catch(() => {}); await ending;
+  assert.ok(s.stored()!.length < 70_000); assert.ok(!s.stored()!.includes(key)); assert.deepEqual(results(s), []);
+  // The lane that hangs stands for the dead launcher: it does nothing more.
+  const next = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => next.stop());
+  assert.equal(results(s).length, 1); assert.equal(s.stored(), undefined); // Before anything asks the backend: without a session the job can end outside the lane.
+  assert.match(results(s)[0], /^the result Bearer \[redacted\] x.*\[truncated: \d+ bytes; the full text could not be attached\]$/s);
+  next.attach(alive ? { ...s.handle, settle: end } : { ...s.handle, async *turns() {}, async settle() { return { workspaceKept: true }; } }); await tick(); await seconds(s, 3);
+  assert.equal(results(s).length, 1); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]); assert.equal((s.statuses()[0].output as Record<string, unknown>).turns, 1);
+  assert.deepEqual(s.receipts().map(r => [r.delivery_id, r.state, r.note]), [[s.d.delivery_id, 'failed', 'session_ended']]);
+});
+test('a held turn that was stored with an end which the backend refused is held again, and then posted with the message that it answered', async t => {
+  const s = await heldTurn(t), end = s.handle.settle; let during: string | undefined; s.handle.settle = async () => { during = s.stored(); throw new Error('busy'); };
+  await assert.rejects(s.lane.settle('requested', 'settled')); assert.match(during!, /the result/); assert.equal(s.stored(), undefined); assert.deepEqual(results(s), []);
+  s.handle.settle = end; s.answers(); await seconds(s, 40); assert.deepEqual(results(s), ['the result']); assert.equal(s.sends.length, 1);
+});
 const results = (s: Awaited<ReturnType<typeof setup>>) => s.replies().filter(r => r.metadata?.['launch.turn_id']).map(r => r.content.text);
 for (const how of ['settle', 'cancel'] as const) {
   test(`a ${how} that ended the session is finished by the lane itself when the ledger did not take the end of the job`, async t => {
