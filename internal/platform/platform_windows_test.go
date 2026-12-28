@@ -54,6 +54,67 @@ func TestTemporaryDirectoryOwnerMatchesPrivateStateContract(t *testing.T) {
 	}
 }
 
+// Windows takes the descriptor of openAt for a new object only. Each way to create
+// one has to pass it: below this parent an object without it is open to everyone.
+func TestNewObjectsArePrivateBelowAnOpenParent(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "open")
+	if err := os.Mkdir(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	everyone, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;WD)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, err := everyone.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(parent, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+		t.Fatal(err)
+	}
+	ordinary := filepath.Join(parent, "ordinary")
+	if err := os.Mkdir(ordinary, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if CheckPath(ordinary, true, true) == nil {
+		t.Fatal("an ordinary directory is private here, so this test shows nothing")
+	}
+	file := func(f *os.File, err error) (string, error) {
+		if err != nil {
+			return "", err
+		}
+		return f.Name(), f.Close()
+	}
+	for _, tc := range []struct {
+		name      string
+		directory bool
+		create    func() (string, error)
+	}{
+		{"MkdirAll", true, func() (string, error) { p := filepath.Join(parent, "a", "b"); return p, MkdirAll(p, 0700) }},
+		{"its parent", true, func() (string, error) { return filepath.Join(parent, "a"), nil }},
+		{"MkdirTemp", true, func() (string, error) { return MkdirTemp(parent, "temporary-") }},
+		{"OpenFile", false, func() (string, error) {
+			return file(OpenFile(filepath.Join(parent, "file"), os.O_CREATE|os.O_RDWR, 0600))
+		}},
+		{"CreateTemp", false, func() (string, error) { return file(CreateTemp(parent, "temporary-")) }},
+	} {
+		path, err := tc.create()
+		if err == nil {
+			err = CheckPath(path, tc.directory, true)
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	// Opening an object is not a way to make it private.
+	if err := MkdirAll(ordinary, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if CheckPath(ordinary, true, true) == nil {
+		t.Error("MkdirAll changed the rights of a directory that was there")
+	}
+}
+
 func TestPrivateStateAndKernelLock(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "private state", "nested")
 	if e := MkdirAll(dir, 0700); e != nil {

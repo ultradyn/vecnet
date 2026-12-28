@@ -3,8 +3,10 @@
 // binary first (`just build`; `just ln-e2e` does). Node built-ins only.
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { mkdtempSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { commandInvocation, terminateProcess } from '../src/platform.ts';
@@ -86,6 +88,31 @@ async function call(url: string, path: string, body: unknown, bearer?: string): 
   return JSON.parse(text) as Record<string, unknown>;
 }
 
+/**
+ * After an aborted stream, fetch opens a new connection and may send nothing on
+ * it. A hub that stops waits for such a connection, over 4 s. `close` ends those
+ * that this process has open to the hub, and any that it still opens.
+ */
+function unusedConnections(url: string): { close(): void; forget(): void } {
+  const port = new URL(url).port, sockets = new Set<Socket>();
+  let closing = false;
+  const connected = (message: unknown) => {
+    const { connectParams, socket } = message as { connectParams: { port: string }; socket: Socket };
+    if (connectParams.port !== port) return;
+    if (closing) { socket.destroy(); return; }
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  };
+  subscribe('undici:client:connected', connected);
+  return {
+    close() {
+      closing = true;
+      for (const socket of sockets) if (socket.bytesWritten === 0) socket.destroy();
+    },
+    forget() { unsubscribe('undici:client:connected', connected); },
+  };
+}
+
 // Windows can keep a file locked for a moment after the hub that used it exits.
 const removeDataDir = (dir: string) => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 
@@ -103,6 +130,7 @@ export async function startRealHub(opts: { bin?: string } = {}): Promise<RealHub
     throw err;
   }
   const { child, url, exited } = server;
+  const unused = unusedConnections(url);
   let stopping: Promise<void> | undefined;
   return {
     url,
@@ -118,10 +146,12 @@ export async function startRealHub(opts: { bin?: string } = {}): Promise<RealHub
       stopping ??= (async () => {
         if (child.exitCode === null && child.signalCode === null) {
           terminateProcess(child, 'SIGTERM');
+          unused.close();
           const timer = setTimeout(() => terminateProcess(child), STOP_TIMEOUT_MS);
           await exited;
           clearTimeout(timer);
         }
+        unused.forget();
         await removeDataDir(dataDir);
       })();
       return stopping;

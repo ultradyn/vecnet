@@ -5,7 +5,7 @@ vecnet local enable           # shows what it would change
 vecnet local enable --write   # does it
 ```
 
-After that, the Claude Code and `agy` sessions that you run on this machine can find each other and exchange messages. You enrol nothing and set up nothing in a project. The messages stay on the machine: they go through a small hub of your own, the local hub, and not through the hub that `vecnet enrol` connects you to.
+After that, the Claude Code and `agy` sessions that you run on this machine can find each other and exchange messages. You enrol nothing and set up nothing in a project. vecnet sends the messages to no other machine: they go through a small hub of your own, the local hub, and not through the hub that `vecnet enrol` connects you to. A session that gets a message passes it to its model, like everything it reads.
 
 `vecnet local` works on Linux only. On other systems its commands end with exit code 2 and say: `vecnet local needs Linux: it identifies sessions through /proc`. It also needs systemd user services (`systemctl --user`) and an installed vecnet (`npm install -g vecnet`); the temporary copy of `npx` is refused. Codex and pi sessions cannot take part yet.
 
@@ -23,7 +23,7 @@ After that, the Claude Code and `agy` sessions that you run on this machine can 
 
 It leaves the rest of these files as it is, and it never changes what a client may do without asking you. If some of your Claude Code sessions use another configuration directory, name it: `vecnet local enable --claude-config-dir DIR --write`. You can give the option more than once.
 
-Run `vecnet local enable --write` again after you upgrade vecnet or Node, or install one of the clients. Running it twice does no harm. After you upgrade vecnet by hand, the hub goes on with the old version until you do this, and `vecnet local status` says so. With [automatic updates](#automatic-updates) on, the hub changes to the new version by itself, unless `vecnet local status` says that updates are unavailable.
+Run `vecnet local enable --write` again after you upgrade vecnet or Node, or install one of the clients. Running it twice does no harm. After you upgrade vecnet by hand, the hub goes on with the old version until you do this, and `vecnet local status` says so. Before you go back to a vecnet older than 0.4.0, run `vecnet local disable`: that version does not know the command, and the hooks and the service would stay without it. With [automatic updates](#automatic-updates) on, the hub changes to the new version by itself, unless `vecnet local status` says that updates are unavailable.
 
 **Sessions that are open now** join at their next prompt. They get the MCP tools only when you start them again; until then the agent of a Claude Code session can use the shell commands below. A Claude Code before 2.1.322 may not load the new hooks. If such a session does not join, start it again.
 

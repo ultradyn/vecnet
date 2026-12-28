@@ -11,19 +11,26 @@ export function observeGo(log, inventory={}) {
   if(e.Action==='start') {
    const batch=active.get(e.Package);
    if(batch){batch.count++;batch.overlapped=true;}
-   else active.set(e.Package,{count:1,overlapped:false,pending:new Set(),completed:new Set(),rootElapsed:0});
+   else active.set(e.Package,{count:1,overlapped:false,pending:new Set(),completed:new Set(),begun:new Map(),paused:new Map(),rootElapsed:0});
   }
   const run=active.get(e.Package);
   if(!run)throw new Error(`Go event without package start: ${e.Package}`);
   if(e.Test?.includes('/'))continue;
-  if(e.Action==='run' && e.Test)run.pending.add(e.Test);
+  // The root's Elapsed leaves out its parallel subtests, so count the time from
+  // its start to its end too, without the time in which it was paused.
+  if(e.Action==='run' && e.Test){run.pending.add(e.Test);run.begun.set(e.Test,Date.parse(e.Time));}
+  if(e.Action==='pause' && e.Test)run.paused.set(e.Test,Date.parse(e.Time));
+  if(e.Action==='cont' && run.paused.has(e.Test))run.begun.set(e.Test,run.begun.get(e.Test)+Date.parse(e.Time)-run.paused.get(e.Test));
   if(!['pass','fail','skip'].includes(e.Action))continue;
   if(e.Test) {
    if(run.pending.delete(e.Test)&&e.Action!=='fail')run.completed.add(e.Test);
    if(e.Action==='pass') {
     if(!Number.isFinite(e.Elapsed)||e.Elapsed<0)throw new Error('invalid root elapsed');
-    maximum(roots[e.Package]??={},e.Test,positive(e.Elapsed));
-    run.rootElapsed+=e.Elapsed;
+    const begun=run.begun.get(e.Test),wall=begun===undefined?0:(Date.parse(e.Time)-begun)/1000;
+    // The two agree to some milliseconds for a root without parallel subtests.
+    const seconds=wall>e.Elapsed+0.1?wall:e.Elapsed;
+    maximum(roots[e.Package]??={},e.Test,positive(seconds));
+    run.rootElapsed+=seconds;
    } else censored.push({pkg:e.Package,test:e.Test,action:e.Action});
   } else {
    if(e.Action==='pass') {
@@ -100,8 +107,8 @@ if(process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.
   new Set(rows.map(row=>row.name)).size===expected.length&&
   new Set(rows.map(row=>row.id)).size===expected.length&&
   rows.every(row=>Number.isSafeInteger(row.id)&&row.id>0&&expected.includes(row.name));
- const geometry=[[5,5],[2,6],[6,6]].map(names).find(expected=>exact(selected,expected)&&exact(metadata,expected));
- if(!geometry||(total_count!==undefined&&total_count!==jobs.length))throw new Error('expected exact full geometry (14, 15 or 18 native Go logs)');
+ const geometry=[[5,4],[5,5],[2,6],[6,6]].map(names).find(expected=>exact(selected,expected)&&exact(metadata,expected));
+ if(!geometry||(total_count!==undefined&&total_count!==jobs.length))throw new Error('expected exact full geometry (13, 14, 15 or 18 native Go logs)');
  const bound=geometry.length!==18;
  // Historical 18-job indexes carry conclusions, but no run receipt or hashes.
  // Current archives also bind the separate run receipt and raw log bytes.

@@ -2396,7 +2396,7 @@ import { join } from 'node:path';
 const args = process.argv.slice(2), hooks = __HOOKS__;
 if (args.includes('remote') && args.includes('get-url')) {
   writeFileSync(join(hooks, 'entered-remote'), '1');
-  const end = Date.now() + 8000;
+  const end = Date.now() + 60_000; // Longer than the test waits: only the cancel can end this.
   while (!existsSync(join(hooks, 'release-remote')) && Date.now() < end) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
   }
@@ -2614,10 +2614,10 @@ function admit(h: Harness, d: Delivery): void {
 }
 const ends = (h: Harness, jobId: string) => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
 /** Lets the retries of the lane run until the job has ended and everything is posted. The clock goes on slowly, because a retry can
- * come behind a slow git, and the launcher gives git 30 s of that clock. */
+ * come behind a slow git, and the launcher gives git 30 s of that clock. It stops after 50 s: a retry that comes later is a fault. */
 async function untilEnded(h: Harness, jobId: string): Promise<void> {
   const end = Date.now() + GIT_MS;
-  for (let i = 0; Date.now() < end && h.inspect(l => l.job(jobId)!.state !== 'ended'); i++) { h.clock.advance(1000); await settle(i < 5 ? 30 : 250); }
+  for (let i = 0; Date.now() < end && h.inspect(l => l.job(jobId)!.state !== 'ended'); i++) { if (i < 50) h.clock.advance(1000); await settle(i < 5 ? 30 : 250); }
   await until(() => h.inspect(l => l.job(jobId)!.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'the end of the job');
 }
 

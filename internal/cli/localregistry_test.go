@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -59,6 +60,7 @@ func TestLocalRegistryFixtureDoesNotRunAmbientGit(t *testing.T) {
 	t.Setenv("PATH", tools)
 	t.Setenv("PATHEXT", ".EXE")
 	a, root, _ := localRegistryFixture(t)
+	deadlineErrorsAskGit(t, root) // Without it no Git would be started, whatever the fixture does.
 	p, err := a.observeLocalProject("v1", localRegistryNow())
 	if _, markerErr := os.Stat(marker); !os.IsNotExist(markerErr) {
 		t.Fatalf("plain-directory fixture executed ambient Git: %v", markerErr)
@@ -181,6 +183,142 @@ func TestLocalRegistryGitWorktreesAndSubdirectories(t *testing.T) {
 		t.Fatalf("worktrees: %+v %v", rows, err)
 	}
 }
+
+// Git is not started where it could only answer that there is no work tree. Everywhere
+// the project is the one that Git names, or the folder alone when Git names none.
+func TestLocalProjectIdentityIsWhatGitSays(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+	base, err := localRegistryCanonical(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(name string) string { return filepath.Join(base, filepath.FromSlash(name)) }
+	run := func(args ...string) (string, error) {
+		c := exec.Command("git", args...)
+		c.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+		out, err := c.Output()
+		return string(out), err
+	}
+	git := func(args ...string) {
+		t.Helper()
+		if out, err := run(args...); err != nil {
+			t.Fatalf("git %v: %s %v", args, out, err)
+		}
+	}
+	mkdir := func(names ...string) {
+		t.Helper()
+		for _, name := range names {
+			if err := os.MkdirAll(at(name), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	write := func(name, text string) {
+		t.Helper()
+		f, err := os.OpenFile(at(name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.WriteString(text)
+		if closed := f.Close(); err != nil || closed != nil {
+			t.Fatal(err, closed)
+		}
+	}
+	git("init", "--quiet", at("work"))
+	git("-C", at("work"), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture")
+	git("-C", at("work"), "worktree", "add", "--quiet", "-b", "linked", at("linked"))
+	// What "git submodule add" leaves, without its many processes.
+	mkdir("work/.git/modules")
+	git("init", "--quiet", "--separate-git-dir", at("work/.git/modules/module"), at("work/module"))
+	write("work/.git/modules/module/config", "[core]\n\tworktree = ../../../module\n")
+	git("init", "--quiet", "--bare", at("bare"))
+	git("init", "--quiet", "--bare", at("store"))
+	write("store/config", "[core]\n\tbare = false\n\tworktree = ../tree\n")
+	mkdir("plain/sub", "work/sub/deep", "linked/sub", "tree", "broken", "empty/.git", "work/inner/.git")
+	write("broken/.git", "nonsense\n")
+
+	type layout struct {
+		dir     string
+		started bool   // Git is asked
+		tree    string // what it names, "" for no work tree
+	}
+	layouts := []layout{
+		{"plain", false, ""},
+		{"plain/sub", false, ""},
+		{"work", true, "work"},
+		{"work/sub/deep", true, "work"},
+		{"linked", true, "linked"},
+		{"linked/sub", true, "linked"},
+		{"work/module", true, "work/module"},
+		{"bare", true, ""},
+		{"bare/refs", true, ""},
+		{"work/.git", true, ""},
+		{"work/.git/objects", true, ""},
+		{"store", true, "tree"}, // core.worktree gives a Git directory a work tree
+		{"store/refs", true, "tree"},
+		{"broken", true, ""},
+		{"empty", true, ""},
+		{"work/inner", true, "work"}, // Git passes over an empty .git
+	}
+	if runtime.GOOS != "windows" {
+		mkdir("dangling")
+		if err := os.Symlink("nowhere", at("dangling/.git")); err != nil {
+			t.Fatal(err)
+		}
+		layouts = append(layouts, layout{"dangling", true, ""})
+		if os.Geteuid() != 0 {
+			mkdir("unlisted/sub", "closed")
+			for name, mode := range map[string]os.FileMode{"unlisted": 0o100, "closed": 0} {
+				if err := os.Chmod(at(name), mode); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Chmod(at(name), 0o700) })
+			}
+			// A name that cannot be looked up is no proof that it does not exist.
+			layouts = append(layouts, layout{"unlisted/sub", false, ""}, layout{"closed", true, ""})
+		}
+	}
+
+	searchPath, tools := os.Getenv("PATH"), t.TempDir()
+	marker := filepath.Join(tools, "git-called")
+	cliFixtureProgram(t, tools, "git", "#!/bin/sh\n: > \"$VECNET_TEST_GIT_MARKER\"\nexit 128\n", cliFixtureProgramSpec{Kind: "never-run", Marker: marker, Exit: 128})
+	t.Setenv("VECNET_TEST_GIT_MARKER", marker)
+	t.Setenv("PATHEXT", ".EXE")
+	ExtendLocalGitProbeBudget(t, 20*time.Second)
+	for _, tc := range layouts {
+		dir := at(tc.dir)
+		want := localProject{Root: dir, Directory: dir, Artifacts: []localArtifact{}}
+		if out, err := run("-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir"); (err == nil) != (tc.tree != "") {
+			t.Errorf("%s: git answers %q, %v", tc.dir, out, err)
+			continue
+		} else if err == nil {
+			var paths [3]string
+			for i, path := range strings.Split(strings.TrimSpace(out), "\n") {
+				if paths[i], err = localRegistryCanonical(filepath.FromSlash(strings.TrimSuffix(path, "\r"))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if want.Root, want.Repository, want.Worktree = paths[0], paths[1], paths[2]; want.Root != at(tc.tree) {
+				t.Errorf("%s: git names the work tree %s", tc.dir, want.Root)
+			}
+		}
+		a := &app{ctx: t.Context(), getenv: os.Getenv, localProjectRoot: dir}
+		if got, err := a.localProjectIdentity(); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %+v, %v; git says %+v", tc.dir, got, err, want)
+		}
+		t.Setenv("PATH", tools)
+		_, err := a.localProjectIdentity()
+		t.Setenv("PATH", searchPath)
+		_, missing := os.Stat(marker)
+		if started := missing == nil; err != nil || started != tc.started {
+			t.Errorf("%s: git started: %t, want %t; %v", tc.dir, started, tc.started, err)
+		}
+		os.Remove(marker)
+	}
+}
+
 func TestLocalRegistryArtifactsAndForgetPreserveFiles(t *testing.T) {
 	a, root, home := localRegistryFixture(t)
 	now := localRegistryNow()

@@ -56,6 +56,13 @@ func ReleaseVersion(s string) bool {
 	return ok && v.Build == ""
 }
 
+// Prerelease reports whether s is a release version with pre-release identifiers,
+// such as 0.4.0-rc.1. npm's latest can be older than one.
+func Prerelease(s string) bool {
+	v, ok := ParseVersion(s)
+	return ok && v.Build == "" && len(v.Pre) > 0
+}
+
 // Compare orders a and b by SemVer precedence (build metadata ignored): -1,
 // 0 or +1.
 func Compare(a, b Version) int {

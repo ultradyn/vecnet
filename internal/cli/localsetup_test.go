@@ -294,7 +294,9 @@ func TestEnrollmentRejectedInvitationCannotReplayOldCredential(t *testing.T) {
 	if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Chdir(t.TempDir())
+	project := t.TempDir()
+	deadlineErrorsAskGit(t, project) // Project discovery comes before the redemption.
+	t.Chdir(project)
 	f.env["CODEX_THREAD_ID"] = bindT1
 	var redemptions atomic.Int32
 	rejected := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -574,23 +576,35 @@ func TestAutomaticEnrollmentWaitsForNextConnectorStatus(t *testing.T) {
 	if err := cliFixtureChmod(f.env["HOME"], 0700); err != nil {
 		t.Fatal(err)
 	}
-	f.now = time.Now().UTC()
-	t.Chdir(t.TempDir())
-	f.env["CODEX_THREAD_ID"] = bindT1
-	done := make(chan error, 1)
-	a := &app{ctx: context.Background(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }, localRuntime: enrollmentStatusRuntime(f.path, done, 18*time.Second)}
-	intent, err := a.prepareLocalEnrollment("p")
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitEnrollmentFixture(t, a, intent, "peer_A")
-	result := a.reconcileLocalEnrollment(*intent)
-	if result.State != "ready" {
-		t.Fatalf("next connector heartbeat was not awaited: %#v", result)
-	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+	// The 18s pass in virtual time. The hub's handler runs inline, because a
+	// socket inside the bubble would keep that time from advancing.
+	synctest.Test(t, func(t *testing.T) {
+		transport := http.DefaultTransport
+		http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			f.server.Config.Handler.ServeHTTP(w, req)
+			return w.Result(), nil
+		})
+		t.Cleanup(func() { http.DefaultTransport = transport })
+		f.now = time.Now().UTC()
+		t.Chdir(t.TempDir())
+		f.env["CODEX_THREAD_ID"] = bindT1
+		done := make(chan error, 1)
+		a := &app{ctx: t.Context(), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, getenv: func(k string) string { return f.env[k] }, localRuntime: enrollmentStatusRuntime(f.path, done, 18*time.Second)}
+		intent := prepareEnrollmentFixture(t, a, "p")
+		commitEnrollmentFixture(t, a, intent, "peer_A")
+		start := time.Now()
+		result := a.reconcileLocalEnrollment(*intent)
+		if result.State != "ready" {
+			t.Fatalf("next connector heartbeat was not awaited: %#v", result)
+		}
+		if waited := time.Since(start); waited < 18*time.Second {
+			t.Fatalf("ready after %s, before the connector's status", waited)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // While setup waits for the connector it only reads, so other config changes

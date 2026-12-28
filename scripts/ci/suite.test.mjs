@@ -20,6 +20,8 @@ test('real Go discovery and every scheduled command execute all roots exactly on
   await writeFile(path.join(cwd, 'example_test.go'), 'package fixture\nimport "fmt"\nfunc Example() {fmt.Println("example")\n// Output: example\n}\n');
   await mkdir(path.join(cwd, 'small'));
   await writeFile(path.join(cwd, 'small', 'one_test.go'), 'package small\nimport ("testing";"os")\nfunc TestSmall(t *testing.T) {if os.Getenv("CI_SCHEDULE_FAIL")=="1" {t.Fatal("scheduled assertion fails")}}\n');
+  // Windows Go jobs set GOMAXPROCS=1, which is also Go's default for the number of parallel tests.
+  await writeFile(path.join(cwd, 'small', 'parallel_test.go'), 'package small\nimport ("testing";"time")\nfunc TestParallel(t *testing.T) {both:=make(chan bool);for _,name:=range []string{"a","b"} {t.Run(name,func(t *testing.T){t.Parallel();select{case both<-true:case <-both:case <-time.After(5*time.Second):t.Error("parallel subtests ran one after the other")}})}}\n');
   await mkdir(path.join(cwd, 'empty'));
   await writeFile(path.join(cwd, 'empty', 'empty.go'), 'package empty\n');
   // Hosted Linux runners may omit all three temporary-directory variables.
@@ -45,7 +47,7 @@ test('real Go discovery and every scheduled command execute all roots exactly on
 
   const passed = [], executions = [], homes = new Set(), hints = [];
   for (let lane = 0; lane < lanes; lane++) for (let group = 0; group < groups; group++) {
-    const output = execFileSync(process.execPath,[suite,'go',String(lane),String(group)],{cwd,encoding:'utf8',timeout:45000,env:{...env,GITHUB_ACTIONS:'true',PATH:shim+path.delimiter+process.env.PATH},maxBuffer:4*1024*1024});
+    const output = execFileSync(process.execPath,[suite,'go',String(lane),String(group)],{cwd,encoding:'utf8',timeout:45000,env:{...env,GITHUB_ACTIONS:'true',GOMAXPROCS:'1',PATH:shim+path.delimiter+process.env.PATH},maxBuffer:4*1024*1024});
     for(const line of output.split('\n')) { if(line.startsWith('{')) { const e=JSON.parse(line); const m=e.Output?.match(/PRIVATE_HOME=(.+)\n/); if(m)homes.add(m[1]); } }
     executions.push(...output.split('\n').filter(line => line.startsWith('ci-package ')));
     hints.push(...output.split('\n').filter(line => line.includes('Go timing hints:')));
@@ -57,9 +59,9 @@ test('real Go discovery and every scheduled command execute all roots exactly on
   }
   assert.ok(homes.size>lanes*groups,'multiple private packet processes per partition');
   // No fixture root has a hint: one warning for the platform, and no failure.
-  assert.deepEqual(hints,['::warning::Go timing hints: 404 of 404 roots (100.0%) have none; most in ci-fixture (403). Refresh scripts/ci/go-timings.json, see scripts/ci/README.md']);
+  assert.deepEqual(hints,['::warning::Go timing hints: 405 of 405 roots (100.0%) have none; most in ci-fixture (403). Refresh scripts/ci/go-timings.json, see scripts/ci/README.md']);
   for(const home of homes)await assert.rejects(stat(home),{code:'ENOENT'});
-  assert.deepEqual(passed.sort(), [...roots, 'FuzzSeed', 'Example', 'TestSmall'].sort());
+  assert.deepEqual(passed.sort(), [...roots, 'FuzzSeed', 'Example', 'TestSmall', 'TestParallel'].sort());
   assert.equal(executions.filter(line=>line.includes('pkg=ci-fixture/empty ')).length,1,'no-test package scheduled exactly once');
   assert.equal(executions.filter(line=>line.includes('pkg=ci-fixture/small ')).length,1,'small package scheduled whole exactly once');
   // Exercise the actual compiled command with CI and local admission. The

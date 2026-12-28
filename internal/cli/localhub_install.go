@@ -106,7 +106,7 @@ func readInstall(p localapi.Paths) (*install, error) {
 }
 
 // localLatest is the command that installs the latest release. When a newer one failed
-// here, it says to wait for the next.
+// here, or this is a prerelease, it says to wait for the next.
 func localLatest(p localapi.Paths) string {
 	const install = "npm install -g vecnet"
 	f, _ := p.ReadUpdate()
@@ -114,7 +114,10 @@ func localLatest(p localapi.Paths) string {
 	if bad == "" || selfupdate.Newer(f.StartingVersion, bad) {
 		bad = f.StartingVersion
 	}
-	if !selfupdate.Newer(bad, buildinfo.Current().Version) {
+	if v := buildinfo.Current().Version; !selfupdate.Newer(bad, v) {
+		if selfupdate.Prerelease(v) {
+			return install + ", once a release is out that is newer than " + v
+		}
 		return install
 	}
 	return install + ", once a release is out that is newer than " + bad + ", which failed here"

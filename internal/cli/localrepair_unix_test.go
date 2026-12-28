@@ -16,6 +16,7 @@ func TestLocalStartupAdoptionReusesObservedProjectIdentity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		searchPath := os.Getenv("PATH")
 		a, root, _ := localRegistryFixture(t)
+		deadlineErrorsAskGit(t, root) // Without it no discovery would start Git.
 		// Preserve real Git lookup for this test's counted discovery wrapper.
 		t.Setenv("PATH", searchPath)
 		if _, err := a.observeLocalProject("v1", localRegistryNow()); err != nil {

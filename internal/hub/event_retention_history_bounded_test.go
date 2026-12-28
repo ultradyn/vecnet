@@ -54,11 +54,18 @@ func TestRetentionOneRowSliceIndependentOfPolicyHistory(t *testing.T) {
 	// This fixture owns its database and clock; overlap its expensive setup
 	// with other independent scale guards without reducing their coverage.
 	t.Parallel()
+	// The upgrade takes one transaction for each boundary, which is nearly all the
+	// time of this test, and leaves the same few intervals for any number of them.
+	// What a slice could scan by mistake is the activations: they stay at 10000.
+	// The slice reads 2 more pages in the large run. One id kept for each of the
+	// 3000 boundaries and read by the slice would already be 10.
+	const extraPages = 5
 	var small int
-	for _, n := range []int{100, 10000} {
+	for _, size := range []struct{ boundaries, activations int }{{100, 100}, {3000, 10000}} {
+		n := size.boundaries
 		cfg := hub.DefaultConfig()
 		cfg.EventRetentionLimits = eventlog.RetentionLimits{Rows: 1, Target: time.Hour}
-		// Exercise the real 100/10000-boundary startup upgrade, including
+		// Exercise the real 100/3000-boundary startup upgrade, including
 		// every transaction, without measuring power-loss fsync latency. The
 		// independent upgrade/reopen contract tests still use FULL.
 		cfg.DataDir = t.TempDir()
@@ -94,7 +101,7 @@ func TestRetentionOneRowSliceIndependentOfPolicyHistory(t *testing.T) {
 		// must not require scanning every acknowledged-policy activation.
 		if _, err := h.DB.Exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
 			INSERT INTO hub_preference_activations(revision,key,effective_from,approval_digest)
-			SELECT i,'retention.ack_events','2026-11-01T00:00:00.000Z','synthetic' FROM n`, n); err != nil {
+			SELECT i,'retention.ack_events','2026-11-01T00:00:00.000Z','synthetic' FROM n`, size.activations); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := h.DB.Exec(`UPDATE hub_preferences_state SET revision=? WHERE id=1`, n); err != nil {
@@ -106,13 +113,13 @@ func TestRetentionOneRowSliceIndependentOfPolicyHistory(t *testing.T) {
 			t.Fatal(err)
 		}
 		stat, reads := retentionSlicePageReads(t, h)
-		t.Logf("boundaries=%d pages=%d scanned=%d deleted=%d", n, reads, stat.Scanned, stat.Deleted)
+		t.Logf("boundaries=%d activations=%d pages=%d scanned=%d deleted=%d", n, size.activations, reads, stat.Scanned, stat.Deleted)
 		if stat.Scanned != 1 || stat.Deleted != 0 {
 			t.Fatalf("young event eligibility changed: %+v", stat)
 		}
 		if n == 100 {
 			small = reads
-		} else if reads > small+64 {
+		} else if reads > small+extraPages {
 			t.Errorf("writer loads policy history: small=%d large=%d", small, reads)
 		}
 	}

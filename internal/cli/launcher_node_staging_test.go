@@ -7,9 +7,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/platform"
 )
+
+// removeLauncherFixture removes a directory with a Node that has just run. Windows can
+// refuse that for a moment, while the process or a virus scanner still holds the file.
+func removeLauncherFixture(dir string, remove func(string) error) error {
+	err := remove(dir)
+	for wait := 10 * time.Millisecond; err != nil && wait < 2*time.Second; wait *= 2 {
+		time.Sleep(wait)
+		err = remove(dir)
+	}
+	return err
+}
 
 // Invoked explicitly by CI, before m.Run and outside test discovery. The fixed
 // child directory belongs to the native bundle's job, never a packet home.
@@ -45,7 +57,7 @@ func launcherFixtureNodeUtility(args []string, out io.Writer) (err error) {
 		if err := platform.CheckPath(dir, true, true); err != nil {
 			return err
 		}
-		return os.RemoveAll(dir)
+		return removeLauncherFixture(dir, os.RemoveAll)
 	}
 	if !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("launcher Node fixture directory must be new: %s: %v", dir, statErr)
@@ -55,7 +67,7 @@ func launcherFixtureNodeUtility(args []string, out io.Writer) (err error) {
 	}
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, os.RemoveAll(dir))
+			err = errors.Join(err, removeLauncherFixture(dir, os.RemoveAll))
 		}
 	}()
 	node, err := copyLauncherFixtureNode(dir)
