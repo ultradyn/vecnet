@@ -1953,6 +1953,15 @@ for (const stop of ['during that end', 'during that end, with the lane still bus
   meets(); await ending; stopped ??= s.lane.stop(); await stopped;
   assert.deepEqual([tries, lastEnd(s), results(s)], [2, [['succeeded', 'settled']], ['the result']]);
 });
+for (const stop of ['during that end', 'directly behind it'] as const) test(`a launcher that stops ${stop} posts the turn of a message that came between the look of the idle clock and the end`, async t => {
+  const s = await setup(t, { caps: { resume: 'none' } }), end = s.handle.settle, d = s.message('one more'); let tries = 0, meets!: () => void;
+  s.handle.settle = mode => ++tries > 1 ? end(mode) : new Promise((_resolve, reject) => { meets = () => {
+    s.publish({ type: 'progress', turnId: 'T', summary: 'one' }); s.publish(finished('T', 'the result', [d.delivery_id])); reject(new SettleUnfinished('turn_ended'));
+  }; });
+  const sent = s.lane.handleMessage(d), ending = s.lane.settle('wrapup', 'idle_wrapup', { quiescence: 'proven' }).catch(() => {}); await sent; await tick(); assert.deepEqual([s.sends.length, tries], [1, 1]);
+  let stopped = stop === 'during that end' ? s.lane.stop() : undefined; meets(); await ending; stopped ??= s.lane.stop(); await stopped;
+  assert.deepEqual([tries, lastEnd(s), results(s)], [2, [['succeeded', 'idle_wrapup']], ['the result']]); assert.deepEqual(s.receipts().map(r => [r.delivery_id, r.state]), [[d.delivery_id, 'processed']]);
+});
 test('a launcher that stops waits 10 s at most for what the lane has to do before the last events of the turn', async t => {
   const s = await setup(t, { kind: 'turn_running', caps: { resume: 'none' } }); let meets!: () => void, tries = 0, stopped = false; s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
   s.handle.settle = () => { tries++; return new Promise((_resolve, reject) => { meets = () => { s.publish({ type: 'progress', turnId: 'T', summary: 'one' }); s.publish(finished('T', 'the result')); reject(new SettleUnfinished('turn_ended')); }; }); };
