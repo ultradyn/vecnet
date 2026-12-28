@@ -217,7 +217,7 @@ func writeCodexHookBackup(dir *os.File, name, target string, raw []byte) error {
 	defer os.Remove(temporary)
 	_, err = f.Write(raw)
 	if err == nil {
-		err = f.Sync()
+		err = platform.SyncFile(f)
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr

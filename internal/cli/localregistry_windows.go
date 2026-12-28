@@ -96,7 +96,7 @@ func localRegistryAtomic(dir *os.File, name string, raw []byte) error {
 	path := filepath.Join(dir.Name(), tmp)
 	defer os.Remove(path)
 	if _, e = f.Write(raw); e == nil {
-		e = f.Sync()
+		e = platform.SyncFile(f)
 	}
 	closeErr := f.Close()
 	if e != nil {

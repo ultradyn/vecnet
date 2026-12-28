@@ -78,7 +78,7 @@ func writeCodexDurableBy(path string, raw []byte, replace func(old, new string) 
 		_, err = f.Write(raw)
 	}
 	if err == nil {
-		err = f.Sync()
+		err = platform.SyncFile(f)
 	}
 	closeErr := f.Close()
 	if err != nil {

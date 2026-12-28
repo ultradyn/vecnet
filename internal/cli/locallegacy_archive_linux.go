@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/platform"
 	"golang.org/x/sys/unix"
 )
 
@@ -88,7 +89,7 @@ func archiveLegacySourceWith(parent context.Context, home, path string, expected
 	if err := unix.Renameat2(fd, name, fd, archive, unix.RENAME_NOREPLACE); err != nil {
 		return fmt.Errorf("cannot archive legacy source without replacement: %w", err)
 	}
-	if err := held.dir.Sync(); err != nil {
+	if err := platform.SyncFile(held.dir); err != nil {
 		return fmt.Errorf("legacy source archived but parent sync failed: %w", err)
 	}
 	return nil

@@ -340,6 +340,10 @@ func TestMain(m *testing.M) {
 		// A Node that a test started asks its VECNET_BIN about a file.
 		os.Exit(RunContext(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr, os.Getenv))
 	}
+	// The tests let a process die, but never the machine, and what a process has written
+	// stays without a flush. Flushing was most of the time of the tests that install hooks.
+	// TestDurableWritersFlushBeforeTheyPublish checks that the product does flush.
+	platform.SyncFile, platform.ReplaceDurably = func(*os.File) error { return nil }, false
 	home, err := isolateCLITests()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hide the real clients and settings: %v\n", err)

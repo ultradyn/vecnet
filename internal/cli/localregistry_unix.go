@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/platform"
 	"golang.org/x/sys/unix"
 )
 
@@ -63,7 +64,7 @@ func localRegistryHome(home string, create bool) (*os.File, error) {
 		if err := unix.Mkdirat(int(parent.Fd()), filepath.Base(home), 0700); err != nil && !errors.Is(err, unix.EEXIST) {
 			return nil, err
 		}
-		if err := parent.Sync(); err != nil {
+		if err := platform.SyncFile(parent); err != nil {
 			return nil, err
 		}
 		fd, err = unix.Openat(int(parent.Fd()), filepath.Base(home), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -93,7 +94,7 @@ func localRegistryOpen(home string, create bool) (*os.File, error) {
 				return nil, err
 			}
 			if err == nil {
-				if err := dir.Sync(); err != nil {
+				if err := platform.SyncFile(dir); err != nil {
 					dir.Close()
 					return nil, err
 				}
@@ -192,7 +193,7 @@ func localRegistryAtomic(dir *os.File, target string, raw []byte) error {
 	}
 	defer unix.Unlinkat(int(dir.Fd()), name, 0)
 	if _, err = f.Write(raw); err == nil {
-		err = f.Sync()
+		err = platform.SyncFile(f)
 	}
 	closeErr := f.Close()
 	if err != nil {
@@ -204,7 +205,7 @@ func localRegistryAtomic(dir *os.File, target string, raw []byte) error {
 	if err := unix.Renameat(int(dir.Fd()), name, int(dir.Fd()), target); err != nil {
 		return err
 	}
-	return dir.Sync()
+	return platform.SyncFile(dir)
 }
 
 func localRegistryName(name string) bool {

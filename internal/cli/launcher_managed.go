@@ -212,7 +212,7 @@ func launcherDurableWriteIf(root *launcherRoot, name string, raw []byte, mode fs
 		err = launcherSetMode(f, mode)
 	}
 	if err == nil {
-		err = f.Sync()
+		err = platform.SyncFile(f)
 	}
 	closeErr := f.Close()
 	if err == nil {
