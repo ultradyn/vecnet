@@ -228,6 +228,12 @@ func (a *app) installAgyHooks(path, mcpPath, root string, unknown error, bin, pr
 		}
 	}
 	if err := a.updateAgyJSON(path, func(existing []byte) ([]byte, bool, error) {
+		if group := "vecnet-" + profile; group == localServer {
+			root, _ := parseJSONNode(existing)
+			if ours, _ := agyRuns(root.member(group)); ours {
+				return nil, false, &refusedError{msg: fmt.Sprintf("hook install: %s has the hooks of vecnet local, and those of a profile called %s would replace them. Leave out --settings to install them for one project, or first run: vecnet local disable", path, profile)}
+			}
+		}
 		return mergeAgyHooks(existing, bin, profile, mcp)
 	}, "(SessionStart, PreInvocation)", o); err != nil {
 		return err

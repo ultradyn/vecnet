@@ -148,6 +148,29 @@ messaging:
        inspect or pin the hub identity, or verify a new hub URL before repointing
   guide [--net P]                                    the agent manual, filled in for profile P; needs no config
 
+between the AI sessions of this machine (Linux; through vecnet-hub --local, without --net and --as):
+  local enable [--claude-config-dir DIR]… [--auto-update] [--write]
+       installs the local hub as a systemd user service, and the hooks and the MCP server
+       in Claude Code and agy; a preview without --write; run it again after an upgrade.
+       --claude-config-dir names a directory that some sessions have in CLAUDE_CONFIG_DIR;
+       --auto-update lets the hub install new releases from npm by itself
+  local disable [--purge]             removes all that again and keeps the messages; --purge
+       deletes them too
+  local sessions [--all]              address, state and directory of each; --all adds those
+       that stopped over 7 days ago
+  local send <address> "text" [--hold]          starts a thread; text "-" reads stdin
+       an address is claude:<id>, agy:<id>, an id alone, its first 8 or more characters,
+       terminal, or parent (always refused today: no session has a linked parent yet);
+       wakes an idle session if it can, unless --hold is given; put -- before a text
+       that begins with -- or is -h, after all flags
+  local reply <message_id> "text" [--hold]      answers a message in its thread; text "-" reads stdin
+  local inbox                         prints waiting messages and marks them as read
+       --json prints the hub's whole answer at once, for scripts; agents use the text form
+  local whoami                        the session that this shell belongs to, or terminal
+  local log [--limit N]               the last messages of all sessions (50, at most 500)
+  local status                        the local hub itself
+  local mcp --client claude|agy       stdio MCP server for these messages, started by the client
+
 admin (operator credential):
   notice post --kind K --message TEXT [--at TIME] [--new-url URL] [--expires DUR|TIME]
   notice list | clear (ID | --kind K)
@@ -240,6 +263,17 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 // aborts any other command.
 func RunContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string) int {
 	a := &app{ctx: ctx, stdin: stdin, stdout: stdout, stderr: stderr, getenv: getenv}
+	// A client starts these at each step and reads their output, so they come
+	// before all startup work and before flags that print the help.
+	if len(args) > 1 && args[0] == "local" {
+		switch args[1] {
+		case "hook":
+			a.localHook(args[2:])
+			return exitOK
+		case "waiter":
+			return a.exit(a.localWaiter(args[2:]))
+		}
+	}
 	rest, help, err := a.parseGlobal(args)
 	if err != nil {
 		return a.exit(err)
@@ -338,7 +372,11 @@ func (a *app) exit(err error) int {
 	var ne *netError
 	var re *refusedError
 	var me *mcpStartupError
+	var wake wakeError
 	switch {
+	case errors.As(err, &wake):
+		fmt.Fprint(a.stderr, wake)
+		return exitWake
 	case errors.As(err, &me):
 		fmt.Fprintln(a.stderr, me)
 		return exitUsage
@@ -612,9 +650,9 @@ func (a *app) dispatch(cmd string, args []string) error {
 		return err // Ownership-pinned operations never relocate profiles implicitly.
 	}
 	// enrol has no profile yet (a 410 there must not follow another one);
-	// guide makes no hub request.
+	// guide makes no hub request. local uses no profile.
 	switch cmd {
-	case "watch", "hook", "mcp", "profile", "enrol", "enroll", "guide", "claude":
+	case "watch", "hook", "mcp", "profile", "enrol", "enroll", "guide", "claude", "local":
 		return err
 	}
 	followed, followErr := a.followFailure(err)
@@ -656,6 +694,8 @@ func (a *app) dispatchOnce(cmd string, args []string) error {
 	switch cmd {
 	case "local-platform":
 		return a.cmdLocalPlatform(args)
+	case "local":
+		return a.cmdLocal(args)
 	case "projects":
 		return a.cmdProjects(args)
 	case "repair":
@@ -763,6 +803,9 @@ func (a *app) cmdEnrol(args []string) error {
 	defaulted := name == "" && display != ""
 	if defaulted {
 		name = inviteSlug(display)
+	}
+	if isLocalReserved(name) {
+		return errLocalReserved
 	}
 	// The one-time token is best kept off the command line (shell history,
 	// ps): "--token -" reads it from stdin, and VECNET_ENROL_TOKEN is the

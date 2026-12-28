@@ -140,7 +140,7 @@ func TestAllProjectRepairMigratesOtherCheckoutAndDefersMissing(t *testing.T) {
 }
 
 func TestLocalMaintenanceDoesNotRunForDeliveryChildrenOrStatus(t *testing.T) {
-	for _, args := range [][]string{{"hook", "--event", "app-server"}, {"codex", "status"}, {"codex", "bindings"}, {"projects", "list"}, {"watch"}, {"mcp"}, {"help"}, {"host", "list"}} {
+	for _, args := range [][]string{{"hook", "--event", "app-server"}, {"codex", "status"}, {"codex", "bindings"}, {"projects", "list"}, {"watch"}, {"mcp"}, {"help"}, {"host", "list"}, {"local", "send"}, {"local", "hook"}, {"local", "waiter"}, {"local", "mcp"}} {
 		if localMaintenanceCommand(args) {
 			t.Fatalf("recursive/read-only maintenance allowed: %v", args)
 		}

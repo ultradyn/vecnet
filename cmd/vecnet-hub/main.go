@@ -3,6 +3,11 @@
 //	vecnet-hub [--listen 127.0.0.1:45752] [--data-dir /data] [--public-url URL] [--dev-ui-dir DIR] [--allow-private-egress] [--trust-fly-client-ip]
 //	vecnet-hub init [--data-dir /data] --operator-name <name>
 //	vecnet-hub identity show|rotate [--data-dir /data] [--yes]
+//	vecnet-hub --local
+//
+// --local serves the sessions of one user on this machine, over a Unix socket
+// in ~/.local/share/vecnet/local. It takes no other flag and reads none of the
+// variables below.
 //
 // VECNET_LISTEN, VECNET_DATA_DIR, VECNET_PUBLIC_URL and VECNET_RELOCATED_TO
 // replace the corresponding flag defaults; flags still win. --relocated-to
@@ -32,6 +37,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -46,6 +52,7 @@ import (
 	"time"
 
 	"github.com/XertroV/vecnet/internal/buildinfo"
+	"github.com/XertroV/vecnet/internal/clientproc"
 	"github.com/XertroV/vecnet/internal/egress"
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/httpapi"
@@ -54,6 +61,7 @@ import (
 	"github.com/XertroV/vecnet/internal/logging"
 	"github.com/XertroV/vecnet/internal/mcpserver"
 	"github.com/XertroV/vecnet/internal/oauth"
+	"github.com/XertroV/vecnet/internal/platform"
 	"github.com/XertroV/vecnet/internal/prefs"
 	"github.com/XertroV/vecnet/internal/selfupdate"
 	"github.com/XertroV/vecnet/internal/store"
@@ -133,6 +141,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, getenv func(strin
 	restartRetry := fs.String("restart-retry-ms", envOr(getenv, "VECNET_RESTART_RETRY_MS", "5000"), "restart reconnect delay in milliseconds, 0..60000 ($VECNET_RESTART_RETRY_MS)")
 	updateCheck := fs.String("update-check-interval", envOr(getenv, "VECNET_UPDATE_CHECK_INTERVAL", "6h"),
 		"how often to ask npm for a newer vecnet: a duration or whole hours, 15m to 720h, 0 disables ($VECNET_UPDATE_CHECK_INTERVAL)")
+	local := fs.Bool("local", false, "serve the client sessions of this user on this machine over a Unix socket; takes no other flag")
 	version := fs.Bool("version", false, "print \"vecnet-hub <version>\" and exit")
 	resolvePreferences := registerPreferenceFlags(fs, getenv)
 	resolveBlobs := registerBlobFlags(fs, getenv)
@@ -143,6 +152,12 @@ func run(ctx context.Context, args []string, stdout io.Writer, getenv func(strin
 		// The update job's self-check runs this on a newly installed binary.
 		_, err := fmt.Fprintln(stdout, "vecnet-hub "+buildinfo.Current().Version)
 		return err
+	}
+	if *local {
+		if err := checkLocalArgs(fs); err != nil {
+			return err
+		}
+		return serveLocal(ctx, platform.Home(getenv), serveConfig{Tree: clientproc.System()}, stdout)
 	}
 	// URL environment values must stay out of flag metadata: parser
 	// diagnostics run before URL validation. Explicit empty flags still
@@ -264,6 +279,9 @@ func runIdentity(ctx context.Context, args []string, defaultDir string, stdout i
 		return err
 	}
 	defer db.Close()
+	if err := hub.CheckMode(ctx, db, false); err != nil {
+		return err
+	}
 	if args[0] == "rotate" {
 		oldFP, newFP, err := hub.RotateIdentity(ctx, db, time.Now())
 		if err != nil {
@@ -322,13 +340,53 @@ func readIdentityMetadata(ctx context.Context, db *store.DB) (envelope.HubIdenti
 }
 
 func openStore(dataDir string) (*store.DB, error) {
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create data dir: %w", err)
-	}
-	if err := privateDataDir(dataDir); err != nil {
+	path, err := storePath(dataDir)
+	if err != nil {
 		return nil, err
 	}
-	return store.Open(filepath.Join(dataDir, "hub.db"))
+	if err := refuseLocalMode(context.Background(), path); err != nil {
+		return nil, err
+	}
+	return store.Open(path)
+}
+
+// refuseLocalMode refuses a local hub's database read-only before store.Open
+// runs any migration. hub.db and any existing -wal keep their bytes; SQLite
+// may create side files (an empty -wal and -shm) while reading a WAL database.
+func refuseLocalMode(ctx context.Context, path string) error {
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("open the database: %w", err)
+	}
+	db, err := store.OpenReadOnly(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return hub.CheckModeReadOnly(ctx, db, false)
+}
+
+// openStoreWith is openStore with an explicit WAL policy, "full" or "normal",
+// whatever VECNET_SQLITE_SYNCHRONOUS says.
+func openStoreWith(dataDir, synchronous string) (*store.DB, error) {
+	path, err := storePath(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	return store.OpenWithSynchronous(path, synchronous)
+}
+
+// storePath creates dataDir if needed, makes it private and returns the path
+// of its database.
+func storePath(dataDir string) (string, error) {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return "", fmt.Errorf("create data dir: %w", err)
+	}
+	if err := privateDataDir(dataDir); err != nil {
+		return "", err
+	}
+	return filepath.Join(dataDir, "hub.db"), nil
 }
 
 // privateDataDir makes dir private before hub.db is opened: the database
@@ -362,6 +420,10 @@ func openHub(dataDir, publicURL string, allowPrivateEgress bool, bootstrap ...hu
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := hub.CheckMode(context.Background(), db, false); err != nil {
+		db.Close()
+		return nil, nil, err
+	}
 	cfg := hub.DefaultConfig()
 	if len(bootstrap) > 0 {
 		cfg = bootstrap[0]
@@ -371,6 +433,12 @@ func openHub(dataDir, publicURL string, allowPrivateEgress bool, bootstrap ...hu
 	cfg.AllowPrivateEgress = allowPrivateEgress
 	h, err := hub.New(db, cfg, nil)
 	if err != nil {
+		db.Close()
+		return nil, nil, err
+	}
+	// A local hub may have marked the database before New wrote to it. One that
+	// starts later finds what New wrote and refuses.
+	if err := hub.CheckMode(context.Background(), db, false); err != nil {
 		db.Close()
 		return nil, nil, err
 	}
@@ -388,6 +456,9 @@ func runInit(dataDir, name string, w io.Writer) error {
 		return err
 	}
 	defer db.Close()
+	if err := hub.CheckMode(context.Background(), db, false); err != nil {
+		return err
+	}
 	peer, secret, created, err := hub.InitOperator(context.Background(), db, name)
 	if err != nil {
 		return err
@@ -452,6 +523,8 @@ type serveConfig struct {
 	// starts (fake registry, host and npm), so nothing inspects or changes the
 	// real host or reaches npm.
 	UpdateSetup func(*selfupdate.Service)
+	// Tree is where a local hub looks for the processes that call it.
+	Tree clientproc.Tree
 }
 
 // testServeHook, set only by tests, adjusts serve's config (fake registry,
@@ -659,22 +732,50 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 		}
 	}
 
-	errc := make(chan error, 1)
-	go func() { errc <- srv.Serve(ln) }()
+	failed := make(chan error, 1)
+	go func() { failed <- srv.Serve(ln) }()
 	slog.Info("vecnet-hub listening", "addr", addr, "public_url", publicURL)
 	if target != "" {
 		fmt.Fprintf(stdout, "vecnet-hub relocated: answering hub_moved → %s\n", target)
 	}
 	fmt.Fprintf(stdout, "vecnet-hub listening on http://%s (public url %s)\n", addr, publicURL)
 
+	return serving{
+		hub: h, srv: srv, failed: failed, drain: deps.Drain, retry: cfg.RestartRetry, closeStop: closeStop,
+		restart: restartc, update: update,
+		ending: func() { endBy = time.Now().Add(ShutdownGrace + endStreamsGrace) },
+	}.untilStopped(ctx)
+}
+
+// serving is a hub of either mode that has begun to serve, and what ends it.
+type serving struct {
+	hub       *hub.Hub
+	srv       *http.Server
+	failed    <-chan error // the result of srv.Serve
+	drain     *httpapi.Drain
+	retry     time.Duration // the reconnect hint of a restart
+	closeStop func()        // ends the long-lived responses that do not drain
+	// restart closes when update asks for a restart. Both are nil in a hub that
+	// does not update itself.
+	restart <-chan struct{}
+	update  *selfupdate.Service
+	ending  func() // runs when the hub begins to stop; may be nil
+}
+
+// untilStopped waits until ctx ends, a restart is asked for or the server
+// fails, and then drains the server. After a restart it returns a restartError.
+func (s serving) untilStopped(ctx context.Context) error {
+	var err error
 	restarting := false
 	select {
-	case err = <-errc:
+	case err = <-s.failed:
 	case <-ctx.Done():
-	case <-restartc:
+	case <-s.restart:
 		restarting = true
 	}
-	endBy = time.Now().Add(ShutdownGrace + endStreamsGrace)
+	if s.ending != nil {
+		s.ending()
+	}
 	if err != nil {
 		return err
 	}
@@ -686,13 +787,13 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 	// give them a moment to flush. Then close stop, which ends every other
 	// long-lived response (MCP streams), before Shutdown closes listeners
 	// and waits for handlers.
-	h.DrainStreams()
-	deps.Drain.Announce(cfg.RestartRetry)
-	deps.Drain.Wait(time.Second + 250*time.Millisecond)
-	closeStop()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
+	s.hub.DrainStreams()
+	s.drain.Announce(s.retry)
+	s.drain.Wait(time.Second + 250*time.Millisecond)
+	s.closeStop()
+	if err := s.srv.Shutdown(shutdownCtx); err != nil {
 		// Long-lived streams (SSE, long polls) outlasted the grace period.
-		srv.Close()
+		s.srv.Close()
 		if !restarting {
 			return err
 		}
@@ -700,9 +801,9 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer) error {
 	// A stop signal that arrived during the drain cancels the restart: the
 	// hub exits as for any stop.
 	if restarting && ctx.Err() == nil {
-		// The deferred calls stop background work and close the store
+		// The caller's deferred calls stop background work and close the store
 		// before main re-executes.
-		return &restartError{exe: update.Executable()}
+		return &restartError{exe: s.update.Executable()}
 	}
 	return nil
 }

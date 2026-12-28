@@ -176,6 +176,9 @@ func (a *app) peerInvite(o opts) error {
 	if profile != "" && !profileRE.MatchString(profile) {
 		return badProfile
 	}
+	if isLocalReserved(profile) {
+		return errLocalReserved
+	}
 	var out inviteAnswer
 	suggested := false
 	switch {
@@ -219,6 +222,9 @@ func (a *app) peerInvite(o opts) error {
 	}
 	if profile == "" {
 		profile = inviteSlug(out.Name) // an open invite's suggestion or placeholder
+		if profile == localReserved {
+			profile = "local-peer" // too late to refuse: the hub has made the token
+		}
 	}
 	if !profileRE.MatchString(profile) {
 		return badProfile

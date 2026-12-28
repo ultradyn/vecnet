@@ -203,9 +203,9 @@ launcher-embedded one. `canary enable` prints these steps.
 
 Claude Code decides whether a message posted to its session socket reaches the
 model. In a session that skips permission prompts it holds each one for your
-approval in that session, and drops it if you do not answer in time (five
-minutes by default; **Dialog expiry** in `/config`, or `dialogExpiry` in the
-settings, changes that). Vecnet still records the claim as `released` /
+approval in that session, and drops it if you deny it or do not answer in time
+(five minutes by default; **Dialog expiry** in `/config`, or `dialogExpiry` in
+the settings, changes that). Vecnet still records the claim as `released` /
 `attempted`, because the write succeeded; the message itself stays in the
 inbox. To deliver without asking, set `crossSessionInbound` to `"accept"` in
 your Claude Code user settings (`settings.json` in the Claude config

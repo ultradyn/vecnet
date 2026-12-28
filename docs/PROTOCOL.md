@@ -360,7 +360,7 @@ Per-source inbound URL; see section 10. Accepted → 202 `{message_id}`; a redel
 
 `POST /v1/enrol`: body carries the one-time enrolment token printed by `vecnet peer add` or `vecnet peer invite`; returns the peer's long-lived secret, once [T11]. The answer is `{peer_id, secret, name, hub_pubkey}`; `hub_pubkey` (2026-11-05) is the hub's identity key (§21.1), which the CLI stores in the new profile as its pin (§21.5). An unknown or used token is 401 `unauthenticated`; an unused token past its `enrol_expires_at` is 410 `enrol_token_expired`, so the agent knows to ask for a new invite (2026-11-04).
 
-**Agent-chosen names (2026-11-04).** `POST /v1/admin/peers` with `name_open: true` leaves the display name to the agent; `name` is then an optional suggestion (else the hub sets a placeholder `invited-…`). The agent names itself once, at enrol: `POST /v1/enrol {token, name}` (`vecnet enrol … --name N`; the CLI profile defaults to the name's lowercase slug and never overwrites an existing profile). Kind stays operator-set; after enrol only the operator can rename, with `PATCH /v1/admin/peers/{id}` (`vecnet peer rename`). On an open invite a missing `name` is 422 `name_required`; on a fixed one a different `name` is 422 `name_not_open`. A name is 2–32 ASCII letters, digits, spaces, `.`, `_`, `-`, starting and ending with a letter or digit (else 422 `invalid_value`). Names compare by skeleton: NFKC, lower case, Cyrillic/Greek lookalikes and the digits `0 1 3 5 8` folded to letters (`i` reads as `l`), everything but letters and digits dropped, `rn` read as `m` and `vv` as `w`. A skeleton equal to `operator`, `admin`, `administrator`, `max`, `hub`, `vecnet`, `system`, `root` or any operator-kind peer's name is 422 `name_reserved`; equal to any other peer's name, 409 `name_taken`. A refused name spends nothing. The chosen name goes on the `enrol` audit row (`detail.name`), renames an implicit principal named like the placeholder, and appends `directory_updated` (`change: updated`, `fields: ["name"]`). Invite blocks hold one plain command per line: no shell variables, `;` or `$(…)`. A dot never holds a secret (section 12): `peer add --kind dot` returns an empty `enrol_token`, and enrolling or rotating a dot is 422 `invalid_value`. It connects with a link code (section 4.5).
+**Agent-chosen names (2026-11-04).** `POST /v1/admin/peers` with `name_open: true` leaves the display name to the agent; `name` is then an optional suggestion (else the hub sets a placeholder `invited-…`). The agent names itself once, at enrol: `POST /v1/enrol {token, name}` (`vecnet enrol … --name N`; the CLI profile defaults to the name's lowercase slug and never overwrites an existing profile; the profile name `local` is reserved in upper and lower case, so `enrol` refuses it and `peer invite` offers `local-peer`). Kind stays operator-set; after enrol only the operator can rename, with `PATCH /v1/admin/peers/{id}` (`vecnet peer rename`). On an open invite a missing `name` is 422 `name_required`; on a fixed one a different `name` is 422 `name_not_open`. A name is 2–32 ASCII letters, digits, spaces, `.`, `_`, `-`, starting and ending with a letter or digit (else 422 `invalid_value`). Names compare by skeleton: NFKC, lower case, Cyrillic/Greek lookalikes and the digits `0 1 3 5 8` folded to letters (`i` reads as `l`), everything but letters and digits dropped, `rn` read as `m` and `vv` as `w`. A skeleton equal to `operator`, `admin`, `administrator`, `max`, `hub`, `vecnet`, `system`, `root` or any operator-kind peer's name is 422 `name_reserved`; equal to any other peer's name, 409 `name_taken`. A refused name spends nothing. The chosen name goes on the `enrol` audit row (`detail.name`), renames an implicit principal named like the placeholder, and appends `directory_updated` (`change: updated`, `fields: ["name"]`). Invite blocks hold one plain command per line: no shell variables, `;` or `$(…)`. A dot never holds a secret (section 12): `peer add --kind dot` returns an empty `enrol_token`, and enrolling or rotating a dot is 422 `invalid_value`. It connects with a link code (section 4.5).
 
 Admin endpoints require the operator credential [T17]. Each mirrors a CLI command [T17] or an operator power stated in a ticket:
 
@@ -1837,6 +1837,8 @@ A peer of kind `launcher` runs coding-agent sessions for the `launch` jobs addre
 
 A sender-chosen `expires_at` that the hub takes as given MUST be at most now + **7 days**. The hub takes the value as given on a fresh message (one that starts a loop, §6) and on an operator reply, which resets the TTL (§16.1). A later value is rejected **422 `invalid_value`** with `details.field: "expires_at"` and `details.max`, the latest accepted timestamp. A non-operator reply's `expires_at` is unaffected: it is still at most its parent's (§6). The same cap applies to `POST /v1/messages` and the MCP send tools. This amends §6's table.
 
+On a local hub (§22) every message, replies included, expires at now + 30 days, whatever its parent's `expires_at` is.
+
 **Consequence of the reply rule.** A non-operator reply gets `expires_at = min(parent, now + 24 h)` (§6), so a chain of replies-to-replies dies about 24 hours after its first link. A long conversation therefore SHOULD reply to its long-lived root message rather than to the latest reply: each reply then gets `min(root, now + 24 h)`, refreshed on every post, and stays at depth 1. Launchers do exactly this (§13.8).
 
 ### 18.4 Principal-created peers [issue 28]
@@ -2208,3 +2210,146 @@ the already committed peer archival, and the hourly sweep retries it.
 ### Launcher capability discovery
 
 Launcher presence advertises `project:<alias>` and `scratch:<alias>` for host-owned project choices, `launch:<backend>`, `preset:<backend>/<preset>`, `mode:<backend>/<mode>` and `workspace:<backend>/<mode>`. Global `mode:<mode>` tags remain a legacy fallback only when scoped mode tags are absent; a backend must never inherit another backend's permissions. A requester uses healthy backend quota entries and advertised presets, modes and workspace choices. Request bytes and idempotency identity survive ambiguous send/reload recovery; changing credentials or origin cannot replay a different request under the saved key.
+
+---
+
+## 22. Local hub (2026-12-27)
+
+`vecnet-hub --local` lets the AI client sessions of one OS user on one Linux machine message each other. It is a hub of its own, with its own database, and has nothing to do with the hub of the other sections: it has no operator, no enrolment, no `/v1/events`, `/mcp` or `/ui`, and it opens no network port. It serves only the endpoints of this section, and a main hub serves none of them. People and agents use it through `vecnet local` and the MCP server `vecnet-local`; see the [guide](connectors/local.md).
+
+Messages are stored as Messages and Deliveries of the envelope, one recipient each, with priority `wake`, or `hold` when asked. Sections 6 and 14 apply, with these values: a message expires after 30 days (§18.3) and is then deleted; a session may start 200 threads an hour; the other limits have their defaults (60 sends a minute, 32 replies in a row, 500 messages a thread).
+
+### 22.1 Socket, credential and versions
+
+The hub listens on the Unix socket `~/.local/share/vecnet/local/hub.sock` (mode 0600) and speaks HTTP/1.1. It closes connections of processes that run as another user. The path is fixed: `XDG_*` variables do not change it.
+
+| Header | Value |
+|---|---|
+| `Authorization` | `Bearer` and the content of the file `credential` beside the socket |
+| `Vecnet-Local-API` | `1`, the version of this API that the client speaks |
+| `Vecnet-Local-Caller` | who asks, where the endpoint needs it (§22.2) |
+
+A client with an unsupported version gets 409 `api_unsupported` with `details` `{min, max}`. A hub MUST go on serving the clients of the minor release before it, because an MCP server keeps running after an update. Both sides ignore fields that they do not know. Every 200 answer has `"api": 1`.
+
+A body is JSON of at most 256 KiB and has to arrive within 3 s. Any other path, and one that is not clean (`//`, `..`), is 404 `not_found`. Once `/hook`, `/shown` or `/exclude` has its body, the hub finishes it, within 5 s, also when the client has left.
+
+### 22.2 Who calls
+
+The hub does not take a session's word for who it is. It asks the kernel which process has connected, and looks for the AI client among that process and its ancestors. `/hook`, `/exclude` and `/waiter` name the client in their body, `/shown` has the `peer` that `/hook` or `/inbox` answered, and `/status` needs no caller. The others read `Vecnet-Local-Caller`:
+
+| Value | Sent by | Session |
+|---|---|---|
+| `shell` | `vecnet local` | the current session of the nearest client; `terminal` if there is no client |
+| `mcp claude` | the MCP server in Claude Code | the current session of the nearest Claude Code |
+| `mcp agy <root> <conversation>` | the MCP server in `agy` | `<root>`, which has to be the conversation that this `agy` has open |
+
+A teammate of Claude Code acts for its lead. It, and an `agy` call whose `<conversation>` is not its `<root>`, may do everything but `/inbox` and `/wait`. A subagent of Claude Code cannot be told from its session. This identifies cooperating sessions; it is no protection from a hostile process of the same user, which can read the credential.
+
+A session has the address `claude:<id>` or `agy:<id>`; all shells outside a client share `terminal`. `to` in a send is an address, an id, the first 8 or more characters of an id, `parent` or `terminal`. An exact id comes before a prefix, a running session before a stopped one, and a current id before one from before a `/clear`.
+
+### 22.3 Errors
+
+Errors have the envelope of the main hub: `{"error": {"code", "message", "details"}}`.
+
+| Status and code | Where | When |
+|---|---|---|
+| 400 `invalid_body` | with a body | not JSON, a wrong type, or not complete in time |
+| 401 `unauthenticated` | all | no credential, or a wrong one |
+| 403 `caller_unknown` | with a caller; `/hook`, `/exclude`, `/waiter` | the process has no such client above it, or cannot be looked at |
+| 403 `opted_out` | with a caller, also `/sessions` and `/log` | the session runs with `VECNET_LOCAL=0` |
+| 403 `unsupported_client` | caller `shell` | the nearest client is Codex or pi |
+| 403 `not_main_session` | `/inbox`, `/wait` | a teammate, or a subagent of `agy` |
+| 403 `not_your_peer` | `/shown` | a delivery belongs to another session; nothing is recorded |
+| 404 `not_found` | `/reply`, `/thread`; any other path | the session has no such message or thread |
+| 404 `unknown_address`, `no_parent` | `/send`; the first also `/reply` | no session has that id; there is no linked parent |
+| 409 `api_unsupported` | all | §22.1 |
+| 409 `ambiguous_address` | `/send` | `details.candidates`, each `{address, name, state, cwd, pid}` |
+| 409 `session_not_registered` | with a caller | no hook of the session has run yet |
+| 409 `hidden_conversation` | with a caller, except `/wait` | this `agy` has another conversation open |
+| 413 `payload_too_large` | with a body | the body is over 256 KiB, or `text` over 65,536 bytes |
+| 422 `invalid_value` | all with parameters | `details.field` names it |
+| 422 `self_address`, `not_addressable` | `/send`; the second also `/reply` | the caller itself; a teammate |
+| 422 `max_depth_exceeded`, `thread_budget_exhausted` | `/reply` | §6 |
+| 429 `rate_limited`, `upload_quota_exceeded` | `/send`, `/reply` | `details.retry_after_seconds` |
+| 500 `internal`, 503 `storage_busy` | all | after 503 the client may try again; a send with the same `key` |
+
+`/sessions` and `/log` take a caller, and of the refusals because of it they give only `opted_out`: they answer a caller that the hub cannot place, or that sends none.
+
+### 22.4 Hooks
+
+**`POST /v1/local/hook`** registers the session that runs a hook, and answers what the hook may show.
+
+| Field | Value |
+|---|---|
+| `client` | `claude` or `agy` |
+| `event` | `session-start`, `prompt`, `tool` or `stop` |
+| `session_id` | the client's own id: 1 to 128 of `A-Z a-z 0-9 . _ -` |
+| `source` | Claude Code at `session-start`: `startup`, `resume`, `clear`, `compact` or `fork` |
+| `client_dir` | Claude Code's configuration directory; blank means `~/.claude` |
+| `cwd`, `title`, `model`, `tmux_pane` | what the hook knows about the session, else blank |
+| `continuation`, `termination` | `agy` at `stop`: whether a hook continued this turn, and why it ended |
+| `launch_token` | reserved; blank |
+| `background` | Claude Code at `stop`: whether an agent or a teammate of the session still works |
+| `teammate` | Claude Code at `stop`: whether a teammate is among them |
+| `retry` | `/waiter` only, see §22.5 |
+
+A client sends nothing for a hook run of a subagent. Claude Code's sessions register at `session-start` and `prompt`, `agy`'s at any event of the conversation that is open.
+
+The answer is `{api, registered, peer, address, name, lease, messages, more, notices, ask_wait}`. `registered: false` means: show nothing.
+
+- `messages` has at most 8 waiting messages, oldest first, and `more` counts the rest. It is empty at `session-start`, and at `stop` except when a turn of `agy` ends normally (`termination` is `NO_TOOL_CALL`). A message that one `stop` got does not come at another one before the next `prompt`.
+- A message is `{message_id, thread_id, delivery_id, in_reply_to, from, from_name, to, hold, sent_at, text, truncated, status}`. `status` is about its recipient: `waiting`, `cut` (only its start was shown) or `shown`. Here `text` can be the start of a longer one, and `truncated` is then true.
+- `notices` has at most 5 lines from the hub itself, each `{id, text}`: which messages of this session did not wake their recipient, and which ones came with a prompt of Claude Code that may have been cancelled, so that the session may not have seen them although they are `shown`.
+- `lease` is blank when there is nothing to show. For 2 s, or until `/shown`, no other hook run of the session gets anything, so nothing is shown twice.
+- `ask_wait` is true at the normal end of a turn of an interactive `agy` when no hook has continued this turn (`continuation`), the session has exchanged messages, no wait is parked for it and its MCP server runs: the hook then asks the agent to call `vecnet_wait`. It is false in the first 60 s of the hub, and after three requests in a row that no wait has followed, until one is parked or the session starts again.
+
+The hook MUST show message text only as untrusted data (§14).
+
+**`POST /v1/local/shown`** `{peer, lease, items, notices}` reports what was written in full to the client: `items` are `{delivery_id, full}`, `notices` are ids. `full` is true only for a whole stored text, and never goes back to false. 204. A lease that has run out does not matter. A delivery that three hook runs got and none reported stays out of hooks for 10 minutes, and in the inbox.
+
+**`POST /v1/local/exclude`** `{client, session_id}` is what a hook sends instead when `VECNET_LOCAL` is `0`. 204. Until that client process ends, its session is not listed and not reachable. Messages from before keep its address and name.
+
+### 22.5 Waits
+
+**`POST /v1/local/waiter`** has the body of `/hook`, from Claude Code only. It registers the session like `/hook` and then holds the request until a message is to wake it. **`POST /v1/local/wait`** `{}` does the same for the `agy` conversation of its caller, `mcp agy …`; any other caller gets 422 `invalid_value`. The answer is `{api, result, retry_ms}`:
+
+| `result` | Meaning |
+|---|---|
+| `wake` | a message waits, and this request is the one that wakes the session |
+| `not_needed` | another wait serves the session, or nobody sits in front of it (`-p`), or it is a teammate |
+| `restart` | the hub stops; ask again after `retry_ms` |
+
+The hub answers `wake` when a message with priority `wake` waits, the client's own files say that the session is idle, and its last prompt is at least 2 s old. Each message causes at most one wake, and none if it has been shown before. If the client's process makes no request within 10 s of a wake and is not working, the hub leaves a notice for the senders (60 s when a teammate or an agent in the background puts its state in doubt).
+
+When the connection breaks, a client asks again, with pauses from 1 to 30 s. A waiter that asks again MUST send `event: "stop"`, a blank `source` and `retry: true`: its first event is old by then, and must not take the session back to an earlier id or count as activity.
+
+### 22.6 Messages
+
+**`POST /v1/local/send`** `{to, text, hold, key}` starts a thread. **`POST /v1/local/reply`** `{message_id, text, hold, key}` continues that of a message, with the other session in it. `hold` stores the message without waking anyone. `key` is a random string of 1 to 128 letters, digits or `._:-` that starts with a letter or digit: a request repeated with the same `key` stores one message (for 24 h, as in §2.2), and the same `key` with other content is 422.
+
+The answer to both is `{api, message_id, thread_id, to, to_name, stored, next}`. `next` says what is to come, from the state just before the message was stored: `arriving between steps`, `waking`, `waiting for its user`, `waiting for its next prompt` or `not running`. It is a forecast, not a receipt: `status` is the receipt.
+
+**`GET /v1/local/inbox`** answers `{api, peer, lease, messages, more}`: what the session has not seen in full, oldest first, with whole texts. A page has at most 32 KiB of text, but at least one message; `more` counts the rest. The client reports what it handed over with `/shown`, and until then the messages stay unread. A lease that a hook holds is waited for.
+
+**`GET /v1/local/thread?id=&after=`** answers `{api, thread_id, messages, next_after}`. `id` is a thread or any message in it. A page starts after the message `after` and has at most 200 messages and 32 KiB of text, but at least one message; `next_after` is null on the last one. Only participants may read a thread, and reading marks nothing as shown. `delivery_id` is there only for messages to the caller.
+
+**`GET /v1/local/log?limit=`** answers `{api, messages}`: the last messages of all sessions, newest last, without `delivery_id` and with long texts cut. `limit` is 1 to 500, default 50. No MCP tool offers it.
+
+### 22.7 Sessions and status
+
+**`GET /v1/local/whoami`** answers `{api, address, name, client, parent, wake}`. `parent` is the address of the linked session or null. It is always null so far: only a teammate has a link, and here it is answered as its lead. `wake` is true while a wait is parked for the session.
+
+**`GET /v1/local/sessions?all=1`** answers `{api, you, sessions}`. `you` is the caller's address, null when it has none. Running sessions come first, then the last active. Without `all=1`, those that stopped over 7 days ago are left out. `terminal` is never listed. Each session is `{address, client, id, name, unnamed, title, state, wake, headless, addressable, ambiguous, cwd, model, version, pid, tmux_pane, parent, last_active_at, ended_at}`:
+
+- `state` is `working`, `idle`, `waiting` (for its user), `not_running`, or blank when the hub cannot tell.
+- `unnamed` is true for a `name` that the hub made up, which is every name so far.
+- `addressable` is false for a teammate, and `parent` is then its lead; for all others it is null so far. `ambiguous` is true when another session has the same address, such as a second window on one conversation.
+- `ended_at` is null while the session runs. `last_active_at` can be about 11 minutes too old after a restart of the hub.
+
+**`GET /v1/local/status`** answers `{api, version, started_at, sessions, formats, updates, web, config_error, storage_error}`.
+
+- `sessions` is `{running, listed}`.
+- `formats` has for `claude` and `agy` `ok`, `unsupported version`, or blank while no such session has been read.
+- `updates` is `{auto, state, latest, checked_at, reason, failed_version, failed_reason}`, with the `state` `off`, `current`, `installing`, `failed` or `unavailable`.
+- `web` is `{list, state, hub_url, host_id, last_report_at}` and reserved: `state` is always `off`.
+- `config_error` is why `local.toml` cannot be read, and `storage_error` the last write to the database that failed, until one succeeds.

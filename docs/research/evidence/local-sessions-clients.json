@@ -1,0 +1,640 @@
+{
+  "claude_versions_that_can_wake": {
+    "vecnet": [
+      "2.1.318",
+      "2.1.322",
+      "2.1.333",
+      "2.1.357"
+    ],
+    "waiter": [],
+    "waiter_that_checks_for_a_terminal": [
+      "2.1.318",
+      "2.1.322",
+      "2.1.333",
+      "2.1.357"
+    ]
+  },
+  "questions": {
+    "agy-flags": {
+      "answers": {
+        "1.6.4": {
+          "agy --input-format stream-json --output-format stream-json": "still runs after 30 s, without the terminal UI",
+          "agy --input-format stream-json --output-format stream-json </dev/null": "ends by itself, exit code 0",
+          "agy --input-format text": "opens the terminal UI",
+          "agy --output-format json": "opens the terminal UI",
+          "agy --output-format json -p x": "ends by itself, exit code 0",
+          "agy --print x": "ends by itself, exit code 0",
+          "agy --print=x": "ends by itself, exit code 0",
+          "agy --prompt x": "ends by itself, exit code 0",
+          "agy --prompt-interactive x": "opens the terminal UI",
+          "agy -i x": "opens the terminal UI",
+          "agy -p x": "ends by itself, exit code 0",
+          "agy -print x": "ends by itself, exit code 0",
+          "agy </dev/null": "opens the terminal UI",
+          "agy acp": "still runs after 30 s, without the terminal UI",
+          "agy acp </dev/null": "ends by itself, exit code 0",
+          "agy | cat": "still runs after 30 s, without the terminal UI",
+          "echo x | agy": "ends by itself, exit code 0"
+        }
+      },
+      "question": "Which agy flags give a process that ends by itself?"
+    },
+    "agy-hooks-reload": {
+      "answers": {
+        "1.6.4": {
+          "after /clear": true,
+          "at the next prompt": true,
+          "in an agy started later": true
+        }
+      },
+      "question": "Does an open agy load a new hooks.json?"
+    },
+    "agy-no-timeout": {
+      "answers": {
+        "1.6.4": {
+          "no timeoutSeconds": {
+            "after_seconds": 181,
+            "result": "timed out"
+          },
+          "timeoutSeconds -1": {
+            "after_seconds": 200,
+            "result": "answered"
+          }
+        }
+      },
+      "question": "Does agy accept timeoutSeconds: -1 on a server whose tool takes 200 s?"
+    },
+    "agy-status": {
+      "answers": {
+        "1.6.4": {
+          "after it ended": {
+            "not_fully_idle": false,
+            "status": "CASCADE_RUN_STATUS_IDLE"
+          },
+          "while the call is pending": {
+            "not_fully_idle": true,
+            "status": "CASCADE_RUN_STATUS_IDLE"
+          }
+        }
+      },
+      "question": "Does agy's status column say ..._IDLE while a background tool call is pending?"
+    },
+    "claude-async-wake": {
+      "answers": {
+        "2.1.318": {
+          "output_shown_to_the_model": [
+            "stderr"
+          ],
+          "prompt_hook_ran": true,
+          "woke": true
+        },
+        "2.1.322": {
+          "output_shown_to_the_model": [
+            "stderr"
+          ],
+          "prompt_hook_ran": true,
+          "woke": true
+        },
+        "2.1.333": {
+          "output_shown_to_the_model": [
+            "stderr"
+          ],
+          "prompt_hook_ran": true,
+          "woke": true
+        },
+        "2.1.357": {
+          "output_shown_to_the_model": [
+            "stderr"
+          ],
+          "prompt_hook_ran": true,
+          "woke": true
+        }
+      },
+      "question": "Does a hook with both async and asyncRewake still wake an idle session?"
+    },
+    "claude-hook-stdout": {
+      "answers": {
+        "2.1.318": {
+          "PostToolUse": [
+            "socket"
+          ],
+          "SessionStart": [
+            "socket"
+          ],
+          "UserPromptSubmit": [
+            "socket"
+          ],
+          "waiter": [
+            "socket"
+          ]
+        },
+        "2.1.322": {
+          "PostToolUse": [
+            "socket"
+          ],
+          "SessionStart": [
+            "socket"
+          ],
+          "UserPromptSubmit": [
+            "socket"
+          ],
+          "waiter": [
+            "socket"
+          ]
+        },
+        "2.1.333": {
+          "PostToolUse": [
+            "socket"
+          ],
+          "SessionStart": [
+            "socket"
+          ],
+          "UserPromptSubmit": [
+            "socket"
+          ],
+          "waiter": [
+            "socket"
+          ]
+        },
+        "2.1.357": {
+          "PostToolUse": [
+            "socket"
+          ],
+          "SessionStart": [
+            "socket"
+          ],
+          "UserPromptSubmit": [
+            "socket"
+          ],
+          "waiter": [
+            "socket"
+          ]
+        }
+      },
+      "question": "Is a Claude hook's stdout a pipe or a socket?"
+    },
+    "claude-piped": {
+      "answers": {
+        "2.1.318": {
+          "as_fast": {
+            "waiter": false,
+            "waiter_that_checks_for_a_terminal": true
+          },
+          "seconds": {
+            "none": [
+              1.6,
+              1.4,
+              1.8
+            ],
+            "waiter": [
+              26.1,
+              26.7,
+              26.9
+            ],
+            "waiter_that_checks_for_a_terminal": [
+              1.4,
+              1.0,
+              1.6
+            ]
+          }
+        },
+        "2.1.322": {
+          "as_fast": {
+            "waiter": false,
+            "waiter_that_checks_for_a_terminal": true
+          },
+          "seconds": {
+            "none": [
+              3.2,
+              1.4,
+              3.2
+            ],
+            "waiter": [
+              27.9,
+              26.5,
+              26.7
+            ],
+            "waiter_that_checks_for_a_terminal": [
+              2.6,
+              2.8,
+              1.2
+            ]
+          }
+        },
+        "2.1.333": {
+          "as_fast": {
+            "waiter": false,
+            "waiter_that_checks_for_a_terminal": true
+          },
+          "seconds": {
+            "none": [
+              1.4,
+              2.6,
+              1.2
+            ],
+            "waiter": [
+              26.3,
+              26.5,
+              26.7
+            ],
+            "waiter_that_checks_for_a_terminal": [
+              2.4,
+              1.0,
+              1.2
+            ]
+          }
+        },
+        "2.1.357": {
+          "as_fast": {
+            "waiter": false,
+            "waiter_that_checks_for_a_terminal": true
+          },
+          "seconds": {
+            "none": [
+              1.0,
+              1.0,
+              0.8
+            ],
+            "waiter": [
+              25.9,
+              26.3,
+              26.1
+            ],
+            "waiter_that_checks_for_a_terminal": [
+              1.0,
+              1.0,
+              0.8
+            ]
+          }
+        }
+      },
+      "question": "Does `claude \"x\" | cat` end as fast with a 25-second waiter as with none?"
+    },
+    "claude-piped-vecnet": {
+      "answers": {
+        "2.1.318": {
+          "as_fast": {
+            "vecnet": true
+          },
+          "seconds": {
+            "none": [
+              0.6,
+              0.4,
+              0.4
+            ],
+            "vecnet": [
+              0.4,
+              0.4,
+              0.4
+            ]
+          }
+        },
+        "2.1.322": {
+          "as_fast": {
+            "vecnet": true
+          },
+          "seconds": {
+            "none": [
+              0.6,
+              0.4,
+              0.4
+            ],
+            "vecnet": [
+              0.4,
+              0.4,
+              0.4
+            ]
+          }
+        },
+        "2.1.333": {
+          "as_fast": {
+            "vecnet": true
+          },
+          "seconds": {
+            "none": [
+              0.6,
+              0.4,
+              0.4
+            ],
+            "vecnet": [
+              0.4,
+              0.4,
+              0.4
+            ]
+          }
+        },
+        "2.1.357": {
+          "as_fast": {
+            "vecnet": true
+          },
+          "seconds": {
+            "none": [
+              0.4,
+              0.2,
+              0.2
+            ],
+            "vecnet": [
+              0.2,
+              0.2,
+              0.2
+            ]
+          }
+        }
+      },
+      "question": "Does `claude \"x\" | cat` end as fast with vecnet's waiter as with none?"
+    },
+    "claude-print-vecnet": {
+      "answers": {
+        "2.1.318": {
+          "as_fast": {
+            "vecnet": true
+          },
+          "seconds": {
+            "none": [
+              0.8,
+              0.4,
+              0.4
+            ],
+            "vecnet": [
+              0.4,
+              0.4,
+              0.4
+            ]
+          }
+        },
+        "2.1.322": {
+          "as_fast": {
+            "vecnet": true
+          },
+          "seconds": {
+            "none": [
+              0.8,
+              0.4,
+              0.4
+            ],
+            "vecnet": [
+              0.4,
+              0.4,
+              0.4
+            ]
+          }
+        },
+        "2.1.333": {
+          "as_fast": {
+            "vecnet": true
+          },
+          "seconds": {
+            "none": [
+              0.6,
+              0.4,
+              0.4
+            ],
+            "vecnet": [
+              0.4,
+              0.4,
+              0.4
+            ]
+          }
+        },
+        "2.1.357": {
+          "as_fast": {
+            "vecnet": true
+          },
+          "seconds": {
+            "none": [
+              0.4,
+              0.2,
+              0.2
+            ],
+            "vecnet": [
+              0.2,
+              0.2,
+              0.2
+            ]
+          }
+        }
+      },
+      "question": "Does `claude -p x` in a terminal end as fast with vecnet's waiter as with none?"
+    },
+    "claude-quit-vecnet": {
+      "answers": {
+        "2.1.318": {
+          "as_fast": {
+            "vecnet": true
+          },
+          "seconds": {
+            "none": [
+              0.2,
+              0.2,
+              0.2
+            ],
+            "vecnet": [
+              0.2,
+              0.2,
+              0.2
+            ]
+          }
+        },
+        "2.1.322": {
+          "as_fast": {
+            "vecnet": true
+          },
+          "seconds": {
+            "none": [
+              0.2,
+              0.2,
+              0.2
+            ],
+            "vecnet": [
+              0.3,
+              0.2,
+              0.2
+            ]
+          }
+        },
+        "2.1.333": {
+          "as_fast": {
+            "vecnet": true
+          },
+          "seconds": {
+            "none": [
+              0.2,
+              0.2,
+              0.1
+            ],
+            "vecnet": [
+              0.2,
+              0.2,
+              0.2
+            ]
+          }
+        },
+        "2.1.357": {
+          "as_fast": {
+            "vecnet": true
+          },
+          "seconds": {
+            "none": [
+              0.1,
+              0.1,
+              0.1
+            ],
+            "vecnet": [
+              0.2,
+              0.2,
+              0.2
+            ]
+          }
+        }
+      },
+      "question": "Does an interactive session quit as fast while vecnet's waiter is armed as with none?"
+    },
+    "claude-start-source": {
+      "answers": {
+        "2.1.318": {
+          "ids_as_expected": true,
+          "sources": {
+            "--resume": [
+              "resume"
+            ],
+            "/branch": [
+              "fork"
+            ],
+            "/clear": [
+              "clear"
+            ],
+            "/resume in an open window": [
+              "resume"
+            ],
+            "a new window": [
+              "startup"
+            ]
+          }
+        },
+        "2.1.322": {
+          "ids_as_expected": true,
+          "sources": {
+            "--resume": [
+              "resume"
+            ],
+            "/branch": [
+              "fork"
+            ],
+            "/clear": [
+              "clear"
+            ],
+            "/resume in an open window": [
+              "resume"
+            ],
+            "a new window": [
+              "startup"
+            ]
+          }
+        },
+        "2.1.333": {
+          "ids_as_expected": true,
+          "sources": {
+            "--resume": [
+              "resume"
+            ],
+            "/branch": [
+              "fork"
+            ],
+            "/clear": [
+              "clear"
+            ],
+            "/resume in an open window": [
+              "resume"
+            ],
+            "a new window": [
+              "startup"
+            ]
+          }
+        },
+        "2.1.357": {
+          "ids_as_expected": true,
+          "sources": {
+            "--resume": [
+              "resume"
+            ],
+            "/branch": [
+              "fork"
+            ],
+            "/clear": [
+              "clear"
+            ],
+            "/resume in an open window": [
+              "resume"
+            ],
+            "a new window": [
+              "startup"
+            ]
+          }
+        }
+      },
+      "question": "Which source does SessionStart have in a window that is open already, and in one that resumes a session?"
+    },
+    "claude-wake-prompt": {
+      "answers": {
+        "2.1.318": {
+          "output_shown_to_the_model": [
+            "stderr"
+          ],
+          "prompt_hook_ran": true,
+          "woke": true
+        },
+        "2.1.322": {
+          "output_shown_to_the_model": [
+            "stderr"
+          ],
+          "prompt_hook_ran": true,
+          "woke": true
+        },
+        "2.1.333": {
+          "output_shown_to_the_model": [
+            "stderr"
+          ],
+          "prompt_hook_ran": true,
+          "woke": true
+        },
+        "2.1.357": {
+          "output_shown_to_the_model": [
+            "stderr"
+          ],
+          "prompt_hook_ran": true,
+          "woke": true
+        }
+      },
+      "question": "Does a turn started by an asyncRewake hook run UserPromptSubmit?"
+    },
+    "claude-wake-vecnet": {
+      "answers": {
+        "2.1.318": {
+          "armed_again": true,
+          "next": "waking",
+          "requests": 1,
+          "times_shown_in_the_last": 1
+        },
+        "2.1.322": {
+          "armed_again": true,
+          "next": "waking",
+          "requests": 1,
+          "times_shown_in_the_last": 1
+        },
+        "2.1.333": {
+          "armed_again": true,
+          "next": "waking",
+          "requests": 1,
+          "times_shown_in_the_last": 1
+        },
+        "2.1.357": {
+          "armed_again": true,
+          "next": "waking",
+          "requests": 1,
+          "times_shown_in_the_last": 1
+        }
+      },
+      "question": "Does vecnet's waiter wake an idle session whose prompt hook then shows the message, once?"
+    }
+  }
+}

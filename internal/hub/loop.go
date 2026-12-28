@@ -56,28 +56,34 @@ func (c *cutError) Unwrap() error { return c.api }
 //     parent's expires_at, passed or not, and its subtree inherits the
 //     operator's. An explicit fresh or operator expires_at must not exceed
 //     now+Cfg.MaxExpiry; inherited or lowered reply values are unaffected.
+//     On a local hub (Cfg.Local) now+LocalRetention replaces now+DefaultTTL,
+//     and no reply is bound by the parent's expires_at.
 //   - sender_chain: the parent's chain + senderID, last 32 kept (the
 //     operator's included).
 //
 // The parent is the in_reply_to message, or the thread's latest message
 // when a send into an existing thread names none (PROTOCOL §6).
 //
-// It returns 422 expired when the parent's expires_at has passed and the
-// sender is not the operator (or the resulting expires_at is not in the
-// future), and 422 max_depth_exceeded when depth would exceed max_depth.
+// It returns 422 expired when the parent's expires_at has passed and binds
+// the reply (or the resulting expires_at is not in the future), and 422
+// max_depth_exceeded when depth would exceed max_depth.
 // An explicit fresh or operator expires_at beyond the cap returns 422
 // invalid_value with details.field "expires_at" and details.max set to the cap.
 func (h *Hub) buildLoopSnapshot(snapshot prefs.Snapshot, parent *envelope.Message, senderID, senderKind string, req *envelope.SendRequest, now time.Time) (envelope.Loop, *APIError) {
 	ttl := now.Add(preferenceDuration(snapshot, "agents.default_ttl"))
+	if h.Cfg.Local {
+		ttl = now.Add(LocalRetention)
+	}
 	expires := ttl
 	l := envelope.Loop{MaxDepth: preferenceNumber(snapshot, "agents.default_max_depth")}
 	operator := senderKind == "operator"
+	newDeadline := operator || h.Cfg.Local // the parent's expires_at does not bind this reply
 	if parent != nil {
 		pExp, err := envelope.ParseTime(parent.Loop.ExpiresAt)
 		if err != nil {
 			pExp = now // an unreadable stored expiry is treated as passed
 		}
-		if !operator && !pExp.After(now) {
+		if !newDeadline && !pExp.After(now) {
 			msg := "this thread is closed; start a new thread"
 			if err == nil && parent.Loop.ExpiresAt != "" {
 				msg = "this thread closed at " + parent.Loop.ExpiresAt + "; start a new thread"
@@ -89,7 +95,7 @@ func (h *Hub) buildLoopSnapshot(snapshot prefs.Snapshot, parent *envelope.Messag
 		}
 		l.Depth = parent.Loop.Depth + 1
 		l.MaxDepth = parent.Loop.MaxDepth
-		if !operator && pExp.Before(expires) {
+		if !newDeadline && pExp.Before(expires) {
 			expires = pExp
 		}
 		l.SenderChain = append(l.SenderChain, parent.Loop.SenderChain...)

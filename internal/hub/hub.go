@@ -70,6 +70,10 @@ type Config struct {
 	BackfillCapacity   func(context.Context) (BackfillCapacity, error)
 	BackfillCheckpoint func(context.Context) (BackfillCheckpoint, error)
 
+	// Local is the mode of a hub that serves one user's sessions on one
+	// machine and has no operator (LocalConfig).
+	Local bool
+
 	PublicURL       string        // externally visible origin, no trailing slash
 	DataDir         string        // holds hub.db and blobs/
 	DefaultMaxDepth int           // loop.max_depth when a send omits it (range 1–64)
@@ -351,6 +355,10 @@ func (h *Hub) EnsureOperator(ctx context.Context, name string) (peerID, secret s
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("hub: find operator: %w", err)
+		}
+		// A local hub may have taken the database since the caller's CheckMode.
+		if err := refuseLocal(ctx, tx); err != nil {
+			return err
 		}
 		now := h.nowStr()
 		prn := ids.New(ids.Prn)

@@ -43,7 +43,7 @@ Test code below omits imports, helper bodies and repeated error checks. `must(t,
 
 ### Task 1: Host ids, tables and wire types
 
-**Files:** create `internal/store/migrations/0044_hosts.sql`, `internal/opapi/hosts.go`, `internal/opapi/hosts_test.go`; modify `internal/ids/ids.go` (constants and `known`); test `internal/ids/ids_test.go`.
+**Files:** create `internal/store/migrations/0041_hosts.sql`, `internal/opapi/hosts.go`, `internal/opapi/hosts_test.go`; modify `internal/ids/ids.go` (constants and `known`); test `internal/ids/ids_test.go`.
 
 **Interfaces**
 - Consumes: migration `0043` from stage 1. Numbers must be contiguous: take the next free one at merge.
