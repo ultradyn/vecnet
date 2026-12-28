@@ -1902,9 +1902,31 @@ for (const alive of [false, true]) test(`a launcher that dies while it ends the 
   const next = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => next.stop());
   assert.equal(results(s).length, 1); assert.equal(s.stored(), undefined); // Before anything asks the backend: without a session the job can end outside the lane.
   assert.match(results(s)[0], /^the result Bearer \[redacted\] x.*\[truncated: \d+ bytes; the full text could not be attached\]$/s);
-  next.attach(alive ? { ...s.handle, settle: end } : { ...s.handle, async *turns() {}, async settle() { return { workspaceKept: true }; } }); await tick(); await seconds(s, 3);
+  next.attach(alive ? { ...s.handle, settle: end } : { ...s.handle, async *turns() {}, async settle() { return { workspaceKept: true }; } }); await tick(); await seconds(s, 12); // The message can have had a turn too: that gets 10 s.
   assert.equal(results(s).length, 1); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]); assert.equal((s.statuses()[0].output as Record<string, unknown>).turns, 1);
   assert.deepEqual(s.receipts().map(r => [r.delivery_id, r.state, r.note]), [[s.d.delivery_id, 'failed', 'session_ended']]);
+});
+/** A launcher that died while it ended the session, with a held turn stored. Returns what starts the next one, whose session is still there. */
+async function diedInTheEnd(t: TestContext) {
+  let letGo = () => {}; t.after(() => letGo()); // Before the hook that stops the lane, which waits for the settle.
+  const s = await heldTurn(t), end = s.handle.settle; let asked!: () => void; const ending = new Promise<void>(r => { asked = r; });
+  s.handle.settle = () => { asked(); return new Promise((_resolve, reject) => { letGo = () => reject(new SettleUnfinished('dead')); }); }; void s.lane.settle('requested', 'settled').catch(() => {}); await ending;
+  return { ...s, next: async (gone: Partial<SessionHandle> = {}) => { const next = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => next.stop()); next.attach({ ...s.handle, settle: end, ...gone }); await tick(); } };
+}
+for (const when of ['before the launcher died', 'soon behind the next start', 'some seconds behind the next start', 'before the launcher died, and the ledger fails at the next start'] as const)
+  test(`the message behind a stored held turn had a turn of its own, which ended ${when}: both are posted`, async t => {
+    const s = await diedInTheEnd(t), second = () => s.publish(finished('T2', 'the second result', [s.d.delivery_id])); // The backend had the message after all.
+    if (when.startsWith('before')) second();
+    const { recordTurn } = s.ledger; if (when.endsWith('fails at the next start')) s.ledger.recordTurn = () => { s.ledger.recordTurn = recordTurn; throw new Error('disk full'); };
+    await s.next();
+    if (!when.startsWith('before')) { await seconds(s, when.startsWith('soon') ? 0 : 5); s.clock.advance(300); await tick(); assert.deepEqual(s.statuses(), []); second(); await tick(); }
+    await seconds(s, 3); assert.deepEqual(results(s), ['the result', 'the second result']); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]);
+    assert.equal((s.statuses()[0].output as Record<string, unknown>).turns, 2); assert.deepEqual(s.receipts().map(r => [r.delivery_id, r.state]), [[s.d.delivery_id, 'processed']]);
+  });
+test('a stored held turn that the ledger refuses at the next start is posted with the end, also when the session is gone', async t => {
+  const s = await diedInTheEnd(t), { recordTurn } = s.ledger; s.ledger.recordTurn = () => { s.ledger.recordTurn = recordTurn; throw new Error('disk full'); };
+  await s.next({ async *turns() {}, async settle() { return { workspaceKept: true }; } }); assert.deepEqual(results(s), []);
+  await seconds(s, 12); assert.deepEqual(results(s), ['the result']); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]); assert.equal(s.stored(), undefined);
 });
 test('a held turn that was stored with an end which the backend refused is held again, and then posted with the message that it answered', async t => {
   const s = await heldTurn(t), end = s.handle.settle; let during: string | undefined; s.handle.settle = async () => { during = s.stored(); throw new Error('busy'); };

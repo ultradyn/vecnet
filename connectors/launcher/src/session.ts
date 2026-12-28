@@ -848,6 +848,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
    * is not uploaded yet goes out without its file. A turn that is held for an unsure input stays held
    * unless `last` says that nothing is sent any more. */
   async function endWait(last: boolean): Promise<boolean> {
+    if (last && !unrecorded) { // One that a launcher stored before it died, and that the stream did not give again.
+      const saved = store.get('held');
+      if (saved !== undefined) unrecorded = JSON.parse(saved) as { ev: Finished; cursor: string };
+    }
     if (!unrecorded || held && !last) return false;
     const { ev, cursor } = unrecorded;
     if (!upload) checkUploaded(ev);
@@ -1327,8 +1331,13 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   const resume = () => {
     try {
       // The launcher died while it ended the session. Nothing waits before this write: a job whose session is gone can end outside the lane.
-      const saved = store.get('held');
-      if (saved !== undefined) { unrecorded = JSON.parse(saved) as { ev: Finished; cursor: string }; void endWait(true).catch(() => {}); } // Else the end records it.
+      if (store.get('held') !== undefined) ledger.tx(() => {
+        // The message for which it was held can have a turn of its own, which a session that is still there gives. The end waits for that one.
+        const awaiting = store.get('awaitingTurn') === '1';
+        void endWait(true).catch(() => {}); // Its text is short enough, so all of this happens at once.
+        unrecorded = undefined; // If the ledger refused it, the stream gives it again, or the end takes it from the store.
+        if (awaiting) store.set('awaitingTurn', '1');
+      });
       if (begun()?.result) void serial(endNow).catch(() => {});
     }
     catch { if (!stopped) cancelRetry ??= clock.timer(backoff(cancelAttempts++), () => { cancelRetry = undefined; resume(); }); }
