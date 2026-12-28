@@ -23,7 +23,8 @@ const TRIGGERS = ['settle', 'idle clock', 'deadline', 'last call', 'summary'] as
 const CANCELS = ['queued', 'in flight'] as const, POINTS = ['before the end begins', 'with the summary', 'while the session ends', 'before the push', 'behind the push'] as const;
 // Twice: the write that failed fails again when it is tried again. And the cancel: the ledger does not take that either.
 const FAULTS = ['one write fails', 'two writes fail', 'a write fails twice', 'one write and the cancel fail', 'a write fails twice, and the cancel', 'crash'] as const;
-interface Case { trigger: typeof TRIGGERS[number]; push: boolean; cancel: typeof CANCELS[number]; at: typeof POINTS[number]; fault: typeof FAULTS[number]; nth: number }
+const PUSHES = [false, true, 'refused'] as const; // Of the branch, and one that the remote refuses.
+interface Case { trigger: typeof TRIGGERS[number]; push: typeof PUSHES[number]; cancel: typeof CANCELS[number]; at: typeof POINTS[number]; fault: typeof FAULTS[number]; nth: number }
 
 const JOB = 'job_01JD3Q5H2A4C6E8G0J2M4N6P8R', THREAD = 'thr_01JD3Q5H2A4C6E8G0J2M4N6P8R', BRANCH = `launch/${JOB}`;
 const turns = async (n = 6) => { for (let i = 0; i < n; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
@@ -33,7 +34,7 @@ async function run(c: Case): Promise<{ reached: boolean; problems: string[] }> {
   const clock = fakeClock(T0), log = memoryLog(), base = openLedger(':memory:', clock), problems: string[] = [];
   const cfg = testConfig(), ref = { backend: 'fake', host: 'test-host', id: 'one', extra: { tag: `vl-${JOB}` } };
   base.createJob({ jobId: JOB, threadId: THREAD, launchMessageId: 'msg_launch', requester: REQUESTER, policyKey: 'default', backend: 'fake', preset: 'test', permissionMode: 'ask', project: 'repo', title: 'job', instructions: 'go',
-    input: { backend: 'fake', project: 'repo', preset: 'test', permission_mode: 'ask', deliver: { push_branch: c.push }, idle: { wrapup_turn: c.trigger === 'summary' } }, tag: `vl-${JOB}`, state: 'running', sessionRef: ref, sessionKind: 'idle',
+    input: { backend: 'fake', project: 'repo', preset: 'test', permission_mode: 'ask', deliver: { push_branch: c.push !== false }, idle: { wrapup_turn: c.trigger === 'summary' } }, tag: `vl-${JOB}`, state: 'running', sessionRef: ref, sessionKind: 'idle',
     turnCursor: '1', branch: BRANCH, workspace: '/repo', lastActivityAt: T0, parkedAt: null, deadlineAt: T0 + 3_600_000, createdAt: T0 });
   const finished = (turnId: string, finalText: string): TurnEvent => ({ type: 'turn_finished', turnId, at: '', outcome: 'completed', finalText, consumed: [] });
   // What outlives the launcher: the session and the remote.
@@ -82,7 +83,7 @@ async function run(c: Case): Promise<{ reached: boolean; problems: string[] }> {
     if (opts?.checkRemote) { await turns(1); if (own.dead) return never(); if (pushed) return { pushed: true, started: true }; if (opts.checkOnly) return { pushed: false }; }
     cancelComes('before the push'); await turns(1); if (own.dead) return never();
     if (opts?.signal?.aborted || base.queued(9).some(r => r.deliveryId === 'dly_cancel') || base.kv(`lane:${JOB}`).get('cancel') !== undefined) return { pushed: false };
-    pushed = true; cancelComes('behind the push'); await turns(1); if (own.dead) return never(); return { pushed: true, started: true };
+    pushed = c.push === true; cancelComes('behind the push'); await turns(1); if (own.dead) return never(); return { pushed, started: true };
   };
   async function start(): Promise<void> {
     const own = { dead: false, stop: new AbortController(), lanes: new Map() } as unknown as Life; life = own; own.ledger = guard(own, base);
@@ -154,7 +155,7 @@ async function run(c: Case): Promise<{ reached: boolean; problems: string[] }> {
     if (answers[0] === 'processed' && end?.state !== 'cancelled' && output.pushed !== true && !endedBefore) problems.push(`the cancel was processed, and the job is ${said}`);
     if (answers[0] === 'failed' && end?.state === 'cancelled') problems.push('the cancel failed, and it ended the job');
     if (end?.state === 'cancelled' ? pushed : (output.pushed ?? false) !== pushed) problems.push(`the branch is ${pushed ? '' : 'not '}pushed, and the job is ${said}`);
-    if (c.push && end?.state === 'succeeded' && c.trigger !== 'last call' && !pushed && !late) problems.push(`the branch was not pushed, and the job is ${said}`);
+    if (c.push === true && end?.state === 'succeeded' && c.trigger !== 'last call' && !pushed && !late) problems.push(`the branch was not pushed, and the job is ${said}`);
     if (answeredEarly) problems.push('the settle was processed while nothing had begun');
     if (c.trigger === 'settle') { const settled = receipts('dly_settle').map(r => r.state); if (settled.length !== 1 || settled[0] === 'processed' && late) problems.push(`receipts for the settle: ${settled.join()}${late ? ', and the job was open' : ''}`); }
   } finally { heal(); life.dead = true; life.stop.abort(); for (const lane of life.lanes.values()) void lane.stop().catch(() => {}); await turns(2); base.close(); }
@@ -164,13 +165,13 @@ async function run(c: Case): Promise<{ reached: boolean; problems: string[] }> {
 /** All cases, or with `every` only each so many of them. FAULTS_ALL=1 runs all and prints the numbers. */
 test('a cancel, any other end of the job and a failing ledger: one result, one receipt, and the two agree', { timeout: 1_800_000 }, async t => {
   const every = process.env.FAULTS_ALL ? 1 : 7, bad: string[] = []; let runs = 0, at = 0;
-  for (const trigger of TRIGGERS) for (const push of [false, true]) for (const cancel of CANCELS) for (const point of POINTS) for (const fault of FAULTS) {
+  for (const trigger of TRIGGERS) for (const push of PUSHES) for (const cancel of CANCELS) for (const point of POINTS) for (const fault of FAULTS) {
     if ((!push || trigger === 'last call') && point.endsWith('the push') || trigger !== 'summary' && point === 'with the summary') continue;
     for (let nth = 1; ; nth++) {
       if (at++ % every) { if (nth > 60) break; continue; }
       const c: Case = { trigger, push, cancel, at: point, fault, nth }, { reached, problems } = await run(c);
       if (!reached) break;
-      runs++; if (problems.length) bad.push(`${trigger}, ${push ? 'with' : 'no'} push, cancel ${cancel} ${point}, ${fault} at ${nth}: ${problems.join('; ')}`);
+      runs++; if (problems.length) bad.push(`${trigger}, ${push === true ? 'with' : push || 'no'} push, cancel ${cancel} ${point}, ${fault} at ${nth}: ${problems.join('; ')}`);
     }
   }
   t.diagnostic(`${runs} runs, ${bad.length} violations`); if (process.env.FAULTS_ALL) for (const line of bad) console.log(line);

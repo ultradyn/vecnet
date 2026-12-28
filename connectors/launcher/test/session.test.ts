@@ -2522,6 +2522,21 @@ test('a cancel that stops the push and is then refused leaves the push to the en
   assert.deepEqual(s.statuses(), []); cancel.refuse(); heal(); record(); await seconds(s, 5);
   assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).pushed]), [['succeeded', true]]); assert.equal(tries, 2);
 });
+test('a cancel that comes while git push runs ends the job as cancelled when the push fails', async t => {
+  for (const pushed of [false, true]) {
+    const s = await setup(t, { input: { deliver: { push_branch: true } } }); let push!: () => void, enter!: () => void; const pushing = new Promise<void>(r => { enter = r; });
+    s.deps.deliver = async () => { enter(); await new Promise<void>(r => { push = r; }); return { pushed, started: true }; };
+    const settling = s.lane.settle('requested', 'settled'); await pushing; const cancelling = s.lane.cancel('req'); await tick(); push(); await settling; await cancelling;
+    assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).pushed]), [pushed ? ['succeeded', true] : ['cancelled', undefined]]);
+  }
+});
+test('a push that failed is not tried again when the cancel that came meanwhile is refused', async t => {
+  const s = await setup(t, { input: { deliver: { push_branch: true } } }), heal = refuseCancel(t), record = refuseEnd(s); let tries = 0, push!: () => void, enter!: () => void; const pushing = new Promise<void>(r => { enter = r; });
+  s.deps.deliver = async () => { if (tries++) return { pushed: true, started: true }; enter(); await new Promise<void>(r => { push = r; }); return { pushed: false, started: true }; };
+  const settling = s.lane.settle('requested', 'settled'); await pushing; const cancel = queueCancel(s), refused = assert.rejects(s.lane.cancel('req')); push(); await settling; await refused;
+  assert.deepEqual(s.statuses(), []); cancel.refuse(); heal(); record(); await seconds(s, 5);
+  assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).pushed]), [['succeeded', false]]); assert.equal(tries, 1);
+});
 test('a job that was never started gets no pending mark at its deadline, also when its end could not be recorded before', async t => {
   const s = await setup(t, { attach: false }); s.ledger.updateJob('job_one', { state: 'accepted' }); refuseEnd(s);
   await s.lane.settle('requested', 'settled'); assert.equal(s.ledger.job('job_one')!.state, 'settling'); await s.lane.expire();

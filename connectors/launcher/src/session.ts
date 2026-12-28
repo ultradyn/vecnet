@@ -657,9 +657,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         }
         if (jobOver) return;
         recoveredDeliver = false;
-        // Not noted in e: the cancel that stopped the push can still be refused, and then the branch is pushed after all.
-        if (!res.pushed && !res.started && hasCancel()) final = { ...e, mode: 'cancel', ended: 'cancel', extra: {}, pushed: false };
-        else e.pushed = res.pushed;
+        // Only a cancel outweighs a push that failed. When it stopped the push before that started, e does not say so: the cancel can
+        // still be refused, and then the branch is pushed after all.
+        const cancelled = !res.pushed && hasCancel();
+        if (cancelled) final = { ...e, mode: 'cancel', ended: 'cancel', extra: {}, pushed: false };
+        if (!cancelled || res.started) e.pushed = res.pushed;
         if (res.pushed) try { store.set('ending', JSON.stringify(e)); } catch { /* It is in memory, and the next try stores it. */ }
       } else {
         final.pushed = false;
