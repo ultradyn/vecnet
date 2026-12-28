@@ -28,6 +28,7 @@ import { SessionKept, SessionRefused, SettleUnfinished } from '../src/backend.ts
 import type { BackendCapabilities, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, SettleMode } from '../src/backend.ts';
 import { threadDelivery } from './fixtures.ts';
 import { createFakeBackend } from './fake-backend.ts';
+import { gateWrites } from './daemon-harness.ts';
 
 const caps: BackendCapabilities = {steer:true,queue:'launcher',interrupt:true,approvals:'none',questions:'text-only',resume:'transcript',backgroundTasks:'observable',attachments:false,workspace:'backend-worktree',branchName:'settable',permissionModes:['ask'],presets:[]};
 const finished = (id = 'turn-1', text = 'done', consumed: string[] = []): Extract<TurnEvent,{type:'turn_finished'}> => ({type:'turn_finished',turnId:id,at:new Date(0).toISOString(),outcome:'completed',finalText:text,consumed});
@@ -2458,5 +2459,56 @@ test('a cancel overtaking a failed recordEnd preserves launching and accepted fl
     await s.lane.cancel('req');
     const job = s.ledger.job('job_one')!;
     assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'cancelled', false]);
+  }
+});
+
+/** Puts the requester's cancel into the ingress queue. `refuse` is what the dispatcher does with one that the lane did not store. */
+function queueCancel(s: Awaited<ReturnType<typeof setup>>, id = 'cancel') {
+  const d = s.message('stop'); d.delivery_id = `dly_${id}`;
+  Object.assign(d.message, { kind: 'job_status', job_status: { job_id: 'job_one', sequence: 1, state: 'cancelled' } });
+  s.ledger.admit({ deliveryId: d.delivery_id, cursor: id, threadId: 'thr_one', messageId: d.message.message_id, sender: 'req', delivery: d, receivedAt: 100 });
+  return { refuse: () => s.ledger.finishIngress(d.delivery_id, 'failed', 'internal_error') };
+}
+const storesCancel = (sql: string, args: unknown[]) => sql.startsWith('INSERT INTO kv') && args[1] === 'cancel';
+/** The ledger does not take a cancel until the returned function is called. */
+function refuseCancel(t: TestContext) {
+  const heal = gateWrites((run, sql, args) => { if (storesCancel(sql, args)) throw new Error('disk full'); return run(); });
+  t.after(heal); return heal;
+}
+const seconds = async (s: Awaited<ReturnType<typeof setup>>, n: number) => { for (let i = 0; i < n; i++) { s.clock.advance(1000); await tick(); } };
+const lastEnd = (s: Awaited<ReturnType<typeof setup>>) => s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).ended]);
+
+test('a queued cancel that the ledger did not take leaves no trace in the end that was asked for: before the session is ended, behind it, and while a turn is unrecorded', async t => {
+  // The write that begins the end fails.
+  const before = await setup(t); let cancel = queueCancel(before); const heal = refuseCancel(t);
+  await before.lane.settle('requested', 'settled'); assert.deepEqual(before.statuses(), []); assert.deepEqual(before.calls, []);
+  cancel.refuse(); heal(); await seconds(before, 5); assert.deepEqual(lastEnd(before), [['succeeded', 'settled']]); assert.deepEqual(before.calls, ['settle:requested']);
+  // The session is over, and the write that ends the job fails.
+  const behind = await setup(t), end = refuseEnd(behind); await behind.lane.settle('requested', 'settled'); assert.deepEqual(behind.statuses(), []);
+  cancel = queueCancel(behind); await seconds(behind, 5); assert.deepEqual(behind.statuses(), []);
+  cancel.refuse(); end(); await seconds(behind, 30); assert.deepEqual(lastEnd(behind), [['succeeded', 'settled']]);
+  // The finished turn that goes out first is not taken.
+  const turn = await setup(t, { kind: 'turn_running' }), record = turn.ledger.recordTurn; turn.ledger.recordTurn = () => { throw new Error('disk full'); };
+  await turn.emit(finished('one', 'the result')); cancel = queueCancel(turn); await turn.lane.settle('wrapup', 'idle_wrapup');
+  cancel.refuse(); turn.ledger.recordTurn = record; await seconds(turn, 15); assert.deepEqual(lastEnd(turn), [['succeeded', 'idle_wrapup']]); assert.deepEqual(results(turn), ['the result']);
+});
+test('a session that exits behind a queued cancel which the ledger did not take still ends its job, with the exit', async t => {
+  const s = await setup(t, { kind: 'turn_running' }), cancel = queueCancel(s), heal = refuseCancel(t);
+  await s.emit({ type: 'process_exited', at: 'now', code: 1, resumable: false }); assert.deepEqual(s.statuses(), []);
+  cancel.refuse(); heal(); await seconds(s, 5); assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).error]), [['failed', 'session_exited']]);
+});
+test('a cancel that the ledger did not take does not interrupt the agent, and what waited behind it goes on', async t => {
+  const s = await setup(t, { attach: false, kind: 'turn_running' }), cancel = queueCancel(s), heal = refuseCancel(t), d = s.message('go on');
+  s.lane.attach(s.handle); await tick(); assert.equal(await s.lane.handleMessage(d), 'relayed'); assert.equal(s.sends.length, 0); assert.deepEqual(s.calls, []);
+  await assert.rejects(s.lane.cancel('req')); cancel.refuse(); heal(); await seconds(s, 5);
+  assert.deepEqual(s.calls, []); assert.deepEqual(s.statuses(), []); assert.deepEqual(s.sends.map(x => [x.mode, x.input.items.map(i => i.deliveryId)]), [['steer', [d.delivery_id]]]);
+});
+test('a cancel that is stored ends the job as cancelled, whichever write behind it is refused', async t => {
+  for (const by of ['cancel', 'settle'] as const) for (let nth = 1; ; nth++) {
+    const s = await setup(t, { input: { deliver: { push_branch: true } } }); let left = -1; if (by === 'settle') queueCancel(s);
+    const heal = gateWrites((run, sql, args) => { if (left > 0 && --left === 0) throw new Error('disk full'); const done = run(); if (left < 0 && storesCancel(sql, args)) left = nth; return done; });
+    t.after(heal); await (by === 'settle' ? s.lane.settle('requested', 'settled') : s.lane.cancel('req')); await seconds(s, 40); heal();
+    assert.deepEqual(s.statuses().map(x => x.state), ['cancelled'], `${by}, write ${nth}`); assert.equal(s.delivered(), 0);
+    if (left !== 0) { assert.ok(nth > 4, `${nth} writes`); break; }
   }
 });

@@ -2559,3 +2559,13 @@ for (const how of ['the launcher dies', 'the ledger refuses the end once'] as co
     assert.deepEqual(finals(h, cancel), ['processed undefined']);
   });
 }
+
+test('a settle whose cancel ahead of it was refused is not answered before the job has ended, and ends it', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h), first = control(thread, jobId, 'settle'), cancel = control(thread, jobId, 'cancel');
+  h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply'); h.daemon.crash(); admit(h, first); admit(h, cancel);
+  const heal = [failWrites(h, 'INSERT ON kv', "NEW.key = 'cancel'"), failWrites(h, 'UPDATE ON jobs', "json_extract(NEW.data, '$.state') = 'settling'")];
+  await h.restart(); await until(() => finals(h, cancel).length > 0, 'the answer to the cancel'); await settle();
+  assert.deepEqual([finals(h, first), finals(h, cancel)], [[], ['failed internal_error']]); assert.equal(h.inspect(l => l.job(jobId)!.state), 'running');
+  for (const fn of heal) fn(); await untilEnded(h, jobId);
+  assert.deepEqual(ends(h, jobId).map(s => [s.state, (s.output as Record<string, unknown>).ended]), [['succeeded', 'settled']]); assert.deepEqual(finals(h, first), ['processed undefined']);
+});

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
 import { mkdtempSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHubClient } from '../../hub-client/src/client.ts';
@@ -177,6 +177,21 @@ export function failReads(sql: RegExp, times = Infinity): () => void {
     return prepare.call(this, text, ...rest);
   };
   return () => { DatabaseSync.prototype.prepare = prepare; };
+}
+
+/** Every ledger write of this process goes through `gate`, begin and commit of a transaction too: it runs the write, or throws instead.
+ * Returns what ends this. */
+export function gateWrites(gate: (run: () => unknown, sql: string, args: unknown[]) => unknown): () => void {
+  type Methods = Record<string, (this: object, ...args: unknown[]) => unknown>;
+  const db = DatabaseSync.prototype as unknown as Methods, statement = StatementSync.prototype as unknown as Methods, texts = new WeakMap<object, string>();
+  const { prepare, exec } = db, { run, get } = statement;
+  db.prepare = function (...args) { const made = prepare.apply(this, args) as object; texts.set(made, String(args[0])); return made; };
+  db.exec = function (sql) { const write = () => exec.call(this, sql); return /^(?:BEGIN IMMEDIATE|COMMIT)$/.test(String(sql)) ? gate(write, String(sql), []) : write(); };
+  for (const [name, own] of Object.entries({ run, get })) statement[name] = function (...args) {
+    const sql = texts.get(this) ?? '', write = () => own.apply(this, args);
+    return /^\s*(?:INSERT|UPDATE|DELETE)/.test(sql) ? gate(write, sql, args) : write();
+  };
+  return () => { Object.assign(db, { prepare, exec }); Object.assign(statement, { run, get }); };
 }
 
 /** Push a launch and wait for its accepted and running reports, and until the launcher has noted them as sent. */

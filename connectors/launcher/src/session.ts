@@ -188,6 +188,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   let fence: { promise: Promise<void>; release(): void } | undefined;
   // The finished turn that the stream gave last, until it is recorded. A backend does not give it again once its session is over.
   let unrecorded: { ev: Finished; cursor: string } | undefined, missed = false; // Missed: the stream has to give it again.
+  // Never holds a cancel that is not stored: that one can still be refused, and then nothing may be left of it.
   let ending: Ending | undefined, unreadUntil: number | undefined, launchWaitUntil: number | undefined, expiries = 0;
   let recovery: ReturnType<Clock['timer']> | undefined, recoveryAttempts = 0;
   let streamRetry: ReturnType<Clock['timer']> | undefined, streamAttempts = 0, streamBroken = false;
@@ -568,36 +569,35 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
    * fails, before the session is over or after it, the lane goes on with the end by itself. */
   async function end(mode: SettleMode, ended: Ended, extra: Record<string, unknown> = {}) {
     if (jobOver) return;
-    let cancelled = false;
     try {
-      // A stored or queued cancel decides how the job ends: it overtakes any other end, pushes nothing and starts no wrap-up turn.
-      cancelled = hasCancel();
-      // The stream that reports the exit has given all turns before it, and endNow() has already checked unread('cancel').
-      const checkUnread = ended !== 'session_exited' && ended !== 'cancel';
-      if (cancelled) { mode = 'cancel'; ended = 'cancel'; extra = {}; }
       begun();
       // The backend may have ended the session for a stored end: whatever overtakes that one, the session is not opened again.
       const stored = store.get('ending') !== undefined;
       // The first end counts. An idle end gives way to a stronger end (cancel, settle, deadline, expired, requester_retired), never to another idle end or process exit.
       const again = ending !== undefined && (ending.result !== undefined || ended !== 'cancel' && (ending.ended !== 'idle_wrapup' || ended === 'idle_wrapup' || ended === 'session_exited'));
-      if (!again) ending = { ...(ending?.launching ? { launching: true } : {}), ...(ending?.accepted ? { accepted: true } : {}), mode, ended, extra };
+      if (!again && ended !== 'cancel') ending = { ...(ending?.launching ? { launching: true } : {}), ...(ending?.accepted ? { accepted: true } : {}), mode, ended, extra };
       holdPrompt();
       if (job().state !== 'ended') adopt();
-      if (checkUnread && !ending!.result && await unread(ended)) waitUnread();
+      // The stream that reports the exit has given all turns before it, and endNow() has already checked unread('cancel').
+      if (ended !== 'session_exited' && ended !== 'cancel' && !ending!.result && await unread(hasCancel() ? 'cancel' : ended)) waitUnread();
       else if (!jobOver) await finishEnd(again || stored);
     } catch (error) {
-      if (!ending && !cancelled) throw error;
+      if (!ending) {
+        // A stored cancel goes on. One that is only queued does not: it can be refused.
+        let cancelled = false;
+        try { cancelled = store.get('cancel') !== undefined; } catch { endLater(); } // The next try can tell.
+        if (!cancelled) throw error;
+      }
       endLater();
     }
   }
   async function finishEnd(again: boolean) {
     if (job().state === 'ended') { ending = undefined; return; }
     let e = begun();
+    // A stored or queued cancel decides how the job ends: it overtakes any other end, pushes nothing and starts no wrap-up turn.
+    // Behind the end of the session that is decided below, when the end is recorded.
+    if (!e?.result && e?.ended !== 'cancel' && hasCancel()) e = { ...e, mode: 'cancel', ended: 'cancel', extra: {} };
     if (!e) return;
-    // A branch that is pushed cannot be taken back: the job then ends as it was to end, and says so.
-    if (hasCancel() && e.ended !== 'cancel' && !e.pushed && !(recoveredDeliver && e.result && e.pushed === undefined && job().input.deliver?.push_branch)) {
-      e = ending = { ...e, mode: 'cancel', ended: 'cancel', extra: {} };
-    }
     const { mode, ended, extra } = e;
     const asks = !e.result && mode === 'wrapup' && ended === 'idle_wrapup' && job().input.idle?.wrapup_turn === true, w = asks ? wrapup() : undefined;
     const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); if (!wrapupSure) scheduleRecovery(); };
@@ -607,19 +607,14 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (jobOver) return; // Its deadline came meanwhile, and nothing opens it again.
     if (asked) { running(); return; }
     if (!e.result) {
-      const prevEnding = store.get('ending');
-      try {
-        ledger.tx(() => {
-          if (!handle && job().state === 'launching') e.launching = true;
-          if (!handle && job().state === 'accepted') e.accepted = true;
-          ledger.updateJob(jobId, { state: 'settling' });
-          store.set('ending', JSON.stringify(e));
-          if (e.ended === 'cancel' && store.get('cancel') === undefined) store.set('cancel', job().requester);
-        });
-      } catch (error) {
-        if (e.ended === 'cancel' && store.get('cancel') === undefined) ending = prevEnding ? JSON.parse(prevEnding) as Ending : undefined;
-        throw error;
-      }
+      ledger.tx(() => {
+        if (!handle && job().state === 'launching') e.launching = true;
+        if (!handle && job().state === 'accepted') e.accepted = true;
+        ledger.updateJob(jobId, { state: 'settling' });
+        store.set('ending', JSON.stringify(e));
+        if (e.ended === 'cancel' && store.get('cancel') === undefined) store.set('cancel', job().requester);
+      });
+      ending = e;
       try { e.result = await handle?.settle(mode).catch(error => { if (error instanceof SessionKept) return { workspaceKept: true }; throw error; }); }
       catch (error) {
         // The session can be over all the same: a backend notes that in the ledger too, and its answer can be lost.
@@ -643,7 +638,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     }
     const result = e.result ?? { workspaceKept: true };
     // Look again directly before deliver() so a cancel that arrived during settle() stops the push and ends as cancelled.
-    const checkRemote = recoveredDeliver && e.pushed === undefined;
+    // A branch that is pushed cannot be taken back: the job then ends as it was to end, and says so.
+    const checkRemote = recoveredDeliver && e.pushed === undefined && !!job().input.deliver?.push_branch;
     let final = hasCancel() && e.ended !== 'cancel' && !e.pushed && !checkRemote ? { ...e, mode: 'cancel' as const, ended: 'cancel' as const, extra: {} } : e;
     if (final.pushed === undefined) {
       if (job().input.deliver?.push_branch && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(final.ended)) {
@@ -970,6 +966,12 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       else if (own.signal.aborted || sendGeneration > generation) startPump(); // It waits while the job is to end.
     });
   }
+  /** Whether the end that a settle asked for goes on by itself, also as that of a stored cancel. Throws while the job is open without one: the settle did nothing. */
+  function settleBegun(): boolean {
+    if (begun() || store.get('cancel') !== undefined) return true;
+    if (job().state !== 'ended') throw new Error('settle not begun');
+    return false;
+  }
   async function deliveryControl(id: string, command: ControlDecision['command'], from: string) {
     const key = `control:${id}`, saved = store.get(key);
     const runInterrupt = async (decision: ControlDecision): Promise<boolean> => {
@@ -994,7 +996,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (decision.command === 'settle') await control('settle', from);
       else if (decision.command === 'interrupt' && decision.turnId && decision.turnSeq === job().turns &&
           state?.kind === 'turn_running' && state.turnId === decision.turnId && !await runInterrupt(decision)) return;
-      if (jobOver || decision.command === 'settle' && ending) return; // The end of the job answers it.
+      if (jobOver || decision.command === 'settle' && settleBegun()) return; // The end of the job answers it.
       ledger.tx(() => { store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed'); });
       return;
     }
@@ -1017,7 +1019,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     store.set(key, JSON.stringify(decision));
     if (command === 'settle') await control('settle', from);
     else if (!await runInterrupt(decision)) return;
-    if (jobOver || command === 'settle' && ending) return;
+    if (jobOver || command === 'settle' && settleBegun()) return;
     ledger.tx(() => { store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed'); });
   }
   /** One try of what has to end the job: a stored cancel, or an end that the ledger did not take. */
@@ -1032,6 +1034,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (!over && await unread(cancelled ? 'cancel' : begun()!.ended)) waitUnread();
       else if (jobOver) return;
       else if (!over && cancelled) {
+        if (store.get('cancel') === undefined) store.set('cancel', job().requester); // Nothing is done for one that can still be refused.
         await endWait(true); // The reply does not wait for a backend that cannot be reached.
         await handle?.interrupt('cancel');
         await end('cancel', 'cancel');
@@ -1039,7 +1042,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     } catch { endLater(); }
   }
   function saveEnding() {
-    if (!ending || ending.ended === 'cancel' && store.get('cancel') === undefined) return;
+    if (!ending) return;
     if (launchWaitUntil !== undefined) ledger.tx(() => {
       store.set('ending', JSON.stringify(ending));
       store.set('awaitingTurn', '1');
@@ -1236,7 +1239,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           if (stopped || job().state === 'ended') return;
           store.set('cancel', by); holdPrompt();
           await endNow();
-        });
+        }).catch(error => { scheduleRecovery(); throw error; }); // It is refused, so what waited behind it is sent.
       } finally { cancelling--; }
     },
     endUpload() { upload?.end(); deliverStop?.abort(); },
