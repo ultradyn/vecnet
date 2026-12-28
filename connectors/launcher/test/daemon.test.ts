@@ -2557,6 +2557,32 @@ test('a git push that could not be started is not looked up at the origin', asyn
   assert.deepEqual(await pushCutOff(t, { there: 'the head', push: 'cannot start' }), ['succeeded', false, 'push']);
 });
 
+/** Settles a job whose git push a hook of the origin refuses, or, with `crash`, one whose launcher died behind the end of the session. Returns what the job says about its branch.
+ * `named`: the head that the backend names, which for Codex is HEAD of the workspace. `there`: what the origin has at the branch. */
+async function pushRefused(t: TestContext, named: 'the tip' | 'an older commit' | 'nothing', there: 'an older commit' | 'nothing' | 'a foreign commit', crash = false) {
+  const root = mkdtempSync(join(tmpdir(), 'launcher-push-')), bare = join(root, 'origin.git'), repo = join(root, 'repo'); t.after(() => removeTree(root));
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const commit = (what: string) => { git('-C', repo, 'commit', '-q', '--allow-empty', '-m', what); return git('-C', repo, 'rev-parse', 'HEAD'); };
+  git('init', '-q', '--bare', bare); git('init', '-q', '-b', 'master', repo); commit('base'); git('-C', repo, 'remote', 'add', 'origin', bare);
+  const h = await harness(t, { cfg: { projects: { repo: { repo_root: repo, base_ref: 'master' } } } }), start = h.backend.launch.bind(h.backend); let headSha: string | undefined;
+  h.backend.launch = async (...args) => { const handle = await start(...args), end = handle.settle.bind(handle); handle.settle = async mode => ({ ...await end(mode), branch, headSha }); return handle; };
+  const { jobId, thread } = await launched(h, { deliver: { push_branch: true } }), branch = `launch/${jobId}`; h.inspect(l => l.updateJob(jobId, { workspace: repo, branch }));
+  if (there === 'a foreign commit') { git('-C', repo, 'checkout', '-q', '--detach'); commit('of somebody else'); git('-C', repo, 'push', '-q', bare, `HEAD:refs/heads/${branch}`); git('-C', repo, 'checkout', '-q', 'master'); }
+  git('-C', repo, 'checkout', '-q', '-b', branch); const older = commit('first'); if (there === 'an older commit') git('-C', repo, 'push', '-q', bare, `${branch}:refs/heads/${branch}`);
+  const tip = commit('second'); headSha = { 'the tip': tip, 'an older commit': older, nothing: undefined }[named];
+  writeFileSync(join(bare, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  if (crash) {
+    h.daemon.crash(); h.inspect(l => { l.updateJob(jobId, { state: 'settling' }); l.kv(`lane:${jobId}`).set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {}, result: { branch, headSha, workspaceKept: true } })); });
+    await h.restart();
+  } else await h.push('delivery', control(thread, jobId, 'settle'));
+  await until(() => ends(h, jobId).length > 0, 'the end of the job', GIT_MS); const [end] = ends(h, jobId);
+  assert.notEqual(git('ls-remote', bare, `refs/heads/${branch}`).split(/\s/)[0], tip); return [end.state, (end.output as Record<string, unknown>).pushed];
+}
+for (const named of ['the tip', 'an older commit', 'nothing'] as const) for (const there of ['an older commit', 'nothing', 'a foreign commit'] as const) for (const crash of there === 'an older commit' ? [false, true] : [false])
+  test(`a git push that the origin refuses is not reported as pushed: the backend names ${named}, the origin has ${there}${crash ? ', and the launcher died before the push' : ''}`, async t => {
+    assert.deepEqual(await pushRefused(t, named, there, crash), ['succeeded', false]);
+  });
+
 test('expire at deadline on an accepted never-started job sets no pending mark', async t => {
   const backend = createFakeBackend({ clock: fakeClock(T0) });
   let releaseCaps!: () => void, capsHeld!: () => void, calls = 0;

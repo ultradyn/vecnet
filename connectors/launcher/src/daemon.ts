@@ -346,19 +346,17 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const exec = pluginContext({ host: cfg.host, log, ledger, id: 'daemon', clock }).exec;
     /** One look with git ls-remote: whether the origin has the job's head at the job's branch. */
     async function landed(job: JobRow, r: SettleResult, branch: string, repoRoot: string, url: string, timeoutMs: number): Promise<boolean> {
-      let head = r.headSha;
-      if (!head) {
-        const rev = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', job.workspace!,
-          'rev-parse', '--verify', `refs/heads/${branch}^{commit}`], { timeoutMs: 30_000, env: { GIT_CONFIG_NOSYSTEM: '1' } });
-        if (rev.code === 0) head = rev.stdout.trim();
-      }
+      // The tip of the branch, which is what git push sends. Codex names HEAD of the workspace, and that can be an older commit.
+      const rev = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', job.workspace!,
+        'rev-parse', '--verify', `refs/heads/${branch}^{commit}`], { timeoutMs: 30_000, env: { GIT_CONFIG_NOSYSTEM: '1' } });
+      const head = rev.code === 0 ? rev.stdout.trim() : r.headSha;
       if (!head || !/^[0-9a-f]{40,64}$/i.test(head)) return false;
       const listed = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.sshCommand=ssh', '-c', 'core.fsmonitor=false',
         '-c', 'protocol.ext.allow=never', '-C', repoRoot, 'ls-remote', '--heads', url, `refs/heads/${branch}`],
         { timeoutMs, env: { GIT_CONFIG_NOSYSTEM: '1' } });
       return listed.code === 0 && listed.stdout.split(/\r?\n/).some(line => {
         const [sha, ref] = line.trim().split(/\s+/);
-        return sha?.toLowerCase() === head!.toLowerCase() && ref === `refs/heads/${branch}`;
+        return sha?.toLowerCase() === head.toLowerCase() && ref === `refs/heads/${branch}`;
       });
     }
     // The launcher, never the agent, pushes the launch branch, and only that branch.
