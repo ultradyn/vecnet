@@ -10,7 +10,7 @@ import { openLedger } from '../src/ledger.ts';
 import { createJobReporter } from '../src/jobs.ts';
 import { createOutbox } from '../src/outbox.ts';
 import { parseConfig } from '../src/config.ts';
-import { settleUnattached,startLaunch } from '../src/launch.ts';
+import { clearPending,markPending,settleUnattached,startLaunch } from '../src/launch.ts';
 import type { LaunchDeps } from '../src/launch.ts';
 import { OWNED_LAUNCH_REFUSAL,SessionKept } from '../src/backend.ts';
 import type { SessionHandle,SessionHooks } from '../src/backend.ts';
@@ -274,6 +274,11 @@ for (const [name,before,output] of held) test(`before the first check of its bac
   assert.equal(job().state,state); assert.equal(job().terminal,null); assert.equal(job().reattachPending,true);
   assert.equal(launches,0); assert.deepEqual(reports(),told); assert.ok(backend.sessions().every(x => x.settles === 0));
   checked = true; clock.advance(30000); const [result] = await retryPending(deps);
+  if (name === 'launching without a ref, and its tag is not found') {
+    // Ends immediately with outcome_unknown, but keeps the pending mark for late sessions until the launch miss window elapses.
+    assert.equal(job().reattachPending,true);
+    clock.advance(300000); await retryPending(deps);
+  }
   assert.equal(job().reattachPending,false);
   if (state === 'accepted') { assert.equal(result.outcome,'launch_started'); assert.equal(job().state,'running'); assert.equal(launches,1); }
   else { assert.equal(result.outcome,'lost'); assert.deepEqual(reports().at(-1)!.output,output); assert.equal(launches,0); assert.equal(backend.sessions().length,sessions); }
@@ -351,3 +356,189 @@ for (const why of ['session gone', 'no tag match', 'not launched yet'] as const)
     if (why === 'not launched yet') assert.equal(backend.sessions().length,0);
   });
 }
+
+test('an ended job without a session ref never clears its pending mark on a single empty look, and clears once the launch window and two empty looks agree', async t => {
+  const {deps,ledger,clock,job,backend} = setup(t);
+  ledger.updateJob(job().jobId,{state:'launching'});
+  deps.jobs.report(job().jobId,'cancelled');
+  ledger.kv('reattach').set(job().jobId,JSON.stringify({since:clock.now(),nextAt:clock.now()+30_000,noted:false}));
+  ledger.updateJob(job().jobId,{reattachPending:true});
+  assert.equal(job().sessionRef,null);
+  // First empty look at +30s does not clear the mark.
+  clock.advance(30_000);
+  assert.equal((await retryPending(deps))[0].outcome,'unreachable');
+  assert.equal(job().reattachPending,true);
+  // Still kept before 5 minutes even after several empty looks.
+  clock.advance(240_000);
+  assert.equal((await retryPending(deps))[0].outcome,'unreachable');
+  assert.equal(job().reattachPending,true);
+  // Once 5 minutes have elapsed with >= 2 empty looks, the mark clears.
+  clock.advance(30_000);
+  assert.equal((await retryPending(deps))[0].outcome,'lost');
+  assert.equal(job().reattachPending,false);
+
+  // Even if the launcher was down for 10 minutes before the first look, a single empty look does not clear it.
+  const late = {...job(),jobId:'job_late',threadId:'thr_late',state:'launching' as const,terminal:null,sessionRef:null,reattachPending:false};
+  ledger.createJob(late); deps.jobs.report(late.jobId,'cancelled');
+  ledger.kv('reattach').set(late.jobId,JSON.stringify({since:clock.now(),nextAt:clock.now()+30_000,noted:false}));
+  ledger.updateJob(late.jobId,{reattachPending:true});
+  clock.advance(600_000);
+  assert.equal((await retryPending(deps))[0].outcome,'unreachable');
+  assert.equal(ledger.job(late.jobId)!.reattachPending,true);
+  clock.advance(30_000);
+  assert.equal((await retryPending(deps))[0].outcome,'lost');
+  assert.equal(ledger.job(late.jobId)!.reattachPending,false);
+  assert.equal(backend.sessions().length,0);
+});
+
+test('a plain crash during launch ends on first empty look, keeps pending mark as miss 1 for resumable backends, stops a late session without readopting, and clears immediately for non-resumable backends', async t => {
+  // 1. Resumable backend: session appears after first empty look -> settled, never readopted, only one result.
+  {
+    const {deps,clock,job,backend,reports} = setup(t);
+    deps.beforeRecordRef = () => { throw new Error('kill'); };
+    await assert.rejects(startLaunch(job(),deps));
+    backend.hideTagOnce(job().tag);
+    const [first] = await reattachAll(deps);
+    assert.equal(first.outcome,'lost');
+    assert.equal(job().state,'ended'); assert.equal(job().terminal,'failed');
+    assert.deepEqual(reports().map(r => r.state),['accepted','failed']);
+    assert.equal(job().reattachPending,true,'first empty look keeps mark as miss 1');
+    clock.advance(30_000);
+    const [second] = await retryPending(deps);
+    assert.equal(second.outcome,'lost','late session is settled, never readopted');
+    assert.equal(backend.sessions()[0].settles,1);
+    assert.equal(job().reattachPending,false);
+    assert.deepEqual(reports().map(r => r.state),['accepted','failed'],'never readopted or reported again');
+  }
+  // 2. Resumable backend: session never appears -> mark clears after ENDED_LAUNCH_MISS_MS and a second empty look.
+  {
+    const {deps,clock,job,backend} = setup(t);
+    deps.beforeRecordRef = () => { throw new Error('kill'); };
+    await assert.rejects(startLaunch(job(),deps));
+    backend.lose(job().jobId);
+    assert.equal((await reattachAll(deps))[0].outcome,'lost');
+    assert.equal(job().reattachPending,true,'kept after miss 1');
+    clock.advance(270_000);
+    assert.equal((await retryPending(deps))[0].outcome,'unreachable');
+    assert.equal(job().reattachPending,true,'still kept before 5 minutes');
+    clock.advance(30_000);
+    assert.equal((await retryPending(deps))[0].outcome,'lost');
+    assert.equal(job().reattachPending,false,'cleared after 5 minutes and >= 2 misses');
+  }
+  // 3. Non-resumable backend (deps.resumes === false): first empty look clears the mark immediately.
+  {
+    const {deps,job,backend} = setup(t);
+    deps.resumes = () => false;
+    deps.beforeRecordRef = () => { throw new Error('kill'); };
+    await assert.rejects(startLaunch(job(),deps));
+    backend.lose(job().jobId);
+    assert.equal((await reattachAll(deps))[0].outcome,'lost');
+    assert.equal(job().state,'ended'); assert.equal(job().terminal,'failed');
+    assert.equal(job().reattachPending,false,'non-resumable backend does not keep pending mark');
+  }
+});
+
+test('reattach re-reads job row after findByTag so a job ended during findByTag returns unreachable instead of lost', async t => {
+  const {deps,ledger,clock,job,backend} = setup(t);
+  ledger.updateJob(job().jobId,{state:'launching'});
+  backend.findByTag = async () => {
+    deps.jobs.report(job().jobId,'cancelled');
+    ledger.kv('reattach').set(job().jobId,JSON.stringify({since:clock.now(),nextAt:clock.now()+30_000,noted:false}));
+    ledger.updateJob(job().jobId,{reattachPending:true});
+    return null;
+  };
+  const [r] = await reattachAll(deps);
+  assert.equal(r.outcome,'unreachable','ended launching job returns unreachable on miss 1');
+  assert.equal(job().reattachPending,true);
+});
+
+test('recoverFailedLaunch re-reads job row directly before its clearing transaction so a late end keeps reattachPending', async t => {
+  const {deps,ledger,clock,job,backend} = setup(t);
+  ledger.updateJob(job().jobId,{state:'launching'});
+  ledger.kv('launch-failure').set(job().jobId,JSON.stringify({reason:'launch failed'}));
+  backend.findByTag = async () => null;
+  // Simulate job transitioning to ended right before the final transaction inside recoverFailedLaunch.
+  const origTx = ledger.tx.bind(ledger);
+  let flipped = false;
+  ledger.tx = fn => {
+    if (!flipped && ledger.job(job().jobId)!.state === 'launching') {
+      flipped = true;
+      origTx(() => {
+        deps.jobs.report(job().jobId,'cancelled');
+        ledger.kv('reattach').set(job().jobId,JSON.stringify({since:clock.now(),nextAt:clock.now()+30_000,noted:false}));
+        ledger.updateJob(job().jobId,{reattachPending:true});
+      });
+    }
+    return origTx(fn);
+  };
+  const [r] = await reattachAll(deps);
+  assert.equal(r.outcome,'unreachable');
+  assert.equal(job().reattachPending,true,'pending mark preserved when job ended before clearing tx');
+});
+
+test('reattachAll re-reads each job before reattach so an accepted job ended during an earlier job is never launched', async t => {
+  const {deps,ledger,job,backend} = setup(t);
+  await startLaunch(job(),deps);
+  const second = {...job(),jobId:'job_two',threadId:'thr_two',tag:'vl-job_two',state:'accepted' as const,terminal:null,endedAt:null,sessionRef:null,sessionKind:null,deadlineAt:job().deadlineAt+1000};
+  ledger.createJob(second); deps.jobs.report(second.jobId,'accepted');
+  const origReattach = backend.reattach.bind(backend);
+  backend.reattach = async (...a) => {
+    deps.jobs.report(second.jobId,'cancelled');
+    return origReattach(...a);
+  };
+  let launchedSecond = 0;
+  const origLaunch = backend.launch.bind(backend);
+  backend.launch = async (spec, ...rest) => { if (spec.jobId === second.jobId) launchedSecond++; return origLaunch(spec, ...rest); };
+  const outcomes = await reattachAll(deps);
+  assert.equal(launchedSecond,0);
+  assert.equal(outcomes.length,1,'ended accepted job with no pending mark skipped by reattachAll');
+});
+
+for (const waiting of ['nothing', 'a settle', 'a cancel'] as const) {
+  test(`a launch that failed, and whose launcher died in the search: one empty look ends the job (${waiting} waits) and keeps the mark, and a session that appears later is ended`, async t => {
+    const {deps,ledger,clock,job,backend,reports} = setup(t), id = job().jobId, lane = ledger.kv(`lane:${id}`);
+    backend.throwAfterLaunch(new Error('bridge timeout')); const find = backend.findByTag; backend.findByTag = async () => null;
+    void startLaunch(job(),deps); while (!ledger.kv('launch-failure').get(id)) await Promise.resolve();
+    if (waiting !== 'nothing') lane.set('ending',JSON.stringify({mode:'requested',ended:'settled',extra:{note:'kept'}}));
+    if (waiting === 'a cancel') lane.set('cancel','peer_requester');
+    // The search of the first launcher waits for the clock. This is the next one.
+    assert.equal((await reattachAll(deps))[0].outcome,'lost');
+    const end = reports().at(-1)!, output = end.output as Record<string,unknown>;
+    assert.deepEqual([end.state,output.error,output.reason,output.ended,output.note],waiting === 'a cancel' ? ['cancelled',undefined,undefined,undefined,undefined] :
+      ['failed','backend_error','bridge timeout',undefined,undefined]);
+    assert.equal(job().reattachPending,true); assert.equal(ledger.kv('launch-failure').get(id),undefined); assert.deepEqual(lane.keys().filter(k => k === 'ending' || k === 'cancel'),[]);
+    clock.advance(240_000); assert.equal((await retryPending(deps))[0].outcome,'unreachable');
+    backend.findByTag = find; clock.advance(30_000); await retryPending(deps);
+    assert.equal(backend.sessions()[0].settles,1); assert.equal(job().reattachPending,false); assert.equal(reports().filter(r => ['succeeded','failed','cancelled'].includes(r.state)).length,1);
+  });
+}
+test('a launch that failed for good: its mark goes after five minutes of empty looks, and at once for a backend whose sessions end with the launcher', async t => {
+  for (const resumes of [true,false]) {
+    const {deps,ledger,clock,job,backend,reports} = setup(t); deps.resumes = () => resumes;
+    backend.failNextLaunch(new Error('no route')); await drain(startLaunch(job(),deps),clock);
+    assert.deepEqual([reports().at(-1)!.state,job().terminal,job().reattachPending],['failed','failed',resumes]);
+    if (resumes) { clock.advance(300_000); assert.equal((await retryPending(deps))[0].outcome,'lost'); }
+    assert.equal(job().reattachPending,false); assert.equal(ledger.kv('reattach').keys().length,0);
+  }
+});
+
+test('the five minutes of a launch that ended without a session count from its start, not from the time in which the job waited for its backend', async t => {
+  const {deps,ledger,clock,job,backend} = setup(t), id = job().jobId; markPending(id,deps); clock.advance(360_000);
+  deps.beforeRecordRef = () => { throw new Error('kill'); }; await assert.rejects(startLaunch(job(),deps)); backend.findByTag = async () => null;
+  assert.equal(JSON.parse(ledger.kv('reattach').get(id)!).since,clock.now());
+  assert.equal((await reattachAll(deps))[0].outcome,'lost');
+  for (let n = 0; n < 9; n++) { clock.advance(30_000); await retryPending(deps); assert.equal(job().reattachPending,true,`${(n + 1) * 30} s`); }
+  clock.advance(30_000); await retryPending(deps); assert.equal(job().reattachPending,false);
+});
+test('the mark of a launch that was interrupted keeps its time over any number of restarts', async t => {
+  const {deps,ledger,clock,job,backend} = setup(t), id = job().jobId; deps.beforeRecordRef = () => { throw new Error('kill'); };
+  await assert.rejects(startLaunch(job(),deps)); markPending(id,deps); const began = clock.now(); backend.findByTag = async () => null;
+  for (let n = 1; n < 5; n++) { clock.advance(60_000); markPending(id,deps); await reattachAll(deps); assert.equal(JSON.parse(ledger.kv('reattach').get(id)!).since,began); assert.equal(job().reattachPending,true); }
+  clock.advance(60_000); await reattachAll(deps); await retryPending(deps); assert.equal(job().reattachPending,false);
+});
+test('the mark of a job and its record go together: a launcher that dies between the two writes leaves both', async t => {
+  const {deps,ledger,job} = setup(t), id = job().jobId; markPending(id,deps);
+  assert.throws(() => clearPending(id,{ledger:{...ledger,updateJob() { throw new Error('disk I/O error'); }}}));
+  assert.deepEqual([job().reattachPending,ledger.kv('reattach').get(id) !== undefined],[true,true]);
+  clearPending(id,deps); assert.deepEqual([job().reattachPending,ledger.kv('reattach').get(id)],[false,undefined]);
+});

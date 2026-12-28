@@ -1,7 +1,10 @@
 {
-  "evidence": "R6 run44250215246 sourcee22bf3e all3Node raw logs, top-level TAP title/duration attribution to discovered files; +0.5sstartup,5sunknown. ARM Paseo censored after50s with remaining cases:80s conservative scheduling estimate split4 registration shards, not measured completion. Discovery, never profile, supplies files. Windows-platform only: R13 run44277980493 sourcef72529e26f6301ca81fb5341ab03ea437d6748f1, both successful Windows Node jobs (134711588845, 134711588967), 20 complete TAP roots per job. Four registration shards; 19s each is a placement estimate rounded up from the largest ordinal-modulo-4 root sum (16.692s) plus 0.563s maximum whole-file residual and 1s extra startup, not measured shard completion. Linux codex-engine files, 2026-12-25: estimates from local whole-file runs, scaled to the hosted runner with the same tests in run 51725993837; engine-3 and engine-4 split by registration because one group cannot hold them. Launcher daemon, dispatch and outbox files, 2026-12-26: estimates from local whole-file runs before and after new tests (64 to 85 s, 17 to 22 s for daemon and dispatch), scaled with the hosted values that this table had; daemon split by registration on both systems, dispatch on Windows only. Measured on hosted runners in runs 51860028075, 51860522142 and 51861629949, 2026-12-26, slowest of the runs: Paseo 24 to 29 s a shard, ACP backend 20 s and T3 18 s on Windows ARM; windows-platform 4 to 14 s a shard, so its 19 s are now 13; daemon 23 to 30 s a shard on Windows and 10 to 13 s on Linux, before its slowest tests became shorter and one test for each phase, so 23 and 10 are planned. codex-engine-system-error, 2026-12-26: an estimate, 61 s locally beside 129 s for codex-engine-4 (112 s here), split by registration into two even halves. On Windows its tests are skipped. Run 51864223756, 2026-12-26, Linux: codex-engine-4 30 to 34 s a shard, parent-bridge 11 s, codex-app-server 8 s. With codex-engine-system-error two files at once would take 48 to 54 s a group, so hosted Linux groups run three. Run 51866292409, 2026-12-26, Linux with three files at once: codex-engine-system-error took 42 s for one of its two shards and over 53 for the other, not the estimated 27, so it has four; codex-engine-4 24 to 41 s a shard, parent-bridge 14 s, codex-app-server 9 s. Workspace tests of the launcher, 2026-12-26: estimates for Windows ARM from the number of Git processes (acp-workspace 683, worktrees 860, Paseo 651) at the 0.12 s that run 51789368081 took for each, whole files 80, 101 and 111 s, so the first two are split by registration as Paseo is; not measured yet. ACP backend 24 s there. Linux: 5 and 6 s, whole. Hosted Windows groups run three files at once for them. Linux, 2026-12-26: the slowest of runs 51867379125, 51868153496, 51869190948 and 51869723821 for each file over 5 s and for each shard. The shards of one file differ by up to 2.5 times, and with one mean for all of them a group took 49 s, so a split file has a list with one cost for each shard. Windows, 2026-12-26: the slowest of runs 51864223756, 51869723821 and 51870630307 on both architectures for each file over 5 s and for each shard. It replaces the estimates for the workspace tests above. Linux codex-app-server.test.ts, 2026-12-26: 11.0 s hosted before this change (run 51898129467, job 160455188140); the file now takes 1.9 times as long, measured with both versions by turns on one machine. Windows, 2026-12-27: all files of the hosted Windows ARM runs 51955092253, 51956694381, 51958703056, 51980236561 and 51989059085. Each run is scaled to the last one, the slowest, in which group 3 of 5 ended at its limit; the slowest value of each file or shard counts. Cancelled commands on Windows, 2026-12-27: cancelled-command.test.ts from hosted run 51993911949 on x64 and ARM; platform.test.ts there 5.0 s on ARM, and 1.5 s more for the new test of a slow taskkill. Launcher deadline and daemon tests, 2026-12-27: hosted run 52005085766 on all systems. Its Windows groups ended at their limit before the last Paseo and ACP deadline tests on ARM and daemon shards 0, 2 and 3 there, so those are estimates from the x64 times, less the time that two daemon tests no longer need. Linux codex-app-server.test.ts, 2026-12-27: it has 104 more tests and takes 2.7 times as long, measured with both versions by turns on one machine; hosted run 52006418030 ended its group at the limit while it ran. Split by registration, with 60 s for the whole file. Launcher deadline and session tests there: the times of the same run. Six groups: run52041830589 sourcebcedf7fb hosted, five groups, one Linux group stopped at 53s; Linux codex-app-server, codex-engine-4, session and cancelled-command and Windows daemon from its ci-node-file lines (ARM64 for Windows), one shard of codex-engine-4 estimated, its shards now spread evenly over six. Twelve groups, 2026-12-28: all Linux and Windows file and shard maxima refreshed from ci-node-file lines of hosted runs 52144649861, 52145285978, 52146024279 and 52146757493 (slowest reading across x64 and ARM64 for Windows). Files widened for 12 groups (Linux: codex-engine-4 to 12, codex-engine-system-error and codex-app-server to 8, daemon to 6; Windows: daemon to 12, paseo to 9, worktrees to 7, deadline to 6). On Linux they use the sum of their slowest observed shards spread evenly across the new shard count. On Windows each new shard has an estimate of its own, from the ARM64 times alone and with 1.2 s for the start of each added shard: the sum divided by the programs that its tests start (paseo, worktrees; counted on Linux, without the tests that Windows skips) or by their short timers and other work (daemon, fitted to its six old shards); deadline shards 4 and 5 hold the Windows tests of old shards 0 and 1 of 4, and shards 0 to 3 divide old shards 2 and 3 by the times of their tests on Linux. Worktrees has 7 shards because with 6 its two heaviest tests share one.",
+  "evidence": "R6 run44250215246 sourcee22bf3e all3Node raw logs, top-level TAP title/duration attribution to discovered files; +0.5sstartup,5sunknown. ARM Paseo censored after50s with remaining cases:80s conservative scheduling estimate split4 registration shards, not measured completion. Discovery, never profile, supplies files. Windows-platform only: R13 run44277980493 sourcef72529e26f6301ca81fb5341ab03ea437d6748f1, both successful Windows Node jobs (134711588845, 134711588967), 20 complete TAP roots per job. Four registration shards; 19s each is a placement estimate rounded up from the largest ordinal-modulo-4 root sum (16.692s) plus 0.563s maximum whole-file residual and 1s extra startup, not measured shard completion. Linux codex-engine files, 2026-12-25: estimates from local whole-file runs, scaled to the hosted runner with the same tests in run 51725993837; engine-3 and engine-4 split by registration because one group cannot hold them. Launcher daemon, dispatch and outbox files, 2026-12-26: estimates from local whole-file runs before and after new tests (64 to 85 s, 17 to 22 s for daemon and dispatch), scaled with the hosted values that this table had; daemon split by registration on both systems, dispatch on Windows only. Measured on hosted runners in runs 51860028075, 51860522142 and 51861629949, 2026-12-26, slowest of the runs: Paseo 24 to 29 s a shard, ACP backend 20 s and T3 18 s on Windows ARM; windows-platform 4 to 14 s a shard, so its 19 s are now 13; daemon 23 to 30 s a shard on Windows and 10 to 13 s on Linux, before its slowest tests became shorter and one test for each phase, so 23 and 10 are planned. codex-engine-system-error, 2026-12-26: an estimate, 61 s locally beside 129 s for codex-engine-4 (112 s here), split by registration into two even halves. On Windows its tests are skipped. Run 51864223756, 2026-12-26, Linux: codex-engine-4 30 to 34 s a shard, parent-bridge 11 s, codex-app-server 8 s. With codex-engine-system-error two files at once would take 48 to 54 s a group, so hosted Linux groups run three. Run 51866292409, 2026-12-26, Linux with three files at once: codex-engine-system-error took 42 s for one of its two shards and over 53 for the other, not the estimated 27, so it has four; codex-engine-4 24 to 41 s a shard, parent-bridge 14 s, codex-app-server 9 s. Workspace tests of the launcher, 2026-12-26: estimates for Windows ARM from the number of Git processes (acp-workspace 683, worktrees 860, Paseo 651) at the 0.12 s that run 51789368081 took for each, whole files 80, 101 and 111 s, so the first two are split by registration as Paseo is; not measured yet. ACP backend 24 s there. Linux: 5 and 6 s, whole. Hosted Windows groups run three files at once for them. Linux, 2026-12-26: the slowest of runs 51867379125, 51868153496, 51869190948 and 51869723821 for each file over 5 s and for each shard. The shards of one file differ by up to 2.5 times, and with one mean for all of them a group took 49 s, so a split file has a list with one cost for each shard. Windows, 2026-12-26: the slowest of runs 51864223756, 51869723821 and 51870630307 on both architectures for each file over 5 s and for each shard. It replaces the estimates for the workspace tests above. Linux codex-app-server.test.ts, 2026-12-26: 11.0 s hosted before this change (run 51898129467, job 160455188140); the file now takes 1.9 times as long, measured with both versions by turns on one machine. Windows, 2026-12-27: all files of the hosted Windows ARM runs 51955092253, 51956694381, 51958703056, 51980236561 and 51989059085. Each run is scaled to the last one, the slowest, in which group 3 of 5 ended at its limit; the slowest value of each file or shard counts. Cancelled commands on Windows, 2026-12-27: cancelled-command.test.ts from hosted run 51993911949 on x64 and ARM; platform.test.ts there 5.0 s on ARM, and 1.5 s more for the new test of a slow taskkill. Launcher deadline and daemon tests, 2026-12-27: hosted run 52005085766 on all systems. Its Windows groups ended at their limit before the last Paseo and ACP deadline tests on ARM and daemon shards 0, 2 and 3 there, so those are estimates from the x64 times, less the time that two daemon tests no longer need. Linux codex-app-server.test.ts, 2026-12-27: it has 104 more tests and takes 2.7 times as long, measured with both versions by turns on one machine; hosted run 52006418030 ended its group at the limit while it ran. Split by registration, with 60 s for the whole file. Launcher deadline and session tests there: the times of the same run. Six groups: run52041830589 sourcebcedf7fb hosted, five groups, one Linux group stopped at 53s; Linux codex-app-server, codex-engine-4, session and cancelled-command and Windows daemon from its ci-node-file lines (ARM64 for Windows), one shard of codex-engine-4 estimated, its shards now spread evenly over six. Twelve groups, 2026-12-28: all Linux and Windows file and shard maxima refreshed from ci-node-file lines of hosted runs 52144649861, 52145285978, 52146024279 and 52146757493 (slowest reading across x64 and ARM64 for Windows). Files widened for 12 groups (Linux: codex-engine-4 to 12, codex-engine-system-error and codex-app-server to 8, daemon to 6; Windows: daemon to 12, paseo to 9, worktrees to 7, deadline to 6). On Linux they use the sum of their slowest observed shards spread evenly across the new shard count. On Windows each new shard has an estimate of its own, from the ARM64 times alone and with 1.2 s for the start of each added shard: the sum divided by the programs that its tests start (paseo, worktrees; counted on Linux, without the tests that Windows skips) or by their short timers and other work (daemon, fitted to its six old shards); deadline shards 4 and 5 hold the Windows tests of old shards 0 and 1 of 4, and shards 0 to 3 divide old shards 2 and 3 by the times of their tests on Linux. Worktrees has 7 shards because with 6 its two heaviest tests share one. Cancels during the start of a session, 2026-12-28: estimates, not measured on hosted runners yet. t3, paseo, acp-backend, session and daemon were timed test by test on one machine, on master and with the change, and the programs that each test starts were counted. Each program counts 0.125 s on Windows and 0.033 s on Linux; the rest of a test is scaled by what the tests that master has too take in this table. For paseo that says nothing, so 4 on Windows and 1 on Linux are used. The daemon tests no longer sync their ledgers to the disk, which these values do not count as a gain. cancel-faults.test.ts is one test of 8 s there. cancel-faults.test.ts took 24.9 s on Windows x64 and 13.3 s on Linux in run 52268692445, 2026-12-28, as one test. It is five tests now, in three parts on Windows, with estimates from their local times and that factor, and a fifth more for ARM64.",
   "profiles": {
     "linux": {
+      "connectors/launcher/test/cancel-faults.test.ts": {
+        "seconds": 13.3
+      },
       "connectors/launcher/test/deadline.test.ts": {
         "seconds": 23.2
       },
@@ -19,7 +22,7 @@
         "seconds": 0.2
       },
       "connectors/launcher/test/acp-backend.test.ts": {
-        "seconds": 8.4
+        "seconds": 10.2
       },
       "connectors/launcher/test/acp-workspace.test.ts": {
         "seconds": 8
@@ -81,8 +84,7 @@
         "seconds": 0.4
       },
       "connectors/launcher/test/daemon.test.ts": {
-        "seconds": 77.8,
-        "shards": 6
+        "seconds": [15.8, 13.8, 12.2, 14.5, 13.5, 14.5]
       },
       "connectors/launcher/test/idle.test.ts": {
         "seconds": 0.4
@@ -109,7 +111,7 @@
         "seconds": 1.7
       },
       "connectors/launcher/test/backends/paseo.test.ts": {
-        "seconds": [5.7, 5.9, 6.3, 6.5]
+        "seconds": [11.2, 12.4, 12.1, 14.4]
       },
       "connectors/launcher/test/codex-connector-authority.test.ts": {
         "seconds": 0.3
@@ -136,7 +138,7 @@
         "seconds": 0.7
       },
       "connectors/launcher/test/session.test.ts": {
-        "seconds": 11.6
+        "seconds": 12.7
       },
       "connectors/hub-client/test/r2-transfer.test.ts": {
         "seconds": 0.7
@@ -148,7 +150,7 @@
         "seconds": 1.7
       },
       "connectors/launcher/test/backends/t3.test.ts": {
-        "seconds": 6.9
+        "seconds": [12.4, 7.9, 9.1]
       },
       "connectors/launcher/test/codex-connector-status.test.ts": {
         "seconds": 0.6
@@ -212,6 +214,9 @@
       }
     },
     "windows": {
+      "connectors/launcher/test/cancel-faults.test.ts": {
+        "seconds": [9.3, 14.4, 4.8]
+      },
       "connectors/launcher/test/deadline.test.ts": {
         "seconds": [9.5, 9.4, 8.5, 11.1, 13.8, 11.9]
       },
@@ -255,7 +260,7 @@
         "seconds": 0.6
       },
       "connectors/launcher/test/acp-backend.test.ts": {
-        "seconds": 24.2
+        "seconds": [19.6, 10.9]
       },
       "connectors/launcher/test/acp-workspace.test.ts": {
         "seconds": [14, 16, 20.4, 14]
@@ -315,7 +320,7 @@
         "seconds": 0.7
       },
       "connectors/launcher/test/daemon.test.ts": {
-        "seconds": [26.2, 16.2, 17.3, 20.2, 13.8, 14.2, 16.9, 14.9, 13.8, 18.9, 17.4, 18.8]
+        "seconds": [27.2, 22.1, 18.7, 19.0, 18.5, 17.9, 14.8, 15.5, 13.9, 19.7, 17.5, 20.8]
       },
       "connectors/launcher/test/idle.test.ts": {
         "seconds": 0.5
@@ -342,7 +347,7 @@
         "seconds": 6.4
       },
       "connectors/launcher/test/backends/paseo.test.ts": {
-        "seconds": [20.6, 15.7, 22.1, 19, 22.2, 15, 12.8, 12.3, 8]
+        "seconds": [23.0, 22.2, 20.5, 22.3, 19.5, 15.1, 15.2, 19.6, 12.5, 24.6]
       },
       "connectors/launcher/test/codex-connector-authority.test.ts": {
         "seconds": 8.7
@@ -369,7 +374,7 @@
         "seconds": 0.8
       },
       "connectors/launcher/test/session.test.ts": {
-        "seconds": 10.8
+        "seconds": 11.7
       },
       "connectors/hub-client/test/r2-transfer.test.ts": {
         "seconds": 0.9
@@ -381,7 +386,7 @@
         "seconds": 4.8
       },
       "connectors/launcher/test/backends/t3.test.ts": {
-        "seconds": 24
+        "seconds": [16.7, 15.1, 17.4, 19.7, 10.6, 11.7]
       },
       "connectors/launcher/test/codex-connector-status.test.ts": {
         "seconds": 3.6

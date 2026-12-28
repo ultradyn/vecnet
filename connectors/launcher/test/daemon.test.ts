@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { SettleUnfinished } from '../src/backend.ts';
+import { LaunchNotStarted, SettleUnfinished } from '../src/backend.ts';
 import type { BackendCapabilities, BackendHealth, PermissionDecision } from '../src/backend.ts';
 import { createHubClient } from '../../hub-client/src/client.ts';
 import type { HubApi } from '../../hub-client/src/ports.ts';
@@ -25,6 +25,9 @@ import type { Harness } from './daemon-harness.ts';
 import type { Delivery } from '../../hub-client/src/wire.ts';
 import { directoryEntry, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 
+/** For what waits for a real git: on a busy Windows machine one push can take longer than the 5 s of until(). */
+const GIT_MS = 20_000;
+
 test('a launch that is nested too deep gets a failed receipt at once, although nothing else wakes the outbox', async t => {
   const h = await harness(t), d = launch(h.clock.now()); let value: unknown = 1; for (let i = 0; i < 1000; i++) value = [value];
   d.message.metadata = { ...d.message.metadata, value }; await settle(); await h.push('delivery', d);
@@ -34,7 +37,7 @@ test('a launch that is nested too deep gets a failed receipt at once, although n
 for (const [which, busy] of [['the first look', 1], ['a later look', 2]] as const) {
   test(`the sender of a delivery that ${which} at the queue sets aside gets its receipt, although nothing else wakes the outbox`, async t => {
     const h = await harness(t); await settle(); h.daemon.crash(); const db = new DatabaseSync(join(h.dir, 'ledger.sqlite')), exec = DatabaseSync.prototype.exec; let left: number = busy;
-    db.exec(`DROP INDEX ingress_state; INSERT INTO ingress VALUES ('dly_torn', '{"state":')`); db.close();
+    db.exec(`DROP INDEX ingress_kind; DROP INDEX ingress_state; INSERT INTO ingress VALUES ('dly_torn', '{"state":')`); db.close();
     // Another process writes, at the opening too.
     DatabaseSync.prototype.exec = function (sql) { if (left > 0 && sql === 'BEGIN IMMEDIATE' && new Error().stack!.includes('setUnreadableAside')) { left--; throw Object.assign(new Error('database is locked'), { errcode: 5 }); } exec.call(this, sql); };
     t.after(() => { DatabaseSync.prototype.exec = exec; }); await h.restart(); await settle();
@@ -1873,8 +1876,8 @@ for (const fault of ['its sender is told', 'it stays queued'] as const) {
     for (const heal of heals) heal();
     h.backend.finishTurn(jobId, 'the summary');
     const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
-    for (let k = 0; k < 40 && !over().length; k++) { h.clock.advance(1000); await settle(5); }
-    await until(() => over().length > 0 && finals(h, stop).length > 0, 'the end and cancel receipt');
+    for (let k = 0; k < 20 && !over().length; k++) { h.clock.advance(1000); await settle(5); } // Less than the 30 s that the launcher gives git.
+    await until(() => over().length > 0 && finals(h, stop).length > 0, 'the end and cancel receipt', GIT_MS);
     const told = fault === 'its sender is told';
     assert.deepEqual(over().map(s => [s.state, (s.output as Record<string, unknown>).ended, (s.output as Record<string, unknown>).pushed]), [told ? ['succeeded', 'idle_wrapup', true] : ['cancelled', undefined, undefined]]);
     assert.deepEqual(finals(h, stop), [told ? 'failed internal_error' : 'processed undefined']);
@@ -1911,3 +1914,750 @@ for (const by of ['a settle', 'a queued cancel'] as const) {
     await until(() => finals(h, by === 'a settle' ? settled : stop).length > 0, 'the receipt'); assert.deepEqual(finals(h, by === 'a settle' ? settled : stop), ['processed undefined']);
   });
 }
+
+for (const how of ['cancel', 'settle'] as const) {
+  test(`a job ended by ${how} while still accepted (never started launching) gets no pending mark`, async t => {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const capsOrig = backend.capabilities.bind(backend);
+    let gate!: () => void, holdCaps = false;
+    const entered = new Promise<void>(r => { gate = r; });
+    let release!: () => void;
+    const wait = new Promise<void>(r => { release = r; });
+    backend.capabilities = async () => {
+      if (!holdCaps) return capsOrig();
+      gate(); await wait; return capsOrig();
+    };
+    const h = await harness(t, { backend });
+    holdCaps = true;
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    await entered;
+    assert.equal(h.inspect(l => l.job(jobId)!.state), 'accepted');
+    await h.push('delivery', control(thread, jobId, how));
+    const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
+    await until(() => h.statuses(jobId).some(s => s.state === wanted), 'ended while accepted');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'accepted job gets no pending mark');
+    assert.equal(h.inspect(l => l.kv('reattach').get(jobId)), undefined);
+    release();
+    await settle(30);
+    assert.equal(h.launches(), 0, 'never launched');
+  });
+
+  test(`a job ended by ${how} while launching keeps its pending mark across empty looks until its session appears and is settled`, async t => {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const launchOrig = backend.launch.bind(backend);
+    let inLaunch!: () => void, releaseLaunch!: () => void;
+    const launchEntered = new Promise<void>(r => { inLaunch = r; });
+    const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+    backend.launch = async (...args) => {
+      inLaunch();
+      await launchRelease;
+      return launchOrig(args[0], args[1]);
+    };
+    const h = await harness(t, { backend });
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    await launchEntered;
+    assert.equal(h.inspect(l => l.job(jobId)!.state), 'launching');
+    await h.push('delivery', control(thread, jobId, how));
+    const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
+    await until(() => h.statuses(jobId).some(s => s.state === wanted), 'ended while launching');
+    // Neither the immediate onEnded wakeup nor a 30s timer tick may clear the mark while launch is running.
+    await tick(h, 30_000, 20);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'mark survives while launch is still running');
+    // Crash before launch returns, then hide the tag on the first look after restart.
+    await h.restart();
+    await tick(h, 30_000, 20);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'a single empty look behind the end must not clear the mark');
+    // Now the late session appears on the backend; the next retry settles it and clears the mark.
+    releaseLaunch();
+    await until(() => backend.sessions().length === 1, 'late session materialized');
+    for (let n = 0; n < 10 && backend.sessions()[0].settles === 0; n++) await tick(h, 30_000, 10);
+    assert.equal(backend.sessions()[0].settles, 1, 'late session settled after restart');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'mark cleared once settled');
+  });
+}
+
+test('a cancel arriving while handle.settle is in flight stops deliver push and ends the job as cancelled', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'launcher-158-'));
+  t.after(() => removeTree(root));
+  const repo = join(root, 'repo'), origin = join(root, 'origin.git');
+  const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...a],
+    { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }).trim();
+  git('init', '-q', '--bare', origin); git('init', '-q', '-b', 'master', repo);
+  git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'base'); git('-C', repo, 'remote', 'add', 'origin', origin);
+  const backend = createFakeBackend({ clock: fakeClock(T0), caps: { backgroundTasks: 'opaque' } });
+  let inSettle!: () => void, releaseSettle!: () => void;
+  const settleStarted = new Promise<void>(r => { inSettle = r; });
+  const settleHold = new Promise<void>(r => { releaseSettle = r; });
+  const origLaunch = backend.launch.bind(backend);
+  backend.launch = async (...a) => {
+    const x = await origLaunch(...a);
+    const origSettle = x.settle.bind(x);
+    x.settle = async m => { inSettle(); await settleHold; return origSettle(m); };
+    return x;
+  };
+  const h = await harness(t, { backend, cfg: { projects: { repo: { repo_root: repo, base_ref: 'master' } },
+    idle: { park_after_ms: '10h', settle_opaque_ms: '1h', settle_observable_ms: '1h', check_every_ms: '60s', deadline_margin_ms: '5m' } } });
+  const { jobId, thread } = await launched(h, { deliver: { push_branch: true } });
+  git('-C', repo, 'branch', 'launch/' + jobId);
+  backend.finishTurn(jobId, 'the result');
+  await until(() => h.replies(thread).length === 1, 'first result');
+  for (let k = 0; k < 65; k++) { h.clock.advance(60_000); await settle(2); if (h.inspect(l => l.job(jobId)!.state === 'settling')) break; }
+  await settleStarted;
+  const stop = control(thread, jobId, 'cancel');
+  await h.push('delivery', stop);
+  await settle(30);
+  releaseSettle();
+  const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+  await until(() => over().length > 0 && finals(h, stop).length > 0, 'terminal status and cancel receipt');
+  assert.deepEqual(over().map(s => s.state), ['cancelled']);
+  assert.deepEqual(finals(h, stop), ['processed undefined']);
+  assert.equal(git('-C', origin, 'for-each-ref', '--format=%(refname:short)'), '', 'branch must not be pushed');
+});
+
+test('a cancel queued in ingress before restart stops reattachAll from launching an accepted job and ends gone, failed-launch, wrapup and deadline jobs as cancelled', async t => {
+  // P2: accepted job with queued cancel in ingress before crash -> reattachAll ends it as cancelled without launching.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    let holdCaps = false, inCaps!: () => void, releaseCaps!: () => void;
+    const capsEntered = new Promise<void>(r => { inCaps = r; }), capsRelease = new Promise<void>(r => { releaseCaps = r; });
+    const origCaps = backend.capabilities.bind(backend);
+    backend.capabilities = async () => { if (holdCaps) { holdCaps = false; inCaps(); await capsRelease; } return origCaps(); };
+    const h = await harness(t, { backend });
+    holdCaps = true;
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d); await capsEntered;
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p2', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.daemon.crash(); releaseCaps();
+    await h.restart();
+    const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    await until(() => over().length > 0 && finals(h, c).length > 0, 'P2 cancelled');
+    assert.equal(backend.sessions().length, 0, 'P2: accepted job must not be launched');
+    assert.deepEqual(over().map(s => s.state), ['cancelled']);
+    assert.deepEqual(finals(h, c), ['processed undefined']);
+  }
+
+  // F1c: accepted job in startJob capabilities() with queued cancel -> startLaunch does not launch.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    let holdCaps = false, inCaps!: () => void, releaseCaps!: () => void;
+    const capsEntered = new Promise<void>(r => { inCaps = r; }), capsRelease = new Promise<void>(r => { releaseCaps = r; });
+    const origCaps = backend.capabilities.bind(backend);
+    backend.capabilities = async () => { if (holdCaps) { holdCaps = false; inCaps(); await capsRelease; } return origCaps(); };
+    const h = await harness(t, { backend });
+    holdCaps = true;
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d); await capsEntered;
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-f1c', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    releaseCaps(); await settle(60);
+    assert.equal(h.launches(), 0, 'F1c: startLaunch must not launch when cancel is queued in ingress');
+  }
+
+  // P3: session gone on restart with queued cancel in ingress -> lost() ends as cancelled.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const h = await harness(t, { backend });
+    const { jobId, thread } = await launched(h);
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p3', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.daemon.crash(); backend.lose(jobId);
+    await h.restart();
+    const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    await until(() => over().length > 0 && finals(h, c).length > 0, 'P3 cancelled');
+    assert.deepEqual(over().map(s => s.state), ['cancelled']);
+    assert.deepEqual(finals(h, c), ['processed undefined']);
+  }
+
+  // F1b: failed-launch recovery on restart with queued cancel in ingress -> ends as cancelled, not failed.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    let findMode: 'throw' | 'null' = 'throw';
+    backend.launch = async () => { throw new Error('boom'); };
+    backend.findByTag = async () => { if (findMode === 'throw') throw new Error('away'); return null; };
+    const h = await harness(t, { backend });
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    for (let k = 0; k < 40 && !h.inspect(l => l.job(jobId)?.reattachPending); k++) { h.clock.advance(2_000); await settle(5); }
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-f1b', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.daemon.crash(); findMode = 'null';
+    await h.restart();
+    const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    await until(() => over().length > 0 && finals(h, c).length > 0, 'F1b cancelled');
+    assert.deepEqual(over().map(s => s.state), ['cancelled']);
+    assert.deepEqual(finals(h, c), ['processed undefined']);
+  }
+
+  // P4: unsure wrapup on restart with queued cancel in ingress -> wrapupAgain sends nothing, job ends as cancelled.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const h = await harness(t, { backend, cfg: { idle: { park_after_ms: '10h', settle_opaque_ms: '1h', settle_observable_ms: '1h', check_every_ms: '60s', deadline_margin_ms: '5m' } } });
+    const { jobId, thread } = await launched(h, { idle: { wrapup_turn: true } });
+    backend.finishTurn(jobId, 'the result');
+    await until(() => h.replies(thread).length === 1, 'first result');
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => {
+      l.kv(`lane:${jobId}`).set('wrapup', JSON.stringify({ state: 'sent', extra: { quiescence: 'assumed' } }));
+      l.admit({ deliveryId: c.delivery_id, cursor: 'c-p4', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() });
+    });
+    h.daemon.crash();
+    await h.restart();
+    const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    await until(() => over().length > 0 && finals(h, c).length > 0, 'P4 cancelled');
+    assert.equal(backend.sessions()[0].sent.length, 0, 'P4: wrapup prompt must not be sent');
+    assert.deepEqual(over().map(s => s.state), ['cancelled']);
+  }
+
+  // P7: unattached job at deadline on restart with queued cancel in ingress -> endUnattached ends as cancelled.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const h = await harness(t, { backend, cfg: { idle: { park_after_ms: '10h', settle_opaque_ms: '10h', settle_observable_ms: '10h', check_every_ms: '60s', deadline_margin_ms: '5m' } } });
+    const { jobId, thread } = await launched(h);
+    const c = control(thread, jobId, 'cancel');
+    const deadline = h.inspect(l => l.job(jobId)!.deadlineAt);
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p7', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.daemon.crash(); backend.failReattach(100);
+    h.clock.advance(deadline - h.clock.now() - 30_000);
+    await h.restart();
+    const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    await until(() => over().length > 0 && finals(h, c).length > 0, 'P7 cancelled');
+    assert.deepEqual(over().map(s => s.state), ['cancelled']);
+    assert.deepEqual(finals(h, c), ['processed undefined']);
+  }
+});
+
+test('a cancel queued in ingress stops flush and wrapupAgain from sending another prompt', async t => {
+  // P5: buffered input does not flush when a cancel is queued in ingress.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const h = await harness(t, { backend });
+    const { jobId, thread } = await launched(h);
+    const m = message(thread, REQUESTER, 'follow up'); m.message.priority = 'wake_idle';
+    await h.push('delivery', m);
+    await until(() => h.inspect(l => l.inputs(jobId, ['buffered']).length === 1), 'buffered');
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p5', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    backend.finishTurn(jobId, 'turn 1 done');
+    await until(() => h.replies(thread).length === 1, 'turn 1 reply');
+    await settle(40);
+    assert.equal(backend.sessions()[0].sent.length, 0, 'P5: buffered input must not be sent while cancel is queued');
+  }
+
+  // P9: unsure wrap-up prompt is not resent by reconcile while a cancel is queued in ingress.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    let failSend = true;
+    const origLaunch = backend.launch.bind(backend);
+    backend.launch = async (...a) => {
+      const x = await origLaunch(...a), origSend = x.send.bind(x);
+      x.send = async (inp, mode) => { if (failSend && inp.items.some(i => i.deliveryId.startsWith('vl-wrapup'))) { failSend = false; throw new Error('network lost'); } return origSend(inp, mode); };
+      return x;
+    };
+    const h = await harness(t, { backend, cfg: { idle: { park_after_ms: '10h', settle_opaque_ms: '1h', settle_observable_ms: '1h', check_every_ms: '60s', deadline_margin_ms: '5m' } } });
+    const { jobId, thread } = await launched(h, { idle: { wrapup_turn: true } });
+    backend.finishTurn(jobId, 'the result');
+    await until(() => h.replies(thread).length === 1, 'first result');
+    for (let k = 0; k < 61 && failSend; k++) { h.clock.advance(60_000); await settle(3); }
+    assert.equal(failSend, false, 'first sendWrapup failed');
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p9', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.clock.advance(5_000); await settle(40);
+    assert.equal(backend.sessions()[0].sent.length, 0, 'P9: wrapup prompt must not be resent while cancel is queued');
+  }
+});
+
+test('an accepted launch skipped for a queued cancel still launches if that cancel write fails and is refused', async t => {
+  const h = await harness(t);
+  const bot = 'peer_01JD3Q2K8M4N6P8R0T2V4X6Z8H';
+  h.hub.setPeers([
+    directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' }),
+    directoryEntry({ peer_id: REQUESTER, name: 'requester', kind: 'session' }),
+    directoryEntry({ peer_id: OPERATOR, name: 'operator', kind: 'operator' }),
+    directoryEntry({ peer_id: bot, name: 'new bot', kind: 'session' }),
+  ]);
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+  d.message.sender = bot;
+  h.hub.failNext('/v1/peers', 503);
+  await h.push('delivery', d);
+  await until(() => h.log.entries.some(e => e.msg === 'launch waits for the peer directory' && e.meta!.jobId === jobId), 'the wait');
+  const cancel = message(thread, bot, 'cancelled');
+  cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: jobId, sequence: 1, state: 'cancelled' };
+  const heal = failWrites(h, 'INSERT ON kv', "NEW.key = 'cancel'");
+  await h.push('delivery', cancel);
+  h.clock.advance(1000);
+  await until(() => finals(h, cancel).length > 0, 'cancel refused');
+  assert.deepEqual(finals(h, cancel), ['failed internal_error']);
+  assert.equal(h.launches(), 0, 'startLaunch must skip while cancel is queued');
+  heal();
+  // Because the cancel was refused, retryPending must pick up the accepted job and launch it.
+  for (let k = 0; k < 2 && !h.statuses(jobId).some(s => s.state === 'running'); k++) { h.clock.advance(30_000); await settle(10); }
+  await until(() => h.statuses(jobId).some(s => s.state === 'running'), 'accepted job launched after refused cancel');
+  assert.equal(h.launches(), 1);
+});
+
+test('a queued cancel committed in finishEnd gets a processed receipt even if lane.cancel kv write later fails, while an uncommitted cancel gets failed and nothing acts on it later', async t => {
+  // 1. Committed cancel end (hits SettleUnfinished) -> cancel kv was persisted in same tx -> dispatcher answers processed, job ends cancelled.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const h = await harness(t, { backend });
+    const { jobId, thread } = await launched(h);
+    backend.finishTurn(jobId, 'done');
+    await until(() => h.replies(thread).length === 1, 'turn 1');
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-f5-ok', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.daemon.crash();
+    let failSettle = true, heal: (() => void) | undefined;
+    const origReattach = backend.reattach.bind(backend);
+    backend.reattach = async (...a) => {
+      const res = await origReattach(...a);
+      if (res.found !== 'none') {
+        const origS = res.handle.settle.bind(res.handle);
+        res.handle.settle = async m => {
+          if (failSettle) { failSettle = false; heal = failWrites(h, 'INSERT ON kv', "NEW.key = 'cancel'"); throw new SettleUnfinished('lost'); }
+          return origS(m);
+        };
+      }
+      return res;
+    };
+    await h.restart({ backends: new Map([['fake', backend]]) });
+    await until(() => finals(h, c).length > 0, 'cancel receipt');
+    heal?.();
+    h.clock.advance(5_000);
+    await until(() => h.statuses(jobId).some(s => ['succeeded', 'failed', 'cancelled'].includes(s.state)), 'terminal');
+    assert.deepEqual(finals(h, c), ['processed undefined']);
+    assert.deepEqual(h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state)).map(s => s.state), ['cancelled']);
+  }
+  // 2. Uncommitted cancel end (kv key='cancel' fails during finishEnd tx and lane.cancel) -> failed receipt, and nothing cancels the job later once ledger heals.
+  {
+    const backend = createFakeBackend({ clock: fakeClock(T0) });
+    const h = await harness(t, { backend });
+    const { jobId, thread } = await launched(h);
+    backend.finishTurn(jobId, 'done');
+    await until(() => h.replies(thread).length === 1, 'turn 1');
+    const c = control(thread, jobId, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-f5-fail', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+    h.daemon.crash();
+    const heal = failWrites(h, 'INSERT ON kv', "NEW.key = 'cancel'");
+    await h.restart({ backends: new Map([['fake', backend]]) });
+    await until(() => finals(h, c).length > 0, 'cancel failed receipt');
+    assert.deepEqual(finals(h, c), ['failed internal_error']);
+    heal();
+    for (let k = 0; k < 5; k++) { h.clock.advance(5_000); await settle(20); }
+    assert.equal(h.inspect(l => l.job(jobId)!.state), 'running', 'refused cancel must not cancel job later');
+    assert.equal(h.statuses(jobId).some(s => s.state === 'cancelled'), false);
+    assert.equal(backend.sessions()[0].settles, 0);
+  }
+});
+
+test('reattachAll re-reads each job before reattach so a job ended during an earlier reattach is not processed with a stale snapshot', async t => {
+  // 1. Launching job ended by noAnswer while an earlier job reattaches: keeps reattachPending=true and never gets a second terminal outcome.
+  {
+    const b1 = createFakeBackend({ clock: fakeClock(T0) }), b2 = createFakeBackend({ clock: fakeClock(T0) });
+    Object.defineProperty(b1, 'id', { value: 'b1' }); Object.defineProperty(b2, 'id', { value: 'b2' });
+    let holdB1Reattach!: () => void, b1InReattach!: () => void;
+    const b1Entered = new Promise<void>(r => { b1InReattach = r; }), b1Wait = new Promise<void>(r => { holdB1Reattach = r; });
+    let holdB2Check = false, releaseB2Check!: () => void, b2CheckEntered!: () => void;
+    const b2CheckIn = new Promise<void>(r => { b2CheckEntered = r; }), b2CheckWait = new Promise<void>(r => { releaseB2Check = r; });
+    const origB2Health = b2.health.bind(b2);
+    b2.health = async () => { if (holdB2Check) { b2CheckEntered(); await b2CheckWait; } return origB2Health(); };
+
+    const h = await harness(t, { cfg: {
+      backends: [{ id: 'b1', module: 'unused', config: {} }, { id: 'b2', module: 'unused', config: {} }],
+      policies: { default: { backends: ['b1', 'b2'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 4, max_open_sessions: 4, launches_per_hour: 30 } },
+    } });
+    await h.restart({ backends: new Map([['b1', b1], ['b2', b2]]) });
+    const d1 = launch(h.clock.now(), { backend: 'b1' }), j1 = d1.message.metadata['vecnet.job_id'] as string;
+    await h.push('delivery', d1); await until(() => h.statuses(j1).some(s => s.state === 'running'), 'j1 running');
+
+    let b2LaunchEntered!: () => void, releaseB2Launch!: () => void;
+    const b2In = new Promise<void>(r => { b2LaunchEntered = r; }), b2Rel = new Promise<void>(r => { releaseB2Launch = r; });
+    t.after(() => { releaseB2Launch(); releaseB2Check(); holdB1Reattach(); });
+    const origB2Launch = b2.launch.bind(b2);
+    b2.launch = async (...a) => { b2LaunchEntered(); await b2Rel; return origB2Launch(...a); };
+    const d2 = launch(h.clock.now() + 10_000, { backend: 'b2' }), j2 = d2.message.metadata['vecnet.job_id'] as string, th2 = d2.message.thread_id;
+    await h.push('delivery', d2); await b2In;
+    const c2 = control(th2, j2, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c2.delivery_id, cursor: 'c-f6', threadId: th2, messageId: c2.message.message_id, sender: REQUESTER, delivery: c2, receivedAt: h.clock.now() }));
+    h.daemon.crash();
+
+    holdB2Check = true;
+    const origB1Reattach = b1.reattach.bind(b1);
+    b1.reattach = async (...a) => { b1InReattach(); await b1Wait; return origB1Reattach(...a); };
+    b2.findByTag = async () => null;
+    const restarting = h.restart({ backends: new Map([['b1', b1], ['b2', b2]]) });
+    await b2CheckIn; h.clock.advance(11_000);
+    await b1Entered;
+    await until(() => h.inspect(l => l.job(j2)!.state === 'ended' && l.job(j2)!.reattachPending === true), 'noAnswer ended j2');
+    holdB2Check = false; releaseB2Check(); await settle(20);
+    holdB1Reattach(); await restarting; await settle(40);
+    const j2After = h.inspect(l => l.job(j2)!);
+    assert.equal(j2After.state, 'ended');
+    assert.equal(j2After.terminal, 'cancelled');
+    assert.equal(j2After.reattachPending, true);
+  }
+  // 2. Accepted job ended by noAnswer while an earlier job reattaches: skipped without calling startLaunch or findByTag.
+  {
+    const b1 = createFakeBackend({ clock: fakeClock(T0) }), b2 = createFakeBackend({ clock: fakeClock(T0) });
+    Object.defineProperty(b1, 'id', { value: 'b1' }); Object.defineProperty(b2, 'id', { value: 'b2' });
+    let holdB1Reattach!: () => void, b1InReattach!: () => void;
+    const b1Entered = new Promise<void>(r => { b1InReattach = r; }), b1Wait = new Promise<void>(r => { holdB1Reattach = r; });
+    let holdB2Check = false, releaseB2Check!: () => void, b2CheckEntered!: () => void;
+    const b2CheckIn = new Promise<void>(r => { b2CheckEntered = r; }), b2CheckWait = new Promise<void>(r => { releaseB2Check = r; });
+    const origB2Health = b2.health.bind(b2);
+    b2.health = async () => { if (holdB2Check) { b2CheckEntered(); await b2CheckWait; } return origB2Health(); };
+
+    const h = await harness(t, { cfg: {
+      backends: [{ id: 'b1', module: 'unused', config: {} }, { id: 'b2', module: 'unused', config: {} }],
+      policies: { default: { backends: ['b1', 'b2'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 4, max_open_sessions: 4, launches_per_hour: 30 } },
+    } });
+    await h.restart({ backends: new Map([['b1', b1], ['b2', b2]]) });
+    const d1 = launch(h.clock.now(), { backend: 'b1' }), j1 = d1.message.metadata['vecnet.job_id'] as string;
+    await h.push('delivery', d1); await until(() => h.statuses(j1).some(s => s.state === 'running'), 'j1 running');
+
+    let b2CapsEntered!: () => void, releaseB2Caps!: () => void, holdB2Caps = true;
+    const b2In = new Promise<void>(r => { b2CapsEntered = r; }), b2Rel = new Promise<void>(r => { releaseB2Caps = r; });
+    t.after(() => { releaseB2Caps(); releaseB2Check(); holdB1Reattach(); });
+    const origB2Caps = b2.capabilities.bind(b2);
+    b2.capabilities = async () => { if (holdB2Caps) { holdB2Caps = false; b2CapsEntered(); await b2Rel; } return origB2Caps(); };
+    const d2 = launch(h.clock.now() + 10_000, { backend: 'b2' }), j2 = d2.message.metadata['vecnet.job_id'] as string, th2 = d2.message.thread_id;
+    await h.push('delivery', d2); await b2In;
+    assert.equal(h.inspect(l => l.job(j2)!.state), 'accepted');
+    const c2 = control(th2, j2, 'cancel');
+    h.inspect(l => l.admit({ deliveryId: c2.delivery_id, cursor: 'c-f6-acc', threadId: th2, messageId: c2.message.message_id, sender: REQUESTER, delivery: c2, receivedAt: h.clock.now() }));
+    h.daemon.crash();
+
+    holdB2Check = true;
+    let b2Lookups = 0;
+    const origB1Reattach = b1.reattach.bind(b1);
+    b1.reattach = async (...a) => { b1InReattach(); await b1Wait; return origB1Reattach(...a); };
+    b2.findByTag = async () => { b2Lookups++; return null; };
+    b2.launch = async () => { b2Lookups++; throw new Error('must not launch'); };
+    const restarting = h.restart({ backends: new Map([['b1', b1], ['b2', b2]]) });
+    await b2CheckIn; h.clock.advance(11_000);
+    await b1Entered;
+    await until(() => h.inspect(l => l.job(j2)!.state === 'ended' && l.job(j2)!.reattachPending === false), 'noAnswer ended accepted j2');
+    holdB2Check = false; releaseB2Check(); await settle(20);
+    holdB1Reattach(); await restarting; await settle(40);
+    assert.equal(b2Lookups, 0, 'ended accepted job with no pending mark must not be looked up or launched');
+    assert.equal(h.inspect(l => l.job(j2)!.reattachPending), false);
+  }
+});
+
+test('deliver cancel handling: aborts before git push, lets an already-running git push finish truthfully, and detects an already-landed branch after a crash', { skip: process.platform === 'win32' && 'POSIX PATH wrapper fixture' }, async t => {
+  const realGit = execFileSync(process.platform === 'win32' ? 'where' : 'which', ['git'], { encoding: 'utf8' }).trim().split(/\r?\n/)[0];
+  const makeGitFixture = (name: string, wrapperBody: string) => {
+    const dir = mkdtempSync(join(tmpdir(), `launcher-p4-${name}-`));
+    t.after(() => removeTree(dir));
+    const repo = join(dir, 'repo'), origin = join(dir, 'origin.git'), binDir = join(dir, 'bin'), hooks = join(dir, 'hooks');
+    mkdirSync(repo); mkdirSync(binDir); mkdirSync(hooks);
+    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
+    const git = (...a: string[]) => execFileSync(realGit, ['-c', 'commit.gpgsign=false', ...a], { encoding: 'utf8', env }).trim();
+    git('init', '-q', '--bare', origin);
+    git('init', '-q', '-b', 'master', repo);
+    writeFileSync(join(repo, 'base.txt'), 'base\n');
+    git('-C', repo, 'add', 'base.txt');
+    git('-C', repo, 'commit', '-q', '-m', 'base');
+    git('-C', repo, 'remote', 'add', 'origin', origin);
+    writeFileSync(join(binDir, 'git'), wrapperBody.replaceAll('__HOOKS__', JSON.stringify(hooks)).replaceAll('__REAL_GIT__', JSON.stringify(realGit)), { mode: 0o755 });
+    return { dir, repo, origin, binDir, hooks, git };
+  };
+  const makeBackend = (repo: string) => {
+    const backend = createFakeBackend({ clock: fakeClock(T0), caps: { backgroundTasks: 'opaque' } });
+    const origLaunch = backend.launch.bind(backend);
+    backend.launch = async (spec, hks, sig) => {
+      const handle = await origLaunch(spec, hks, sig);
+      handle.ref.extra = { ...(handle.ref.extra ?? {}), workspace: repo, branch: spec.branch };
+      const origSettle = handle.settle.bind(handle);
+      handle.settle = async m => ({ ...(await origSettle(m)), branch: spec.branch });
+      return handle;
+    };
+    return backend;
+  };
+  const commitBranch = (git: (...a: string[]) => string, repo: string, jobId: string) => {
+    git('-C', repo, 'checkout', '-q', '-b', `launch/${jobId}`);
+    writeFileSync(join(repo, 'work.txt'), `work-${jobId}\n`);
+    git('-C', repo, 'add', 'work.txt');
+    git('-C', repo, 'commit', '-q', '-m', 'work');
+    const sha = git('-C', repo, 'rev-parse', 'HEAD');
+    git('-C', repo, 'checkout', '-q', 'master');
+    return sha;
+  };
+
+  // 1. Cancel admitted during deliver() git remote get-url aborts before git push and ends as cancelled.
+  {
+    const fx = makeGitFixture('remote', `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2), hooks = __HOOKS__;
+if (args.includes('remote') && args.includes('get-url')) {
+  writeFileSync(join(hooks, 'entered-remote'), '1');
+  const end = Date.now() + 8000;
+  while (!existsSync(join(hooks, 'release-remote')) && Date.now() < end) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+  }
+}
+const r = spawnSync(__REAL_GIT__, args, { stdio: 'inherit' });
+process.exit(r.status ?? 1);
+`);
+    const origPath = process.env.PATH;
+    process.env.PATH = `${fx.binDir}:${origPath}`;
+    try {
+      const backend = makeBackend(fx.repo);
+      const h = await harness(t, { backend, cfg: { projects: { repo: { repo_root: fx.repo, base_ref: 'master' } } } });
+      const { jobId, thread } = await launched(h, { deliver: { push_branch: true } });
+      commitBranch(fx.git, fx.repo, jobId);
+      h.inspect(l => l.updateJob(jobId, { workspace: fx.repo, branch: `launch/${jobId}` }));
+      backend.finishTurn(jobId, 'done');
+      await until(() => h.replies(thread).length === 1, 'turn 1');
+      void h.push('delivery', control(thread, jobId, 'settle'));
+      await until(() => existsSync(join(fx.hooks, 'entered-remote')), 'deliver inside git remote get-url', GIT_MS);
+      await h.push('delivery', control(thread, jobId, 'cancel'));
+      await until(() => h.inspect(l => l.job(jobId)?.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'ended', GIT_MS);
+      const pushedRefs = fx.git('-C', fx.origin, 'for-each-ref', '--format=%(refname:short)').split('\n').filter(Boolean);
+      const terminal = h.statuses(jobId).find(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+      assert.deepEqual(pushedRefs, [], 'git push must not run behind admitted cancel');
+      assert.equal(terminal?.state, 'cancelled');
+    } finally { process.env.PATH = origPath; }
+  }
+
+  // 2. Cancel arriving AFTER git push has already started does not interrupt git push and reports succeeded with pushed: true.
+  {
+    const fx = makeGitFixture('push', `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2), hooks = __HOOKS__;
+if (args.includes('push')) {
+  writeFileSync(join(hooks, 'entered-push'), '1');
+  const end = Date.now() + 8000;
+  while (!existsSync(join(hooks, 'release-push')) && Date.now() < end) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+  }
+}
+const r = spawnSync(__REAL_GIT__, args, { stdio: 'inherit' });
+process.exit(r.status ?? 1);
+`);
+    const origPath = process.env.PATH;
+    process.env.PATH = `${fx.binDir}:${origPath}`;
+    try {
+      const backend = makeBackend(fx.repo);
+      const h = await harness(t, { backend, cfg: { projects: { repo: { repo_root: fx.repo, base_ref: 'master' } } } });
+      const { jobId, thread } = await launched(h, { deliver: { push_branch: true } });
+      commitBranch(fx.git, fx.repo, jobId);
+      h.inspect(l => l.updateJob(jobId, { workspace: fx.repo, branch: `launch/${jobId}` }));
+      backend.finishTurn(jobId, 'done');
+      await until(() => h.replies(thread).length === 1, 'turn 1');
+      void h.push('delivery', control(thread, jobId, 'settle'));
+      await until(() => existsSync(join(fx.hooks, 'entered-push')), 'deliver inside git push', GIT_MS);
+      await h.push('delivery', control(thread, jobId, 'cancel'));
+      await settle(40);
+      writeFileSync(join(fx.hooks, 'release-push'), '1');
+      await until(() => h.inspect(l => l.job(jobId)?.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'ended', GIT_MS);
+      const pushedRefs = fx.git('-C', fx.origin, 'for-each-ref', '--format=%(refname:short)').split('\n').filter(Boolean);
+      const terminal = h.statuses(jobId).find(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+      assert.deepEqual(pushedRefs, [`launch/${jobId}`], 'already-running git push completes');
+      assert.equal(terminal?.state, 'succeeded');
+      assert.equal((terminal?.output as Record<string, unknown>)?.pushed, true);
+    } finally { process.env.PATH = origPath; }
+  }
+
+  // 3. Crash inside deliver() after branch landed at origin with the job's head: restarted launcher reports pushed: true even with a queued cancel.
+  {
+    const fx = makeGitFixture('crash', `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2), hooks = __HOOKS__;
+const r = spawnSync(__REAL_GIT__, args, { stdio: 'inherit' });
+if (args.includes('push') && r.status === 0) {
+  writeFileSync(join(hooks, 'pushed-ok'), '1');
+  const end = Date.now() + 8000;
+  while (!existsSync(join(hooks, 'release-after-push')) && Date.now() < end) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+  }
+}
+process.exit(r.status ?? 1);
+`);
+    const origPath = process.env.PATH;
+    process.env.PATH = `${fx.binDir}:${origPath}`;
+    try {
+      const backend = makeBackend(fx.repo);
+      const h = await harness(t, { backend, cfg: { projects: { repo: { repo_root: fx.repo, base_ref: 'master' } } } });
+      const { jobId, thread } = await launched(h, { deliver: { push_branch: true } });
+      const headSha = commitBranch(fx.git, fx.repo, jobId);
+      h.inspect(l => l.updateJob(jobId, { workspace: fx.repo, branch: `launch/${jobId}` }));
+      backend.finishTurn(jobId, 'done');
+      await until(() => h.replies(thread).length === 1, 'turn 1');
+      void h.push('delivery', control(thread, jobId, 'settle'));
+      await until(() => existsSync(join(fx.hooks, 'pushed-ok')), 'git push landed on origin before crash', GIT_MS);
+      const c = control(thread, jobId, 'cancel');
+      h.inspect(l => l.admit({ deliveryId: c.delivery_id, cursor: 'c-p4-crash', threadId: thread, messageId: c.message.message_id, sender: REQUESTER, delivery: c, receivedAt: h.clock.now() }));
+      h.daemon.crash();
+      writeFileSync(join(fx.hooks, 'release-after-push'), '1');
+      await settle(40);
+      await h.restart({ backends: new Map([['fake', backend]]) });
+      await until(() => h.inspect(l => l.job(jobId)?.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'ended after restart', GIT_MS);
+      const terminal = h.statuses(jobId).find(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+      assert.equal(fx.git('-C', fx.origin, 'rev-parse', `refs/heads/launch/${jobId}`), headSha);
+      assert.equal(terminal?.state, 'succeeded', 'must not falsely cancel or say pushed:false when branch is at remote with job head');
+      assert.equal((terminal?.output as Record<string, unknown>)?.pushed, true);
+    } finally { process.env.PATH = origPath; }
+  }
+});
+
+test('expire at deadline on an accepted never-started job sets no pending mark', async t => {
+  const backend = createFakeBackend({ clock: fakeClock(T0) });
+  let releaseCaps!: () => void, capsHeld!: () => void, calls = 0;
+  const inCaps = new Promise<void>(r => { capsHeld = r; }), capsWait = new Promise<void>(r => { releaseCaps = r; });
+  t.after(() => releaseCaps());
+  const origCaps = backend.capabilities.bind(backend);
+  backend.capabilities = async () => { if (++calls === 2) { capsHeld(); await capsWait; } return origCaps(); };
+  const h = await harness(t, { backend });
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string;
+  await h.push('delivery', d); await inCaps;
+  assert.equal(h.inspect(l => l.job(jobId)!.state), 'accepted');
+  const deadline = h.inspect(l => l.job(jobId)!.deadlineAt);
+  h.clock.advance(deadline - h.clock.now() - 10_000); await settle(30);
+  h.clock.advance(25_000);
+  await until(() => h.statuses(jobId).some(s => s.state === 'failed'), 'deadline failed');
+  const jobAfter = h.inspect(l => l.job(jobId)!);
+  assert.equal(jobAfter.terminal, 'failed');
+  assert.equal(jobAfter.reattachPending, false, 'never-started accepted job must not set reattachPending at deadline');
+  assert.equal(h.inspect(l => l.kv('reattach').get(jobId)), undefined);
+});
+
+/** Admits a delivery as the stream does, for a launcher that is not running or whose dispatcher is busy. */
+function admit(h: Harness, d: Delivery): void {
+  h.inspect(l => l.admit({ deliveryId: d.delivery_id, cursor: `c-${d.delivery_id}`, threadId: d.message.thread_id, messageId: d.message.message_id, sender: d.message.sender, delivery: d, receivedAt: h.clock.now() }));
+}
+const ends = (h: Harness, jobId: string) => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+/** Lets the retries of the lane run until the job has ended and everything is posted. The clock goes on slowly, because a retry can
+ * come behind a slow git, and the launcher gives git 30 s of that clock. */
+async function untilEnded(h: Harness, jobId: string): Promise<void> {
+  const end = Date.now() + GIT_MS;
+  for (let i = 0; Date.now() < end && h.inspect(l => l.job(jobId)!.state !== 'ended'); i++) { h.clock.advance(1000); await settle(i < 5 ? 30 : 250); }
+  await until(() => h.inspect(l => l.job(jobId)!.state === 'ended' && l.pendingOutbox(10, 1e15).length === 0), 'the end of the job');
+}
+
+for (const how of ['the launcher dies', 'the ledger refuses the end once'] as const) {
+  test(`a job whose branch is pushed ends as pushed although a cancel comes before its end is recorded and ${how}`, async t => {
+    const h = await harness(t), { jobId, thread } = await launched(h, { deliver: { push_branch: true } });
+    h.backend.finishTurn(jobId, 'done'); await until(() => h.replies(thread).length === 1, 'the reply');
+    h.daemon.crash();
+    // What the lane has stored once git push is through.
+    h.inspect(l => {
+      l.updateJob(jobId, { state: 'settling', branch: `launch/${jobId}` });
+      l.kv(`lane:${jobId}`).set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {}, pushed: true, result: { branch: `launch/${jobId}`, workspaceKept: true } }));
+    });
+    const cancel = control(thread, jobId, 'cancel'); let heal = () => {};
+    if (how === 'the launcher dies') admit(h, cancel);
+    else heal = failWrites(h, 'INSERT ON outbox', `NEW.kind = 'send' AND NEW.tag = '${jobId}'`);
+    await h.restart();
+    if (how !== 'the launcher dies') { await settle(); await h.push('delivery', cancel); await settle(); heal(); }
+    await untilEnded(h, jobId);
+    assert.deepEqual(ends(h, jobId).map(s => [s.state, (s.output as Record<string, unknown>).pushed]), [['succeeded', true]]);
+    assert.deepEqual(finals(h, cancel), ['processed undefined']);
+  });
+}
+
+test('a settle whose cancel ahead of it was refused is not answered before the job has ended, and ends it', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h), first = control(thread, jobId, 'settle'), cancel = control(thread, jobId, 'cancel');
+  h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply'); h.daemon.crash(); admit(h, first); admit(h, cancel);
+  const heal = [failWrites(h, 'INSERT ON kv', "NEW.key = 'cancel'"), failWrites(h, 'UPDATE ON jobs', "json_extract(NEW.data, '$.state') = 'settling'")];
+  await h.restart(); await until(() => finals(h, cancel).length > 0, 'the answer to the cancel'); await settle();
+  assert.deepEqual([finals(h, first), finals(h, cancel)], [[], ['failed internal_error']]); assert.equal(h.inspect(l => l.job(jobId)!.state), 'running');
+  for (const fn of heal) fn(); await untilEnded(h, jobId);
+  assert.deepEqual(ends(h, jobId).map(s => [s.state, (s.output as Record<string, unknown>).ended]), [['succeeded', 'settled']]); assert.deepEqual(finals(h, first), ['processed undefined']);
+});
+
+for (const waits of ['nothing', 'a settle', 'a cancel'] as const) {
+  test(`a launch that started nothing ends its job at once with the reason, without a search, while ${waits} waits`, async t => {
+    const h = await harness(t), refusal = 'The command with its quoting is too long for the batch file bridge.cmd.'; let looks = 0, enter!: () => void, refuse!: () => void;
+    const entered = new Promise<void>(r => { enter = r; }), refused = new Promise<void>(r => { refuse = r; }), find = h.backend.findByTag.bind(h.backend);
+    h.backend.findByTag = async tag => { looks++; return find(tag); };
+    h.backend.launch = async (_spec, hooks) => { hooks.onPromptDispatched?.(); enter(); await refused; throw new LaunchNotStarted(refusal); };
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id; await h.push('delivery', d); await entered;
+    const other = control(thread, jobId, waits === 'a cancel' ? 'cancel' : 'settle');
+    if (waits === 'a settle') { await h.push('delivery', other); await settle(); assert.equal(ends(h, jobId).length, 0); }
+    if (waits === 'a cancel') admit(h, other);
+    refuse(); await until(() => ends(h, jobId).length > 0, 'the end of the job'); await until(() => h.inspect(l => l.pendingOutbox(9, 1e15).length === 0), 'the posts');
+    const [end] = ends(h, jobId), output = end.output as Record<string, unknown>;
+    assert.deepEqual([end.state, output.error, output.reason], waits === 'a cancel' ? ['cancelled', undefined, undefined] : ['failed', 'backend_error', refusal]);
+    if (waits !== 'nothing') assert.deepEqual(finals(h, other), ['processed undefined']);
+    h.inspect(l => { assert.equal(l.kv('launch-failure').get(jobId), undefined); assert.equal(l.job(jobId)!.reattachPending, false); assert.deepEqual(l.kv(`lane:${jobId}`).keys().filter(k => k === 'ending' || k === 'cancel'), []); });
+    h.clock.advance(60_000); await settle(); assert.equal(looks, 0); assert.equal(ends(h, jobId).length, 1);
+  });
+}
+
+/** A launch whose first turn ends before launch() returns, and a message that comes meanwhile. As with T3, no "turn started" is reported. */
+async function messageDuringLaunch(t: TestContext, o: { restart?: boolean; mute?: boolean } = {}) {
+  const h = await harness(t), start = h.backend.launch.bind(h.backend), again = h.backend.reattach.bind(h.backend), late = { ms: 0 }; let enter!: () => void, go!: () => void;
+  const entered = new Promise<void>(r => { enter = r; }), released = new Promise<void>(r => { go = r; });
+  const quiet = (handle: Awaited<ReturnType<typeof start>>) => {
+    const turns = handle.turns.bind(handle);
+    handle.turns = async function* (after, signal) {
+      if (o.mute) { await new Promise<void>(r => signal?.addEventListener('abort', () => r(), { once: true })); return; }
+      for await (const x of turns(after, signal)) { if (x.event.type === 'turn_started') continue; if (late.ms) await h.clock.sleep(late.ms, signal).catch(() => {}); if (signal?.aborted) return; yield x; }
+    };
+    return handle;
+  };
+  h.backend.launch = async (spec, hooks, signal) => { const handle = quiet(await start(spec, hooks, signal)); h.backend.finishTurn(spec.jobId, 'the first result'); enter(); await released; if (o.restart) await new Promise(() => {}); return handle; };
+  h.backend.reattach = async (...args) => { const r = await again(...args); if (r.found !== 'none') quiet(r.handle); return r; };
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id; await h.push('delivery', d); await entered;
+  const next = message(thread, REQUESTER, 'the second task'); await h.push('delivery', next); await settle(); go(); if (o.restart) await h.restart();
+  return { h, d, jobId, thread, next, late };
+}
+for (const restart of [false, true]) {
+  test(`a message that waits during the launch gets a turn of its own when the first turn ended before launch() returned${restart ? ' and the launcher died there' : ''}`, async t => {
+    const { h, d, jobId, thread, next, late } = await messageDuringLaunch(t, { restart }), sent = () => h.backend.sessions()[0].sent.length;
+    await until(() => h.replies(thread).length === 1 && sent() === 1, 'the first reply and the second prompt'); await settle();
+    assert.deepEqual(h.replies(thread)[0].metadata!['launch.consumed'], [d.message.message_id]); assert.deepEqual(finals(h, next), []);
+    late.ms = 3000; h.backend.finishTurn(jobId, 'the second result'); await h.push('delivery', control(thread, jobId, 'settle')); await untilEnded(h, jobId);
+    assert.deepEqual(h.replies(thread).map(r => [r.content.text, r.metadata!['launch.consumed']]), [['the first result', [d.message.message_id]], ['the second result', [next.message.message_id]]]);
+    assert.deepEqual(finals(h, next), ['processed undefined']);
+  });
+}
+test('a message does not wait for good for a first turn that never comes', async t => {
+  const { h, thread } = await messageDuringLaunch(t, { mute: true }), sent = () => h.backend.sessions()[0].sent.length; await settle();
+  const later = message(thread, REQUESTER, 'one more'); await h.push('delivery', later); await settle();
+  for (let s = 0; s < 9; s++) await tick(h, 1000);
+  assert.equal(sent(), 0); await tick(h, 2000); await until(() => sent() === 1, 'the prompt'); assert.match(JSON.stringify(h.backend.sessions()[0].sent), /the second task.*one more/);
+});
+for (const [what, at] of [['settle', 2], ['settle', 15], ['cancel', 2]] as const) {
+  test(`a ${what} ${at} s behind a launch that failed ends the job at once${what === 'settle' ? ', with the reason' : ' as cancelled'}`, async t => {
+    const h = await harness(t); let looks = 0; const find = h.backend.findByTag.bind(h.backend); h.backend.findByTag = async tag => { looks++; return find(tag); };
+    h.backend.launch = async (_spec, hooks) => { hooks.onPromptDispatched?.(); throw new Error('runtime_mode_escalation_denied'); };
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, stop = control(d.message.thread_id, jobId, what); await h.push('delivery', d); await until(() => looks > 0, 'the search');
+    for (let s = 0; s < at; s++) await tick(h, 1000);
+    await h.push('delivery', stop); await until(() => ends(h, jobId).length > 0, 'the end of the job'); await until(() => finals(h, stop).length > 0, 'the answer');
+    const [end] = ends(h, jobId), output = end.output as Record<string, unknown>; assert.deepEqual([end.state, output.error, output.reason], what === 'cancel' ? ['cancelled', undefined, undefined] : ['failed', 'backend_error', 'runtime_mode_escalation_denied']);
+    assert.deepEqual(finals(h, stop), ['processed undefined']); assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true); // The search goes on: the session can appear late.
+  });
+}
+for (const what of ['settle', 'cancel'] as const) test(`the session of a failed launch is ended by the next launcher when a ${what} ended the job and the launcher died before the call that ends it was answered`, async t => {
+  const h = await harness(t), start = h.backend.launch.bind(h.backend), again = h.backend.reattach.bind(h.backend); let hangs = true, tries = 0;
+  h.backend.launch = async (spec, hooks, signal) => { hooks.onPromptDispatched?.(); await start(spec, hooks, signal); throw new Error('bridge timeout'); };
+  h.backend.reattach = async (...a) => { const r = await again(...a); if (r.found !== 'none') { const end = r.handle.settle.bind(r.handle); r.handle.settle = async mode => { tries++; if (hangs) await new Promise(() => {}); return end(mode); }; } return r; };
+  const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d); await until(() => tries > 0, 'the call that ends it');
+  await h.push('delivery', control(d.message.thread_id, jobId, what)); await until(() => ends(h, jobId).length > 0, 'the end of the job'); h.daemon.crash(); hangs = false; await h.restart();
+  for (let n = 0; n < 60 && h.backend.sessions()[0].state.kind !== 'ended'; n++) await tick(h, 10_000);
+  assert.equal(h.backend.sessions()[0].state.kind, 'ended'); assert.equal(new Set(ends(h, jobId).map(s => s.sequence)).size, 1); // One that the crash cut off goes out again under its key.
+});
+test('a ledger read that fails directly before git push does not lose the push', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'launcher-push-')); t.after(() => removeTree(root));
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
+  const bare = join(root, 'origin.git'), repo = join(root, 'repo'); git('init', '-q', '--bare', bare); git('init', '-q', '-b', 'master', repo); writeFileSync(join(repo, 'f'), 'x');
+  git('-C', repo, 'add', 'f'); git('-C', repo, 'commit', '-qm', 'base'); git('-C', repo, 'remote', 'add', 'origin', bare);
+  const backend = createFakeBackend({ clock: fakeClock(T0) }), start = backend.launch.bind(backend);
+  backend.launch = async (spec, hooks, signal) => { const handle = await start(spec, hooks, signal), ws = join(root, `ws-${spec.jobId}`); git('clone', '-q', repo, ws); git('-C', ws, 'checkout', '-qb', spec.branch); (handle.ref.extra as Record<string, unknown>).workspace = ws; return handle; };
+  const h = await harness(t, { backend, cfg: { projects: { repo: { repo_root: repo, base_ref: 'master' } } } }), { jobId, thread } = await launched(h, { deliver: { push_branch: true } });
+  const prepare = DatabaseSync.prototype.prepare; let failed = 0; t.after(() => { DatabaseSync.prototype.prepare = prepare; });
+  DatabaseSync.prototype.prepare = function (sql, ...rest) { if (!failed && /^\s*SELECT/i.test(sql) && /\bdeliver \(/.test(new Error().stack ?? '')) { failed++; throw new Error('disk I/O error'); } return prepare.call(this, sql, ...rest); };
+  await h.push('delivery', control(thread, jobId, 'settle')); await untilEnded(h, jobId);
+  assert.equal(failed, 1); assert.equal((ends(h, jobId)[0].output as Record<string, unknown>).pushed, true); assert.match(git('--git-dir', bare, 'for-each-ref'), new RegExp(`launch/${jobId}`));
+});

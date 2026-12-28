@@ -28,6 +28,7 @@ import { SessionKept, SessionRefused, SettleUnfinished } from '../src/backend.ts
 import type { BackendCapabilities, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, SettleMode } from '../src/backend.ts';
 import { threadDelivery } from './fixtures.ts';
 import { createFakeBackend } from './fake-backend.ts';
+import { gateWrites } from './daemon-harness.ts';
 
 const caps: BackendCapabilities = {steer:true,queue:'launcher',interrupt:true,approvals:'none',questions:'text-only',resume:'transcript',backgroundTasks:'observable',attachments:false,workspace:'backend-worktree',branchName:'settable',permissionModes:['ask'],presets:[]};
 const finished = (id = 'turn-1', text = 'done', consumed: string[] = []): Extract<TurnEvent,{type:'turn_finished'}> => ({type:'turn_finished',turnId:id,at:new Date(0).toISOString(),outcome:'completed',finalText:text,consumed});
@@ -201,7 +202,7 @@ test('an upload does not begin when the requester\'s cancel waits in the queue, 
   wait({}); await s.emit(finished('longer', 'y'.repeat(100 * 1024))); assert.deepEqual(s.posts(), ['full reply', 'cut reply']);
 });
 test('a long turn is posted although the queue cannot be read for a waiting cancel', async t => {
-  const s = await uploading(t, ({ ledger }) => ({ ledger: { ...ledger, queued() { throw new Error('disk I/O error'); } } }));
+  const s = await uploading(t, ({ ledger }) => ({ ledger: { ...ledger, queuedStatuses() { throw new Error('disk I/O error'); } } }));
   await s.emit(long()); s.answer(); await tick(); assert.deepEqual(s.posts(), ['full reply']);
 });
 test('a long turn that ends while a cancel waits for its next try does not hold it', async t => {
@@ -2294,4 +2295,500 @@ test('a clock setback never subtracts from the 10-minute unconfirmed wait for a 
   launchOffset -= 3_600_000; // wall clock steps back 1 hour
   for (let n = 0; n < 30; n++) { l.clock.advance(30_000); await tick(); } // 15 minutes of retries
   assert.equal(l.ledger.job('job_one')!.turnCursor, '{"withoutPrompt":true}');
+});
+
+test('an in-flight lane.cancel aborting a long wrap-up upload decides the end as cancelled without delivering', async t => {
+  let putStarted!: () => void;
+  const uploading = new Promise<void>(r => { putStarted = r; });
+  const s = await setup(t, { input: { idle: { wrapup_turn: true }, deliver: { push_branch: true } } });
+  s.deps.hub.putBlob = async (_b, _t, signal) => {
+    putStarted();
+    return new Promise((_res, rej) => {
+      if (signal?.aborted) { rej(new Error('aborted')); return; }
+      signal?.addEventListener('abort', () => rej(new Error('aborted')), { once: true });
+    });
+  };
+  await s.lane.settle('wrapup', 'idle_wrapup', { quiescence: 'assumed' });
+  s.publish(finished('twrap', 'x'.repeat(1_200_000)));
+  await uploading;
+  await s.lane.cancel('req');
+  assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']);
+  assert.equal(s.delivered(), 0);
+});
+
+test('wrapupAgain does not count ledger write failures as backend refusals and keeps trying while a turn runs', async t => {
+  // 1. Ledger write errors during sendWrapup (both SQLite errcode errors and store write outage) are not counted against the 3-failure limit.
+  {
+    const s = await setup(t, { input: { idle: { wrapup_turn: true } } });
+    const origSend = s.handle.send.bind(s.handle);
+    let sendAttempt = 0;
+    s.handle.send = async (inp, mode) => {
+      sendAttempt++;
+      if (sendAttempt === 1) throw new Error('transport_lost'); // initial startWrapup -> leaves wrapup unsure
+      if (sendAttempt <= 6) throw Object.assign(new Error('database is locked'), { errcode: 5 }); // 5 ledger errors in wrapupAgain
+      return origSend(inp, mode);
+    };
+    await s.lane.settle('wrapup', 'idle_wrapup');
+    for (let n = 0; n < 5; n++) { s.clock.advance(30_000); await tick(); }
+    assert.equal(s.ledger.kv('lane:job_one').get('wrapup') && JSON.parse(s.ledger.kv('lane:job_one').get('wrapup')!).state, 'sent', 'wrapup must still be pending after 5 ledger errors');
+    s.clock.advance(30_000); await tick();
+    assert.equal(s.sends.length, 1, 'wrapup sent once ledger recovered');
+    await s.emit(finished('wrap', 'summary after ledger outage'));
+    assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).summary]), [['succeeded', 'summary after ledger outage']]);
+  }
+
+  // 2. While backend activity reports turnRunning === true, wrapupAgain keeps trying instead of giving up after 3 errors.
+  {
+    const s = await setup(t, { input: { idle: { wrapup_turn: true } } });
+    let running = true, tries = 0;
+    s.handle.send = async () => { tries++; throw new Error('busy'); };
+    s.handle.activity = async () => ({ turnRunning: running, openApprovals: 0, queuedInputs: 0, backgroundTasks: { known: 0, observable: true }, lastActivityAt: new Date(s.clock.now()).toISOString() });
+    await s.lane.settle('wrapup', 'idle_wrapup');
+    for (let n = 0; n < 5; n++) { s.clock.advance(30_000); await tick(); }
+    assert.ok(tries >= 6, 'tried at least 6 times');
+    assert.equal(JSON.parse(s.ledger.kv('lane:job_one').get('wrapup')!).state, 'sent', 'wrapup must not be abandoned while turnRunning is true');
+    running = false;
+    await s.emit(finished('wrap', 'finished running wrapup'));
+    assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).summary]), [['succeeded', 'finished running wrapup']]);
+  }
+});
+
+test('a stored idle end gives way only to a cancel, a settle or the deadline, not to process_exited', async t => {
+  // 1. process_exited must NOT overwrite a stored idle_wrapup end.
+  {
+    const s = await setup(t);
+    const origSettle = s.handle.settle.bind(s.handle);
+    let fail = true;
+    s.handle.settle = async m => { if (fail) { fail = false; throw new SettleUnfinished('lost_answer'); } return origSettle(m); };
+    await s.lane.settle('wrapup', 'idle_wrapup', { quiescence: 'proven' });
+    assert.equal(JSON.parse(s.ledger.kv('lane:job_one').get('ending')!).ended, 'idle_wrapup');
+    await s.emit({ type: 'process_exited', at: new Date(0).toISOString(), code: 1, resumable: false, reason: 'crashed' });
+    assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).ended]), [['succeeded', 'idle_wrapup']]);
+  }
+  // 2. settle, deadline and cancel still overtake a stored idle_wrapup end.
+  for (const [how, expectedState, expectedEnded] of [
+    ['settled', 'succeeded', 'settled'],
+    ['deadline', 'succeeded', 'deadline'],
+    ['cancel', 'cancelled', undefined],
+  ] as const) {
+    const s = await setup(t);
+    const origSettle = s.handle.settle.bind(s.handle);
+    let fail = true;
+    s.handle.settle = async m => { if (fail) { fail = false; throw new SettleUnfinished('lost_answer'); } return origSettle(m); };
+    await s.lane.settle('wrapup', 'idle_wrapup', { quiescence: 'proven' });
+    if (how === 'cancel') await s.lane.cancel('req');
+    else await s.lane.settle(how === 'deadline' ? 'wrapup' : 'requested', how);
+    assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).ended]), [[expectedState, expectedEnded]], how);
+  }
+});
+
+test('endLater logs session end not finished once per outage, not on every retry', async t => {
+  const s = await setup(t);
+  const origSettle = s.handle.settle.bind(s.handle);
+  let failSettle = 5;
+  s.handle.settle = async m => { if (failSettle-- > 0) throw new SettleUnfinished('offline'); return origSettle(m); };
+  await s.lane.settle('requested', 'settled');
+  for (let n = 0; n < 4; n++) { s.clock.advance(30_000); await tick(); }
+  const count = () => s.log.entries.filter(e => e.msg === 'session end not finished; retrying').length;
+  assert.equal(count(), 1, 'logged once across 5 failed tries of one outage');
+  // Backend recovers and settles, then a new ledger outage hits recordEnd for 3 tries -> logged once more for the second outage.
+  refuseEnd(s, 3);
+  for (let n = 0; n < 3; n++) { s.clock.advance(30_000); await tick(); }
+  assert.equal(count(), 2, 'logged once more for a distinct later outage');
+  s.clock.advance(30_000); await tick();
+  assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
+});
+
+test('waitUnread persists awaitingTurn atomically with ending when launch prompt went out, and does not wait when prompt never went out', async t => {
+  // 1. Atomic failure: if kv write for awaitingTurn fails, ending is not committed either.
+  {
+    const s = await setup(t, { attach: false });
+    const origKv = s.ledger.kv.bind(s.ledger);
+    let blockAwaiting = true;
+    const wrappedLedger = {
+      ...s.ledger,
+      kv: (ns: string) => {
+        const kv = origKv(ns);
+        return ns === 'lane:job_one' ? { ...kv, set: (k: string, v: string) => { if (blockAwaiting && k === 'awaitingTurn') throw new Error('disk'); kv.set(k, v); } } : kv;
+      },
+    };
+    const lane = createLane(s.ledger.job('job_one')!, { ...s.deps, ledger: wrappedLedger, launchPrompted: () => true });
+    t.after(() => lane.stop());
+    await lane.settle('requested', 'settled');
+    assert.equal(s.ledger.kv('lane:job_one').get('ending'), undefined, 'ending rolled back with awaitingTurn');
+    assert.equal(s.ledger.kv('lane:job_one').get('awaitingTurn'), undefined);
+    blockAwaiting = false;
+    s.clock.advance(2_000); await tick();
+    assert.ok(s.ledger.kv('lane:job_one').get('ending'), 'ending persisted once ledger recovers');
+    assert.equal(s.ledger.kv('lane:job_one').get('awaitingTurn'), '1', 'awaitingTurn persisted in same commit');
+  }
+  // 2. Prompt never went out (launchPrompted false): settle ends immediately with no awaitingTurn and no wait.
+  {
+    const s = await setup(t, { attach: false });
+    const before = s.clock.now();
+    await s.lane.settle('requested', 'settled');
+    assert.equal(s.clock.now(), before);
+    assert.equal(s.ledger.kv('lane:job_one').get('awaitingTurn'), undefined);
+    assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
+  }
+});
+
+test('a cancel overtaking a failed recordEnd preserves launching and accepted flags on ending', async t => {
+  // 1. launching job: settle fails recordEnd -> state is settling with ending.launching=true -> cancel keeps launching=true and marks reattachPending.
+  {
+    const s = await setup(t, { attach: false });
+    const heal = refuseEnd(s, 1);
+    await s.lane.settle('requested', 'settled');
+    assert.equal(s.ledger.job('job_one')!.state, 'settling');
+    assert.equal(JSON.parse(s.ledger.kv('lane:job_one').get('ending')!).launching, true);
+    heal();
+    await s.lane.cancel('req');
+    const job = s.ledger.job('job_one')!;
+    assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'cancelled', true]);
+  }
+  // 2. accepted job marked pending: settle fails recordEnd -> state is settling with ending.accepted=true -> cancel keeps accepted=true and clears reattachPending.
+  {
+    const s = await setup(t, { attach: false });
+    s.ledger.updateJob('job_one', { state: 'accepted', reattachPending: true });
+    s.ledger.kv('reattach').set('job_one', JSON.stringify({ since: 100, nextAt: 30100, noted: false }));
+    const heal = refuseEnd(s, 1);
+    await s.lane.settle('requested', 'settled');
+    assert.equal(s.ledger.job('job_one')!.state, 'settling');
+    assert.equal(JSON.parse(s.ledger.kv('lane:job_one').get('ending')!).accepted, true);
+    heal();
+    await s.lane.cancel('req');
+    const job = s.ledger.job('job_one')!;
+    assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'cancelled', false]);
+  }
+});
+
+/** Puts the requester's cancel into the ingress queue. `refuse` is what the dispatcher does with one that the lane did not store. */
+function queueCancel(s: Awaited<ReturnType<typeof setup>>, id = 'cancel') {
+  const d = s.message('stop'); d.delivery_id = `dly_${id}`;
+  Object.assign(d.message, { kind: 'job_status', job_status: { job_id: 'job_one', sequence: 1, state: 'cancelled' } });
+  s.ledger.admit({ deliveryId: d.delivery_id, cursor: id, threadId: 'thr_one', messageId: d.message.message_id, sender: 'req', delivery: d, receivedAt: 100 });
+  return { refuse: () => s.ledger.finishIngress(d.delivery_id, 'failed', 'internal_error') };
+}
+const storesCancel = (sql: string, args: unknown[]) => sql.startsWith('INSERT INTO kv') && args[1] === 'cancel';
+/** The ledger does not take a cancel until the returned function is called. */
+function refuseCancel(t: TestContext) {
+  const heal = gateWrites((run, sql, args) => { if (storesCancel(sql, args)) throw new Error('disk full'); return run(); });
+  t.after(heal); return heal;
+}
+const seconds = async (s: Awaited<ReturnType<typeof setup>>, n: number) => { for (let i = 0; i < n; i++) { s.clock.advance(1000); await tick(); } };
+const lastEnd = (s: Awaited<ReturnType<typeof setup>>) => s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).ended]);
+
+test('a queued cancel that the ledger did not take leaves no trace in the end that was asked for: before the session is ended, behind it, and while a turn is unrecorded', async t => {
+  // The write that begins the end fails.
+  const before = await setup(t); let cancel = queueCancel(before); const heal = refuseCancel(t);
+  await before.lane.settle('requested', 'settled'); assert.deepEqual(before.statuses(), []); assert.deepEqual(before.calls, []);
+  cancel.refuse(); heal(); await seconds(before, 5); assert.deepEqual(lastEnd(before), [['succeeded', 'settled']]); assert.deepEqual(before.calls, ['settle:requested']);
+  // The session is over, and the write that ends the job fails.
+  const behind = await setup(t), end = refuseEnd(behind); await behind.lane.settle('requested', 'settled'); assert.deepEqual(behind.statuses(), []);
+  cancel = queueCancel(behind); await seconds(behind, 5); assert.deepEqual(behind.statuses(), []);
+  cancel.refuse(); end(); await seconds(behind, 30); assert.deepEqual(lastEnd(behind), [['succeeded', 'settled']]);
+  // The finished turn that goes out first is not taken.
+  const turn = await setup(t, { kind: 'turn_running' }), record = turn.ledger.recordTurn; turn.ledger.recordTurn = () => { throw new Error('disk full'); };
+  await turn.emit(finished('one', 'the result')); cancel = queueCancel(turn); await turn.lane.settle('wrapup', 'idle_wrapup');
+  cancel.refuse(); turn.ledger.recordTurn = record; await seconds(turn, 15); assert.deepEqual(lastEnd(turn), [['succeeded', 'idle_wrapup']]); assert.deepEqual(results(turn), ['the result']);
+});
+// A cancel that is only queued holds everything back. The dispatcher can refuse it without a word to the lane.
+test('a message that a queued cancel held back goes out once that cancel is refused', async t => {
+  const s = await setup(t, { kind: 'turn_running' }), d = s.message('the second task', 'wake_idle');
+  assert.equal(await s.lane.handleMessage(d), 'buffered'); const cancel = queueCancel(s);
+  await s.emit(finished('one', 'the result')); await seconds(s, 40); assert.equal(s.sends.length, 0);
+  cancel.refuse(); await seconds(s, 40); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]);
+});
+test('while a cancel stays queued the lane looks less and less often, and at the latest 30 s after its refusal the message goes out', async t => {
+  const s = await setup(t, { kind: 'turn_running' }), d = s.message('the second task', 'wake_idle'); s.ledger.updateJob('job_one', { deadlineAt: 86_400_000 }); let looks = 0;
+  const timer = s.clock.timer; s.clock.timer = (ms, fn) => { if (/scheduleRecovery/.test(new Error().stack ?? '')) looks++; return timer(ms, fn); };
+  await s.lane.handleMessage(d); const cancel = queueCancel(s); await s.emit(finished('one', 'the result')); await seconds(s, 600); assert.ok(looks >= 15 && looks <= 30, `${looks} looks in 10 minutes`); assert.equal(s.sends.length, 0);
+  cancel.refuse(); await seconds(s, 30); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]);
+  s.handle.send = async () => { throw new Error('the connection was lost'); }; await s.emit(finished('two')); looks = 0; await s.lane.handleMessage(s.message('the third task')).catch(() => {}); await seconds(s, 3); assert.ok(looks >= 2, 'the pauses begin anew');
+});
+test('a turn whose record failed is read again once the cancel that was queued meanwhile is refused', async t => {
+  const s = await setup(t, { kind: 'turn_running' }), record = s.ledger.recordTurn;
+  s.ledger.recordTurn = () => { s.ledger.recordTurn = record; throw new Error('disk full'); };
+  await s.emit(finished('one', 'the result')); const cancel = queueCancel(s); await seconds(s, 40); assert.deepEqual(results(s), []);
+  cancel.refuse(); await seconds(s, 40); assert.deepEqual(results(s), ['the result']);
+});
+test('a batch that the backend refuses behind a queued cancel is sent in parts once that cancel is refused', async t => {
+  const s = await setup(t, { kind: 'turn_running' }), send = s.handle.send.bind(s.handle); let cancel: ReturnType<typeof queueCancel> | undefined;
+  s.handle.send = async (input, mode) => { if (input.items.length > 1) { cancel = queueCancel(s); throw new Error('input_too_large'); } return send(input, mode); };
+  const first = s.message('first', 'wake_idle'), second = s.message('second', 'wake_idle'); await s.lane.handleMessage(first); await s.lane.handleMessage(second);
+  await s.emit(finished('one', 'the result')); assert.ok(cancel); await seconds(s, 40); assert.equal(s.sends.length, 0);
+  cancel.refuse(); await seconds(s, 40); await s.emit(finished('two')); await seconds(s, 5);
+  assert.deepEqual(s.sends.flatMap(x => x.input.items.map(i => i.deliveryId)), [first.delivery_id, second.delivery_id]);
+});
+test('a batch of unknown fate that a queued cancel held back is sent again once that cancel is refused', async t => {
+  const s = await setup(t), send = s.handle.send.bind(s.handle); let away = true, cancel: ReturnType<typeof queueCancel> | undefined;
+  s.handle.send = async (input, mode) => { if (away) { cancel = queueCancel(s); away = false; throw new Error('the connection was lost'); } return send(input, mode); };
+  const d = s.message('a task'); await s.lane.handleMessage(d).catch(() => {}); assert.ok(cancel); await seconds(s, 40); assert.equal(s.sends.length, 0);
+  cancel.refuse(); await seconds(s, 40); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]);
+});
+/** The backend takes the message, and its answer is lost. A message that it has already is not taken again. */
+function loseAnswer(s: Awaited<ReturnType<typeof setup>>) {
+  const has: string[] = [], send = s.handle.send.bind(s.handle); let lost = true;
+  s.handle.send = async (input, mode) => {
+    const id = input.items[0].deliveryId, again = has.includes(id); if (!again) has.push(id);
+    const result = again ? { mode } : await send(input, mode); if (lost) { lost = false; throw new Error('the connection was lost'); } return result;
+  };
+  return has;
+}
+for (const how of ['is refused', 'cannot be stored'] as const) test(`a turn that ends behind a message of unknown fate names it, also when it ends beside a cancel that ${how}`, async t => {
+  const s = await setup(t), has = loseAnswer(s), d = s.message('a task'); await s.lane.handleMessage(d).catch(() => {});
+  const cancel = how === 'is refused' ? queueCancel(s) : undefined; let go: (() => void) | undefined, said: Promise<unknown> | undefined;
+  if (!cancel) { // It waits in the chain behind a control while the turn ends.
+    s.handle.interrupt = () => new Promise<void>(r => { go = r; }); const hold = s.message('hold'); hold.message.metadata = { 'launch.control': 'interrupt' };
+    refuseCancel(t); void s.lane.handleMessage(hold); await tick(); assert.ok(go); s.publish(finished('one', 'the result')); await tick(); said = s.lane.cancel('req').then(() => 'taken', () => 'refused'); go(); await tick();
+  } else await s.emit(finished('one', 'the result'));
+  await seconds(s, 5); if (said) assert.equal(await said, 'refused'); cancel?.refuse(); await seconds(s, 60);
+  assert.deepEqual(s.replies().filter(r => r.metadata?.['launch.turn_id']).map(r => r.metadata!['launch.consumed']), [[d.message.message_id]]);
+  const next = s.message('the next task', 'wake_idle'); await s.lane.handleMessage(next); await seconds(s, 5); assert.deepEqual(has, [d.delivery_id, next.delivery_id]); assert.deepEqual(s.statuses(), []);
+});
+for (const after of [0, 5]) test(`a turn that ends behind a message of unknown fate is posted when the cancel that was queued then is taken ${after} s later`, async t => {
+  const s = await setup(t), has = loseAnswer(s); await s.lane.handleMessage(s.message('a task')).catch(() => {}); queueCancel(s); await s.emit(finished('one', 'the result'));
+  await seconds(s, after); assert.deepEqual(s.statuses(), []); await s.lane.cancel('req'); await seconds(s, 60);
+  assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']); assert.equal(has.length, 1); assert.equal(s.sends.length, 1);
+  assert.equal(await Promise.race([s.lane.stop().then(() => 'stopped'), new Promise(r => setTimeout(r, 5000, 'hangs').unref())]), 'stopped');
+});
+for (const what of ['a message that waits', 'a message of unknown fate'] as const) test(`${what} goes out when the session comes back behind a queued cancel that is not taken and then refused`, async t => {
+  const s = await setup(t, { attach: false }), d = s.message('a task'), store = s.ledger.kv('lane:job_one');
+  s.ledger.addInput({ deliveryId: d.delivery_id, jobId: 'job_one', messageId: d.message.message_id, sender: 'req', text: 'a task', priority: 'wake', createdAt: 100 }); store.set(`plan:${d.delivery_id}`, 'buffer');
+  if (what === 'a message of unknown fate') { s.ledger.markInputs([d.delivery_id], { state: 'sending', mode: 'start', batchId: 'b1', turnSeq: 0 }); store.set('awaitingTurn', '1'); }
+  const cancel = queueCancel(s), heal = refuseCancel(t); s.lane.attach(s.handle); await tick(); await seconds(s, 3); assert.equal(s.sends.length, 0);
+  cancel.refuse(); heal(); await seconds(s, 60); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]); assert.deepEqual(s.statuses(), []);
+});
+for (const cancelled of [false, true]) test(`a settle waits for a turn that is not read yet${cancelled ? ', also a minute behind a queued cancel that waited for it and was refused' : ''}`, async t => {
+  const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('awaitingTurn', '1');
+  const cancel = cancelled ? queueCancel(s) : undefined; s.lane.attach(s.handle); await seconds(s, 3); cancel?.refuse();
+  await seconds(s, 60); assert.equal(store.get('cancel'), undefined); assert.deepEqual(s.statuses(), []);
+  const over = s.lane.settle('requested', 'settled').catch(() => {}); await seconds(s, 3); assert.deepEqual(s.statuses(), []);
+  await s.emit(finished('one', 'the result')); await seconds(s, 5); await over; assert.deepEqual(results(s), ['the result']); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]);
+});
+test('a settle directly behind the refusal of a queued cancel that had waited 9 s for an unread turn still waits for that turn', async t => {
+  const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('awaitingTurn', '1');
+  const cancel = queueCancel(s); s.lane.attach(s.handle); await seconds(s, 9); assert.deepEqual(s.statuses(), []); cancel.refuse();
+  const over = s.lane.settle('requested', 'settled').catch(() => {}); await seconds(s, 5); assert.deepEqual(s.statuses(), []);
+  await s.emit(finished('one', 'the result')); await seconds(s, 5); await over; assert.deepEqual(results(s), ['the result']); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]);
+});
+test('a deadline that comes while a queued cancel has waited 8 s for an unread turn still waits for that turn when the cancel is refused', async t => {
+  const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('awaitingTurn', '1');
+  const cancel = queueCancel(s); s.lane.attach(s.handle); await seconds(s, 8); assert.deepEqual(s.statuses(), []);
+  const over = s.lane.settle('wrapup', 'deadline').catch(() => {}); await tick(); cancel.refuse(); await seconds(s, 4); assert.deepEqual(s.statuses(), []);
+  await s.emit(finished('one', 'the result')); await seconds(s, 5); await over; assert.deepEqual(results(s), ['the result']); assert.equal(s.statuses().length, 1);
+});
+test('a second settle does not lengthen the wait for a turn that never comes', async t => {
+  const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('awaitingTurn', '1'); s.lane.attach(s.handle); await tick();
+  void s.lane.settle('requested', 'settled').catch(() => {}); await seconds(s, 7); assert.deepEqual(s.statuses(), []);
+  void s.lane.settle('requested', 'settled').catch(() => {}); await seconds(s, 5); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]);
+});
+test('a session that exits behind a queued cancel which the ledger did not take still ends its job, with the exit', async t => {
+  const s = await setup(t, { kind: 'turn_running' }), cancel = queueCancel(s), heal = refuseCancel(t);
+  await s.emit({ type: 'process_exited', at: 'now', code: 1, resumable: false }); assert.deepEqual(s.statuses(), []);
+  cancel.refuse(); heal(); await seconds(s, 5); assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).error]), [['failed', 'session_exited']]);
+});
+test('a cancel that the ledger did not take does not interrupt the agent, and what waited behind it goes on', async t => {
+  const s = await setup(t, { attach: false, kind: 'turn_running' }), cancel = queueCancel(s), heal = refuseCancel(t), d = s.message('go on');
+  s.lane.attach(s.handle); await tick(); assert.equal(await s.lane.handleMessage(d), 'relayed'); assert.equal(s.sends.length, 0); assert.deepEqual(s.calls, []);
+  await assert.rejects(s.lane.cancel('req')); cancel.refuse(); heal(); await seconds(s, 5);
+  assert.deepEqual(s.calls, []); assert.deepEqual(s.statuses(), []); assert.deepEqual(s.sends.map(x => [x.mode, x.input.items.map(i => i.deliveryId)]), [['steer', [d.delivery_id]]]);
+});
+test('a cancel that is stored ends the job as cancelled, whichever write behind it is refused', async t => {
+  for (const by of ['cancel', 'settle'] as const) for (let nth = 1; ; nth++) {
+    const s = await setup(t, { input: { deliver: { push_branch: true } } }); let left = -1; if (by === 'settle') queueCancel(s);
+    const heal = gateWrites((run, sql, args) => { if (left > 0 && --left === 0) throw new Error('disk full'); const done = run(); if (left < 0 && storesCancel(sql, args)) left = nth; return done; });
+    t.after(heal); await (by === 'settle' ? s.lane.settle('requested', 'settled') : s.lane.cancel('req')); await seconds(s, 40); heal();
+    assert.deepEqual(s.statuses().map(x => x.state), ['cancelled'], `${by}, write ${nth}`); assert.equal(s.delivered(), 0);
+    if (left !== 0) { assert.ok(nth > 4, `${nth} writes`); break; }
+  }
+});
+test('a cancel that stops the push and is then refused leaves the push to the end that goes on', async t => {
+  const s = await setup(t, { input: { deliver: { push_branch: true } } }), heal = refuseCancel(t), record = refuseEnd(s); let tries = 0, enter!: () => void; const pushing = new Promise<void>(r => { enter = r; });
+  s.deps.deliver = async (_job, _r, opts) => {
+    if (tries++) return { pushed: true, started: true };
+    enter(); await new Promise<void>(r => opts!.signal!.addEventListener('abort', () => r(), { once: true })); return { pushed: false };
+  };
+  const settling = s.lane.settle('requested', 'settled'); await pushing; const cancel = queueCancel(s), refused = assert.rejects(s.lane.cancel('req')); await settling; await refused;
+  assert.deepEqual(s.statuses(), []); cancel.refuse(); heal(); record(); await seconds(s, 5);
+  assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).pushed]), [['succeeded', true]]); assert.equal(tries, 2);
+});
+test('a cancel that comes while git push runs ends the job as cancelled when the push fails', async t => {
+  for (const pushed of [false, true]) {
+    const s = await setup(t, { input: { deliver: { push_branch: true } } }); let push!: () => void, enter!: () => void; const pushing = new Promise<void>(r => { enter = r; });
+    s.deps.deliver = async () => { enter(); await new Promise<void>(r => { push = r; }); return { pushed, started: true }; };
+    const settling = s.lane.settle('requested', 'settled'); await pushing; const cancelling = s.lane.cancel('req'); await tick(); push(); await settling; await cancelling;
+    assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).pushed]), [pushed ? ['succeeded', true] : ['cancelled', undefined]]);
+  }
+});
+test('a push that failed is not tried again when the cancel that came meanwhile is refused', async t => {
+  const s = await setup(t, { input: { deliver: { push_branch: true } } }), heal = refuseCancel(t), record = refuseEnd(s); let tries = 0, push!: () => void, enter!: () => void; const pushing = new Promise<void>(r => { enter = r; });
+  s.deps.deliver = async () => { if (tries++) return { pushed: true, started: true }; enter(); await new Promise<void>(r => { push = r; }); return { pushed: false, started: true }; };
+  const settling = s.lane.settle('requested', 'settled'); await pushing; const cancel = queueCancel(s), refused = assert.rejects(s.lane.cancel('req')); push(); await settling; await refused;
+  assert.deepEqual(s.statuses(), []); cancel.refuse(); heal(); record(); await seconds(s, 5);
+  assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).pushed]), [['succeeded', false]]); assert.equal(tries, 1);
+});
+test('a job that was never started gets no pending mark at its deadline, also when its end could not be recorded before', async t => {
+  const s = await setup(t, { attach: false }); s.ledger.updateJob('job_one', { state: 'accepted' }); refuseEnd(s);
+  await s.lane.settle('requested', 'settled'); assert.equal(s.ledger.job('job_one')!.state, 'settling'); await s.lane.expire();
+  const job = s.ledger.job('job_one')!; assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'failed', false]); assert.equal(s.ledger.kv('reattach').get('job_one'), undefined);
+});
+for (const what of ['a cancel in the queue', 'a cancel in the lane', 'the stop of the launcher', 'the exit of the agent'] as const) {
+  test(`a batch that is refused as a whole is not sent in parts behind ${what}: the parts stay in the buffer`, async t => {
+    const s = await setup(t, { kind: 'turn_running' }), stopping = new AbortController(), state = s.handle.state; s.deps.stopping = stopping.signal; const sizes: number[] = []; let cancelled: Promise<void> | undefined;
+    s.handle.send = async inp => {
+      sizes.push(inp.items.length);
+      if (what === 'a cancel in the queue') queueCancel(s); else if (what === 'a cancel in the lane') cancelled = s.lane.cancel('req'); else if (what === 'the stop of the launcher') stopping.abort();
+      else s.handle.state = () => ({ kind: 'ended', reason: 'exited', resumable: false });
+      throw new Error('input_too_large');
+    };
+    const parts = [s.message('one', 'wake_idle'), s.message('two', 'wake_idle')]; for (const d of parts) await s.lane.handleMessage(d);
+    await s.emit(finished()); await cancelled; assert.deepEqual(sizes, [2]); s.handle.state = state;
+    assert.deepEqual(s.ledger.inputs('job_one', [what === 'a cancel in the lane' ? 'failed' : 'buffered']).map(r => r.deliveryId), parts.map(d => d.delivery_id));
+  });
+}
+test('of several messages whose answers were lost none is sent again behind a cancel that comes in between', async t => {
+  const s = await setup(t, { attach: false, kind: 'turn_running' }), sent: string[][] = [];
+  for (const id of ['one', 'two']) { s.ledger.addInput({ deliveryId: id, jobId: 'job_one', messageId: `msg_${id}`, sender: 'req', text: id, priority: 'wake', createdAt: 100 }); s.ledger.markInputs([id], { state: 'sending', mode: 'steer', batchId: `b_${id}`, turnSeq: 0 }); }
+  s.handle.send = async (inp, mode) => { sent.push(inp.items.map(i => i.deliveryId)); queueCancel(s); return { mode }; };
+  s.lane.attach(s.handle); await tick(); assert.deepEqual(sent, [['one']]);
+});
+for (const how of ['fresh', 'again behind a restart'] as const) {
+  test(`an interrupt that is refused behind the deadline of its job has one receipt (${how})`, async t => {
+    const s = await setup(t, { kind: 'turn_running' }), d = s.message('stop'); d.message.metadata = { 'launch.control': 'interrupt' }; let refuse!: () => void, enter!: () => void; const asked = new Promise<void>(r => { enter = r; });
+    s.handle.state = () => ({ kind: 'turn_running', turnId: 'one', since: '' });
+    s.handle.interrupt = () => { enter(); return new Promise((_r, rej) => { refuse = () => rej(new CommandRefusedError('too_long', 'too long for the batch file')); }); };
+    if (how !== 'fresh') s.ledger.kv('lane:job_one').set(`control:${d.delivery_id}`, JSON.stringify({ command: 'interrupt', state: 'claimed', turnSeq: 0, turnId: 'one' }));
+    const handled = s.lane.handleMessage(d).catch(() => {}); await asked; await s.lane.expire(); refuse(); await handled; await tick();
+    assert.deepEqual(s.receipts().filter(r => r.delivery_id === d.delivery_id), [{ delivery_id: d.delivery_id, state: 'processed' }]);
+  });
+}
+/** The input row that the dispatcher makes for the launch message: open until the turn of the launch prompt is recorded. */
+function launchInput(s: Awaited<ReturnType<typeof setup>>) {
+  s.ledger.addInput({ deliveryId: 'dly_launch', jobId: 'job_one', messageId: 'msg_launch', sender: 'req', text: '', priority: 'wake', createdAt: 100 }); s.ledger.markInputs(['dly_launch'], { state: 'sent', mode: 'start', turnSeq: 0 });
+}
+test('a session that is idle when it comes owes the turn of its launch prompt: a settle waits 10 s for one that never comes, and not at all once it was read', async t => {
+  const s = await setup(t, { attach: false }); launchInput(s); s.lane.attach(s.handle); await tick(); await s.lane.settle('requested', 'settled');
+  await seconds(s, 9); assert.deepEqual(s.statuses(), []); await seconds(s, 1); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]);
+  const read = await setup(t, { attach: false }); launchInput(read); read.lane.attach(read.handle); await read.emit(finished('one', 'the result')); assert.deepEqual(results(read), ['the result']); await read.lane.stop();
+  const next = createLane(read.ledger.job('job_one')!, read.deps); t.after(() => next.stop()); next.attach(read.handle); await tick(); await next.settle('requested', 'settled'); assert.deepEqual(lastEnd(read), [['succeeded', 'settled']]);
+});
+/** A session that is at rest when it comes, whose first turn the stream has yet to give, and a message that came meanwhile. */
+async function owedFirst(t: TestContext, change: (s: Awaited<ReturnType<typeof setup>>) => void = () => {}) {
+  const s = await setup(t, { attach: false }); launchInput(s); change(s); s.lane.attach(s.handle); await tick();
+  const d = s.message('the second task'); assert.equal(await s.lane.handleMessage(d), 'buffered'); assert.equal(s.sends.length, 0);
+  return { s, d, sent: () => s.sends.map(x => [x.mode, x.input.items.map(i => i.deliveryId)]), consumed: () => s.replies().filter(r => r.metadata?.['launch.turn_id']).map(r => r.metadata!['launch.consumed']) };
+}
+test('input that waits for the first turn goes out behind it, and is not credited to it', async t => {
+  const { s, d, sent, consumed } = await owedFirst(t); await seconds(s, 9); assert.deepEqual(sent(), []);
+  await s.emit(finished('one', 'the result')); assert.deepEqual(consumed(), [['msg_launch']]); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('input waits for a first turn that a broken stream cannot give yet, also longer than 10 s', async t => {
+  let broken = true; const { s, d, sent, consumed } = await owedFirst(t, s => { const turns = s.handle.turns.bind(s.handle); s.handle.turns = async function* (...args) { if (broken) throw new Error('stream'); yield* turns(...args); }; });
+  s.publish(finished('one', 'the result')); await seconds(s, 40); assert.deepEqual(sent(), []);
+  broken = false; await seconds(s, 60); assert.deepEqual(results(s), ['the result']); assert.deepEqual(consumed(), [['msg_launch']]); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('input that waits for a first turn that never comes goes out when the stream has worked for 10 s, also behind a failure', async t => {
+  let calls = 0; const { s, d, sent } = await owedFirst(t, s => {
+    const turns = s.handle.turns.bind(s.handle); s.handle.turns = async function* (...args) { if (++calls === 1) throw new Error('stream'); yield* turns(...args); };
+  });
+  await seconds(s, 10); assert.equal(calls, 2); assert.deepEqual(sent(), []); await seconds(s, 10); assert.deepEqual(sent(), [['start', [d.delivery_id]]]); assert.equal(s.log.text().split('\n').length, 1, s.log.text());
+});
+for (const what of ['stream', 'activity'] as const) test(`input that waits for the first turn goes out after 10 minutes in which ${what === 'stream' ? 'the stream always fails' : 'the backend never answers'}`, async t => {
+  const { s, d, sent } = await owedFirst(t, s => { if (what === 'stream') s.handle.turns = async function* () { throw new Error('stream'); }; else s.handle.activity = async () => { throw new Error('away'); }; });
+  await seconds(s, 590); assert.deepEqual(sent(), []); await seconds(s, 30); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('a backend whose calls hang has not answered: input waits until 10 s after its first answer', async t => {
+  let away = true; const { s, d, sent, consumed } = await owedFirst(t, s => { const activity = s.handle.activity.bind(s.handle); s.handle.activity = async () => { if (away) { await s.clock.sleep(30_000); throw new Error('timeout'); } return activity(); }; });
+  await seconds(s, 40); assert.equal(await s.lane.handleMessage(s.message('hold', 'hold')), 'buffered'); away = false; await seconds(s, 36); assert.deepEqual(sent(), []);
+  await s.emit(finished('one', 'the result')); assert.deepEqual(consumed(), [['msg_launch']]); assert.equal(sent().length, 1); assert.ok(sent()[0][1].includes(d.delivery_id));
+});
+test('behind a restart input waits without a limit for a turn that the launcher saw running or has started itself, and 10 s for one that it did not', async t => {
+  for (const [last, limit] of [['saw it running', false], ['did not', true], ['did not, and the one before it neither', true], ['saw it running, and the one before it did not', false], ['sent an input after the limit', false]] as const) {
+    const s = await setup(t, { attach: false }); let lane = s.lane, running = false; launchInput(s);
+    s.handle.state = () => ({ kind: running ? 'turn_running' : 'idle' }) as SessionState; s.handle.activity = async () => ({ turnRunning: running, openApprovals: 0, queuedInputs: 0, backgroundTasks: { known: 0, observable: true }, lastActivityAt: '' });
+    const start = async (runs = false) => { await lane.stop(); running = runs; lane = createLane(s.ledger.job('job_one')!, s.deps); lane.attach(s.handle); await tick(); }; t.after(() => lane.stop());
+    if (last.includes('before it')) { await start(); await seconds(s, 3); }
+    await start(last.startsWith('saw'));
+    if (last.startsWith('sent')) { await lane.handleMessage(s.message('the second task')); await seconds(s, 12); assert.equal(s.sends.length, 1); }
+    const before = s.sends.length; await start(); assert.equal(await lane.handleMessage(s.message('the next task')), 'buffered', last);
+    await seconds(s, 9); assert.equal(s.sends.length, before, last); await seconds(s, 60); assert.equal(s.sends.length, before + (limit ? 1 : 0), last);
+  }
+});
+test('a first turn that only activity() knows of runs on, and what waited goes out behind it', async t => {
+  const { s, d, sent, consumed } = await owedFirst(t, s => { s.handle.activity = async () => ({ turnRunning: true, openApprovals: 0, queuedInputs: 0, backgroundTasks: { known: 0, observable: true }, lastActivityAt: '' }); });
+  assert.equal(s.ledger.kv('lane:job_one').get('owed'), '1'); await seconds(s, 30); assert.deepEqual(sent(), []); assert.equal(s.ledger.job('job_one')!.sessionKind, 'turn_running'); assert.equal(s.ledger.kv('lane:job_one').get('owed'), undefined);
+  await s.emit(finished('one', 'the result')); assert.deepEqual(consumed(), [['msg_launch']]); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('input that waits for the first turn is not credited to one that the stream gives while the lane is busy', async t => {
+  const { s, d, sent, consumed } = await owedFirst(t); let go!: () => void; s.handle.interrupt = () => new Promise<void>(r => { go = r; });
+  await seconds(s, 8); const stop = s.message('stop'); stop.message.metadata = { 'launch.control': 'interrupt' }; const handled = s.lane.handleMessage(stop); await tick();
+  await seconds(s, 4); s.publish(finished('one', 'the result')); await seconds(s, 3); assert.deepEqual(sent(), []); go(); await handled; await seconds(s, 2);
+  assert.deepEqual(consumed(), [['msg_launch']]); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('the 10 s in which input waits for the first turn begin anew when the stream had to be read again', async t => {
+  let fail!: () => void, calls = 0; const { s, d, sent } = await owedFirst(t, s => { const turns = s.handle.turns.bind(s.handle); s.handle.turns = async function* (after, signal) { if (++calls === 1) await new Promise((_r, reject) => { fail = () => reject(new Error('stream')); }); yield* turns(after, signal); }; });
+  await seconds(s, 6); fail(); await tick(); await seconds(s, 9); assert.equal(calls, 2); assert.deepEqual(sent(), []); await seconds(s, 4); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+const busyWith = (turnRunning: boolean) => ({ turnRunning, openApprovals: 0, queuedInputs: 0, backgroundTasks: { known: 0, observable: true }, lastActivityAt: '' });
+for (const [from, to] of [[0, 8], [4, 8]]) test(`a first turn that ran only from ${from} s to ${to} s, and that the stream gives at 14 s, is waited for`, async t => {
+  let runs = false; const { s, d, sent, consumed } = await owedFirst(t, s => { runs = from === 0; s.handle.activity = async () => busyWith(runs); });
+  await seconds(s, from); runs = true; await seconds(s, to - from); runs = false; await seconds(s, 14 - to); assert.deepEqual(sent(), []);
+  await s.emit(finished('one', 'the result')); assert.deepEqual(consumed(), [['msg_launch']]); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+for (const away of [false, true]) test(`the backend is not asked for the first turn while an end waits for ${away ? 'a backend that is away' : 'one that refuses it'}`, async t => {
+  let asked = 0; const { s, sent } = await owedFirst(t, s => { s.handle.activity = async () => { if (/askFirst/.test(new Error().stack ?? '')) asked++; if (away) throw new Error('away'); return busyWith(false); }; s.handle.settle = async () => { throw new SettleUnfinished('refused'); }; });
+  await seconds(s, 2); assert.equal(asked, 1); await s.lane.settle('requested', 'settled').catch(() => {}); await seconds(s, 60); assert.equal(asked, 1); assert.deepEqual(sent(), []); // The end has questions of its own.
+});
+test('a backend that is away is asked for the first turn every 5 s', async t => {
+  let asked = 0; const { s } = await owedFirst(t, s => { s.handle.activity = async () => { asked++; throw new Error('away'); }; });
+  await seconds(s, 61); assert.equal(asked, 13);
+});
+test('input that waits for the first turn stays when a queued cancel comes while the backend is asked, and goes out when it is not taken', async t => {
+  let slow = false; const { s, d, sent } = await owedFirst(t, s => { s.handle.activity = async () => { if (slow) await s.clock.sleep(3000); return busyWith(false); }; });
+  await seconds(s, 9); slow = true; await seconds(s, 3); const cancel = queueCancel(s); await seconds(s, 4); assert.deepEqual(sent(), []);
+  slow = false; cancel.refuse(); await seconds(s, 16); assert.deepEqual(s.statuses(), []); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('input that waits for a first turn that never comes goes out behind a queued cancel that the ledger did not take', async t => {
+  const { s, d, sent } = await owedFirst(t); await seconds(s, 8); const cancel = queueCancel(s); await seconds(s, 8); assert.deepEqual(sent(), []);
+  cancel.refuse(); await seconds(s, 16); assert.deepEqual(s.statuses(), []); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('time in which a queued cancel holds the wait does not count: a first turn that ran meanwhile is waited for', async t => {
+  let runs = false; const { s, sent } = await owedFirst(t, s => { s.handle.activity = async () => busyWith(runs); });
+  await seconds(s, 3); const cancel = queueCancel(s); await seconds(s, 1); runs = true; await seconds(s, 4); runs = false; await seconds(s, 1);
+  cancel.refuse(); await seconds(s, 6); assert.deepEqual(sent(), []);
+});
+test('input waits for a first turn that the stream has given and has to give again, also when that takes 40 s', async t => {
+  let calls = 0; const { s, d, sent, consumed } = await owedFirst(t, s => { const turns = s.handle.turns.bind(s.handle); s.handle.turns = async function* (after, signal) { if (++calls > 1) await s.clock.sleep(40_000, signal); yield* turns(after, signal); }; });
+  const record = s.ledger.recordTurn; s.ledger.recordTurn = () => { s.ledger.recordTurn = record; throw new Error('disk I/O error'); };
+  await s.emit(finished('one', 'the result')); await seconds(s, 35); assert.equal(calls, 2); assert.deepEqual(sent(), []);
+  await seconds(s, 10); assert.deepEqual(consumed(), [['msg_launch']]); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('input that waits for a first turn that never comes goes out a little later when the ledger fails at the end of the wait', async t => {
+  const { s, d, sent } = await owedFirst(t); s.handle.activity = async () => { throw new Error('away'); }; s.handle.state = () => ({ kind: 'turn_running' }) as SessionState; await seconds(s, 595);
+  const tx = s.ledger.tx; let failed = 0; s.ledger.tx = () => { failed++; s.ledger.tx = tx; throw new Error('disk I/O error'); };
+  await seconds(s, 6); assert.equal(failed, 1); assert.equal(s.ledger.job('job_one')!.sessionKind, 'idle'); await seconds(s, 6); assert.equal(s.ledger.job('job_one')!.sessionKind, 'turn_running'); assert.deepEqual(sent(), []);
+  await s.emit(finished('one', 'the result')); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('input for Codex does not wait for the first turn: Codex names the turn of each input', async t => {
+  const s = await setup(t, { attach: false }); launchInput(s); s.ledger.updateJob('job_one', { backend: 'codex-app-server' } as Partial<JobRow>); s.lane.attach(s.handle); await tick();
+  assert.equal(await s.lane.handleMessage(s.message('the second task')), 'relayed'); assert.equal(s.sends.length, 1);
+});
+test('a first turn that begins only after the session came runs on: what waited goes out behind it, and new input steers it', async t => {
+  const { s, d, sent } = await owedFirst(t), state = s.handle.state;
+  const activity = s.handle.activity; s.handle.state = () => ({ kind: 'turn_running' }) as SessionState; s.handle.activity = async () => ({ ...await activity(), turnRunning: true });
+  await seconds(s, 12); assert.deepEqual(sent(), []); const steer = s.message('steer'); assert.equal(await s.lane.handleMessage(steer), 'relayed'); assert.deepEqual(sent(), [['steer', [steer.delivery_id]]]);
+  s.handle.state = state; await s.emit(finished('one', 'the result')); assert.deepEqual(sent(), [['steer', [steer.delivery_id]], ['start', [d.delivery_id]]]);
+});
+test('a session whose process exits before its first turn was given takes the input that waits', async t => {
+  const { s, d, sent } = await owedFirst(t); await s.emit({ type: 'process_exited', at: 'now', code: 0, resumable: true }); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('a first turn that runs when the session comes can be steered at once', async t => {
+  const s = await setup(t, { attach: false, kind: 'turn_running' }); launchInput(s); s.lane.attach(s.handle); await tick();
+  assert.equal(await s.lane.handleMessage(s.message('steer')), 'relayed'); assert.deepEqual(s.sends.map(x => x.mode), ['steer']);
+});
+test('a settle waits for a session that was found but cannot be reached yet, when nobody has read its first turn', async t => {
+  const s = await setup(t, { attach: false }); launchInput(s); s.ledger.updateJob('job_one', { sessionRef: s.handle.ref }); s.publish(finished('one', 'the result'));
+  await s.lane.settle('requested', 'settled'); await seconds(s, 60); assert.deepEqual(s.statuses(), []);
+  s.lane.attach(s.handle); await tick(); await seconds(s, 2); assert.deepEqual(results(s), ['the result']); assert.deepEqual(lastEnd(s), [['succeeded', 'settled']]);
 });

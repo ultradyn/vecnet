@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
 import { mkdtempSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHubClient } from '../../hub-client/src/client.ts';
@@ -11,7 +11,7 @@ import { startFakeHub } from '../../hub-client/testing/fake-hub.ts';
 import type { FakeHub } from '../../hub-client/testing/fake-hub.ts';
 import { directoryEntry, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import type { FakeClock } from '../../hub-client/testing/fixtures.ts';
-import type { Backend } from '../src/backend.ts';
+import type { Backend, SessionHandle } from '../src/backend.ts';
 import { parseConfig } from '../src/config.ts';
 import type { LauncherConfig } from '../src/config.ts';
 import { startDaemon } from '../src/daemon.ts';
@@ -21,6 +21,11 @@ import { createFakeBackend } from './fake-backend.ts';
 import type { FakeBackend } from './fake-backend.ts';
 import { launchDelivery, threadDelivery } from './fixtures.ts';
 import { makePrivateDirectory, removeTree } from './fixtures/platform.ts';
+
+// The tests let a launcher die, but never the machine, and what a process has written stays without a sync. A new ledger syncs
+// often enough to take 0.1 to 0.5 s on a slow disk, which was most of the time of these tests.
+const execSql = DatabaseSync.prototype.exec;
+DatabaseSync.prototype.exec = function (sql) { execSql.call(this, sql); if (/journal_mode = WAL/.test(sql)) execSql.call(this, 'PRAGMA synchronous = OFF'); };
 
 // The fixture Delivery is addressed to …8A and sent by …8C.
 export const LAUNCHER = 'peer_01JD3Q2K8M4N6P8R0T2V4X6Z8A';
@@ -88,6 +93,17 @@ export async function until(cond: () => boolean, what: string, ms = 5000): Promi
     if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
     await new Promise(resolve => setTimeout(resolve, 5));
   }
+}
+/** Runs what it is given one after the other. The stand-in bridges read and write a state file at each call, and the launcher makes several at once. */
+export function oneByOne(): { <T>(run: () => Promise<T> | T): Promise<T>; quiet(ms: number): Promise<void> } {
+  let last: Promise<unknown> = Promise.resolve(), runs = 0;
+  const inTurn = <T>(run: () => Promise<T> | T): Promise<T> => { runs++; const work = last.then(run); last = work.catch(() => {}); return work; };
+  /** settle(), and as long as something still runs or has begun meanwhile: a process can take longer than any fixed time. Fails when that does not end. */
+  const quiet = async (ms: number) => {
+    const first = runs, end = Date.now() + 30_000;
+    for (let seen = -1; seen !== runs;) { if (Date.now() > end) assert.fail(`${runs - first} calls in 30 s, and no end`); seen = runs; await last; await settle(ms); }
+  };
+  return Object.assign(inTurn, { quiet });
 }
 /** Let pending I/O and microtasks settle without waiting on a condition. */
 export async function settle(ms = 60): Promise<void> { await new Promise(resolve => setTimeout(resolve, ms)); }
@@ -179,6 +195,28 @@ export function failReads(sql: RegExp, times = Infinity): () => void {
   return () => { DatabaseSync.prototype.prepare = prepare; };
 }
 
+/** Every ledger write of this process goes through `gate`, begin and commit of a transaction too: it runs the write, or throws instead.
+ * Returns what ends this. */
+export function gateWrites(gate: (run: () => unknown, sql: string, args: unknown[]) => unknown): () => void {
+  type Methods = Record<string, (this: object, ...args: unknown[]) => unknown>;
+  const db = DatabaseSync.prototype as unknown as Methods, statement = StatementSync.prototype as unknown as Methods, texts = new WeakMap<object, string>();
+  const { prepare, exec } = db, { run, get } = statement;
+  db.prepare = function (...args) { const made = prepare.apply(this, args) as object; texts.set(made, String(args[0])); return made; };
+  db.exec = function (sql) { const write = () => exec.call(this, sql); return /^(?:BEGIN IMMEDIATE|COMMIT)$/.test(String(sql)) ? gate(write, String(sql), []) : write(); };
+  for (const [name, own] of Object.entries({ run, get })) statement[name] = function (...args) {
+    const sql = texts.get(this) ?? '', write = () => own.apply(this, args);
+    return /^\s*(?:INSERT|UPDATE|DELETE)/.test(sql) ? gate(write, sql, args) : write();
+  };
+  return () => { Object.assign(db, { prepare, exec }); Object.assign(statement, { run, get }); };
+}
+
+/** A signal that counts as aborted from its look number `n` on, for a launch that has to look again directly before its request. */
+export function abortedAt(n: number): { signal: AbortSignal; looks: () => number } {
+  const { signal } = new AbortController(); let looks = 0;
+  Object.defineProperty(signal, 'aborted', { get: () => ++looks >= n });
+  return { signal, looks: () => looks };
+}
+
 /** Push a launch and wait for its accepted and running reports, and until the launcher has noted them as sent. */
 export async function launched(h: Harness, extra: Record<string, unknown> = {}): Promise<{ d: Delivery; jobId: string; thread: string }> {
   const d = launch(h.clock.now(), extra);
@@ -188,4 +226,42 @@ export async function launched(h: Harness, extra: Record<string, unknown> = {}):
   // Its answer too: a launcher that is stopped before that posts it again, with the same key.
   await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the post noted as sent');
   return { d, jobId, thread: d.message.thread_id };
+}
+
+export type EndBehindFirstTurn = 'settle' | 'idle clock' | 'cancel';
+/** Launches a job whose first turn ends before launch() returns, and ends the job right behind "running": the stream gives that turn only 3 s later.
+ * With `restart` the launcher dies before launch() returns, and the next one finds the session. Returns how the job ended, its replies and the time it took. */
+export async function endBehindFirstTurn(h: Harness, id: string, o: { make(): Promise<Backend>; input: Record<string, unknown>; turnEnds(handle: SessionHandle): Promise<unknown>; how: EndBehindFirstTurn; restart?: boolean; quiet?(ms: number): Promise<void> }) {
+  let ended!: () => void; const turnEnded = new Promise<void>(resolve => { ended = resolve; });
+  const late = (handle: SessionHandle) => {
+    const turns = handle.turns.bind(handle);
+    handle.turns = async function* (after, signal) { try { await h.clock.sleep(3000, signal); } catch { return; } yield* turns(after, signal); };
+    return handle;
+  };
+  const backend = async (dies: boolean) => {
+    const b = await o.make(), start = b.launch.bind(b), again = b.reattach.bind(b);
+    b.launch = async (...args) => { const handle = await start(...args); await o.turnEnds(handle); ended(); if (dies) await new Promise(() => {}); return late(handle); };
+    b.reattach = async (...args) => { const r = await again(...args); if (r.found !== 'none') late(r.handle); return r; };
+    return new Map([[id, b]]);
+  };
+  await h.restart({ backends: await backend(o.restart === true) });
+  const d = launch(h.clock.now(), { ...o.input, ...(o.how === 'idle clock' ? { idle: { wrapup_after: 1000 } } : {}) }), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+  await h.push('delivery', d); await turnEnded; if (o.restart) await h.restart({ backends: await backend(false) });
+  const over = () => h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+  // A session that does not come back leaves its job with a mark.
+  await until(() => h.statuses(jobId).some(s => s.state === 'running') || h.inspect(l => l.job(jobId)!.reattachPending), 'the running job'); const began = h.clock.now(), control = message(thread, REQUESTER, o.how);
+  if (o.how === 'settle') control.message.metadata = { 'launch.control': 'settle' };
+  else Object.assign(control.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+  if (o.how !== 'idle clock') await h.push('delivery', control);
+  // Real time for the stand-in processes between the steps of the clock, which stands still for a cancel. Each step starts some:
+  // behind the 3 s of the stream and the wrap-up time the steps are longer.
+  for (const end = Date.now() + 30_000; o.how !== 'cancel' && over().length === 0 && Date.now() < end;) { if (h.inspect(l => l.job(jobId)!.state !== 'ended')) h.clock.advance(h.clock.now() - began < 5000 ? 250 : 2500); await (o.quiet ?? settle)(5); }
+  await until(() => over().length > 0, 'the end of the job', 15_000); const ms = h.clock.now() - began;
+  await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the posts');
+  return { ms, ends: over().map(s => [s.state, (s.output as Record<string, unknown>).ended, (s.output as Record<string, unknown>).turns]), texts: h.replies(thread).map(r => r.content.text) };
+}
+/** What endBehindFirstTurn() has to return: an orderly end waits for the text of the turn, a cancel for nothing. */
+export function assertFirstTurnKept(r: Awaited<ReturnType<typeof endBehindFirstTurn>>, how: EndBehindFirstTurn, text: string): void {
+  if (how === 'cancel') { assert.deepEqual(r.ends, [['cancelled', undefined, undefined]]); assert.equal(r.ms, 0); return; }
+  assert.deepEqual(r.ends, [['succeeded', how === 'settle' ? 'settled' : 'idle_wrapup', 1]]); assert.deepEqual(r.texts, [text]);
 }

@@ -11,11 +11,13 @@ import plugin from '../src/backends/acp/index.ts';
 import type { AcpConfig } from '../src/backends/acp/index.ts';
 import type { AcpLaunchSpec } from '../src/backends/acp/workspace.ts';
 import type { PluginContext, SessionHandle, SessionHooks, TurnEvent, TurnInput } from '../src/backend.ts';
-import { CommandRefusedError, PermissionRefused } from '../src/backend.ts';
+import * as backendMod from '../src/backend.ts';
+const { LaunchAborted, LaunchNotStarted, PermissionRefused } = backendMod;
 import { redactText } from '../src/redact.ts';
 import { APPROVAL_WAIT } from '../src/session.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
 import { acpTestDir, acpTestParent } from './fixtures/acp-test-root.ts';
+import { assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, settle, until, REQUESTER } from './daemon-harness.ts';
 
 const fixtureHandles = new WeakMap<TestContext, Set<SessionHandle>>();
 const fixturePath = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
@@ -511,7 +513,88 @@ for (const [scenario, thrown, code] of [
   assert.deepEqual(lines, [['acp permission request refused', { code, method: 'session/request_permission' }]]);
 });
 
-test('Windows .cmd ACP launch refusal surfaces CommandRefusedError plain text, logs it without secrets, and marks noProcessConfirmed', async t => {
+for (const how of ['cancel', 'settle'] as const) for (const stage of ['allocate', 'initialize'] as const) {
+  test(`acp launch ended by ${how} during ${stage} aborts cleanly, sends no session/prompt, and clears pending mark`, async t => {
+    const f = await fixture(t, stage === 'initialize' ? 'init-hold' : 'normal');
+    // Keep request_timeout_ms well above until()'s timeout so exitConfirmed proves the launch abort signal stopped the child, not an RPC timeout.
+    if (stage === 'initialize') f.config.request_timeout_ms = 15_000;
+    const repo = join(f.dir, 'repo'); await mkdir(repo);
+    let inAlloc!: () => void, allocAborted = false, releaseAlloc: (() => void) | undefined;
+    const allocEntered = new Promise<void>(r => { inAlloc = r; });
+    t.after(() => releaseAlloc?.());
+    f.ctx.exec = async (argv, opts) => {
+      if (argv.includes('rev-parse')) return { code: 0, stdout: 'deadbeef\n', stderr: '' };
+      if (argv.includes('worktree')) {
+        if (stage === 'allocate') {
+          inAlloc();
+          return new Promise((_res, rej) => {
+            releaseAlloc = () => rej(new Error('cleanup'));
+            if (opts.signal?.aborted) { allocAborted = true; rej(new Error('aborted')); return; }
+            opts.signal?.addEventListener('abort', () => { allocAborted = true; rej(new Error('aborted')); }, { once: true });
+          });
+        }
+        await mkdir(argv.at(-2)!, { recursive: true });
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 'acp', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: repo, base_ref: 'base' } },
+      policies: { default: { backends: ['acp'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    const b = await plugin.create(f.config, f.ctx);
+    await h.restart({ backends: new Map([['acp', b]]) });
+    const d = launchDelivery(h.clock.now(), { backend: 'acp', preset: 'fake' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    if (stage === 'allocate') await allocEntered;
+    else {
+      for (let i = 0; i < 100; i++) {
+        try { if ((await f.calls()).some(c => c.method === 'initialize')) break; } catch { /* wire log not created yet */ }
+        await settle(20);
+      }
+      assert.ok((await f.calls()).some(c => c.method === 'initialize'), 'agent reached initialize');
+    }
+    const ctrl = message(thread, REQUESTER, how);
+    if (how === 'settle') ctrl.message.metadata = { 'launch.control': 'settle' };
+    else Object.assign(ctrl.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    await h.push('delivery', ctrl);
+    const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
+    await until(() => h.statuses(jobId).some(s => s.state === wanted), `acp job ended during ${stage}`);
+    if (stage === 'allocate') await until(() => allocAborted, 'allocate aborted by launch signal');
+    else await until(() => {
+      const raw = f.ctx.store.get('session:vl-' + jobId);
+      return !!raw && JSON.parse(raw).exitConfirmed === true;
+    }, 'acp child process exited on launch abort');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'pending mark cleared once exit/no-process confirmed');
+    assert.equal(h.inspect(l => l.kv('launch-failure').get(jobId)), undefined, 'clean abort writes no launch-failure fence');
+    await settle(60);
+    let calls: Array<Record<string, any>> = [];
+    try { calls = await f.calls(); } catch { /* wire log absent when spawn never happened */ }
+    assert.equal(calls.filter(c => c.method === 'session/prompt').length, 0, 'no session/prompt behind recorded end');
+  });
+}
+
+test('acp launch checks abort directly before sending session/prompt', async t => {
+  const f = await fixture(t, 'normal');
+  const ac = new AbortController();
+  // Abort synchronously right after session/set_mode resolves (the 3rd RPC listener cleanup:
+  // initialize, session/new, session/set_mode), directly before launch checks signal?.aborted.
+  let cleanups = 0;
+  const origRemove = ac.signal.removeEventListener.bind(ac.signal);
+  ac.signal.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) => {
+    origRemove(type, listener, options);
+    if (type === 'abort' && ++cleanups === 3) ac.abort();
+  }) as typeof ac.signal.removeEventListener;
+  await assert.rejects(f.backend.launch(f.spec(), f.hooks, ac.signal), LaunchAborted);
+  const calls = await f.calls();
+  assert.equal(calls.filter(c => c.method === 'session/set_mode').length, 1, 'session/set_mode completed before abort');
+  assert.equal(calls.filter(c => c.method === 'session/prompt').length, 0, 'no session/prompt after abort');
+});
+
+test('Windows .cmd ACP launch refusal surfaces its plain text as a launch that started nothing, logs it without secrets, and marks noProcessConfirmed', async t => {
   const f = await fixture(t);
   const shim = join(f.dir, 'claude-agent-acp.cmd');
   await writeFile(shim, '@echo off\r\n');
@@ -519,16 +602,16 @@ test('Windows .cmd ACP launch refusal surfaces CommandRefusedError plain text, l
   f.ctx.log.warn = (msg, meta) => { logged.push([msg, meta]); };
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
   t.after(() => { Object.defineProperty(process, 'platform', platform); });
-  for (const [jobId, arg, reason, pattern] of [
-    ['job_cmd_nl', 'secret\nline', 'line_break', /claude-agent-acp\.cmd is a batch file.*line break.*Use a native \.exe/],
-    ['job_cmd_big', 'secret '.repeat(1300), 'too_long', /too long for the batch file claude-agent-acp\.cmd.*Use a native \.exe/],
+  for (const [jobId, arg, pattern] of [
+    ['job_cmd_nl', 'secret\nline', /claude-agent-acp\.cmd is a batch file.*line break.*Use a native \.exe/],
+    ['job_cmd_big', 'secret '.repeat(1300), /too long for the batch file claude-agent-acp\.cmd.*Use a native \.exe/],
   ] as const) {
     const config: AcpConfig = { ...f.config, presets: { fake: { argv: [shim, arg], provider: 'fixture', mode_id: 'ask' } } };
     const backend = await plugin.create(config, f.ctx);
     Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
     try {
       await assert.rejects(backend.launch(f.spec({ jobId, tag: `vl-${jobId}`, branch: `launch/${jobId}` }), f.hooks), (err: unknown) =>
-        err instanceof CommandRefusedError && err.reason === reason && pattern.test(err.message) && !err.message.includes('secret'));
+        err instanceof LaunchNotStarted && pattern.test(err.message) && !err.message.includes('secret'));
     } finally {
       Object.defineProperty(process, 'platform', platform);
     }
@@ -538,3 +621,45 @@ test('Windows .cmd ACP launch refusal surfaces CommandRefusedError plain text, l
   assert.equal(logged.length, 2);
   assert.ok(logged.every(([, meta]) => typeof meta?.detail === 'string' && /Use a native \.exe/.test(meta.detail) && !meta.detail.includes('secret')));
 });
+
+test('an ACP launch that the batch file refuses fails its job at once, with the reason, and leaves no mark', { skip: process.platform === 'win32' && 'Windows refusal shown on POSIX' }, async t => {
+  const f = await fixture(t), shim = join(f.dir, 'agent.cmd'); await writeFile(shim, '@echo off\r\n', { mode: 0o755 }); await mkdir(join(f.dir, 'repo'));
+  f.ctx.exec = async argv => { if (argv.includes('worktree')) await mkdir(argv.at(-2)!, { recursive: true }); return { code: 0, stdout: argv.includes('rev-parse') ? 'deadbeef\n' : '', stderr: '' }; };
+  const h = await daemonHarness(t, { cfg: { backends: [{ id: 'acp', module: 'unused', config: {} }], projects: { repo: { repo_root: join(f.dir, 'repo'), base_ref: 'base' } },
+    policies: { default: { backends: ['acp'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } } } });
+  f.ctx.now = () => new Date(h.clock.now());
+  const b = await plugin.create({ ...f.config, presets: { fake: { argv: [shim, 'two\nlines'], provider: 'fixture', mode_id: 'ask' } } }, f.ctx), start = b.launch.bind(b), platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  b.launch = async (...args) => { Object.defineProperty(process, 'platform', { ...platform, value: 'win32' }); try { return await start(...args); } finally { Object.defineProperty(process, 'platform', platform); } };
+  await h.restart({ backends: new Map([['acp', b]]) });
+  const d = launchDelivery(h.clock.now(), { backend: 'acp', preset: 'fake' }), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d);
+  await until(() => h.statuses(jobId).length === 2, 'the end of the job'); const output = h.statuses(jobId)[1].output as Record<string, unknown>;
+  assert.deepEqual([h.statuses(jobId)[1].state, output.error], ['failed', 'backend_error']); assert.match(String(output.reason), /agent\.cmd is a batch file/);
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false); assert.equal(h.inspect(l => l.kv('launch-failure').get(jobId)), undefined);
+});
+test('an ACP launch that is aborted while the batch file refuses it counts as aborted', async t => {
+  const f = await fixture(t), shim = join(f.dir, 'agent.cmd'), stop = new AbortController(), save = f.ctx.store.set, platform = Object.getOwnPropertyDescriptor(process, 'platform')!; await writeFile(shim, '@echo off\r\n');
+  f.ctx.store.set = (key, value) => { save(key, value); if (JSON.parse(value).phase === 'lost') stop.abort(); }; // Behind the refusal, before the launch reports it.
+  const b = await plugin.create({ ...f.config, presets: { fake: { argv: [shim, 'two\nlines'], provider: 'fixture', mode_id: 'ask' } } }, f.ctx);
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  try { await assert.rejects(b.launch(f.spec(), f.hooks, stop.signal), LaunchAborted); } finally { Object.defineProperty(process, 'platform', platform); }
+});
+test('an ACP launch says once, directly before session/prompt, that its prompt goes out', async t => {
+  const f = await fixture(t), seen: string[][] = [];
+  await f.launch({}, { ...f.hooks, onPromptDispatched() { seen.push(f.ctx.store.keys('sent:')); } });
+  assert.deepEqual(seen, [[]]); assert.equal(f.ctx.store.keys('sent:').length, 1); // The note about the prompt is stored behind it.
+});
+for (const how of ['settle', 'idle clock', 'cancel'] as const) for (const restart of [false, true]) {
+  if (restart && how === 'idle clock') continue; // No launcher gets an ACP session back, so nothing is idle.
+  test(`ACP: the first turn ends before launch() returns${restart ? ' and the launcher dies there' : ''}, then ${how} ends the job`, async t => {
+    const f = await fixture(t); await mkdir(join(f.dir, 'repo'));
+    f.ctx.exec = async argv => { if (argv.includes('worktree')) await mkdir(argv.at(-2)!, { recursive: true }); return { code: 0, stdout: argv.includes('rev-parse') ? 'deadbeef\n' : '', stderr: '' }; };
+    const h = await daemonHarness(t, { cfg: { backends: [{ id: 'acp', module: 'unused', config: {} }], projects: { repo: { repo_root: join(f.dir, 'repo'), base_ref: 'base' } },
+      policies: { default: { backends: ['acp'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } } } });
+    f.ctx.now = () => new Date(h.clock.now());
+    // The fixture ends the agent of a launcher that died before it removes the directory: Windows removes none in which a process runs.
+    const turnEnds = async (handle: SessionHandle) => { fixtureHandles.get(t)!.add(handle); await until(() => handle.state().kind === 'idle', 'the end of the turn'); };
+    const ending = endBehindFirstTurn(h, 'acp', { make: () => plugin.create(f.config, f.ctx), input: { backend: 'acp', preset: 'fake' }, turnEnds, how, restart });
+    if (!restart) { assertFirstTurnKept(await ending, how, 'Hi 🌊 there'); return; }
+    const r = await ending; assert.deepEqual([r.texts, r.ends.map(e => e[0])], [[], [how === 'cancel' ? 'cancelled' : 'succeeded']]); assert.ok(r.ms < 1000, `waited ${r.ms} ms for a session that cannot come back`);
+  });
+}

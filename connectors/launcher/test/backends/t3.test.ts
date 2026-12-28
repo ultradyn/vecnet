@@ -10,7 +10,7 @@ import { commandInvocation, CommandRefusedError } from '../../../hub-client/src/
 import type { ReceiptBody } from '../../../hub-client/src/wire.ts';
 import plugin from '../../src/backends/t3/index.ts';
 import type { T3Config } from '../../src/backends/t3/index.ts';
-import { SettleUnfinished } from '../../src/backend.ts';
+import { LaunchAborted, LaunchNotStarted, SettleUnfinished } from '../../src/backend.ts';
 import type { LaunchSpec, PluginContext, SessionHooks, TurnEvent, TurnInput, TurnCursor } from '../../src/backend.ts';
 import { createJobReporter } from '../../src/jobs.ts';
 import { openLedger } from '../../src/ledger.ts';
@@ -21,6 +21,7 @@ import { createLane } from '../../src/session.ts';
 import { createUploadGate } from '../../src/uploads.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { removeTree } from '../fixtures/platform.ts';
+import { abortedAt, assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, oneByOne, until, REQUESTER } from '../daemon-harness.ts';
 import { threadDelivery } from '../fixtures.ts';
 
 const time = '2026-11-05T00:00:00Z';
@@ -54,30 +55,31 @@ async function fixture(t: TestContext) {
   const events: TurnEvent[] = [];
   const hooks: SessionHooks = {onEvent:event => events.push(event),onPermissionRequest:async () => {throw new Error('UI only');},onQuestion:async () => {throw new Error('text only');}};
   const clock = fakeClock(Date.parse(time));
-  const store = new Map<string,string>();
+  const store = new Map<string,string>(), inTurn = oneByOne();
   const ctx: PluginContext & {clock:typeof clock} = {
     clock, host:'test-host',now:() => new Date(clock.now()),sleep:(ms,signal) => clock.sleep(ms,signal),redact:s => redactText(s).text,
     checkRoute:route => checkRoute(route,{readFile:async () => 'route-key',fetch:async () => new Response('',{status:503})}),
     log:{info(){},warn(){},error(){}},store:{get:k => store.get(k),set:(k,v) => {store.set(k,v);},delete:k => {store.delete(k);},keys:(prefix='') => [...store.keys()].filter(k => k.startsWith(prefix))},
     readSecretFile:async () => { throw new Error('plugin must not read credentials'); },
-    exec:async (argv,opts) => new Promise((resolve,reject) => {
+    exec:(argv,opts) => inTurn(() => new Promise((resolve,reject) => {
       const command = argv[0].endsWith('fake-t3-bridge.mjs') ? [process.execPath, ...argv] : argv;
       execFile(command[0],command.slice(1),{signal:opts.signal,timeout:opts.timeoutMs,maxBuffer:2*1024*1024,
         env:{PATH:process.env.PATH,FAKE_T3_STATE:statePath,FAKE_T3_LOG:logPath,...opts.env,...env}},(err,stdout,stderr) => {
           if (err && typeof err.code !== 'number') {reject(err);return;}
           resolve({code:err?.code as number ?? 0,stdout,stderr});
         });
-    }),
+    })),
   };
   const env: Record<string,string> = {};
   const config: T3Config = {bridge_bin:fileURLToPath(new URL('../fixtures/fake-t3-bridge.mjs',import.meta.url)),caller:'vecnet-launcher',
     presets:{good:{instance:'provider',model:'model',runtime_modes:['ask','auto','full-access'],options:[{id:'effort',value:'high'}]}},projects:{repo:{project_id:'project'}}};
   const backend = () => plugin.create(config,ctx);
   const state = async () => JSON.parse(await readFile(statePath,'utf8')) as typeof initial & Record<string,any>;
-  const update = async (fn:(value: Awaited<ReturnType<typeof state>>) => void) => {const value=await state();fn(value);await writeFile(statePath,JSON.stringify(value));};
+  const update = (fn:(value: Awaited<ReturnType<typeof state>>) => void) => inTurn(async () => {const value=await state();fn(value);await writeFile(statePath,JSON.stringify(value));});
+  const quiet = (ms: number) => inTurn.quiet(ms);
   const calls = async (): Promise<string[][]> => (await readFile(logPath,'utf8')).trim().split('\n').filter(Boolean).map(x => JSON.parse(x));
   const live = async () => { const b=await backend(); const found=await b.reattach({backend:'t3',host:'test-host',id:'existing',extra:{tag:'vl-job_test'}},hooks); assert.equal(found.found,'live'); return found.handle; };
-  return {config,ctx,backend,live,hooks,events,env,state,update,calls,clock};
+  return {config,ctx,backend,live,hooks,events,env,state,update,quiet,calls,clock};
 }
 
 test('launch calls t3_thread_launch with workspaceStrategy worktree branch launch/<job> and the vl- title; never the launch subcommand; ref.extra branch/workspace come from a read',async t => {
@@ -439,6 +441,404 @@ test('exec rejection cannot expose argv bodies in an exception',async t => {
   await assert.rejects(h.send(input(),'start'),{message:'t3-bridge execution_failed'});
 });
 
+for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash', 'stop'] as const) {
+  test(`t3 launch ended by ${how} during t3_thread_launch, then launcher ${stopKind === 'crash' ? 'crashes' : 'stops'}: restarted launcher settles late thread even after an empty look`, async t => {
+    const f = await fixture(t);
+    await f.update(s => { s.threads = []; });
+    const execOrig = f.ctx.exec;
+    let inLaunch!: () => void, releaseLaunch!: () => void, launchDone!: () => void;
+    const launchEntered = new Promise<void>(r => { inLaunch = r; });
+    const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+    const launchFinished = new Promise<void>(r => { launchDone = r; });
+    f.ctx.exec = async (argv, opts) => {
+      if (argv.includes('t3_thread_launch')) {
+        inLaunch();
+        await launchRelease;
+        try { return await execOrig(argv, opts); } finally { launchDone(); }
+      }
+      return execOrig(argv, opts);
+    };
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 't3', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+      policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    const startWithT3 = async () => h.restart({ backends: new Map([['t3', await f.backend()]]) });
+    await startWithT3();
+    const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    await launchEntered;
+    const ctrl = message(thread, REQUESTER, how);
+    if (how === 'settle') ctrl.message.metadata = { 'launch.control': 'settle' };
+    else Object.assign(ctrl.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    await h.push('delivery', ctrl);
+    const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
+    await until(() => {
+      if (how === 'settle' && !h.statuses(jobId).some(s => s.state === wanted)) h.clock.advance(5000);
+      return h.statuses(jobId).some(s => s.state === wanted);
+    }, 't3 job ended during t3_thread_launch');
+    assert.equal(h.inspect(l => l.job(jobId)!.sessionRef), null);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true);
+    if (stopKind === 'stop') await h.daemon.stop();
+    // Restart before t3_thread_launch finishes: first retryPending look finds no thread yet.
+    f.ctx.exec = execOrig;
+    await startWithT3();
+    h.clock.advance(30_000); await f.quiet(60);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'mark kept after first empty look');
+    // Now T3 finishes creating the thread.
+    releaseLaunch();
+    await launchFinished; await f.quiet(0); // What the launch does behind its answer.
+    assert.equal((await f.state()).threads.length, 1, 't3 thread created');
+    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await f.quiet(60); }
+    assert.equal((await f.state()).threads[0].thread.settled, true, 't3 thread settled after restart');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
+  });
+}
+
+for (const how of ['cancel', 'settle'] as const) {
+  test(`t3 launch ended by ${how} before t3_thread_launch aborts cleanly, never calls t3_thread_launch, and clears pending mark`, async t => {
+    const f = await fixture(t);
+    await f.update(s => { s.threads = []; });
+    const execOrig = f.ctx.exec;
+    let inT3Launch = false, inModels!: () => void, modelsAborted = false;
+    const modelsEntered = new Promise<void>(r => { inModels = r; });
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 't3', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+      policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    f.ctx.exec = async (argv, opts) => {
+      if (inT3Launch && argv.includes('models')) {
+        inT3Launch = false;
+        inModels();
+        return new Promise((_res, rej) => {
+          if (opts.signal?.aborted) { modelsAborted = true; rej(new Error('aborted')); return; }
+          opts.signal?.addEventListener('abort', () => { modelsAborted = true; rej(new Error('aborted')); }, { once: true });
+        });
+      }
+      return execOrig(argv, opts);
+    };
+    const b = await f.backend();
+    const origLaunch = b.launch.bind(b);
+    b.launch = (spec, hooks, signal) => { inT3Launch = true; return origLaunch(spec, hooks, signal); };
+    await h.restart({ backends: new Map([['t3', b]]) });
+    const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    await modelsEntered;
+    const ctrl = message(thread, REQUESTER, how);
+    if (how === 'settle') ctrl.message.metadata = { 'launch.control': 'settle' };
+    else Object.assign(ctrl.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    await h.push('delivery', ctrl);
+    const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
+    await until(() => h.statuses(jobId).some(s => s.state === wanted), 't3 job ended during models');
+    await until(() => modelsAborted, 'models aborted by launch signal');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'pending mark cleared once backend confirms no session');
+    await f.quiet(60);
+    assert.equal((await f.calls()).filter(c => c[3] === 't3_thread_launch').length, 0, 'no t3_thread_launch behind recorded end');
+    assert.equal((await f.state()).threads.length, 0);
+  });
+
+  test(`t3 launch ended by ${how} while t3_thread_launch is in flight does not abort the bridge, waits for threadId, and settles the thread`, async t => {
+    const f = await fixture(t);
+    await f.update(s => { s.threads = []; });
+    const execOrig = f.ctx.exec;
+    let inLaunch!: () => void, releaseLaunch!: () => void, launchSawSignal = false, readSawSignal = false;
+    const launchEntered = new Promise<void>(r => { inLaunch = r; });
+    const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+    f.ctx.exec = async (argv, opts) => {
+      if (argv.includes('t3_thread_launch')) {
+        if (opts.signal) launchSawSignal = true;
+        inLaunch();
+        await launchRelease;
+      }
+      if (argv.includes('t3_thread_read') && opts.signal) readSawSignal = true;
+      return execOrig(argv, opts);
+    };
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 't3', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+      policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+    const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    await launchEntered;
+    const ctrl = message(thread, REQUESTER, how);
+    if (how === 'settle') ctrl.message.metadata = { 'launch.control': 'settle' };
+    else Object.assign(ctrl.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+    await h.push('delivery', ctrl);
+    const wanted = how === 'cancel' ? 'cancelled' : 'succeeded';
+    await until(() => {
+      if (how === 'settle' && !h.statuses(jobId).some(s => s.state === wanted)) h.clock.advance(5000);
+      return h.statuses(jobId).some(s => s.state === wanted);
+    }, 't3 job ended during t3_thread_launch');
+    releaseLaunch();
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'late handle settled and mark cleared');
+    assert.equal(launchSawSignal, false, 't3_thread_launch must not receive abort signal');
+    assert.equal(readSawSignal, false, 't3_thread_read after launch must not receive abort signal');
+    assert.equal((await f.state()).threads[0].thread.settled, true, 't3 thread settled with returned threadId');
+  });
+}
+
+test('settle while t3_thread_launch is in flight waits up to 20s and posts a first turn that finished before read', async t => {
+  const f = await fixture(t);
+  await f.update(s => { s.threads = []; });
+  const execOrig = f.ctx.exec;
+  let inLaunch!: () => void, releaseLaunch!: () => void;
+  const launchEntered = new Promise<void>(r => { inLaunch = r; });
+  const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+  f.ctx.exec = async (argv, opts) => {
+    if (argv.includes('t3_thread_launch')) {
+      inLaunch();
+      await launchRelease;
+      const res = await execOrig(argv, opts);
+      // Mark the first run completed with final text before t3_thread_read runs.
+      await f.update(s => {
+        const e = s.threads[0];
+        e.thread.status = 'completed'; e.thread.activeRunId = null;
+        e.recentRuns[0].status = 'completed'; e.recentRuns[0].completedAt = time;
+        e.items.push({ itemId: 'item-1', position: 1, runId: 'run-1', createdBy: 'agent', type: 'assistant_message', text: 't3 first turn reply' });
+      });
+      return res;
+    }
+    return execOrig(argv, opts);
+  };
+  const h = await daemonHarness(t, { cfg: {
+    backends: [{ id: 't3', module: 'unused', config: {} }],
+    projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+    policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+  } });
+  f.ctx.now = () => new Date(h.clock.now());
+  f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+  await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+  const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+  const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+  await h.push('delivery', d);
+  await launchEntered;
+  const ctrl = message(thread, REQUESTER, 'settle');
+  ctrl.message.metadata = { 'launch.control': 'settle' };
+  await h.push('delivery', ctrl);
+  await f.quiet(40);
+  assert.equal(h.statuses(jobId).some(s => s.state === 'succeeded'), false, 'settle waits while t3_thread_launch is in flight');
+  releaseLaunch();
+  for (let n = 0; n < 20 && !h.statuses(jobId).some(s => s.state === 'succeeded'); n++) { h.clock.advance(1000); await f.quiet(40); }
+  const terminal = h.statuses(jobId).find(s => s.state === 'succeeded');
+  assert.ok(terminal, 't3 job ended as succeeded');
+  assert.equal((terminal.output as Record<string, unknown>).turns, 1, 'first turn posted');
+  assert.deepEqual(h.replies(thread).map(r => r.content.text), ['t3 first turn reply']);
+  assert.equal((await f.state()).threads[0].thread.settled, true);
+});
+
+for (const stopKind of ['crash', 'stop'] as const) {
+  test(`t3 settle during t3_thread_launch + ${stopKind} during 20s wait ends soon on first empty look, keeps pending mark, and settles late thread without readopting`, async t => {
+    const f = await fixture(t);
+    await f.update(s => { s.threads = []; });
+    const execOrig = f.ctx.exec;
+    let inLaunch!: () => void, releaseLaunch!: () => void, b1Dead = false;
+    let spawnRemote!: () => Promise<void>;
+    const launchEntered = new Promise<void>(r => { inLaunch = r; });
+    const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+    t.after(() => { b1Dead = true; releaseLaunch(); });
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 't3', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+      policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    f.ctx.exec = async (argv, opts) => {
+      if (b1Dead) throw new Error('killed');
+      if (argv.includes('t3_thread_launch')) {
+        const savedArgv = [...argv];
+        spawnRemote = async () => { await execOrig(savedArgv, { timeoutMs: 10_000 }); };
+        inLaunch();
+        await launchRelease;
+        throw new Error('killed');
+      }
+      return execOrig(argv, opts);
+    };
+    await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+    const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d);
+    await launchEntered;
+    const ctrl = message(thread, REQUESTER, 'settle');
+    ctrl.message.metadata = { 'launch.control': 'settle' };
+    await h.push('delivery', ctrl);
+    await f.quiet(40);
+    // Still launching in the 20s settle wait.
+    assert.equal(h.inspect(l => l.job(jobId)!.state), 'launching');
+    if (stopKind === 'stop') await h.daemon.stop();
+    b1Dead = true; h.daemon.crash(); releaseLaunch();
+    await f.quiet(30);
+    // Restart before the remote thread appears in t3_thread_list.
+    f.ctx.exec = execOrig;
+    await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+    await until(() => h.statuses(jobId).some(s => ['succeeded', 'failed', 'cancelled'].includes(s.state)), 'the result soon after the restart');
+    // First empty look ends the job immediately with what settle asked for, NOT after 5 minutes.
+    const terminals = h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state));
+    assert.deepEqual(terminals.map(s => s.state), ['succeeded'], 'requester gets one result soon after restart');
+    assert.equal((terminals[0].output as Record<string, unknown>).ended, 'settled');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'pending mark stays as miss 1');
+    // Now the remote thread appears within the 5-minute window: it is settled and never readopted.
+    await spawnRemote();
+    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await f.quiet(40); }
+    assert.equal((await f.state()).threads[0]?.thread.settled, true, 'late T3 thread settled');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'mark cleared once settled');
+    assert.equal(h.statuses(jobId).filter(s => ['succeeded', 'failed', 'cancelled'].includes(s.state)).length, 1, 'still exactly one terminal result');
+    assert.equal(h.statuses(jobId).some(s => s.state === 'running'), false, 'never readopted after result went out');
+  });
+}
+
+test('t3 settle during t3_thread_launch + restart during 20s wait after turn 1 completes keeps turn 1 text, while a pre-prompt settle ends immediately without waiting', async t => {
+  // 1. Prompt went out and turn 1 finished before restart -> restarted launcher reads and posts turn 1 text.
+  {
+    const f = await fixture(t);
+    await f.update(s => { s.threads = []; });
+    const execOrig = f.ctx.exec;
+    let inLaunch!: () => void, releaseLaunch!: () => void, b1Dead = false;
+    const launchEntered = new Promise<void>(r => { inLaunch = r; });
+    const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+    t.after(() => { b1Dead = true; releaseLaunch(); });
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 't3', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+      policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    f.ctx.exec = async (argv, opts) => {
+      if (b1Dead) throw new Error('killed');
+      if (argv.includes('t3_thread_launch')) {
+        await execOrig(argv, { timeoutMs: 10_000 });
+        await f.update(s => {
+          const e = s.threads[0];
+          e.thread.status = 'completed'; e.thread.activeRunId = null;
+          e.recentRuns[0].status = 'completed'; e.recentRuns[0].completedAt = time;
+          e.items.push({ itemId: 'item-1', position: 1, runId: 'run-1', createdBy: 'agent', type: 'assistant_message', text: 'important finished turn 1' });
+        });
+        inLaunch();
+        await launchRelease;
+        throw new Error('killed');
+      }
+      return execOrig(argv, opts);
+    };
+    await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+    const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d); await launchEntered;
+    const ctrl = message(thread, REQUESTER, 'settle');
+    ctrl.message.metadata = { 'launch.control': 'settle' };
+    await h.push('delivery', ctrl); await f.quiet(40);
+    assert.equal(h.inspect(l => l.kv(`lane:${jobId}`).get('awaitingTurn')), '1', 'awaitingTurn persisted with ending');
+    b1Dead = true; h.daemon.crash(); releaseLaunch(); await f.quiet(30);
+    f.ctx.exec = execOrig;
+    await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+    for (let n = 0; n < 20 && !h.statuses(jobId).some(s => s.state === 'succeeded'); n++) { h.clock.advance(1000); await f.quiet(30); }
+    const terminal = h.statuses(jobId).find(s => s.state === 'succeeded');
+    assert.ok(terminal, 'job ended as succeeded');
+    assert.equal((terminal.output as Record<string, unknown>).turns, 1, 'turn 1 counted');
+    assert.deepEqual(h.replies(thread).map(r => r.content.text), ['important finished turn 1']);
+  }
+  // 2. Launch whose prompt never went out (held in models --json) ends immediately without waiting or persisting awaitingTurn.
+  {
+    const f = await fixture(t);
+    await f.update(s => { s.threads = []; });
+    const execOrig = f.ctx.exec;
+    let inT3Launch = false, inModels!: () => void;
+    const modelsEntered = new Promise<void>(r => { inModels = r; });
+    const h = await daemonHarness(t, { cfg: {
+      backends: [{ id: 't3', module: 'unused', config: {} }],
+      projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+      policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+    } });
+    f.ctx.now = () => new Date(h.clock.now());
+    f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+    f.ctx.exec = async (argv, opts) => {
+      if (inT3Launch && argv.includes('models')) {
+        inT3Launch = false; inModels();
+        return new Promise((_res, rej) => {
+          if (opts.signal?.aborted) { rej(new Error('aborted')); return; }
+          opts.signal?.addEventListener('abort', () => rej(new Error('aborted')), { once: true });
+        });
+      }
+      return execOrig(argv, opts);
+    };
+    const b = await f.backend();
+    const origLaunch = b.launch.bind(b);
+    b.launch = (spec, hooks, signal) => { inT3Launch = true; return origLaunch(spec, hooks, signal); };
+    await h.restart({ backends: new Map([['t3', b]]) });
+    const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+    const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+    await h.push('delivery', d); await modelsEntered;
+    const before = h.clock.now();
+    const ctrl = message(thread, REQUESTER, 'settle');
+    ctrl.message.metadata = { 'launch.control': 'settle' };
+    await h.push('delivery', ctrl);
+    await until(() => h.statuses(jobId).some(s => s.state === 'succeeded'), 'pre-prompt settle ends immediately');
+    assert.equal(h.clock.now(), before, 'no clock advance needed when prompt never went out');
+    assert.equal(h.inspect(l => l.kv(`lane:${jobId}`).get('awaitingTurn')), undefined, 'awaitingTurn not persisted before prompt');
+  }
+});
+
+test('recoverFailedLaunch re-reads job state after findByTagWithRetry so an expired launch settle wait keeps reattachPending and settles a late T3 thread', async t => {
+  const f = await fixture(t);
+  await f.update(s => { s.threads = []; });
+  const execOrig = f.ctx.exec;
+  let inLaunch!: () => void, releaseLaunch!: () => void, listLooks = 0;
+  let delayedArgv: string[] | undefined;
+  const launchEntered = new Promise<void>(r => { inLaunch = r; });
+  const launchRelease = new Promise<void>(r => { releaseLaunch = r; });
+  t.after(() => releaseLaunch());
+  const h = await daemonHarness(t, { cfg: {
+    backends: [{ id: 't3', module: 'unused', config: {} }],
+    projects: { repo: { repo_root: '/repo', base_ref: 'master' } },
+    policies: { default: { backends: ['t3'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } },
+  } });
+  f.ctx.now = () => new Date(h.clock.now());
+  f.ctx.sleep = (ms, signal) => h.clock.sleep(ms, signal);
+  f.ctx.exec = async (argv, opts) => {
+    if (argv.includes('t3_thread_launch')) {
+      delayedArgv = [...argv];
+      inLaunch();
+      await launchRelease;
+      return { code: 1, stdout: '', stderr: 'timeout' };
+    }
+    if (argv.includes('t3_thread_list') && delayedArgv) {
+      if (++listLooks >= 6) {
+        const saved = delayedArgv; delayedArgv = undefined;
+        await execOrig(saved, { timeoutMs: 10_000 });
+      }
+    }
+    return execOrig(argv, opts);
+  };
+  await h.restart({ backends: new Map([['t3', await f.backend()]]) });
+  const d = launchDelivery(h.clock.now(), { backend: 't3', preset: 'good' });
+  const jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id;
+  await h.push('delivery', d); await launchEntered;
+  const ctrl = message(thread, REQUESTER, 'settle');
+  ctrl.message.metadata = { 'launch.control': 'settle' };
+  await h.push('delivery', ctrl); await f.quiet(40);
+  // Launch fails while settle is waiting in its 20 s launch window; thread appears on the 6th list look.
+  releaseLaunch();
+  for (let i = 0; i < 20; i++) { h.clock.advance(2_000); await f.quiet(40); }
+  for (let i = 0; i < 20 && h.inspect(l => l.job(jobId)!.reattachPending); i++) { h.clock.advance(30_000); await f.quiet(40); }
+  const after = await f.state();
+  const job = h.inspect(l => l.job(jobId)!);
+  assert.equal(delayedArgv, undefined, `late thread must be discovered (listLooks=${listLooks}, reattachPending=${job.reattachPending})`);
+  assert.equal(after.threads[0]?.thread.settled, true, 'late T3 thread settled');
+  assert.equal(job.reattachPending, false);
+});
+
 test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large with way-out text, stops lane retries, and passes launch/interrupt/settle refusals through', async t => {
   const f=await fixture(t);
   const binDir=await mkdtemp(join(tmpdir(),'vl-t3-win-')); t.after(() => removeTree(binDir));
@@ -446,13 +846,6 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   await f.update(s => { s.threads[0].thread.status='idle'; s.threads[0].thread.activeRunId=null; });
   const originalExec=f.ctx.exec;
   let spawned=0, sendSpawns=0;
-  let stateLock: Promise<void>=Promise.resolve();
-  const locked=<T>(fn: () => Promise<T>): Promise<T> => {
-    const run=stateLock.then(fn,fn);
-    stateLock=run.then(() => {},() => {});
-    return run;
-  };
-  const updateState=(fn: Parameters<typeof f.update>[0]) => locked(() => f.update(fn));
   f.config.bridge_bin=shim;
   f.ctx.exec=async (argv,opts) => {
     const platform=Object.getOwnPropertyDescriptor(process,'platform')!;
@@ -461,7 +854,7 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
     finally { Object.defineProperty(process,'platform',platform); }
     spawned++;
     if (argv.includes('t3_thread_send')) sendSpawns++;
-    return locked(() => originalExec([fileURLToPath(new URL('../fixtures/fake-t3-bridge.mjs',import.meta.url)),...argv.slice(1)],opts));
+    return originalExec([fileURLToPath(new URL('../fixtures/fake-t3-bridge.mjs',import.meta.url)),...argv.slice(1)],opts);
   };
   const b=await f.backend();
   const winPlatform=Object.getOwnPropertyDescriptor(process,'platform')!;
@@ -542,7 +935,7 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   // Two smaller messages (< 4,000 bytes together, so flushed as one batch) that exceed 8,000 quoted chars together are split and sent individually.
   const half='a "b" '.repeat(220); // 1,320 bytes (~4,400 quoted chars each; ~8,800 together > 8,000)
   assert.ok(Buffer.byteLength(half,'utf8') * 2 < 4_000);
-  await updateState(s => { s.threads[0].thread.status='running'; s.threads[0].thread.activeRunId='run-2'; });
+  await f.update(s => { s.threads[0].thread.status='running'; s.threads[0].thread.activeRunId='run-2'; });
   await h.activity(); // updates handle state to turn_running
   ledger.updateJob('job_t3win',{sessionKind:'turn_running'});
   const b1=threadDelivery('thr_1','req',half,'wake_idle'), b2=threadDelivery('thr_1','req',half,'wake_idle');
@@ -551,7 +944,7 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   const sendsBeforeSplit=(await f.calls()).filter(x => x[3]==='t3_thread_send').length;
   // Transition idle to flush both as one batch, which exceeds 8,000 quoted chars and splits so b1 sends alone while b2 stays buffered.
   await lane.stop();
-  await updateState(s => { s.threads[0].thread.status='idle'; s.threads[0].thread.activeRunId=null; });
+  await f.update(s => { s.threads[0].thread.status='idle'; s.threads[0].thread.activeRunId=null; });
   await h.activity();
   ledger.updateJob('job_t3win',{sessionKind:'idle'});
   ledger.kv('lane:job_t3win').set('awaitingTurn','0');
@@ -573,9 +966,9 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   assert.equal(receipts().some(r => r.delivery_id===b1.delivery_id || r.delivery_id===b2.delivery_id),false,'split batch items must not be failed');
   await lane2.stop();
 
-  // Launch, interrupt and settle pass CommandRefusedError directly (settle does not wrap it in SettleUnfinished).
+  // A refused launch started nothing. Interrupt and settle pass CommandRefusedError directly (settle does not wrap it in SettleUnfinished).
   await assert.rejects(b.launch(spec({prompt:prose}),f.hooks),
-    (err: unknown) => err instanceof CommandRefusedError && err.reason==='too_long' && /t3-bridge\.cmd/.test(err.message) && !err.message.includes('secret'));
+    (err: unknown) => err instanceof LaunchNotStarted && /t3-bridge\.cmd/.test(err.message) && !err.message.includes('secret'));
   await assert.rejects(h.interrupt(prose),
     (err: unknown) => err instanceof CommandRefusedError && err.reason==='too_long' && /t3-bridge\.cmd/.test(err.message));
   const longThread=await b.reattach({...h.ref,id:'existing'},f.hooks);
@@ -594,3 +987,51 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   };
   await assert.rejects(h.send(input('short ok'),'start'), (err: unknown) => err instanceof CommandRefusedError && err.message !== 'input_too_large');
 });
+
+const REFUSAL='The command with its quoting is too long for the batch file t3-bridge.cmd. Use a native .exe, or node.exe with the path of the script.';
+test('a T3 launch that the batch file refuses fails its job at once, with the reason, and nobody searches for a thread', async t => {
+  const f=await fixture(t); await f.update(s => { s.threads=[]; });
+  const h=await daemonHarness(t,{cfg:{backends:[{id:'t3',module:'unused',config:{}}],projects:{repo:{repo_root:'/repo',base_ref:'master'}},
+    policies:{default:{backends:['t3'],permission_modes:['ask'],projects:['repo'],max_sessions:3,max_open_sessions:5,launches_per_hour:30}}}});
+  const exec=f.ctx.exec; let lists=0; f.ctx.now=() => new Date(h.clock.now()); f.ctx.sleep=(ms,signal) => h.clock.sleep(ms,signal);
+  f.ctx.exec=async (argv,opts) => { if (argv.includes('t3_thread_launch')) throw new CommandRefusedError('too_long',REFUSAL); if (argv.includes('t3_thread_list')) lists++; return exec(argv,opts); };
+  await h.restart({backends:new Map([['t3',await f.backend()]])});
+  const d=launchDelivery(h.clock.now(),{backend:'t3',preset:'good'}), jobId=d.message.metadata['vecnet.job_id'] as string; await h.push('delivery',d);
+  await until(() => h.statuses(jobId).length===2,'the end of the job');
+  assert.deepEqual([h.statuses(jobId)[1].state,h.statuses(jobId)[1].output],['failed',{error:'backend_error',reason:REFUSAL}]);
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending),false); assert.equal(h.inspect(l => l.kv('launch-failure').get(jobId)),undefined); assert.equal(lists,0);
+});
+test('a refusal behind t3_thread_launch does not say that nothing was started: the thread exists', async t => {
+  const f=await fixture(t), exec=f.ctx.exec; f.ctx.exec=async (argv,opts) => { if (argv.includes('t3_thread_read')) throw new CommandRefusedError('too_long',REFUSAL); return exec(argv,opts); };
+  await assert.rejects((await f.backend()).launch(spec(),f.hooks),CommandRefusedError); assert.ok((await f.calls()).some(x => x[3]==='t3_thread_launch'));
+});
+test('a T3 launch that is aborted while the batch file refuses it counts as aborted', async t => {
+  const f=await fixture(t), exec=f.ctx.exec, stop=new AbortController();
+  f.ctx.exec=async (argv,opts) => { if (argv.includes('t3_thread_launch')) { stop.abort(); throw new CommandRefusedError('too_long',REFUSAL); } return exec(argv,opts); };
+  await assert.rejects((await f.backend()).launch(spec(),f.hooks,stop.signal),LaunchAborted);
+});
+test('a T3 launch looks at its signal directly before t3_thread_launch: whichever look finds the abort, no thread is asked for', async t => {
+  const f=await fixture(t), exec=f.ctx.exec, b=await f.backend(); let asked=0, n=1;
+  // The signal is only looked at by the launch itself.
+  f.ctx.exec=(argv,opts) => { if (argv.includes('t3_thread_launch')) asked++; return exec(argv,{...opts,signal:undefined}); };
+  for (;; n++) {
+    const stop=abortedAt(n); let dispatched=0;
+    const launched=await b.launch(spec(),{...f.hooks,onPromptDispatched() { dispatched++; }},stop.signal).catch(error => { assert.ok(error instanceof LaunchAborted); });
+    assert.deepEqual([asked,dispatched],launched ? [1,1] : [0,0],`look ${n}`); if (launched) break;
+  }
+  assert.ok(n>2);
+});
+for (const how of ['settle','idle clock','cancel'] as const) for (const restart of [false,true]) {
+  test(`T3: the first turn ends before launch() returns${restart ? ' and the launcher dies there' : ''}, then ${how} ends the job`, async t => {
+    const f=await fixture(t), exec=f.ctx.exec; await f.update(s => { s.threads=[]; });
+    const h=await daemonHarness(t,{cfg:{backends:[{id:'t3',module:'unused',config:{}}],projects:{repo:{repo_root:'/repo',base_ref:'master'}},
+      policies:{default:{backends:['t3'],permission_modes:['ask'],projects:['repo'],max_sessions:3,max_open_sessions:5,launches_per_hour:30}}}});
+    f.ctx.now=() => new Date(h.clock.now()); f.ctx.sleep=(ms,signal) => h.clock.sleep(ms,signal); f.config.poll_ms=250;
+    f.ctx.exec=async (argv,opts) => {
+      const r=await exec(argv,opts);
+      if (argv.includes('t3_thread_launch')) await f.update(s => { const e=s.threads[0]; e.thread.status='completed'; e.thread.activeRunId=null; e.recentRuns[0].status='completed'; e.items=[{itemId:'final',position:1,runId:'run-1',createdBy:'agent',type:'assistant_message',text:'first result'}]; });
+      return r;
+    };
+    assertFirstTurnKept(await endBehindFirstTurn(h,'t3',{make:f.backend,input:{backend:'t3',preset:'good'},turnEnds:async () => {},how,restart,quiet:f.quiet}),how,'first result');
+  });
+}

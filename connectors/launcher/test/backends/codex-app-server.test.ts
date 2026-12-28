@@ -33,7 +33,7 @@ import type { LaunchPermission } from '../../src/backend.ts';
 import type { SessionRef, SettleMode } from '../../src/backend.ts';
 import type { SendRequest } from '../../../hub-client/src/wire.ts';
 import { threadDelivery } from '../fixtures.ts';
-import { harness, launch, launched, message, settle, until, REQUESTER, T0 } from '../daemon-harness.ts';
+import { assertFirstTurnKept, endBehindFirstTurn, failWrites, harness, launch, launched, message, settle, until, REQUESTER, T0 } from '../daemon-harness.ts';
 import type { LaunchSpec, PluginContext, SessionHooks, SessionHandle, TurnCursor, TurnInput, PermissionMode, PermissionRequest, AgentQuestion } from '../../src/backend.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { startFakeNativeCodex } from '../fake-native-codex.ts';
@@ -1882,8 +1882,8 @@ test('a Git allocation failure before native dispatch is safely absent and its c
   };
   assert.equal((await startLaunch(h.job(), h.deps)).ok, false);
   assert.equal(h.owned().phase, 'allocated'); assert.equal(h.job().terminal, 'failed');
-  assert.equal(f.methods('thread/start').length, 0); assert.equal(h.job().reattachPending, false);
-  f.clock.advance(2);
+  assert.equal(f.methods('thread/start').length, 0); assert.equal(h.job().reattachPending, true); // One search does not end the look for a session.
+  f.clock.advance(300_000); assert.equal((await retryPending(h.deps))[0].outcome, 'lost'); assert.equal(h.job().reattachPending, false);
   assert.equal((await h.sweep()).workspacesRemoved.length, 1);
   await assert.rejects(stat(join(f.workspaceRoot, h.job().jobId)), { code: 'ENOENT' });
 });
@@ -2968,8 +2968,9 @@ for (const restart of [false, true]) {
   test(`a thread/start that Codex never got ends the launch once a complete listing 60 s later does not have it${restart ? ', also after a restart' : ''}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
     const { f, h, look, workspace } = await lostStart(t, 'drop'), foreign = { id: 'foreign', cwd: workspace, threadSource: 'other', status: { type: 'idle' }, archived: false, turns: [] };
     f.daemon.threads.set(foreign.id, foreign); assert.equal(h.job().state, 'launching'); assert.deepEqual(h.reports(), ['accepted']); // Looked for during the first 30 s.
-    if (restart) await h.restart(); assert.equal(await look(), 'lost'); assert.equal(h.job().terminal, 'failed'); assert.equal(h.job().reattachPending, false);
-    assert.deepEqual(h.reports(), ['accepted', 'failed']); assert.equal(await look(), undefined); assert.equal(f.methods('thread/start').length, 1); assert.equal(foreign.archived, false);
+    if (restart) await h.restart(); assert.equal(await look(), 'lost'); assert.equal(h.job().terminal, 'failed'); assert.equal(h.job().reattachPending, true);
+    assert.deepEqual(h.reports(), ['accepted', 'failed']); for (let n = 0; n < 12 && h.job().reattachPending; n++) await look(); // The job has ended, and its mark goes after five minutes.
+    assert.equal(await look(), undefined); assert.deepEqual(h.reports(), ['accepted', 'failed']); assert.equal(f.methods('thread/start').length, 1); assert.equal(foreign.archived, false);
     f.clock.advance(2); assert.deepEqual((await h.sweep()).workspacesRemoved, [h.job().tag]);
   });
 }
@@ -3303,3 +3304,357 @@ test('takenBy re-verifies the connection on mid-lookup disconnects and concurren
     thread.effective = { ...origEffective };
   }
 });
+
+for (const how of ['cancel', 'settle'] as const) for (const stopKind of ['crash', 'stop'] as const) {
+  test(`codex launch ended by ${how} while turn/start answer is out, then launcher ${stopKind === 'crash' ? 'crashes' : 'stops'}: restarted launcher stops the running turn and archives the thread`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('turn/start');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    const end = await askEnd(s, how, { jobId, thread });
+    await until(() => {
+      if (how === 'settle' && !h.statuses(jobId).some(x => x.state === end.state)) h.clock.advance(5000);
+      return h.statuses(jobId).some(x => x.state === end.state);
+    }, 'the recorded end during turn/start');
+    assert.equal(h.inspect(l => l.job(jobId)!.sessionRef), null, 'no session ref yet');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'marked pending in the same commit as the end');
+    assert.equal(s.thread().turns[0].status, 'inProgress', 'turn is running in Codex');
+    if (stopKind === 'stop') await h.daemon.stop();
+    await s.restart();
+    for (let n = 0; n < 20 && !s.thread().archived; n++) { h.clock.advance(10_000); await settle(10); }
+    assert.equal(s.thread().turns[0].status, 'interrupted', 'running turn was interrupted after restart');
+    assert.equal(s.thread().archived, true, 'thread was archived after restart');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'mark cleared once settled');
+  });
+}
+
+for (const how of ['cancel', 'settle'] as const) {
+  test(`codex launch ended by ${how} during thread/name/set, then launcher crashes: restarted launcher archives the thread`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('thread/name/set');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    const end = await askEnd(s, how, { jobId, thread });
+    await until(() => h.statuses(jobId).some(x => x.state === end.state), 'the recorded end during thread/name/set');
+    assert.equal(h.inspect(l => l.job(jobId)!.sessionRef), null);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true);
+    await s.restart();
+    for (let n = 0; n < 20 && !s.thread().archived; n++) { h.clock.advance(10_000); await settle(10); }
+    assert.equal(s.thread().archived, true, 'thread archived after restart');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'mark cleared once archived');
+  });
+}
+
+for (const how of ['cancel', 'settle'] as const) {
+  test(`codex launch ended by ${how} during git worktree add aborts git, sends no thread/start or turn/start, and clears pending mark`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s;
+    const execOrig = f.ctx.exec;
+    let inGit!: () => void, gitAborted = false;
+    const gitEntered = new Promise<void>(r => { inGit = r; });
+    f.ctx.exec = async (argv, opts) => {
+      if (argv.includes('worktree')) {
+        inGit();
+        return new Promise((_res, rej) => {
+          if (opts.signal?.aborted) { gitAborted = true; rej(new Error('aborted')); return; }
+          opts.signal?.addEventListener('abort', () => { gitAborted = true; rej(new Error('aborted')); }, { once: true });
+        });
+      }
+      return execOrig(argv, opts);
+    };
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await gitEntered;
+    const end = await askEnd(s, how, { jobId, thread });
+    await until(() => h.statuses(jobId).some(x => x.state === end.state), 'ended during git worktree add');
+    await until(() => gitAborted, 'git aborted by launch signal');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'pending mark cleared once backend confirms no session');
+    await settle(40);
+    assert.equal(f.methods('thread/start').length, 0, 'no thread/start behind recorded end');
+    assert.equal(f.methods('turn/start').length, 0, 'no turn/start behind recorded end');
+  });
+
+  test(`codex launch ended by ${how} during thread/start waits for thread/start, sends no turn/start, and archives the empty thread`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('thread/start');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    const end = await askEnd(s, how, { jobId, thread });
+    await until(() => h.statuses(jobId).some(x => x.state === end.state), 'ended during thread/start');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'marked pending while thread/start is still out');
+    hold.release();
+    await until(() => s.thread().archived === true, 'empty thread archived');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'mark cleared after archive');
+    assert.equal(f.methods('turn/start').length, 0, 'no turn/start behind recorded end');
+    assert.equal(s.thread().turns.length, 0, 'no turn started on thread');
+  });
+}
+
+test('an accepted job launched by retryPending after a slow backend check also aborts turn/start on cancel during thread/start', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s;
+  let holdCaps = false, inCaps!: () => void;
+  const capsEntered = new Promise<void>(r => { inCaps = r; });
+  const b1 = await f.create(), origCaps1 = b1.capabilities.bind(b1);
+  b1.capabilities = async () => { if (!holdCaps) return origCaps1(); inCaps(); return new Promise(() => {}); };
+  await h.restart({ backends: new Map([['codex-app-server', b1]]) });
+  holdCaps = true;
+  const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+  await h.push('delivery', first);
+  await capsEntered;
+  assert.equal(h.inspect(l => l.job(jobId)!.state), 'accepted');
+  // Restart with a slow initial check (>10s) so the accepted job is left to retryPending while the dispatcher is live.
+  let releaseCheck!: () => void;
+  const checkHeld = new Promise<void>(r => { releaseCheck = r; });
+  const b2 = await f.create(), origCaps2 = b2.capabilities.bind(b2);
+  let firstCheck = true;
+  b2.capabilities = async () => { if (firstCheck) { firstCheck = false; await checkHeld; } return origCaps2(); };
+  const restarting = h.restart({ backends: new Map([['codex-app-server', b2]]) });
+  await settle(20);
+  h.clock.advance(10_000);
+  await restarting;
+  // Now let the check finish -> retryPending calls startLaunch(job, launchDeps) concurrently with the dispatcher.
+  const hold = f.daemon.holdNextResponse('thread/start');
+  releaseCheck();
+  await hold.received;
+  const end = await askEnd(s, 'cancel', { jobId, thread });
+  await until(() => h.statuses(jobId).some(x => x.state === end.state), 'cancelled while retryPending launched');
+  hold.release();
+  await until(() => s.thread().archived === true, 'empty thread archived');
+  await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'mark cleared');
+  assert.equal(f.methods('turn/start').length, 0, 'no turn/start behind recorded cancel');
+});
+
+test('settle while turn/start answer is out waits for the launch and posts the finished first turn text', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s;
+  const hold = f.daemon.holdNextResponse('turn/start');
+  const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+  await h.push('delivery', first);
+  await hold.received;
+  // Turn finishes right away while turn/start answer is still out.
+  f.daemon.complete(s.thread().turns[0].id, [final('first turn finished before settle')]);
+  const end = await askEnd(s, 'settle', { jobId, thread });
+  await settle(40);
+  // Must wait for launch (up to 20s) instead of ending immediately with turns: 0.
+  assert.equal(h.statuses(jobId).some(x => x.state === end.state), false, 'settle waits once turn/start went out');
+  h.clock.advance(5000); await settle(20);
+  assert.equal(h.statuses(jobId).some(x => x.state === end.state), false, 'still waiting at 5s');
+  // Simulate turn/start answer lost on disconnect (same ambiguous && initialSending path as 15s timeout).
+  f.daemon.disconnect();
+  for (let n = 0; n < 20 && !h.statuses(jobId).some(x => x.state === end.state); n++) { h.clock.advance(1000); await settle(20); }
+  const terminal = h.statuses(jobId).find(x => x.state === end.state);
+  assert.ok(terminal, 'job ended as succeeded');
+  assert.equal((terminal.output as Record<string, unknown>).ended, 'settled');
+  assert.equal((terminal.output as Record<string, unknown>).turns, 1, 'first turn counted');
+  assert.deepEqual(h.replies(thread).map(r => r.content.text), ['first turn finished before settle']);
+  await until(() => s.receipts(first.delivery_id).length > 0 && s.receipts(end.d!.delivery_id).length > 0, 'receipts');
+  assert.deepEqual(s.receipts(first.delivery_id), [{ delivery_id: first.delivery_id, state: 'processed' }]);
+  assert.deepEqual(s.receipts(end.d!.delivery_id), [{ delivery_id: end.d!.delivery_id, state: 'processed' }]);
+  assert.equal(s.thread().archived, true);
+});
+
+test('settle during turn/start gives up after 20s and marks pending, while a cancel during that wait ends at once', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  // 1. No answer in 20s -> ends at 20s with pending mark.
+  {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('turn/start');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    await askEnd(s, 'settle', { jobId, thread });
+    h.clock.advance(19_000); await settle(30);
+    assert.equal(h.statuses(jobId).some(x => x.state === 'succeeded'), false, 'still waiting before 20s');
+    h.clock.advance(1_000);
+    await until(() => h.statuses(jobId).some(x => x.state === 'succeeded'), 'settle gave up at 20s');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true, 'mark set when settle timed out at 20s');
+    hold.release();
+    await until(() => s.thread().archived === true, 'late handle settled');
+    await until(() => !h.inspect(l => l.job(jobId)!.reattachPending), 'mark cleared');
+  }
+  // 2. Cancel arrives while settle is waiting -> ends at once without waiting 20s.
+  {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('turn/start');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    await askEnd(s, 'settle', { jobId, thread });
+    await settle(30);
+    assert.equal(h.statuses(jobId).length, 1, 'settle is waiting');
+    await askEnd(s, 'cancel', { jobId, thread });
+    await until(() => h.statuses(jobId).some(x => x.state === 'cancelled'), 'cancel ended immediately without clock advance');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), true);
+    hold.release();
+    await until(() => s.thread().archived === true, 'late handle archived');
+  }
+});
+
+test('settle 300ms after a 60ms ledger outage at turn/start still posts the finished first turn text', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s;
+  const hold = f.daemon.holdNextResponse('turn/start');
+  const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+  await h.push('delivery', first);
+  await hold.received;
+  // Simulate a 60ms full ledger outage while turn/start answers at 40ms: initialDone save and recordRunning both fail,
+  // startJob rejects, and startAgain schedules recovery for +1s.
+  const origPrepare = DatabaseSync.prototype.prepare, origExec = DatabaseSync.prototype.exec;
+  let ledgerDown = true;
+  DatabaseSync.prototype.prepare = function (sql: string) { if (ledgerDown) throw Object.assign(new Error('ledger down'), { errcode: 5 }); return origPrepare.call(this, sql); };
+  DatabaseSync.prototype.exec = function (sql: string) { if (ledgerDown && !/^(?:ROLLBACK|RELEASE)/.test(sql)) throw Object.assign(new Error('ledger down'), { errcode: 5 }); return origExec.call(this, sql); };
+  t.after(() => { DatabaseSync.prototype.prepare = origPrepare; DatabaseSync.prototype.exec = origExec; });
+  hold.release();
+  await until(() => h.log.entries.some(e => e.msg === 'launch failed'), 'startJob caught recordRunning failure');
+  await settle(20);
+  // Ledger recovers at 60ms and the first turn finishes.
+  ledgerDown = false;
+  DatabaseSync.prototype.prepare = origPrepare; DatabaseSync.prototype.exec = origExec;
+  f.daemon.complete(s.thread().turns[0].id, [final('text after ledger outage')]);
+  h.clock.advance(300);
+  const end = await askEnd(s, 'settle', { jobId, thread });
+  // Advance past startAgain's 1s retry and the 1s unread check.
+  for (let n = 0; n < 20 && !h.statuses(jobId).some(x => x.state === end.state); n++) { h.clock.advance(1000); await settle(25); }
+  const terminal = h.statuses(jobId).find(x => x.state === end.state);
+  assert.ok(terminal, 'job ended as succeeded');
+  assert.equal((terminal.output as Record<string, unknown>).turns, 1, 'first turn counted');
+  assert.deepEqual(h.replies(thread).map(r => r.content.text), ['text after ledger outage']);
+  await until(() => s.receipts(first.delivery_id).length > 0 && s.receipts(end.d!.delivery_id).length > 0, 'receipts');
+  assert.deepEqual(s.receipts(first.delivery_id), [{ delivery_id: first.delivery_id, state: 'processed' }]);
+  assert.deepEqual(s.receipts(end.d!.delivery_id), [{ delivery_id: end.d!.delivery_id, state: 'processed' }]);
+  assert.equal(s.thread().archived, true);
+});
+
+test('subscribe clears subscribedTo when setting verified false so a failed policy check never lets a later prompt bypass verification', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), b = await f.create();
+  f.daemon.failNext('turn/start', 'drop');
+  const h = await b.launch(f.spec(), f.hooks);
+  const thread = f.daemon.threads.get(h.ref.id)!;
+  f.daemon.disconnect(); await settle(20);
+  // Verifies and sets subscribedTo = r1.
+  await h.activity();
+  // On the same connection r1, thread/archive returns noRollout -> settle calls subscribe(r1) -> validateEffective fails with readOnly.
+  f.daemon.failNext('thread/archive', { code: -32600, message: `no rollout found for thread id ${h.ref.id}` });
+  thread.effective!.sandbox = { type: 'readOnly', networkAccess: false };
+  await assert.rejects(h.settle('requested'));
+  const startsBefore = f.methods('turn/start').length;
+  await assert.rejects(h.send(input(['after-no-rollout']), 'start'), (e: unknown) =>
+    e instanceof SessionRefused && /Codex effective sandbox mismatch/.test(e.message));
+  assert.equal(f.methods('turn/start').length, startsBefore, 'no turn/start sent after failed policy check');
+});
+
+test('codex zero-turn launch cancelled during thread/name/set + crash archives thread and unlocks workspace when Codex rejects zero-input resume', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s;
+  f.daemon.rejectZeroInputResume(true);
+  const hold = f.daemon.holdNextResponse('thread/name/set');
+  const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+  await h.push('delivery', first);
+  await hold.received;
+  await askEnd(s, 'cancel', { jobId, thread });
+  await until(() => h.statuses(jobId).some(x => x.state === 'cancelled'), 'cancelled during thread/name/set');
+  const th = s.thread();
+  assert.equal(th.turns.length, 0);
+  await s.restart();
+  for (let n = 0; n < 15 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(60_000); await settle(25); }
+  const jobAfter = h.inspect(l => l.job(jobId)!);
+  assert.equal(th.archived, true, '0-turn thread archived via settleOwned fallback');
+  assert.equal(jobAfter.reattachPending, false, 'pending mark cleared');
+  const cleanup = await (await f.create()).cleanupWorkspace!(jobAfter.sessionRef ?? { backend: 'codex-app-server', host: 'test', id: '', extra: { tag: `vl-${jobId}` } });
+  assert.equal(cleanup.removed, true, `workspace cleanup must succeed: ${JSON.stringify(cleanup)}`);
+});
+
+test('codex zero-turn launch cancelled during thread/start clears pending mark when Codex forgets thread before archive', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s;
+  f.daemon.rejectZeroInputResume(true);
+  const hold = f.daemon.holdNextResponse('thread/start');
+  const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+  await h.push('delivery', first);
+  await hold.received;
+  await askEnd(s, 'cancel', { jobId, thread });
+  await until(() => h.statuses(jobId).some(x => x.state === 'cancelled'), 'cancelled during thread/start');
+  const th = s.thread();
+  f.daemon.failNext('thread/archive', { code: -32600, message: `no rollout found for thread id ${th.id}` });
+  hold.release();
+  for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settle(25); }
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'forgotten 0-turn thread treated as settled');
+});
+
+test('codex ended job with effective_policy refusal settles owned thread, keeping careful interrupt path for initialSending and SessionKept first for initialSent', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  // 1. 0-turn ended job whose thread/resume returns an effective_policy mismatch settles via settleOwned directly.
+  {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('thread/name/set');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    await askEnd(s, 'cancel', { jobId, thread });
+    await until(() => h.statuses(jobId).some(x => x.state === 'cancelled'), 'cancelled');
+    const th = s.thread();
+    th.effective!.sandbox = { type: 'readOnly', networkAccess: false };
+    await s.restart();
+    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settle(25); }
+    assert.equal(th.archived, true, '0-turn thread with policy mismatch archived via settleOwned');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
+  }
+  // 2. initialSending ended job with effective_policy mismatch still interrupts the running turn before archiving.
+  {
+    const s = await daemonHarness(t), { f, h } = s;
+    const hold = f.daemon.holdNextResponse('turn/start');
+    const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+    await h.push('delivery', first);
+    await hold.received;
+    await askEnd(s, 'cancel', { jobId, thread });
+    await until(() => h.statuses(jobId).some(x => x.state === 'cancelled'), 'cancelled');
+    const th = s.thread();
+    assert.equal(th.turns[0].status, 'inProgress');
+    th.effective!.sandbox = { type: 'readOnly', networkAccess: false };
+    await s.restart();
+    for (let n = 0; n < 10 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settle(25); }
+    assert.equal(th.turns[0].status, 'interrupted', 'initialSending keeps careful path: running turn interrupted');
+    assert.equal(th.archived, true, 'thread archived after interrupt');
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false);
+  }
+  // 3. initialSent ended job whose thread was archived externally hits SessionKept before settleOwned and clears pending without archiving.
+  {
+    const s = await daemonHarness(t), { f, h } = s;
+    const { jobId } = await launched(h, s.input);
+    const th = s.thread();
+    f.daemon.complete(th.turns[0].id, [final('done')]);
+    await until(() => h.inspect(l => l.job(jobId)!.turns === 1), 'turn 1');
+    h.daemon.crash();
+    th.archived = true;
+    h.inspect(l => {
+      l.updateJob(jobId, { state: 'ended', terminal: 'cancelled', endedAt: h.clock.now(), reattachPending: true });
+      l.kv('reattach').set(jobId, JSON.stringify({ since: h.clock.now(), nextAt: h.clock.now(), noted: false }));
+    });
+    const archivesBefore = f.methods('thread/archive').length;
+    await s.restart();
+    for (let n = 0; n < 5 && h.inspect(l => l.job(jobId)!.reattachPending); n++) { h.clock.advance(30_000); await settle(25); }
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false, 'SessionKept clears pending');
+    assert.equal(f.methods('thread/archive').length, archivesBefore, 'SessionKept prevented settleOwned archive call');
+  }
+});
+
+test('cancel overtaking a failed recordEnd during codex launch keeps launching flag and marks reattachPending', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s;
+  const hold = f.daemon.holdNextResponse('thread/name/set');
+  const first = launch(h.clock.now(), s.input), jobId = first.message.metadata['vecnet.job_id'] as string, thread = first.message.thread_id;
+  await h.push('delivery', first);
+  await hold.received;
+  const heal = failWrites(h, 'INSERT ON outbox', `NEW.kind = 'send' AND NEW.tag = '${jobId}'`);
+  await askEnd(s, 'settle', { jobId, thread });
+  await until(() => h.inspect(l => l.job(jobId)!.state === 'settling'), 'moved to settling');
+  await settle(30);
+  heal();
+  await askEnd(s, 'cancel', { jobId, thread });
+  await until(() => h.statuses(jobId).some(x => x.state === 'cancelled'), 'cancelled');
+  const after = h.inspect(l => l.job(jobId)!);
+  assert.equal(after.reattachPending, true, 'reattachPending kept while launch is still in flight');
+  hold.release();
+  await until(() => s.thread().archived === true && !h.inspect(l => l.job(jobId)!.reattachPending), 'late handle archived and mark cleared');
+});
+for (const how of ['settle', 'idle clock', 'cancel'] as const) for (const restart of [false, true]) {
+  test(`Codex: the first turn ends before launch() returns${restart ? ' and the launcher dies there' : ''}, then ${how} ends the job`, { timeout: 20_000, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+    const s = await daemonHarness(t), turnEnds = async (handle: SessionHandle) => { s.f.daemon.complete(s.thread().turns[0].id, [final('first result')]); await until(() => handle.state().kind === 'idle', 'the end of the turn'); };
+    assertFirstTurnKept(await endBehindFirstTurn(s.h, 'codex-app-server', { make: async () => { s.f.daemon.disconnect(); return s.f.create(); }, input: s.input, turnEnds, how, restart }), how, 'first result');
+  });
+}

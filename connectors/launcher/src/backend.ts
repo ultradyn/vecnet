@@ -115,6 +115,11 @@ export class SessionRefused extends Error {
 /** What reattach(), activity() and settle() throw when the backend answers that it will not give the session back, now or later: somebody else put it
  * away, or its record is gone. Nothing is left to wait for or to end. No answer, or one that is not clear, is another error. */
 export class SessionKept extends Error {}
+/** What launch() throws when its AbortSignal ended the launch before any session-creating request went out (or after confirming the local child process exited). There is for certain no session left running. */
+export class LaunchAborted extends Error {}
+/** What launch() throws when the request that makes the session was refused before it went out, so nothing was started and there is nothing
+ * to look for. The message says why, for the requester. After any other error a session can exist, and the launcher searches for it. */
+export class LaunchNotStarted extends Error {}
 export type SettleMode = "wrapup" | "requested" | "cancel" | "lost";
 export interface SettleResult {
   branch?: string; headSha?: string; commits?: string[];
@@ -150,6 +155,8 @@ export interface SessionHooks {
   onPermissionRequest(req: PermissionRequest, signal: AbortSignal): Promise<PermissionDecision>;
   onQuestion(q: AgentQuestion, signal: AbortSignal): Promise<QuestionAnswer>;
   onEvent(ev: TurnEvent): void;                // the daemon persists and acts; must not throw
+  /** Called synchronously right before the launch prompt goes out to the backend. */
+  onPromptDispatched?(): void;
 }
 
 export interface BackendHealth {

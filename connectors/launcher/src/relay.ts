@@ -1,5 +1,5 @@
 import type { Attachment, Delivery } from '../../hub-client/src/wire.ts';
-import type { JobRow } from './ledger.ts';
+import type { JobRow, Ledger } from './ledger.ts';
 
 export type RelayRole = 'requester' | 'operator' | 'relay_from';
 export type RelayDecision = { relay: true; role: RelayRole } | { relay: false; note: 'not_relayed' | 'self' };
@@ -13,6 +13,10 @@ export function relayDecision(sender: string, job: Pick<JobRow, 'requester' | 'i
 /** Whether the requester of a job cancels it with this message. */
 export function cancelsJob(m: Delivery['message'], job: Pick<JobRow, 'jobId' | 'threadId' | 'requester'>): boolean {
   return m.kind === 'job_status' && m.job_status?.state === 'cancelled' && m.job_status.job_id === job.jobId && m.thread_id === job.threadId && m.sender === job.requester;
+}
+/** Whether a cancel for this job is already admitted and waiting in the ingress queue. */
+export function queuedCancelFor(ledger: Pick<Ledger, 'queuedStatuses'>, job: Pick<JobRow, 'jobId' | 'threadId' | 'requester'>): boolean {
+  try { return ledger.queuedStatuses(job.threadId).some(row => cancelsJob(row.delivery.message, job)); } catch { return false; }
 }
 // Strip line separators, terminal controls and directional overrides from labels.
 const label = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');

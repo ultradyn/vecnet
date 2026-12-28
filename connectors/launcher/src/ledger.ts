@@ -40,7 +40,8 @@ export interface Ledger {
   tx<T>(fn: () => T): T; close(): void;
   cursor(): string | null; setCursor(c: string): void;
   admit(row: Omit<IngressRow, "state" | "note">): boolean;                 // false: duplicate delivery_id
-  queued(limit: number): IngressRow[]; finishIngress(deliveryId: string, state: "done" | "failed", note?: string): void;
+  queued(limit: number): IngressRow[]; queuedStatuses(threadId: string): IngressRow[]; // the second: only the job_status messages of a thread
+  finishIngress(deliveryId: string, state: "done" | "failed", note?: string): void;
   deliveryThread(deliveryId: string): string | undefined;                   // the thread of an admitted Delivery
   createJob(row: Omit<JobRow, "statusSeq" | "terminal" | "turns" | "updatedAt" | "reattachPending" | "endedAt">): boolean; // false: job_id exists
   job(jobId: string): JobRow | undefined; jobByThread(threadId: string): JobRow | undefined;
@@ -134,6 +135,7 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
     try {
       setUnreadableAside(db, clock, log);
       db.exec(`CREATE INDEX IF NOT EXISTS ingress_state ON ingress(json_extract(data, '$.state'));
+        CREATE INDEX IF NOT EXISTS ingress_kind ON ingress(json_extract(data, '$.state'), json_extract(data, '$.threadId'), json_extract(data, '$.delivery.message.kind'));
         CREATE INDEX IF NOT EXISTS inputs_job_state ON inputs(json_extract(data, '$.jobId'), json_extract(data, '$.state'));
         CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(id) WHERE state = 'pending';`);
     } catch (err) {
@@ -149,6 +151,17 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
   function rows<T>(table: Table, where = '1', args: SQLInputValue[] = [], limit?: number): T[] {
     return db.prepare(`SELECT data FROM ${table} WHERE ${where} ORDER BY rowid${limit === undefined ? '' : ' LIMIT ?'}`).all(...args, ...(limit === undefined ? [] : [limit]))
       .map(row => JSON.parse(row.data as string) as T);
+  }
+  function queued(more: string, args: SQLInputValue[], limit?: number): IngressRow[] {
+    const look = () => rows<IngressRow>('ingress', `json_extract(data, '$.state') = 'queued'${more}`, args, limit);
+    try { return look(); }
+    catch (err) {
+      // A row that cannot be read stayed there when the opening could not write. The look for it reads the whole table.
+      if (depth > 0 || clock.now() - setAsideAt < 60_000) throw err;
+      setAsideAt = clock.now();
+      try { setUnreadableAside(db, clock, log); } catch { throw err; }
+      return look();
+    }
   }
   function get<T>(table: Table, id: string): T | undefined { return rows<T>(table, 'id = ?', [id])[0]; }
   function insert(table: Table, id: string, data: unknown): boolean {
@@ -194,17 +207,9 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
     cursor: () => ledger.kv('ledger').get('cursor') ?? null,
     setCursor(c) { ledger.kv('ledger').set('cursor', c); },
     admit: row => insert('ingress', row.deliveryId, { ...row, state: 'queued', note: null }),
-    queued(limit) {
-      const look = () => rows<IngressRow>('ingress', "json_extract(data, '$.state') = 'queued'", [], limit);
-      try { return look(); }
-      catch (err) {
-        // A row that cannot be read stayed there when the opening could not write. The look for it reads the whole table.
-        if (depth > 0 || clock.now() - setAsideAt < 60_000) throw err;
-        setAsideAt = clock.now();
-        try { setUnreadableAside(db, clock, log); } catch { throw err; }
-        return look();
-      }
-    },
+    queued: limit => queued('', [], limit),
+    // Asked at every step of a job. No other row is read, however long the queue is.
+    queuedStatuses: threadId => queued(" AND json_extract(data, '$.threadId') = ? AND json_extract(data, '$.delivery.message.kind') = 'job_status'", [threadId]),
     finishIngress(id, state, note) { patch<IngressRow>('ingress', id, { state, note: note ?? null }); },
     deliveryThread: id => db.prepare("SELECT json_extract(data, '$.threadId') AS thread FROM ingress WHERE id = ?").get(id)?.thread as string | undefined,
     createJob: row => insert('jobs', row.jobId, { ...row, statusSeq: 0, terminal: null, turns: 0, updatedAt: clock.now(), reattachPending: false, endedAt: null }),

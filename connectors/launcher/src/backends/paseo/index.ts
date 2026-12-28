@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, readdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve, relative, isAbsolute } from 'node:path';
-import { cleanupGit, CommandRefusedError, definePlugin, hasMount, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
+import { cleanupGit, CommandRefusedError, definePlugin, hasMount, LaunchAborted, LaunchNotStarted, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec } from '../../backend.ts';
 import { Bridge, fullAccessModes } from './bridge.ts';
 import type { PaseoConfig, Agent, Preset } from './bridge.ts';
@@ -20,12 +20,16 @@ class PaseoBackend implements Backend {
   readonly config: PaseoConfig;
   constructor(config: PaseoConfig, ctx: PluginContext) { this.config = config; this.ctx = ctx; this.bridge = new Bridge(config, ctx); }
   save(ref: SessionRef) {
-    this.ctx.store.set(`ref:${ref.extra?.tag}`, JSON.stringify(ref));
-    this.ctx.store.set(`id:${ref.id}`, JSON.stringify(ref));
+    if (typeof ref.extra?.tag === 'string') this.ctx.store.set(`ref:${ref.extra.tag}`, JSON.stringify(ref));
+    if (ref.id) this.ctx.store.set(`id:${ref.id}`, JSON.stringify(ref));
   }
   stored(ref: SessionRef): SessionRef {
     const byTag = typeof ref.extra?.tag === 'string' ? this.ctx.store.get(`ref:${ref.extra.tag}`) : undefined;
-    return JSON.parse(byTag ?? this.ctx.store.get(`id:${ref.id}`) ?? JSON.stringify(ref));
+    const raw = byTag ?? (ref.id ? this.ctx.store.get(`id:${ref.id}`) : undefined);
+    if (!raw) return ref;
+    const saved = JSON.parse(raw) as SessionRef;
+    // Pre-launch provenance is stored with an empty id; never overwrite a discovered id with it.
+    return saved.id ? saved : { ...saved, id: ref.id };
   }
   agentRef(agent: Agent): SessionRef {
     const tag = agent.name.split(' ')[0];
@@ -34,13 +38,13 @@ class PaseoBackend implements Backend {
     ref.id = agent.id;
     return ref;
   }
-  async capabilities(): Promise<BackendCapabilities> {
-    const available = await this.bridge.json<Preset[]>(['preset', 'list']);
+  async capabilities(signal?: AbortSignal): Promise<BackendCapabilities> {
+    const available = await this.bridge.json<Preset[]>(['preset', 'list'], { signal });
     if (!Array.isArray(available)) throw new Error('invalid_paseo_presets');
     // All at once: checkRoute itself lets only a few of them run at a time.
     const checked = await Promise.all(Object.entries(this.config.presets).map(async ([id, config]) => {
       const preset = available.find(p => p.name === config.preset && p.mode !== null && fullAccessModes.has(p.mode));
-      return { id, preset: preset && (!config.route || (await this.ctx.checkRoute(config.route)).ok) ? preset : undefined };
+      return { id, preset: preset && (!config.route || (await this.ctx.checkRoute(config.route, signal)).ok) ? preset : undefined };
     }));
     const presets = [];
     for (const { id, preset } of checked) {
@@ -74,27 +78,51 @@ class PaseoBackend implements Backend {
     return { ok: degraded.length === 0, degraded, version };
   }
   async launch(spec: LaunchSpec, hooks: SessionHooks, signal?: AbortSignal): Promise<SessionHandle> {
+    if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
     const preset = this.config.presets[spec.preset];
-    if (!preset || spec.permissionMode !== 'full-access' || !(await this.capabilities()).presets.some(p => p.id === spec.preset)) throw new Error('preset_not_allowed');
+    if (!preset || spec.permissionMode !== 'full-access') throw new Error('preset_not_allowed');
+    let caps: BackendCapabilities;
+    try { caps = await this.capabilities(signal); }
+    catch (error) {
+      if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
+      throw error;
+    }
+    if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted'); // First: an aborted route check leaves its preset out.
+    if (!caps.presets.some(p => p.id === spec.preset)) throw new Error('preset_not_allowed');
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(spec.jobId) || spec.tag !== `vl-${spec.jobId}`) throw new Error('invalid_paseo_job');
     await mkdir(this.config.workspace_root, { recursive: true });
+    if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
     // Resolve the trusted configured root before saving owned provenance;
     // cleanup must still refuse aliases supplied later through session refs.
     const workspace = resolve(await realpath(this.config.workspace_root), spec.jobId), branch = `launch/${spec.jobId}`;
-    const base = await this.bridge.git(['-C', spec.project.repoRoot, 'rev-parse', '--verify', `${spec.project.baseRef}^{commit}`], signal);
-    await this.bridge.git(['-C', spec.project.repoRoot, 'worktree', 'add', '-b', branch, workspace, spec.project.baseRef], signal);
-    const ref: SessionRef = { backend: 'paseo', host: this.ctx.host, id: '', extra: { tag: spec.tag, workspace, branch, base, repoRoot: spec.project.repoRoot } };
-    this.save(ref); // Keep workspace provenance even if launch returns an ambiguous result.
+    let base: string;
+    let ref: SessionRef;
+    try {
+      base = await this.bridge.git(['-C', spec.project.repoRoot, 'rev-parse', '--verify', `${spec.project.baseRef}^{commit}`], signal);
+      if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
+      ref = { backend: 'paseo', host: this.ctx.host, id: '', extra: { tag: spec.tag, workspace, branch, base, repoRoot: spec.project.repoRoot } };
+      this.save(ref); // Keep workspace provenance even if worktree creation or launch exits ambiguously.
+      await this.bridge.git(['-C', spec.project.repoRoot, 'worktree', 'add', '-b', branch, workspace, spec.project.baseRef], signal);
+    } catch (error) {
+      if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
+      throw error;
+    }
+    if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
     const dir = await mkdtemp(join(tmpdir(), 'vl-paseo-'));
     const prompt = join(dir, 'prompt');
-    let settled = false;
+    let settled = false, dispatched = false;
     try {
       if (process.platform === 'win32') localPlatform('write-private', prompt, { input: spec.prompt });
       else await writeFile(prompt, spec.prompt, { mode: 0o600 });
+      // Nothing awaits between this check and paseo launch. Once sent, do not
+      // cut off the bridge process: its answer is what names the agent to settle.
+      if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
+      dispatched = true;
+      hooks.onPromptDispatched?.();
       const result = await this.bridge.json<{ agent_id: string | null; preset: string; mode: string | null }>([
         'launch', '--preset', preset.preset, ...(preset.service_tier ? ['--service-tier', preset.service_tier] : []),
         '--title', `${spec.tag} ${this.ctx.redact(spec.title)}`, '--message-file', prompt, '--cwd', workspace, '--no-worktree',
-      ], { env: { ...spec.env }, signal });
+      ], { env: { ...spec.env } });
       if (!result.agent_id) throw new Error('launch_failed');
       ref.id = result.agent_id; ref.extra = { ...ref.extra, preset: result.preset, mode: result.mode }; this.save(ref);
       if (result.preset !== preset.preset || result.mode === null || !fullAccessModes.has(result.mode)) {
@@ -104,11 +132,12 @@ class PaseoBackend implements Backend {
       }
       return new PaseoSession(this, ref, hooks);
     } catch (error) {
-      const refusedBeforeStart = !ref.id && error instanceof CommandRefusedError;
-      if (refusedBeforeStart) {
+      if (!ref.id && error instanceof CommandRefusedError) {
+        if (signal?.aborted) throw new LaunchAborted('paseo_launch_aborted');
         this.ctx.log.warn('launch refused by batch command limit', { jobId: spec.jobId, detail: error.message });
+        throw new LaunchNotStarted(error.message);
       }
-      if (!settled && !refusedBeforeStart) {
+      if (!settled && dispatched) {
         // A failed save must not strand an agent whose ID we already know.
         // The local ref retains workspace provenance even if the store is full.
         const found = ref.id ? ref : await this.findByTag(spec.tag);
@@ -121,6 +150,7 @@ class PaseoBackend implements Backend {
     ref = this.stored(ref);
     const agent = (await this.bridge.agents(true)).find(a => a.id === ref.id);
     if (!agent || !live(agent)) return { found: 'none' } as const;
+    if (ref.id) this.save(ref);
     return { found: 'live', handle: new PaseoSession(this, ref, hooks, agent.status) } as const;
   }
   async listOwned() { return (await this.bridge.agents()).filter(a => live(a) && a.name.startsWith('vl-')).map(a => this.agentRef(a)); }

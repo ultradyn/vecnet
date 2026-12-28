@@ -35,7 +35,7 @@ import { redactingLog } from './redact.ts';
 import { createRestartFiles, STATUS_EVERY_MS } from './restart-files.ts';
 import { userHome } from '../../hub-client/src/platform.ts';
 import { localPlatform, readPrivateFile } from './private-files.ts';
-import { createLane, storedCancel } from './session.ts';
+import { createLane, hasCancelFor } from './session.ts';
 import type { SessionLane } from './session.ts';
 import { sweep } from './sweep.ts';
 import { createUploadGate } from './uploads.ts';
@@ -289,6 +289,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const lanes = new Map<string, SessionLane>(), uploads = createUploadGate();
     const parkable = new Map<string, boolean>();
     const attached = new Set<string>();
+    const launches = new Map<string, AbortController>();
+    const launchPrompted = new Set<string>();
     const background = new Set<Promise<unknown>>();
     function detach<T>(p: Promise<T>, what: string, jobId?: string): void {
       const tracked = p.then(() => {}, () => { if (!dead) log.warn(`${what} failed`, jobId ? { jobId } : undefined); });
@@ -321,34 +323,77 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     };
     const launchDeps: LaunchDeps = {
       ledger, jobs, backends, clock, log, host: cfg.host, cfg, projects, beforeRecordRef: o.beforeRecordRef, kick: () => outbox.kick(), unanswered: id => unanswered.has(id), resumes: id => !endsWithLauncher(id), mayLaunch,
+      beginLaunch: jobId => {
+        const ac = new AbortController();
+        launches.set(jobId, ac);
+        return { signal: ac.signal, done: () => { if (launches.get(jobId) === ac) launches.delete(jobId); } };
+      },
+      launching: jobId => launches.has(jobId),
       // The session's own workspace, read per prompt from the ledger: the
       // worktree is recorded only after launch returns. Until then no path is
       // claimed to be inside it (a placeholder that contains nothing real).
-      hooks: job => bridge.hooksFor(job, () => ledger.job(job.jobId)?.workspace ?? join(cfg.state_dir, 'workspace-pending', job.jobId), ev => {
-        if (ev.type === 'state' || ev.type === 'process_exited') changed();
-        // An approval only the backend UI can answer gets a note to the requester.
-        if (ev.type === 'progress') { const lane = lanes.get(job.jobId); if (lane) void lane.notice(ev).catch(() => {}); }
+      hooks: job => ({
+        ...bridge.hooksFor(job, () => ledger.job(job.jobId)?.workspace ?? join(cfg.state_dir, 'workspace-pending', job.jobId), ev => {
+          if (ev.type === 'state' || ev.type === 'process_exited') changed();
+          // An approval only the backend UI can answer gets a note to the requester.
+          if (ev.type === 'progress') { const lane = lanes.get(job.jobId); if (lane) void lane.notice(ev).catch(() => {}); }
+        }),
+        onPromptDispatched: () => { launchPrompted.add(job.jobId); },
       }),
     };
     const exec = pluginContext({ host: cfg.host, log, ledger, id: 'daemon', clock }).exec;
     // The launcher, never the agent, pushes the launch branch, and only that branch.
-    async function deliver(job: JobRow, r: SettleResult): Promise<{ pushed: boolean }> {
+    async function deliver(job: JobRow, r: SettleResult, opts?: { signal?: AbortSignal; checkRemote?: boolean; checkOnly?: boolean }): Promise<{ pushed: boolean; started?: boolean }> {
       const branch = r.branch ?? job.branch;
       if (branch !== `launch/${job.jobId}` || !job.workspace || !isAbsolute(job.workspace)) return { pushed: false };
+      const deliverSignal = opts?.signal;
+      if (!opts?.checkRemote && deliverSignal?.aborted) return { pushed: false };
+      let unread = false;
+      const cancelled = () => { unread = true; const found = hasCancelFor(ledger, job); unread = false; return found; };
       try {
         // The agent can edit the workspace's hooks and config: run none of them,
         // and push to the remote configured in the operator's own checkout.
         const project = Object.hasOwn(cfg.projects, job.project) ? cfg.projects[job.project] : undefined;
         if (!project) return { pushed: false };
-        const remote = await exec(['git', '-C', project.repo_root, 'remote', 'get-url', '--push', 'origin'], { timeoutMs: 30_000 });
+        const remote = await exec(['git', '-C', project.repo_root, 'remote', 'get-url', '--push', 'origin'],
+          { timeoutMs: 30_000, ...(opts?.checkRemote ? {} : { signal: deliverSignal }) });
+        if (!opts?.checkRemote && deliverSignal?.aborted) return { pushed: false };
         const url = remote.stdout.trim();
         if (remote.code !== 0 || !url || /\s/.test(url) || url.startsWith('-') || /^ext::/i.test(url)) { log.warn('launch branch push skipped: no usable origin', { jobId: job.jobId }); return { pushed: false }; }
+        if (opts?.checkRemote) {
+          // After a crash inside deliver(), one git ls-remote look tells whether the job's head already landed at origin.
+          let head = r.headSha;
+          if (!head) {
+            const rev = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', job.workspace,
+              'rev-parse', '--verify', `refs/heads/${branch}^{commit}`], { timeoutMs: 30_000, env: { GIT_CONFIG_NOSYSTEM: '1' } });
+            if (rev.code === 0) head = rev.stdout.trim();
+          }
+          if (head && /^[0-9a-f]{40,64}$/i.test(head)) {
+            const listed = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.sshCommand=ssh', '-c', 'core.fsmonitor=false',
+              '-c', 'protocol.ext.allow=never', '-C', project.repo_root, 'ls-remote', '--heads', url, `refs/heads/${branch}`],
+              { timeoutMs: PUSH_TIMEOUT_MS, env: { GIT_CONFIG_NOSYSTEM: '1' } });
+            if (listed.code === 0) {
+              const found = listed.stdout.split(/\r?\n/).some(line => {
+                const [sha, ref] = line.trim().split(/\s+/);
+                return sha?.toLowerCase() === head!.toLowerCase() && ref === `refs/heads/${branch}`;
+              });
+              if (found) return { pushed: true, started: true };
+            }
+          }
+          if (opts.checkOnly) return { pushed: false };
+        }
+        // Nothing awaits between this check and starting git push. Once push has started, it is not interrupted so the result stays truthful.
+        if (deliverSignal?.aborted || cancelled()) return { pushed: false };
         const res = await exec(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.sshCommand=ssh', '-c', 'core.fsmonitor=false',
           '-c', 'protocol.ext.allow=never', '-C', job.workspace,
           'push', '--no-verify', url, `refs/heads/${branch}:refs/heads/${branch}`], { timeoutMs: PUSH_TIMEOUT_MS, env: { GIT_CONFIG_NOSYSTEM: '1' } });
         if (res.code !== 0) log.warn('launch branch push failed', { jobId: job.jobId, code: res.code });
-        return { pushed: res.code === 0 };
-      } catch { log.warn('launch branch push failed', { jobId: job.jobId }); return { pushed: false }; }
+        return { pushed: res.code === 0, started: true };
+      } catch (error) {
+        if (unread) throw error; // The ledger failed, not git: the end is tried again, and the push with it.
+        if (!deliverSignal?.aborted) log.warn('launch branch push failed', { jobId: job.jobId });
+        return { pushed: false };
+      }
     }
 
     // 5. The idle clock.
@@ -401,6 +446,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       wait();
     }
     function ended(jobId: string) {
+      launches.get(jobId)?.abort();
+      launchPrompted.delete(jobId);
       lastCalls.get(jobId)?.cancel(); lastCalls.delete(jobId);
       const lane = lanes.get(jobId);
       lanes.delete(jobId); attached.delete(jobId); parkable.delete(jobId); started.delete(jobId);
@@ -416,11 +463,13 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
         ledger, outbox, jobs, dir, hub, uploads, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms, stopping: signal,
+        launchPrompted: () => launchPrompted.has(jobId),
         onActivity: id => idle.touch(id),
         onEnded(id) {
           ended(id);
           // Its agent may still run, and the next look can be ten minutes away.
-          try { if (ledger.job(id)?.reattachPending) { due.add(job.backend); look(); } } catch { /* That look finds it too. */ }
+          // While startLaunch is still running in this process it settles or marks the handle itself.
+          try { if (ledger.job(id)?.reattachPending && !launches.has(id)) { due.add(job.backend); look(); } } catch { /* That look finds it too. */ }
         },
       });
       lanes.set(jobId, lane);
@@ -437,6 +486,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         return;
       }
       try { lane.attach(handle); } catch { log.warn('session lane attach failed', { jobId }); return; }
+      launchPrompted.delete(jobId);
       attached.add(jobId); parkable.set(jobId, typeof handle.park === 'function');
       // A turn that ended while nobody listened is read first. The idle clock
       // could settle the session at once, and its reply would be lost.
@@ -498,12 +548,16 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       for (const job of ledger.openJobs()) {
         if (!unattachedOver(job, launchDeps, pass)) continue;
         log.warn('unattached job ended at its deadline', { jobId: job.jobId, backend: job.backend });
-        if (storedCancel(ledger, job.jobId)) ledger.tx(() => {
+        if (hasCancelFor(ledger, job)) ledger.tx(() => {
+          if (job.state === 'accepted' && job.sessionRef === null) clearPending(job.jobId, launchDeps);
           jobs.report(job.jobId, 'cancelled', { branch: job.branch, workspace_kept: true });
           const store = ledger.kv(`lane:${job.jobId}`);
           store.delete('ending'); store.delete('cancel');
         });
-        else jobs.report(job.jobId, 'failed', unknownEnd(job));
+        else ledger.tx(() => {
+          if (job.state === 'accepted' && job.sessionRef === null) clearPending(job.jobId, launchDeps);
+          jobs.report(job.jobId, 'failed', unknownEnd(job));
+        });
         outbox.kick();
         ended(job.jobId);
       }
