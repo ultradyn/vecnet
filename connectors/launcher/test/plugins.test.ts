@@ -155,7 +155,7 @@ test('exec keeps the answer of a command that ended before the limit and left su
   assert.deepEqual(await running, { code: 0, stdout: 'answer', stderr: '' });
 });
 
-test('exec does not signal a gone process group at its limit, but still kills a surviving in-group descendant', groups, async t => {
+test('exec does not signal a gone process group at its limit, but still kills a surviving in-group descendant', states, async t => {
   const kill = process.kill.bind(process);
   const sigkills: number[] = [];
   const mocked = t.mock.method(process, 'kill', (pid: number, signal?: string | number) => {
@@ -187,11 +187,8 @@ test('exec does not signal a gone process group at its limit, but still kills a 
   clock.advance(1000);
   assert.equal((await inGroup).code, 0);
   assert.deepEqual(sigkills, [-leaderPid], 'surviving in-group member must still receive SIGKILL');
-  for (let i = 0; i < 200; i++) {
-    try { kill(workerPid, 0); } catch { break; }
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  assert.throws(() => kill(workerPid, 0), { code: 'ESRCH' });
+  // Whoever adopts the worker may leave it as a zombie for a while, as the owner of a CI step does.
+  until(() => /^(Z|$)/.test(state(workerPid)));
 });
 
 test('exec keeps the answer of a command that ended in time when the launcher stood still past the limit', states, async t => {
