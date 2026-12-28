@@ -280,7 +280,8 @@ nested assertions and hooks stay with the selected root. No source-name parser,
 case allowlist, connector edits or suite timeout changes. A future suite-shaped
 registration fails closed for review, not silently losing coverage. Each child
 reports registered/selected counts and file elapsed time; all errors drain the
-other worker and propagate. E2E files retain original whole-file grouping.
+other worker and propagate. E2E files stay whole, two at
+a time in each of two groups: one file in a group left a worker without work.
 
 The web UI tests (`internal/ui/jstest/`) run in their own Linux job
 (`test-node-ui (ubuntu-24.04)`) with no upstream dependency, using the idle

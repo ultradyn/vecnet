@@ -768,18 +768,12 @@ jobs:
       - name: Install matching native artifact for disposable tests
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/native.mjs
-      - name: e2e complete group 1 of 4
+      - name: e2e complete group 1 of 2
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs e2e 0 0
-      - name: e2e complete group 2 of 4
+      - name: e2e complete group 2 of 2
         timeout-minutes: 1
         run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs e2e 0 1
-      - name: e2e complete group 3 of 4
-        timeout-minutes: 1
-        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs e2e 0 2
-      - name: e2e complete group 4 of 4
-        timeout-minutes: 1
-        run: node scripts/ci/budget.mjs 53000 node scripts/ci/suite.mjs e2e 0 3
 
       # Run the remaining connector groups after E2E so each runner stays well
       # ahead of the Go wave; Linux carries groups 11-12 (including binary tests).

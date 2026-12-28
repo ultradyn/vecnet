@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { audit, acceptanceReserve, attemptStart, completeJobs, parseAttempt, runDeadline } from './audit.mjs';
 import { nativeTargets } from '../npm/platforms.mjs';
-import { nodeGroups, nodeJobGroups } from './node-schedule.mjs';
+import { e2eGroups, nodeGroups, nodeJobGroups } from './node-schedule.mjs';
 import { nativeGoGroups, nativeGoLanes, releaseJobCount } from './schedule.mjs';
 import { sourceScopes } from './source-archive.mjs';
 const at = seconds => new Date(Date.UTC(2026,0,1)+seconds*1000).toISOString();
@@ -342,7 +342,9 @@ test('every system runs each Node group exactly once',()=>{
   assert.ok(download>=0&&restore>download&&temp>restore&&ownerOnly>temp&&nativeNode>ownerOnly&&nativeInstall>nativeNode&&firstSuite>nativeInstall,'test-e2e must restore source, stage Windows temp/owner, select native Node and install native binary before suite.mjs');
   for(const step of e2e)assert.equal(field(step,'timeout-minutes'),'1',step);
  }
- assert.deepEqual(e2e.map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs e2e 0 (\d+)$/)?.[1],field(step,'if')]).filter(([,group])=>group!==undefined),[0,1,2,3].map(g=>[`e2e complete group ${g+1} of 4`,String(g),undefined]));
+ assert.deepEqual(e2e.map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs e2e 0 (\d+)$/)?.[1],field(step,'if')]).filter(([,group])=>group!==undefined),Array.from({length:e2eGroups},(_,g)=>[`e2e complete group ${g+1} of ${e2eGroups}`,String(g),undefined]));
+ // The runner has two workers. A group of one file leaves one of them without work.
+ assert.ok(readdirSync(new URL('../../connectors/launcher/test/e2e/',import.meta.url)).filter(name=>name.endsWith('.e2e.test.ts')).length>=2*e2eGroups);
  for(const step of [...linNode,...linUi,...linExtra,...winNode,...winExtra,...e2e])assert.equal(field(step,'continue-on-error'),undefined);
  const extract=(list,ctx)=>list.filter(step=>condition(field(step,'if')??'true',ctx))
   .map(step=>[field(step,'name'),field(step,'run')?.match(/^node scripts\/ci\/budget\.mjs 53000 node scripts\/ci\/suite\.mjs node 0 (\d+)$/)?.[1],field(step,'timeout-minutes')]).filter(([,group])=>group!==undefined);

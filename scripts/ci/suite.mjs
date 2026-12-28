@@ -12,7 +12,7 @@ import { exportWindowsOwner } from './windows-owner.mjs';
 import {prepareLauncherNode, borrowedLauncherNode, cleanupLauncherNode} from './launcher-node-fixture.mjs';
 import { partition } from './partition.mjs';
 import { bounded, runGoGroup, planGo, unweightedGoRoots, nativeGoLanes, nativeGoGroups, nativeGoWorkers, goCompileJobs, goCompileEnvironment } from './schedule.mjs';
-import {nodeGroups,nodeWorkers,planNode} from './node-schedule.mjs';
+import {e2eGroups,nodeGroups,nodeWorkers,planNode} from './node-schedule.mjs';
 import {fileURLToPath} from 'node:url';
 
 const [kind, laneText = '0', groupText = '0'] = process.argv.slice(2);
@@ -155,9 +155,9 @@ if (kind === 'prepare-go') {
   const all = patterns.flatMap(pattern => globSync(pattern));
   if (!all.length) throw new Error('empty Node inventory');
   if(kind==='e2e'){
-    const files=partition(all,group,4);
+    const files=partition(all,group,e2eGroups);
     if(!files.length)throw new Error('empty Node group');
-    console.log(`${kind} group=${group}/4 files=${files.length}/${all.length}: ${files.join(', ')}`);
+    console.log(`${kind} group=${group}/${e2eGroups} files=${files.length}/${all.length}: ${files.join(', ')}`);
     execFileSync(process.execPath,['--disable-warning=ExperimentalWarning','--test','--test-reporter=tap','--test-concurrency=2',...files],{stdio:'inherit'});
   }else{
     partition([],group,nodeGroups);

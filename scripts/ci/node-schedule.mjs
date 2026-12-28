@@ -1,5 +1,6 @@
 // The steps of release.yml name each group; audit.mjs and audit.test.mjs compare them.
 export const nodeGroups = 12;
+export const e2eGroups = 2;
 export const nodeJobGroups = {
  'test-node (ubuntu-24.04)': [],
  'test-node-ui (ubuntu-24.04)': [],
