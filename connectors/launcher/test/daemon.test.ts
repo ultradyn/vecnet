@@ -2516,13 +2516,14 @@ async function pushCutOff(t: TestContext, o: { there: 'the head' | 'an older com
   const root = mkdtempSync(join(tmpdir(), 'launcher-push-')), bare = join(root, 'origin.git'), repo = join(root, 'repo'), go = join(root, 'go'); t.after(() => removeTree(root));
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
   git('init', '-q', '--bare', bare); git('init', '-q', '-b', 'master', repo); git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'base'); git('-C', repo, 'remote', 'add', 'origin', bare);
+  const { spawn } = childProcess, calls: string[] = [], children: childProcess.ChildProcess[] = [], patch = (fn: typeof spawn) => { childProcess.spawn = fn; syncBuiltinESMExports(); };
+  // Before the harness, which waits for the end of the job when it stops the launcher.
+  t.after(() => { patch(spawn); for (const child of children) child.kill('SIGKILL'); });
   const h = await harness(t, { cfg: { projects: { repo: { repo_root: repo, base_ref: 'master' } } } }), { jobId, thread } = await launched(h, { deliver: { push_branch: true } }), branch = `launch/${jobId}`;
   h.inspect(l => l.updateJob(jobId, { workspace: repo, branch })); git('-C', repo, 'checkout', '-q', '-b', branch); git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'work');
   // git ls-remote names this branch too when it is asked for that of the job.
   git('-C', repo, 'push', '-q', bare, `${branch}:refs/heads/other/refs/heads/${branch}`);
   if (o.there !== 'nothing') git('-C', repo, 'push', '-q', bare, `${o.there === 'the head' ? branch : 'master'}:refs/heads/${branch}`);
-  const { spawn } = childProcess, calls: string[] = [], children: childProcess.ChildProcess[] = [], patch = (fn: typeof spawn) => { childProcess.spawn = fn; syncBuiltinESMExports(); };
-  t.after(() => { patch(spawn); for (const child of children) child.kill('SIGKILL'); });
   patch(((file: string, args: string[], opts: childProcess.SpawnOptions) => {
     const what = ['push', 'ls-remote'].find(name => args.includes(name)); if (!what) return spawn(file, args, opts);
     calls.push(what); if (what === 'push' && o.push) return spawn(join(root, 'missing'), args, opts);
