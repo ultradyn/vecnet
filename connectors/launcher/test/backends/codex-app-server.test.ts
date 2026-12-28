@@ -1410,8 +1410,10 @@ async function turnEndsMeanwhile(t: TestContext, what: 'settle' | 'cancel' | 'in
   if (what === 'cancel') Object.assign(d.message, { kind: 'job_status', job_status: { job_id: job.jobId, sequence: 1, state: 'cancelled' } }); else d.message.metadata = { 'launch.control': what };
   const pushed = h.push('delivery', d); for (const look of looks.slice(0, -1)) { await look.received; look.release(); }
   await looks.at(-1)!.received; f.daemon.complete(s.thread().turns[0].id, [final('the result')]); await settle(20); looks.at(-1)!.release(); await pushed;
-  const ends = () => h.statuses(job.jobId).slice(2).map(x => x.state); for (let n = 0; n < 6 && !(ends().length && what !== 'interrupt'); n++) { h.clock.advance(1000); await settle(10); }
-  await until(() => s.receipts(d.delivery_id).length > 0 && h.replies(job.thread).length > 0, 'the receipt and the reply'); for (let n = 0; n < 3; n++) { h.clock.advance(60_000); await settle(5); }
+  // The stream reads the turn without the clock. The end waits only 10 s for that, so the clock stands still until then.
+  await until(() => h.replies(job.thread).length > 0, 'the result of the turn');
+  const ends = () => h.statuses(job.jobId).slice(2).map(x => x.state); if (what !== 'interrupt') await until(() => { h.clock.advance(1000); return ends().length > 0; }, 'the end of the job');
+  await until(() => [d, job.d].every(x => s.receipts(x.delivery_id).length > 0), 'the receipts'); for (let n = 0; n < 3; n++) { h.clock.advance(60_000); await settle(5); }
   return { refused: f.methods('turn/interrupt').length, ends: ends(), texts: h.replies(job.thread).map(r => r.content.text), receipts: [d, job.d].map(x => s.receipts(x.delivery_id).map(r => r.state)) };
 }
 for (const [what, nth, ends] of [['settle', 2, ['succeeded']], ['cancel', 1, ['cancelled']], ['interrupt', 1, []]] as const) {
