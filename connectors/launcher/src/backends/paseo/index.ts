@@ -124,7 +124,9 @@ class PaseoBackend implements Backend {
         '--title', `${spec.tag} ${this.ctx.redact(spec.title)}`, '--message-file', prompt, '--cwd', workspace, '--no-worktree',
       ], { env: { ...spec.env } });
       if (!result.agent_id) throw new Error('launch_failed');
-      ref.id = result.agent_id; ref.extra = { ...ref.extra, preset: result.preset, mode: result.mode }; this.save(ref);
+      ref.id = result.agent_id; ref.extra = { ...ref.extra, preset: result.preset, mode: result.mode };
+      // The agent goes on without this note: its name has the tag, which is stored already, so findByTag and the sweep find it, also after a restart.
+      try { this.save(ref); } catch { this.ctx.log.warn('paseo agent id not stored', { jobId: spec.jobId }); }
       if (result.preset !== preset.preset || result.mode === null || !fullAccessModes.has(result.mode)) {
         await new PaseoSession(this, ref, hooks).settle('lost');
         settled = true;
@@ -138,8 +140,7 @@ class PaseoBackend implements Backend {
         throw new LaunchNotStarted(error.message);
       }
       if (!settled && dispatched) {
-        // A failed save must not strand an agent whose ID we already know.
-        // The local ref retains workspace provenance even if the store is full.
+        // A failure behind the launch must not strand an agent whose ID we already know.
         const found = ref.id ? ref : await this.findByTag(spec.tag);
         if (found) await new PaseoSession(this, found, hooks).settle('lost');
       }
