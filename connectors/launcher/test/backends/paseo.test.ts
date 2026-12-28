@@ -1,3 +1,4 @@
+import { existsSync, readdirSync } from 'node:fs';
 import test, { after } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
@@ -1298,6 +1299,12 @@ test('a Paseo launch looks at its signal directly before the bridge launches: wh
     assert.deepEqual([asked('launch'),asked('ls')],launched?[1,0]:[0,0],`look ${n}`); if(launched) break;
   }
   assert.ok(n>5);
+});
+test('a Paseo launch that is aborted while its prompt file is written starts no agent', async t => {
+  const h=await harness(t), b=await h.create(), exec=h.ctx.exec, dirs=()=>readdirSync(tmpdir()).filter(d=>d.startsWith('vl-paseo-')), before=new Set(dirs());
+  h.ctx.exec=(argv,opts)=>exec(argv,{...opts,signal:undefined});
+  const { signal }=new AbortController(); Object.defineProperty(signal,'aborted',{get:()=>dirs().some(d=>!before.has(d) && existsSync(join(tmpdir(),d,'prompt')))});
+  await assert.rejects(b.launch(h.spec,h.hooks,signal),LaunchAborted); assert.deepEqual(h.calls.filter(c=>c.argv[2]==='launch'),[]);
 });
 for (const how of ['settle','idle clock','cancel'] as const) for (const restart of [false,true]) {
   test(`Paseo: the first turn ends before launch() returns${restart?' and the launcher dies there':''}, then ${how} ends the job`, async t => {
