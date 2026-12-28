@@ -189,11 +189,27 @@ func TestLauncherFixtureNodeStageFailureCleanup(t *testing.T) {
 
 func TestLauncherFixtureNodeStagePublicationFailure(t *testing.T) {
 	dir := filepath.Join(launcherFixturePhysicalTemp(t), "launcher-node-fixture")
-	if err := launcherFixtureNodeUtility([]string{"prepare", dir}, launcherFixtureBrokenWriter{}); !errors.Is(err, io.ErrClosedPipe) {
-		t.Fatal("lost publication failure:", err)
+	failure := launcherFixtureNodeUtility([]string{"prepare", dir}, launcherFixtureBrokenWriter{})
+	if !errors.Is(failure, io.ErrClosedPipe) {
+		t.Fatal("lost publication failure:", failure)
 	}
 	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("failed publication leaked prepared image: %v", err)
+		t.Fatalf("failed publication leaked prepared image: %v (the utility said: %v)", err, failure)
+	}
+}
+
+func TestLauncherFixtureRemovalWaitsForABusyFile(t *testing.T) {
+	busy, calls := errors.New("in use"), 0
+	if err := removeLauncherFixture("x", func(string) error {
+		if calls++; calls < 4 {
+			return busy
+		}
+		return nil
+	}); err != nil || calls != 4 {
+		t.Fatalf("busy three times: %v after %d calls", err, calls)
+	}
+	if err := removeLauncherFixture("x", func(string) error { return busy }); !errors.Is(err, busy) {
+		t.Fatalf("busy for good: %v", err)
 	}
 }
 
