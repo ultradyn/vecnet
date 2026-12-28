@@ -417,6 +417,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         if (!ledger.inputs(jobId, ['sent']).length) recovering = false;
         return;
       }
+      // While the batch was refused the job can have been cancelled, or its session have exited. Nothing awaits between this look and the send.
+      if (closing() || deps.stopping?.aborted || exited()) return;
       await sendBatch([ledger.inputs(jobId, ['buffered']).find(r => r.deliveryId === first.deliveryId)!], mode);
       return;
     }
@@ -1075,7 +1077,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     adopt();
     if (promptHere) promptArrived();
     const batches = sendingBatches();
-    if (!closing() && !exited()) for (const rows of batches.values()) await sendBatch(rows, rows[0].mode!, true);
+    for (const rows of batches.values()) if (!closing() && !exited()) await sendBatch(rows, rows[0].mode!, true);
     const later = await wrapupAgain(handle);
     const waiting = fence; fence = undefined; waiting?.release();
     // At attach the pump starts only once every uncertain send is restored;

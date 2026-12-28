@@ -2527,3 +2527,23 @@ test('a job that was never started gets no pending mark at its deadline, also wh
   await s.lane.settle('requested', 'settled'); assert.equal(s.ledger.job('job_one')!.state, 'settling'); await s.lane.expire();
   const job = s.ledger.job('job_one')!; assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'failed', false]); assert.equal(s.ledger.kv('reattach').get('job_one'), undefined);
 });
+for (const what of ['a cancel in the queue', 'a cancel in the lane', 'the stop of the launcher', 'the exit of the agent'] as const) {
+  test(`a batch that is refused as a whole is not sent in parts behind ${what}: the parts stay in the buffer`, async t => {
+    const s = await setup(t, { kind: 'turn_running' }), stopping = new AbortController(), state = s.handle.state; s.deps.stopping = stopping.signal; const sizes: number[] = []; let cancelled: Promise<void> | undefined;
+    s.handle.send = async inp => {
+      sizes.push(inp.items.length);
+      if (what === 'a cancel in the queue') queueCancel(s); else if (what === 'a cancel in the lane') cancelled = s.lane.cancel('req'); else if (what === 'the stop of the launcher') stopping.abort();
+      else s.handle.state = () => ({ kind: 'ended', reason: 'exited', resumable: false });
+      throw new Error('input_too_large');
+    };
+    const parts = [s.message('one', 'wake_idle'), s.message('two', 'wake_idle')]; for (const d of parts) await s.lane.handleMessage(d);
+    await s.emit(finished()); await cancelled; assert.deepEqual(sizes, [2]); s.handle.state = state;
+    assert.deepEqual(s.ledger.inputs('job_one', [what === 'a cancel in the lane' ? 'failed' : 'buffered']).map(r => r.deliveryId), parts.map(d => d.delivery_id));
+  });
+}
+test('of several messages whose answers were lost none is sent again behind a cancel that comes in between', async t => {
+  const s = await setup(t, { attach: false, kind: 'turn_running' }), sent: string[][] = [];
+  for (const id of ['one', 'two']) { s.ledger.addInput({ deliveryId: id, jobId: 'job_one', messageId: `msg_${id}`, sender: 'req', text: id, priority: 'wake', createdAt: 100 }); s.ledger.markInputs([id], { state: 'sending', mode: 'steer', batchId: `b_${id}`, turnSeq: 0 }); }
+  s.handle.send = async (inp, mode) => { sent.push(inp.items.map(i => i.deliveryId)); queueCancel(s); return { mode }; };
+  s.lane.attach(s.handle); await tick(); assert.deepEqual(sent, [['one']]);
+});
