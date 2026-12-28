@@ -44,6 +44,13 @@ const windowsGroupTargetSeconds = 20;
 const repairRoot = 'TestLauncherWindowsManagedRepairPreservesServiceIntent';
 const invitationMatrixRoot = 'TestInviteHubURLResponseRefusesUnsafe';
 const reservedWindowsRoots = new Set([repairRoot, invitationMatrixRoot]);
+// Both register a task with the real Task Scheduler. Side by side they had to wait for
+// each other, and once one of them had no answer after 20 s.
+const apartWindowsRoots = new Set([
+  'github.com/XertroV/vecnet/internal/cli/TestLauncherWindowsScheduledTaskStartsTheLauncherAgain',
+  'github.com/XertroV/vecnet/internal/localruntime/TestWindowsScheduledTaskStartsDeliveryAgain',
+]);
+const apart = task => task.selected.some(name => apartWindowsRoots.has(`${task.pkg}/${name}`));
 const exclusiveGoRoots = new Map([
   ['github.com/XertroV/vecnet/internal/httpapi',['TestSlowSSEConsumerDoesNotBlockSend']],
   ['github.com/XertroV/vecnet/internal/cli',[
@@ -112,7 +119,8 @@ export function planGo(inventory, profile = {}, {platform=process.platform,lanes
         // Balance whole lanes first while each group stays within the 20s target,
         // so Windows lanes finish together without pushing any step near 51.5s.
         const excess=Math.max(0,elapsed-Math.max(windowsGroupTargetSeconds,item.cost+0.1));
-        const score=[Number(sharesReserved),excess,laneLoad(i%lanes)+(elapsed-bin.load),elapsed,pressure];
+        const together=candidate.tasks.filter(apart).length>1;
+        const score=[Number(sharesReserved),Number(together),excess,laneLoad(i%lanes)+(elapsed-bin.load),elapsed,pressure];
         // Compare lexicographically; the first equal slot wins deterministically.
         const diff=best?.score.findIndex((v,j)=>v!==score[j]);
         if(!best||(diff>=0&&score[diff]<best.score[diff]))best={bin,tasks:candidate.tasks,elapsed,score};

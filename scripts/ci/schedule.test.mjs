@@ -1,3 +1,4 @@
+import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { planGo, unweightedGoRoots, bounded, runGoGroup, nativeGoWorkers, releaseJobCount, goLanes, nativeGoLanes, goGroups, nativeGoGroups, goPartitions } from './schedule.mjs';
@@ -321,6 +322,21 @@ test('Windows admits the whole repair root and PowerShell root as separate seria
  assert.deepEqual(roots(linux),discovered);
  assert.ok(linux.flat().every(t=>!t.exclusive));
  assert.equal(linux.flat().filter(t=>t.pkg===pkg).length,1);
+});
+
+test('Windows keeps the two roots that use the real Task Scheduler in different groups',()=>{
+ const roots={'github.com/XertroV/vecnet/internal/cli':'TestLauncherWindowsScheduledTaskStartsTheLauncherAgain',
+  'github.com/XertroV/vecnet/internal/localruntime':'TestWindowsScheduledTaskStartsDeliveryAgain'};
+ const profile=JSON.parse(readFileSync(new URL('./go-timings.json',import.meta.url),'utf8')).windows;
+ const real=Object.entries(profile.roots).map(([pkg,names])=>({pkg,names:Object.keys(names)}));
+ // As many equal roots as there are places, so that they would share one by themselves.
+ const equal=Object.entries(roots).map(([pkg,name])=>({pkg,names:[name,...Array.from({length:24},(_,i)=>`TestOther${i}`)]}));
+ for(const [inventory,options] of [[real,{}],[equal,{lanes:1,groups:2}]]){
+  const plan=planGo(inventory,inventory===real?profile:{},{platform:'win32',...options});
+  const groups=Object.entries(roots).map(([pkg,name])=>plan.findIndex(tasks=>tasks.some(t=>t.pkg===pkg&&t.selected.includes(name))));
+  assert.ok(groups.every(group=>group>=0));
+  assert.notEqual(groups[0],groups[1]);
+ }
 });
 
 test('native Go worker policy admits six Windows and four Linux packets, with a two-worker fallback',async()=>{
