@@ -2539,6 +2539,12 @@ for (const how of ['is refused', 'cannot be stored'] as const) test(`a turn that
   assert.deepEqual(s.replies().filter(r => r.metadata?.['launch.turn_id']).map(r => r.metadata!['launch.consumed']), [[d.message.message_id]]);
   const next = s.message('the next task', 'wake_idle'); await s.lane.handleMessage(next); await seconds(s, 5); assert.deepEqual(has, [d.delivery_id, next.delivery_id]); assert.deepEqual(s.statuses(), []);
 });
+for (const after of [0, 5]) test(`a turn that ends behind a message of unknown fate is posted when the cancel that was queued then is taken ${after} s later`, async t => {
+  const s = await setup(t), has = loseAnswer(s); await s.lane.handleMessage(s.message('a task')).catch(() => {}); queueCancel(s); await s.emit(finished('one', 'the result'));
+  await seconds(s, after); assert.deepEqual(s.statuses(), []); await s.lane.cancel('req'); await seconds(s, 60);
+  assert.deepEqual(results(s), ['the result']); assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']); assert.equal(has.length, 1); assert.equal(s.sends.length, 1);
+  assert.equal(await Promise.race([s.lane.stop().then(() => 'stopped'), new Promise(r => setTimeout(r, 5000, 'hangs').unref())]), 'stopped');
+});
 for (const what of ['a message that waits', 'a message of unknown fate'] as const) test(`${what} goes out when the session comes back behind a queued cancel that is not taken and then refused`, async t => {
   const s = await setup(t, { attach: false }), d = s.message('a task'), store = s.ledger.kv('lane:job_one');
   s.ledger.addInput({ deliveryId: d.delivery_id, jobId: 'job_one', messageId: d.message.message_id, sender: 'req', text: 'a task', priority: 'wake', createdAt: 100 }); store.set(`plan:${d.delivery_id}`, 'buffer');
