@@ -2715,6 +2715,25 @@ for (const restart of [false, true]) {
     assert.deepEqual(finals(h, next), ['processed undefined']);
   });
 }
+/** A launcher that died while it ended a session, with the text of a held turn in its ledger. */
+async function diedWithHeldTurn(t: TestContext) {
+  const h = await harness(t), { jobId, thread } = await launched(h); h.backend.finishTurn(jobId, 'the first result'); await until(() => h.replies(thread).length === 1, 'the first turn'); h.daemon.crash();
+  h.inspect(l => { l.updateJob(jobId, { state: 'settling' }); const store = l.kv(`lane:${jobId}`); store.set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {} })); store.set('awaitingTurn', '1');
+    store.set('held', JSON.stringify({ ev: { type: 'turn_finished', turnId: 'held', at: '', outcome: 'completed', finalText: 'the held result', consumed: [] }, cursor: '9' })); });
+  return { h, jobId, thread, posted: () => h.replies(thread).filter(r => r.content.text === 'the held result').length };
+}
+for (const cancel of ['no cancel', 'a stored cancel', 'a cancel that waits in the queue'] as const)
+  test(`a held turn that the ledger refuses once at the next start is posted although the session is gone, with ${cancel}`, async t => {
+    const { h, jobId, thread, posted } = await diedWithHeldTurn(t), d = control(thread, jobId, 'cancel');
+    if (cancel === 'a stored cancel') h.inspect(l => l.kv(`lane:${jobId}`).set('cancel', REQUESTER)); else if (cancel !== 'no cancel') admit(h, d);
+    h.backend.reattach = async () => ({ found: 'none' }); const heal = failWrites(h, 'INSERT ON turns'); await h.restart(); assert.equal(posted(), 0); heal();
+    await until(() => { if (!ends(h, jobId).length) h.clock.advance(1000); return ends(h, jobId).length > 0; }, 'the end of the job'); await until(() => h.inspect(l => l.pendingOutbox(9, 1e15).length === 0), 'the posts');
+    assert.deepEqual([posted(), ends(h, jobId).map(s => s.state)], [1, [cancel === 'no cancel' ? 'succeeded' : 'cancelled']]);
+    if (cancel.endsWith('queue')) { await until(() => finals(h, d).length > 0, 'the receipt'); assert.deepEqual(finals(h, d), ['processed undefined']); }
+  });
+test('a stored held turn is posted at the next start also when the backend gives no answer', async t => {
+  const { h, posted } = await diedWithHeldTurn(t); h.backend.reattach = async () => { throw new Error('away'); }; await h.restart(); await until(() => posted() === 1, 'the text');
+});
 test('a message does not wait for good for a first turn that never comes', async t => {
   const { h, jobId, thread } = await messageDuringLaunch(t, { mute: true }), sent = () => h.backend.sessions()[0].sent.length;
   await h.push('delivery', message(thread, REQUESTER, 'one more'));

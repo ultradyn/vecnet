@@ -39,7 +39,9 @@ function lost(job: JobRow, deps: LaunchDeps, reason?: string, keepLaunchMark = f
  * records that end, with a handle that has nothing left to do. */
 function gone(job: JobRow, deps: LaunchDeps): ReattachOutcome {
   const ref = job.sessionRef;
-  if (!ref || job.state === 'ended' || hasCancelFor(deps.ledger,job) || !storedEnd(deps.ledger,job.jobId)) return lost(job,deps);
+  // Also for a cancel when the lane has the text of a last turn to record: a job that ends outside the lane loses it.
+  const held = deps.ledger.kv(`lane:${job.jobId}`).get('held') !== undefined;
+  if (!ref || job.state === 'ended' || hasCancelFor(deps.ledger,job) && !held || !storedEnd(deps.ledger,job.jobId)) return lost(job,deps);
   clearPending(job.jobId,deps);
   return {job:deps.ledger.job(job.jobId)!,outcome:'live',handle:{
     ref,state:() => ({kind:'ended',reason:'settled',resumable:false}),async send() { throw new Error('session ended'); },
