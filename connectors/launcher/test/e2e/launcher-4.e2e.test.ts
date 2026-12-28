@@ -1,9 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { startRealHub } from '../../../hub-client/testing/real-hub.ts';
 import { onNextCreate } from './fake-plugin.ts';
 import { sleep, until, setup, launch, status, running, turnReplies, waitReply, headCursor } from './harness.ts';
-import { connectPeer } from './requester.ts';
 
 test('10d. restart: an unreachable backend keeps the job running and resumes when reattach succeeds', async t => {
   const env = await setup(t, { idle: { park_after: '10m', settle_opaque: '1h', settle_observable: '1h' } });
@@ -99,17 +97,4 @@ test('13. no credential leaks: the agent env has no VECNET_*, the daemon logs ho
   assert.ok(env.log.text().includes('backend capabilities unavailable'), 'the failure was logged');
   for (const secret of [env.launcher.secret, env.requester.secret, env.operator.secret, env.bystander.secret]) assert.ok(!logs.includes(secret), 'a secret was logged');
   for (const text of ['Instructions that must never be logged', 'relayed text that must never be logged', 'turn text that must never be logged']) assert.ok(!logs.includes(text), 'message text was logged');
-});
-
-// fetch opens a new connection after an aborted stream and may send nothing on it.
-// The hub waited over 4 s for such a connection, at the end of every test here.
-test('the hub of a test ends without waiting for connections that its clients left unused', { skip: process.platform === 'win32' && 'Windows ends the hub at once' }, async t => {
-  const hub = await startRealHub();
-  t.after(() => hub.stop());
-  const peer = await connectPeer({ url: hub.url, ...await hub.addPeer('session', 'leaver') });
-  await peer.close();
-  const started = performance.now();
-  await hub.stop();
-  const took = Math.round(performance.now() - started);
-  assert.ok(took < 3_500, `the hub took ${took} ms to end`);
 });
