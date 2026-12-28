@@ -1412,8 +1412,31 @@ const dir=dirname(fileURLToPath(import.meta.url)),first=!existsSync(join(dir,'ru
 	// also when the texts differ only in a soft hyphen, which a comparison by language ignores.
 	if _, err := scheduler.command(ctx, "register", task, strings.Replace(state.XML, "<", "\u00ad<", 1), true); ctx.Err() != nil {
 		t.Log("no time left to ask with an older look")
-	} else if err == nil || !strings.Contains(err.Error(), "changed after inspection") {
-		t.Fatalf("a task that changed after the last look was registered again: %v", err)
+	} else if err == nil || err.Error() != "launcher task changed after inspection" {
+		t.Fatalf("a task that changed after the last look was registered again, or the refusal is not plain: %v", err)
+	}
+}
+
+func TestLauncherWindowsSchedulerAnswer(t *testing.T) {
+	for raw, want := range map[string]string{
+		`{"refused":"launcher task changed after inspection"}`:       "launcher task changed after inspection",
+		"\xef\xbb\xbf{\"refused\":\"launcher task is missing\"}\r\n": "launcher task is missing",
+		`{"exists":true,"safe":false}`:                               "foreign-owned, custom or unsafe launcher task; preserve task (projection=false): from stderr",
+		`{"exists":true,"safe":true,"enabled":true}`:                 "",
+		`{"exists":false,"safe":true}`:                               "",
+	} {
+		got := ""
+		if _, err := launcherSchedulerAnswer([]byte(raw), "from stderr"); err != nil {
+			got = err.Error()
+		}
+		if got != want {
+			t.Errorf("%s: %q, want %q", raw, got, want)
+		}
+	}
+	for _, raw := range []string{"", "Exception", `{"exists":true,"safe":true}{}`} {
+		if _, err := launcherSchedulerAnswer([]byte(raw), ""); err == nil || !strings.Contains(err.Error(), "uncertain launcher Task Scheduler response") {
+			t.Errorf("%q: %v", raw, err)
+		}
 	}
 }
 func launcherTestRuns(pid uint32) bool {
