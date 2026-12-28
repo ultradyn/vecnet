@@ -655,8 +655,9 @@ for (const how of ['settle', 'idle clock', 'cancel'] as const) for (const restar
     f.ctx.exec = async argv => { if (argv.includes('worktree')) await mkdir(argv.at(-2)!, { recursive: true }); return { code: 0, stdout: argv.includes('rev-parse') ? 'deadbeef\n' : '', stderr: '' }; };
     const h = await daemonHarness(t, { cfg: { backends: [{ id: 'acp', module: 'unused', config: {} }], projects: { repo: { repo_root: join(f.dir, 'repo'), base_ref: 'base' } },
       policies: { default: { backends: ['acp'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } } } });
-    f.ctx.now = () => new Date(h.clock.now()); const handles: SessionHandle[] = []; t.after(async () => { for (const x of handles) await x.settle('cancel').catch(() => {}); });
-    const turnEnds = async (handle: SessionHandle) => { handles.push(handle); await until(() => handle.state().kind === 'idle', 'the end of the turn'); };
+    f.ctx.now = () => new Date(h.clock.now());
+    // The fixture ends the agent of a launcher that died before it removes the directory: Windows removes none in which a process runs.
+    const turnEnds = async (handle: SessionHandle) => { fixtureHandles.get(t)!.add(handle); await until(() => handle.state().kind === 'idle', 'the end of the turn'); };
     const ending = endBehindFirstTurn(h, 'acp', { make: () => plugin.create(f.config, f.ctx), input: { backend: 'acp', preset: 'fake' }, turnEnds, how, restart });
     if (!restart) { assertFirstTurnKept(await ending, how, 'Hi 🌊 there'); return; }
     const r = await ending; assert.deepEqual([r.texts, r.ends.map(e => e[0])], [[], [how === 'cancel' ? 'cancelled' : 'succeeded']]); assert.ok(r.ms < 1000, `waited ${r.ms} ms for a session that cannot come back`);
