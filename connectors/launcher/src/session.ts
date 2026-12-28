@@ -926,7 +926,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       ledger.updateJob(jobId, { turnCursor: cursor, ...(busy ? {} : { sessionKind: 'idle' as const }) });
       store.set('awaitingTurn', awaitingNow());
     });
-    recovering = owed = promptOpen = false;
+    recovering = promptOpen = false;
     if (!busy) await drive();
   }
   /** The launch prompt has arrived. Its turn sends what waited when it ends. It can have ended already: until the stream gives it, an end waits for it. */
