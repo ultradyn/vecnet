@@ -2559,8 +2559,8 @@ test('a git push that could not be started is not looked up at the origin', asyn
 });
 
 /** Settles a job whose git push a hook of the origin refuses, or, with `crash`, one whose launcher died behind the end of the session. Returns what the job says about its branch.
- * `named`: the head that the backend names, which for Codex is HEAD of the workspace. `there`: what the origin has at the branch. */
-async function pushRefused(t: TestContext, named: 'the tip' | 'an older commit' | 'nothing', there: 'an older commit' | 'nothing' | 'a foreign commit', crash = false) {
+ * `named`: the head that the backend names, which for Codex is HEAD of the workspace. `there`: what the origin has at the branch. `gone`: the workspace has no such branch any more. */
+async function pushRefused(t: TestContext, named: 'the tip' | 'an older commit' | 'nothing', there: 'an older commit' | 'nothing' | 'a foreign commit', crash = false, gone = false) {
   const root = mkdtempSync(join(tmpdir(), 'launcher-push-')), bare = join(root, 'origin.git'), repo = join(root, 'repo'); t.after(() => removeTree(root));
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   const commit = (what: string) => { git('-C', repo, 'commit', '-q', '--allow-empty', '-m', what); return git('-C', repo, 'rev-parse', 'HEAD'); };
@@ -2571,7 +2571,7 @@ async function pushRefused(t: TestContext, named: 'the tip' | 'an older commit' 
   if (there === 'a foreign commit') { git('-C', repo, 'checkout', '-q', '--detach'); commit('of somebody else'); git('-C', repo, 'push', '-q', bare, `HEAD:refs/heads/${branch}`); git('-C', repo, 'checkout', '-q', 'master'); }
   git('-C', repo, 'checkout', '-q', '-b', branch); const older = commit('first'); if (there === 'an older commit') git('-C', repo, 'push', '-q', bare, `${branch}:refs/heads/${branch}`);
   const tip = commit('second'); headSha = { 'the tip': tip, 'an older commit': older, nothing: undefined }[named];
-  writeFileSync(join(bare, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  writeFileSync(join(bare, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 }); if (gone) git('-C', repo, 'branch', '-q', '-m', branch, 'renamed');
   if (crash) {
     h.daemon.crash(); h.inspect(l => { l.updateJob(jobId, { state: 'settling' }); l.kv(`lane:${jobId}`).set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {}, result: { branch, headSha, workspaceKept: true } })); });
     await h.restart();
@@ -2583,6 +2583,9 @@ for (const named of ['the tip', 'an older commit', 'nothing'] as const) for (con
   test(`a git push that the origin refuses is not reported as pushed: the backend names ${named}, the origin has ${there}${crash ? ', and the launcher died before the push' : ''}`, async t => {
     assert.deepEqual(await pushRefused(t, named, there, crash), ['succeeded', false]);
   });
+test('a job whose branch is gone is not reported as pushed because the origin has the head that the backend names', async t => {
+  assert.deepEqual(await pushRefused(t, 'an older commit', 'an older commit', false, true), ['succeeded', false]);
+});
 
 test('expire at deadline on an accepted never-started job sets no pending mark', async t => {
   const backend = createFakeBackend({ clock: fakeClock(T0) });
