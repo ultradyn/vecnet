@@ -603,7 +603,7 @@ func launcherImmutable(root *launcherRoot, name string, raw []byte, mode fs.File
 		err = launcherSetMode(f, mode)
 	}
 	if err == nil {
-		err = platform.SyncFile(f)
+		err = f.Sync()
 	}
 	closeErr := f.Close()
 	if err == nil {
@@ -650,7 +650,7 @@ func launcherSyncSnapshot(path string) error {
 		if e != nil {
 			return e
 		}
-		e = platform.SyncFile(f)
+		e = f.Sync()
 		f.Close()
 		return e
 	})

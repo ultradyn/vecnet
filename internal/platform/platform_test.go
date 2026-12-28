@@ -39,24 +39,6 @@ func TestMkdirTempCreatesPrivateUniqueDirectories(t *testing.T) {
 	}
 }
 
-// Tests of other packages replace these two. The product must have the real ones.
-func TestFlushesReachTheDiskByDefault(t *testing.T) {
-	f, err := os.Create(filepath.Join(t.TempDir(), "file"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := SyncFile(f); err != nil {
-		t.Fatal(err)
-	}
-	f.Close()
-	if err := SyncFile(f); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("SyncFile of a closed file = %v, so it does not flush", err)
-	}
-	if !ReplaceDurably {
-		t.Fatal("Replace does not wait for the disk")
-	}
-}
-
 func TestHomePrecedence(t *testing.T) {
 	env := map[string]string{"HOME": "explicit", "USERPROFILE": "native"}
 	get := func(k string) string { return env[k] }

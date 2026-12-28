@@ -455,10 +455,6 @@ func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
 	if e != nil {
 		return e
 	}
-	flags := uint32(windows.MOVEFILE_REPLACE_EXISTING)
-	if ReplaceDurably {
-		flags |= windows.MOVEFILE_WRITE_THROUGH
-	}
 	checked, access := false, uint32(windows.DELETE)
 	if check != nil {
 		access |= windows.GENERIC_READ // the check reads new
@@ -470,7 +466,7 @@ func ReplaceIf(old, new string, limit time.Duration, check func() error) error {
 				return e
 			}
 		}
-		return windows.MoveFileEx(a, b, flags)
+		return windows.MoveFileEx(a, b, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
 	})
 	if e == nil || checked {
 		return e

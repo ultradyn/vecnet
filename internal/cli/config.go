@@ -495,7 +495,7 @@ func writeConfigTo(f *os.File, c Config) error {
 var writeSynced = func(f *os.File, raw []byte) error {
 	_, err := f.Write(raw)
 	if err == nil {
-		err = platform.SyncFile(f)
+		err = f.Sync()
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr

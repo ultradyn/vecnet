@@ -57,15 +57,7 @@ func Exe(name string) string {
 	return name
 }
 
-// SyncFile returns when what f holds is on the disk, so that it outlives a power
-// cut. Tests replace it.
-var SyncFile = (*os.File).Sync
-
-// ReplaceDurably lets Replace return on Windows only when the new name is on the
-// disk. Tests clear it.
-var ReplaceDurably = true
-
-// SyncDir is separate from SyncFile: Windows cannot FlushFileBuffers on a
+// SyncDir is separate from File.Sync: Windows cannot FlushFileBuffers on a
 // directory. Replace uses MOVEFILE_WRITE_THROUGH there instead.
 func PrivateFile(path string) error { return CheckPath(path, false, true) }
 

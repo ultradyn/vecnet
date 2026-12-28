@@ -1064,7 +1064,7 @@ func writeHookSettings(path string, body []byte, mode os.FileMode, check func() 
 		_ = f.Close()
 		return err
 	}
-	if err := errors.Join(f.Chmod(mode), platform.SyncFile(f)); err != nil {
+	if err := errors.Join(f.Chmod(mode), f.Sync()); err != nil {
 		_ = f.Close()
 		return err
 	}

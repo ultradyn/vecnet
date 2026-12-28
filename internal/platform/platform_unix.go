@@ -86,7 +86,7 @@ func Lock(ctx context.Context, f *os.File) (func(), error) {
 		}
 	}
 }
-func SyncDir(f *os.File) error      { return SyncFile(f) }
+func SyncDir(f *os.File) error      { return f.Sync() }
 func Replace(old, new string) error { return os.Rename(old, new) }
 
 // ReplaceIf is Replace with a check, for a file that other programs write too. It
