@@ -1,4 +1,4 @@
-import { CommandRefusedError, definePlugin, LaunchAborted, SettleUnfinished } from '../../backend.ts';
+import { CommandRefusedError, definePlugin, LaunchAborted, LaunchNotStarted, SettleUnfinished } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, LaunchSpec, PermissionMode, PluginContext, SessionHandle,
   SessionHooks, SessionRef, SessionState, TurnCursor, TurnInput, SendMode, SendResult, ActivityReport, SettleMode, SettleResult, TurnEvent } from '../../backend.ts';
 import { createHash } from 'node:crypto';
@@ -257,8 +257,9 @@ class T3Backend implements Backend {
         workspaceStrategy:{type:'worktree',baseRef:spec.project.baseRef,branch:spec.branch,startFromOrigin:false},
       });
     } catch (error) {
-      if (error instanceof CommandRefusedError) this.ctx.log.warn('launch refused by batch command limit', { jobId: spec.jobId, detail: error.message });
-      throw error;
+      if (!(error instanceof CommandRefusedError)) throw error;
+      this.ctx.log.warn('launch refused by batch command limit', { jobId: spec.jobId, detail: error.message });
+      throw new LaunchNotStarted(error.message);
     }
     const snapshot=await this.read(launched.threadId);
     return new T3Session(refOf(snapshot.thread,this.ctx.host,spec.tag),snapshot,this.bridge,this.ctx,this.config,hooks);

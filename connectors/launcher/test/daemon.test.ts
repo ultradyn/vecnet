@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { SettleUnfinished } from '../src/backend.ts';
+import { LaunchNotStarted, SettleUnfinished } from '../src/backend.ts';
 import type { BackendCapabilities, BackendHealth, PermissionDecision } from '../src/backend.ts';
 import { createHubClient } from '../../hub-client/src/client.ts';
 import type { HubApi } from '../../hub-client/src/ports.ts';
@@ -2569,3 +2569,22 @@ test('a settle whose cancel ahead of it was refused is not answered before the j
   for (const fn of heal) fn(); await untilEnded(h, jobId);
   assert.deepEqual(ends(h, jobId).map(s => [s.state, (s.output as Record<string, unknown>).ended]), [['succeeded', 'settled']]); assert.deepEqual(finals(h, first), ['processed undefined']);
 });
+
+for (const waits of ['nothing', 'a settle', 'a cancel'] as const) {
+  test(`a launch that started nothing ends its job at once with the reason, without a search, while ${waits} waits`, async t => {
+    const h = await harness(t), refusal = 'The command with its quoting is too long for the batch file bridge.cmd.'; let looks = 0, enter!: () => void, refuse!: () => void;
+    const entered = new Promise<void>(r => { enter = r; }), refused = new Promise<void>(r => { refuse = r; }), find = h.backend.findByTag.bind(h.backend);
+    h.backend.findByTag = async tag => { looks++; return find(tag); };
+    h.backend.launch = async (_spec, hooks) => { hooks.onPromptDispatched?.(); enter(); await refused; throw new LaunchNotStarted(refusal); };
+    const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id; await h.push('delivery', d); await entered;
+    const other = control(thread, jobId, waits === 'a cancel' ? 'cancel' : 'settle');
+    if (waits === 'a settle') { await h.push('delivery', other); await settle(); assert.equal(ends(h, jobId).length, 0); }
+    if (waits === 'a cancel') admit(h, other);
+    refuse(); await until(() => ends(h, jobId).length > 0, 'the end of the job'); await until(() => h.inspect(l => l.pendingOutbox(9, 1e15).length === 0), 'the posts');
+    const [end] = ends(h, jobId), output = end.output as Record<string, unknown>;
+    assert.deepEqual([end.state, output.error, output.reason], waits === 'a cancel' ? ['cancelled', undefined, undefined] : ['failed', 'backend_error', refusal]);
+    if (waits !== 'nothing') assert.deepEqual(finals(h, other), ['processed undefined']);
+    h.inspect(l => { assert.equal(l.kv('launch-failure').get(jobId), undefined); assert.equal(l.job(jobId)!.reattachPending, false); assert.deepEqual(l.kv(`lane:${jobId}`).keys().filter(k => k === 'ending' || k === 'cancel'), []); });
+    h.clock.advance(60_000); await settle(); assert.equal(looks, 0); assert.equal(ends(h, jobId).length, 1);
+  });
+}

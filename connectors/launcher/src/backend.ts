@@ -117,6 +117,9 @@ export class SessionRefused extends Error {
 export class SessionKept extends Error {}
 /** What launch() throws when its AbortSignal ended the launch before any session-creating request went out (or after confirming the local child process exited). There is for certain no session left running. */
 export class LaunchAborted extends Error {}
+/** What launch() throws when the request that makes the session was refused before it went out, so nothing was started and there is nothing
+ * to look for. The message says why, for the requester. After any other error a session can exist, and the launcher searches for it. */
+export class LaunchNotStarted extends Error {}
 export type SettleMode = "wrapup" | "requested" | "cancel" | "lost";
 export interface SettleResult {
   branch?: string; headSha?: string; commits?: string[];

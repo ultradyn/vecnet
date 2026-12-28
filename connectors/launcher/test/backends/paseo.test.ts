@@ -17,6 +17,7 @@ import { pluginContext } from '../../src/plugins.ts';
 import plugin from '../../src/backends/paseo/index.ts';
 import { validateSchema } from '../../src/contract/metadata.ts';
 import type { Schema } from '../../src/contract/metadata.ts';
+import { LaunchNotStarted } from '../../src/backend.ts';
 import type { PluginContext, SessionHooks, LaunchSpec, TurnEvent, SessionHandle, TurnCursor } from '../../src/backend.ts';
 import { harness as daemonHarness, launch as launchDelivery, message, settle as settleWait, until, REQUESTER } from '../daemon-harness.ts';
 const fixture = fileURLToPath(new URL('../fixtures/fake-paseo-bridge.mjs', import.meta.url));
@@ -1202,10 +1203,10 @@ test('Windows .cmd bridge refusal rolls back Paseo send keys atomically and refu
   assert.equal(h.saved.get(`delivery:${h.spec.tag}:d_big`),undefined);
   assert.ok(txCounts.length>=4);
 
-  // Launch and interrupt pass CommandRefusedError through directly without findByTag cleanup or unreachable masking.
+  // A refused launch started nothing, so nothing is looked for. Interrupt passes CommandRefusedError through directly.
   const lsCallsBefore=h.calls.filter(c=>c.argv.includes('ls')).length;
   await assert.rejects(b.launch({...h.spec,jobId:'job_nl',tag:'vl-job_nl',title:'line1\nsecret2'},h.hooks),
-    (error:unknown)=>error instanceof CommandRefusedError && error.reason==='line_break' && /paseo-bridge\.cmd/.test(error.message) && !error.message.includes('secret2'));
+    (error:unknown)=>error instanceof LaunchNotStarted && /paseo-bridge\.cmd/.test(error.message) && !error.message.includes('secret2'));
   assert.equal(h.calls.filter(c=>c.argv.includes('ls')).length,lsCallsBefore,'refused launch did not start a process so must not call findByTag');
   s.ref.id='a'.repeat(8100);
   await assert.rejects(s.interrupt('requested'),
@@ -1267,4 +1268,18 @@ test('Paseo launch treats CommandRefusedError after agent_id is returned as post
   assert.equal(settleAttempts,2,'catch block must still settle the started agent by ref.id');
   const state=JSON.parse(await readFile(join(h.root,'state.json'),'utf8'));
   assert.equal(state.agents[0].archived,true,'started agent was settled during cleanup');
+});
+
+test('a Paseo launch that the batch file refuses fails its job at once, with the reason, and nobody searches for an agent', async t => {
+  const p=await harness(t), refusal='paseo-bridge.cmd is a batch file, which cannot take an argument with a line break. Use a native .exe, or node.exe with the path of the script.';
+  const h=await daemonHarness(t,{cfg:{backends:[{id:'paseo',module:'unused',config:{}}],projects:{repo:{repo_root:p.repo,base_ref:'main'}},
+    policies:{default:{backends:['paseo'],permission_modes:['full-access'],projects:['repo'],max_sessions:3,max_open_sessions:5,launches_per_hour:30}}}});
+  const exec=p.ctx.exec; p.ctx.now=()=>new Date(h.clock.now()); p.ctx.sleep=(ms,signal)=>h.clock.sleep(ms,signal);
+  p.ctx.exec=async(argv,opts)=>{ if(argv[0]==='fake-paseo-bridge' && argv[2]==='launch') throw new CommandRefusedError('line_break',refusal); return exec(argv,opts); };
+  await h.restart({backends:new Map([['paseo',await p.create()]])});
+  const d=launchDelivery(h.clock.now(),{backend:'paseo',preset:'sol',permission_mode:'full-access'}), jobId=d.message.metadata['vecnet.job_id'] as string; await h.push('delivery',d);
+  await until(()=>h.statuses(jobId).length===2,'the end of the job');
+  assert.deepEqual([h.statuses(jobId)[1].state,h.statuses(jobId)[1].output],['failed',{error:'backend_error',reason:refusal}]);
+  assert.equal(h.inspect(l=>l.job(jobId)!.reattachPending),false); assert.equal(h.inspect(l=>l.kv('launch-failure').get(jobId)),undefined);
+  assert.equal(p.calls.filter(c=>c.argv.includes('ls')).length,0);
 });

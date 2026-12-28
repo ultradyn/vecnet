@@ -12,7 +12,7 @@ import type { AcpConfig } from '../src/backends/acp/index.ts';
 import type { AcpLaunchSpec } from '../src/backends/acp/workspace.ts';
 import type { PluginContext, SessionHandle, SessionHooks, TurnEvent, TurnInput } from '../src/backend.ts';
 import * as backendMod from '../src/backend.ts';
-const { CommandRefusedError, PermissionRefused } = backendMod;
+const { LaunchNotStarted, PermissionRefused } = backendMod;
 import { redactText } from '../src/redact.ts';
 import { APPROVAL_WAIT } from '../src/session.ts';
 import { removeTree, symlink } from './fixtures/platform.ts';
@@ -595,7 +595,7 @@ test('acp launch checks abort directly before sending session/prompt', async t =
   assert.equal(calls.filter(c => c.method === 'session/prompt').length, 0, 'no session/prompt after abort');
 });
 
-test('Windows .cmd ACP launch refusal surfaces CommandRefusedError plain text, logs it without secrets, and marks noProcessConfirmed', async t => {
+test('Windows .cmd ACP launch refusal surfaces its plain text as a launch that started nothing, logs it without secrets, and marks noProcessConfirmed', async t => {
   const f = await fixture(t);
   const shim = join(f.dir, 'claude-agent-acp.cmd');
   await writeFile(shim, '@echo off\r\n');
@@ -603,16 +603,16 @@ test('Windows .cmd ACP launch refusal surfaces CommandRefusedError plain text, l
   f.ctx.log.warn = (msg, meta) => { logged.push([msg, meta]); };
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
   t.after(() => { Object.defineProperty(process, 'platform', platform); });
-  for (const [jobId, arg, reason, pattern] of [
-    ['job_cmd_nl', 'secret\nline', 'line_break', /claude-agent-acp\.cmd is a batch file.*line break.*Use a native \.exe/],
-    ['job_cmd_big', 'secret '.repeat(1300), 'too_long', /too long for the batch file claude-agent-acp\.cmd.*Use a native \.exe/],
+  for (const [jobId, arg, pattern] of [
+    ['job_cmd_nl', 'secret\nline', /claude-agent-acp\.cmd is a batch file.*line break.*Use a native \.exe/],
+    ['job_cmd_big', 'secret '.repeat(1300), /too long for the batch file claude-agent-acp\.cmd.*Use a native \.exe/],
   ] as const) {
     const config: AcpConfig = { ...f.config, presets: { fake: { argv: [shim, arg], provider: 'fixture', mode_id: 'ask' } } };
     const backend = await plugin.create(config, f.ctx);
     Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
     try {
       await assert.rejects(backend.launch(f.spec({ jobId, tag: `vl-${jobId}`, branch: `launch/${jobId}` }), f.hooks), (err: unknown) =>
-        err instanceof CommandRefusedError && err.reason === reason && pattern.test(err.message) && !err.message.includes('secret'));
+        err instanceof LaunchNotStarted && pattern.test(err.message) && !err.message.includes('secret'));
     } finally {
       Object.defineProperty(process, 'platform', platform);
     }
@@ -621,4 +621,19 @@ test('Windows .cmd ACP launch refusal surfaces CommandRefusedError plain text, l
   }
   assert.equal(logged.length, 2);
   assert.ok(logged.every(([, meta]) => typeof meta?.detail === 'string' && /Use a native \.exe/.test(meta.detail) && !meta.detail.includes('secret')));
+});
+
+test('an ACP launch that the batch file refuses fails its job at once, with the reason, and leaves no mark', { skip: process.platform === 'win32' && 'Windows refusal shown on POSIX' }, async t => {
+  const f = await fixture(t), shim = join(f.dir, 'agent.cmd'); await writeFile(shim, '@echo off\r\n', { mode: 0o755 }); await mkdir(join(f.dir, 'repo'));
+  f.ctx.exec = async argv => { if (argv.includes('worktree')) await mkdir(argv.at(-2)!, { recursive: true }); return { code: 0, stdout: argv.includes('rev-parse') ? 'deadbeef\n' : '', stderr: '' }; };
+  const h = await daemonHarness(t, { cfg: { backends: [{ id: 'acp', module: 'unused', config: {} }], projects: { repo: { repo_root: join(f.dir, 'repo'), base_ref: 'base' } },
+    policies: { default: { backends: ['acp'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } } } });
+  f.ctx.now = () => new Date(h.clock.now());
+  const b = await plugin.create({ ...f.config, presets: { fake: { argv: [shim, 'two\nlines'], provider: 'fixture', mode_id: 'ask' } } }, f.ctx), start = b.launch.bind(b), platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  b.launch = async (...args) => { Object.defineProperty(process, 'platform', { ...platform, value: 'win32' }); try { return await start(...args); } finally { Object.defineProperty(process, 'platform', platform); } };
+  await h.restart({ backends: new Map([['acp', b]]) });
+  const d = launchDelivery(h.clock.now(), { backend: 'acp', preset: 'fake' }), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d);
+  await until(() => h.statuses(jobId).length === 2, 'the end of the job'); const output = h.statuses(jobId)[1].output as Record<string, unknown>;
+  assert.deepEqual([h.statuses(jobId)[1].state, output.error], ['failed', 'backend_error']); assert.match(String(output.reason), /agent\.cmd is a batch file/);
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending), false); assert.equal(h.inspect(l => l.kv('launch-failure').get(jobId)), undefined);
 });

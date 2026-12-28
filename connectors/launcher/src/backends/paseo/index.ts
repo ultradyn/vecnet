@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, readdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve, relative, isAbsolute } from 'node:path';
-import { cleanupGit, CommandRefusedError, definePlugin, hasMount, LaunchAborted, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
+import { cleanupGit, CommandRefusedError, definePlugin, hasMount, LaunchAborted, LaunchNotStarted, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec } from '../../backend.ts';
 import { Bridge, fullAccessModes } from './bridge.ts';
 import type { PaseoConfig, Agent, Preset } from './bridge.ts';
@@ -132,11 +132,11 @@ class PaseoBackend implements Backend {
       }
       return new PaseoSession(this, ref, hooks);
     } catch (error) {
-      const refusedBeforeStart = !ref.id && error instanceof CommandRefusedError;
-      if (refusedBeforeStart) {
+      if (!ref.id && error instanceof CommandRefusedError) {
         this.ctx.log.warn('launch refused by batch command limit', { jobId: spec.jobId, detail: error.message });
+        throw new LaunchNotStarted(error.message);
       }
-      if (!settled && dispatched && !refusedBeforeStart) {
+      if (!settled && dispatched) {
         // A failed save must not strand an agent whose ID we already know.
         // The local ref retains workspace provenance even if the store is full.
         const found = ref.id ? ref : await this.findByTag(spec.tag);

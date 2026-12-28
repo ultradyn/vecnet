@@ -10,7 +10,7 @@ import { commandInvocation, CommandRefusedError } from '../../../hub-client/src/
 import type { ReceiptBody } from '../../../hub-client/src/wire.ts';
 import plugin from '../../src/backends/t3/index.ts';
 import type { T3Config } from '../../src/backends/t3/index.ts';
-import { SettleUnfinished } from '../../src/backend.ts';
+import { LaunchNotStarted, SettleUnfinished } from '../../src/backend.ts';
 import type { LaunchSpec, PluginContext, SessionHooks, TurnEvent, TurnInput, TurnCursor } from '../../src/backend.ts';
 import { createJobReporter } from '../../src/jobs.ts';
 import { openLedger } from '../../src/ledger.ts';
@@ -972,9 +972,9 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
   assert.equal(receipts().some(r => r.delivery_id===b1.delivery_id || r.delivery_id===b2.delivery_id),false,'split batch items must not be failed');
   await lane2.stop();
 
-  // Launch, interrupt and settle pass CommandRefusedError directly (settle does not wrap it in SettleUnfinished).
+  // A refused launch started nothing. Interrupt and settle pass CommandRefusedError directly (settle does not wrap it in SettleUnfinished).
   await assert.rejects(b.launch(spec({prompt:prose}),f.hooks),
-    (err: unknown) => err instanceof CommandRefusedError && err.reason==='too_long' && /t3-bridge\.cmd/.test(err.message) && !err.message.includes('secret'));
+    (err: unknown) => err instanceof LaunchNotStarted && /t3-bridge\.cmd/.test(err.message) && !err.message.includes('secret'));
   await assert.rejects(h.interrupt(prose),
     (err: unknown) => err instanceof CommandRefusedError && err.reason==='too_long' && /t3-bridge\.cmd/.test(err.message));
   const longThread=await b.reattach({...h.ref,id:'existing'},f.hooks);
@@ -992,4 +992,22 @@ test('Windows .cmd bridge refusal maps T3 send size refusal to input_too_large w
     return prevExec(argv,opts);
   };
   await assert.rejects(h.send(input('short ok'),'start'), (err: unknown) => err instanceof CommandRefusedError && err.message !== 'input_too_large');
+});
+
+const REFUSAL='The command with its quoting is too long for the batch file t3-bridge.cmd. Use a native .exe, or node.exe with the path of the script.';
+test('a T3 launch that the batch file refuses fails its job at once, with the reason, and nobody searches for a thread', async t => {
+  const f=await fixture(t); await f.update(s => { s.threads=[]; });
+  const h=await daemonHarness(t,{cfg:{backends:[{id:'t3',module:'unused',config:{}}],projects:{repo:{repo_root:'/repo',base_ref:'master'}},
+    policies:{default:{backends:['t3'],permission_modes:['ask'],projects:['repo'],max_sessions:3,max_open_sessions:5,launches_per_hour:30}}}});
+  const exec=f.ctx.exec; let lists=0; f.ctx.now=() => new Date(h.clock.now()); f.ctx.sleep=(ms,signal) => h.clock.sleep(ms,signal);
+  f.ctx.exec=async (argv,opts) => { if (argv.includes('t3_thread_launch')) throw new CommandRefusedError('too_long',REFUSAL); if (argv.includes('t3_thread_list')) lists++; return exec(argv,opts); };
+  await h.restart({backends:new Map([['t3',await f.backend()]])});
+  const d=launchDelivery(h.clock.now(),{backend:'t3',preset:'good'}), jobId=d.message.metadata['vecnet.job_id'] as string; await h.push('delivery',d);
+  await until(() => h.statuses(jobId).length===2,'the end of the job');
+  assert.deepEqual([h.statuses(jobId)[1].state,h.statuses(jobId)[1].output],['failed',{error:'backend_error',reason:REFUSAL}]);
+  assert.equal(h.inspect(l => l.job(jobId)!.reattachPending),false); assert.equal(h.inspect(l => l.kv('launch-failure').get(jobId)),undefined); assert.equal(lists,0);
+});
+test('a refusal behind t3_thread_launch does not say that nothing was started: the thread exists', async t => {
+  const f=await fixture(t), exec=f.ctx.exec; f.ctx.exec=async (argv,opts) => { if (argv.includes('t3_thread_read')) throw new CommandRefusedError('too_long',REFUSAL); return exec(argv,opts); };
+  await assert.rejects((await f.backend()).launch(spec(),f.hooks),CommandRefusedError); assert.ok((await f.calls()).some(x => x[3]==='t3_thread_launch'));
 });

@@ -1,5 +1,5 @@
 import type { Clock, Log } from '../../hub-client/src/ports.ts';
-import { LaunchAborted, SessionKept } from './backend.ts';
+import { LaunchAborted, LaunchNotStarted, SessionKept } from './backend.ts';
 import type { Backend, ResolvedProject, SessionHandle, SessionHooks, SessionRef } from './backend.ts';
 import type { LauncherConfig } from './config.ts';
 import type { JobReporter } from './jobs.ts';
@@ -261,12 +261,21 @@ export async function startLaunch(job: JobRow, deps: LaunchDeps, signal?: AbortS
       deps.ledger.updateJob(job.jobId,{branch:branch || null});
       handle = await backend.launch(spec,deps.hooks({...job,branch:branch || null}),effectiveSignal);
     } catch (err) {
-      if (err instanceof LaunchAborted && deps.ledger.job(job.jobId)?.state === 'ended') {
+      const nothing = err instanceof LaunchNotStarted;
+      if ((nothing || err instanceof LaunchAborted) && deps.ledger.job(job.jobId)?.state === 'ended') {
         clearPending(job.jobId,deps);
         return {ok:false,error:'outcome_unknown'};
       }
       const reason = redactText(err instanceof Error ? err.message : 'backend launch failed').text.slice(0,512);
       deps.log.warn('launch failed',{jobId:job.jobId,backend:job.backend});
+      if (nothing) {
+        // No session to wait for or to search. The requester gets the reason, also when a settle waits.
+        deps.ledger.tx(() => {
+          clearPending(job.jobId,deps);
+          reportUnattached(deps.ledger.job(job.jobId)!,deps,{error:'backend_error',reason},false);
+        });
+        return {ok:false,error:'backend_error'};
+      }
       deps.ledger.kv('launch-failure').set(job.jobId,JSON.stringify({reason,branch} satisfies FailureFence));
       await recoverFailedLaunch(deps.ledger.job(job.jobId)!,backend,deps,true);
       return {ok:false,error:'backend_error'};

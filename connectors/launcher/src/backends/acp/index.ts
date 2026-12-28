@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { access, constants } from 'node:fs/promises';
 import { isAbsolute, basename } from 'node:path';
-import { CommandRefusedError, definePlugin, LaunchAborted, MAX_TURN_INPUT_BYTES, PermissionRefused } from '../../backend.ts';
+import { CommandRefusedError, definePlugin, LaunchAborted, LaunchNotStarted, MAX_TURN_INPUT_BYTES, PermissionRefused } from '../../backend.ts';
 import type { ActivityReport, Backend, BackendCapabilities, LaunchSpec, PluginContext, SessionHandle, SessionHooks,
   SessionRef, SessionState, TurnCursor, TurnEvent, TurnInput, SendMode, SendResult, SettleMode, SettleResult } from '../../backend.ts';
 import { AcpRpc, object } from './rpc.ts';
@@ -169,7 +169,7 @@ class AcpBackend implements Backend {
       if (signal?.aborted && (owned.noProcessConfirmed || owned.exitConfirmed)) throw new LaunchAborted('acp_launch_aborted');
       if (!processStarted && error instanceof CommandRefusedError) {
         this.ctx.log.warn('launch refused by batch command limit', { jobId: spec.jobId, detail: error.message });
-        throw error;
+        throw new LaunchNotStarted(error.message);
       }
       throw new Error(!processStarted ? 'acp_launch_failed: agent process did not start; workspace retained'
         : 'acp_launch_failed: workspace retained; launch fence forbids respawn');
