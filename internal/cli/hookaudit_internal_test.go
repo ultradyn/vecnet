@@ -754,6 +754,10 @@ func TestClaudeHookAuditCommand(t *testing.T) {
 		{[]string{"claude", "runtime-snapshot"}, false},
 		{[]string{"claude"}, false},
 		{[]string{"mcp"}, false},
+		{[]string{"local", "send", "terminal", "text"}, false},
+		{[]string{"local", "hook", "--client", "claude", "--event", "prompt"}, false},
+		{[]string{"local", "waiter", "--client", "claude"}, false},
+		{[]string{"local", "mcp", "--client", "claude"}, false},
 		{[]string{"tui"}, true},
 	} {
 		if got := claudeHookAuditCommand(tc.args); got != tc.want {

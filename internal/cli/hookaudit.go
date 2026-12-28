@@ -476,7 +476,7 @@ func hookBareProgramProblem(state hookInstallState, profile, file, repair string
 	if repair != "" {
 		advice, server = "With vecnet installed, re-run "+repair, "; run it in the project without --settings-only to replace the MCP server too"
 	}
-	if state.server {
+	if state.server && !isLocalReserved(profile) {
 		advice += server
 	}
 	return fmt.Sprintf("the Claude Code hooks for profile %s in %s %s. %s", profile, file, strings.Join(starts, ", and "), advice)
@@ -583,13 +583,15 @@ func hookEventList(events []string) string {
 }
 
 // hookRepairCommand is the `hook install` that brings an install up to date,
-// keeping the flags its handlers already carry.
+// keeping the flags its handlers already carry. For a pre-existing profile
+// with the reserved name local, --mcp is omitted because hook install refuses
+// it (vecnet-local is reserved for local messaging).
 func hookRepairCommand(profile string, autoAck, mcp bool) string {
 	command := "vecnet hook install --profile " + profile
 	if autoAck {
 		command += " --auto-ack"
 	}
-	if mcp {
+	if mcp && !isLocalReserved(profile) {
 		command += " --mcp --settings-only"
 	}
 	return command + " --write"
@@ -633,6 +635,8 @@ func claudeHookAuditCommand(args []string) bool {
 		// The relay's stderr is Claude Code's to log, and PROTOCOL §13.7
 		// fixes what it may hold.
 		return false
+	case "local":
+		return false // uses no profile, and clients run its hooks and server
 	}
 	return true
 }

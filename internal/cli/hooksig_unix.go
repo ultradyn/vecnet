@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"os"
 	"os/signal"
 	"sync"
@@ -33,4 +34,10 @@ func hookGuardSIGPIPE(f func()) {
 	signal.Notify(ch, syscall.SIGPIPE)
 	defer signal.Stop(ch)
 	f()
+}
+
+// waiterSignals returns a context that also ends at the signals that Run leaves to
+// Go. Go exits 2 for some of them, which no waiter may, and prints all its stacks.
+func waiterSignals(ctx context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(ctx, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGABRT)
 }

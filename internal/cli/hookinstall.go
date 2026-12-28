@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -457,6 +458,11 @@ func (a *app) cmdHookInstall(args []string) error {
 		}
 	}
 	profile := o.str("profile")
+	if named := cmp.Or(profile, a.namedProfile()); client != "codex" && isLocalReserved(named) {
+		if err := a.localHooksAllowed(named, o.has("mcp")); err != nil {
+			return err
+		}
+	}
 	if client != "codex" && !o.has("profile") {
 		// A hook is an agent's identity: never the operator of a bare run.
 		if a.namedProfile() == "" {
@@ -1033,6 +1039,9 @@ func symlinkSettingsRefused(p, what, escape string) error {
 // hookBeforeReplace lets a test change the file just before it is replaced.
 var hookBeforeReplace func()
 
+// replaceSettings is platform.ReplaceIf; tests replace it.
+var replaceSettings = platform.ReplaceIf
+
 // Settings have different permissions from secret config and shown-state,
 // so do not use writeFileAtomic (which always writes 0600) here. The check is
 // platform.ReplaceIf's: the client and editors write these files too.
@@ -1055,7 +1064,7 @@ func writeHookSettings(path string, body []byte, mode os.FileMode, check func() 
 		_ = f.Close()
 		return err
 	}
-	if err := f.Chmod(mode); err != nil {
+	if err := errors.Join(f.Chmod(mode), f.Sync()); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -1065,7 +1074,7 @@ func writeHookSettings(path string, body []byte, mode os.FileMode, check func() 
 	if hookBeforeReplace != nil {
 		hookBeforeReplace()
 	}
-	return platform.ReplaceIf(f.Name(), path, platform.BusyLimit, check)
+	return replaceSettings(f.Name(), path, platform.BusyLimit, check)
 }
 
 // readHookSettings returns the content of target, nil when it is missing, and the

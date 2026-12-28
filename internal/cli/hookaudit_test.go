@@ -361,6 +361,51 @@ func TestClaudeHookAuditMCPRepairLeavesRegistrationAlone(t *testing.T) {
 	}
 }
 
+// A profile called local that was made before the name was reserved keeps
+// working, so the repair printed for its hooks has to work too; --mcp is
+// dropped because vecnet-local is reserved for local messaging.
+func TestClaudeHookAuditRepairsAnExistingProfileLocal(t *testing.T) {
+	log := fakeClaude(t, 0)
+	gone := "'" + filepath.ToSlash(filepath.Join(t.TempDir(), "old copy", "vecnet")) + "'"
+	for name, tc := range map[string]struct{ profile, bin, flags, wantFlags, warning string }{
+		"missing event":       {"local", "vecnet", "", "", "no SessionStart hook"},
+		"with an MCP server":  {"local", "vecnet", " --mcp vecnet-local", "", "no SessionStart hook"},
+		"acknowledges itself": {"local", "vecnet", " --auto-ack", " --auto-ack", "no SessionStart hook"},
+		"binary is gone":      {"local", gone, "", "", "does not exist"},
+		"in capitals":         {"LOCAL", "vecnet", " --mcp vecnet-LOCAL", "", "no SessionStart hook"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := installUser(t)
+			conf := "[profiles." + tc.profile + "]\nhub = \"http://127.0.0.1:1\"\nsecret = \"vn_peer_unused\"\n"
+			if err := cliFixtureWriteFile(u.conf, []byte(conf), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			u.env["VECNET_PROFILE"] = tc.profile
+			command := func(event string) string {
+				return tc.bin + " hook --profile " + tc.profile + " --event " + event + tc.flags
+			}
+			root := hookAuditProject(t, `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"`+command("user-prompt")+`","timeout":5}]}],"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"`+command("post-tool")+`","timeout":5}]}]}}`)
+			_, _, errs := u.run("guide")
+			parts := strings.Split(errs, "`")
+			if len(parts) < 3 || !strings.Contains(errs, tc.warning) {
+				t.Fatalf("no repair advice: %q", errs)
+			}
+			if code, out, errs := u.run(hookAuditCommandWords(parts[1])[1:]...); code != 0 {
+				t.Fatalf("repair as printed, %q: exit=%d stdout=%q stderr=%q", parts[1], code, out, errs)
+			}
+			if _, _, errs := u.run("guide"); strings.Contains(errs, "vecnet: warning") {
+				t.Errorf("warning survived the repair: %q", errs)
+			}
+			if body := string(readSettings(t, filepath.Join(root, ".claude", "settings.local.json"))); !strings.Contains(body, "hook --profile "+tc.profile+" --event session-start"+tc.wantFlags+`"`) {
+				t.Errorf("the repair wrote unexpected flags: %s", body)
+			}
+		})
+	}
+	if got := claudeRuns(t, log); len(got) != 0 {
+		t.Errorf("a settings repair called claude: %v", got)
+	}
+}
+
 func TestClaudeHookAuditMixedFlagsNeedTargetedRepair(t *testing.T) {
 	for _, flag := range []string{"--auto-ack", "--mcp vecnet-p"} {
 		t.Run(flag, func(t *testing.T) {

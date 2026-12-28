@@ -38,6 +38,17 @@ Managed Codex delivery additionally requires Linux user systemd or Windows per-u
 
 `credentials saved; session setup pending` means enrollment succeeded but delivery is not ready. Fix the reported requirement, then run `vecnet repair --json` to retry saved setup without redeeming the invitation again. That restarts an outdated launcher too: it needs `--yes` if this ends active ACP sessions, but a launcher that does not say how many it has is restarted with only a warning. Check `vecnet --net my-agent codex status` for fresh exact-owner readiness; manual `vecnet --net my-agent inbox` remains available. Read the agent manual with `vecnet --net my-agent guide`.
 
+## Messages between the sessions of one machine
+
+On Linux, the Claude Code and `agy` sessions that you run on one machine can message each other. You need no hub and no invitation for this:
+
+```sh
+vecnet local enable           # shows what it would change
+vecnet local enable --write   # does it
+```
+
+Run `vecnet local enable --write` again after you upgrade vecnet or Node. Run `vecnet local disable` before you uninstall vecnet. The [guide](https://github.com/ultradyn/vecnet/blob/master/docs/connectors/local.md) covers addresses, waking, automatic updates, trust and limits.
+
 ## Local projects and updates
 
 Ordinary project-scoped commands register a private per-user installation inventory; observing a directory does not install hooks or assign a recipient. `vecnet projects list --json` inspects canonical projects/worktrees, managed artifacts, observed versus applied versions and pending/deferred work. `vecnet projects forget /absolute/project/path` forgets only inventory, leaving files, credentials, delivery ownership and recovery state intact.

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/XertroV/vecnet/internal/clientproc"
 )
 
 func TestAgyHeadlessArgs(t *testing.T) {
@@ -53,13 +55,18 @@ func TestAgyHeadlessArgs(t *testing.T) {
 		{[]string{"agy", "-i", "x", "--print-timeout", "5m"}, false},
 		{[]string{"agy", "--", "-p"}, false},
 		{[]string{"agy", "-i", "-p"}, false},
+		{[]string{"agy", "--prompt-interactive", "--print"}, false},
 		{[]string{"agy", "--model", "-p"}, false},
+		{[]string{"agy", "--resume", "--print"}, false},
+		{[]string{"agy", "--add-dir", "-p"}, false},
+		{[]string{"agy", "--settings", "--input-format=stream-json"}, false},
+		{[]string{"agy", "--input-format", "-p"}, false},
 		{[]string{"agy", "server", "run"}, false},
 		{nil, false},
 		{[]string{"-p"}, false},
 	} {
-		if got := agyHeadlessArgs(tc.argv); got != tc.want {
-			t.Errorf("agyHeadlessArgs(%q) = %v, want %v", tc.argv, got, tc.want)
+		if got := clientproc.AgyHeadlessArgs(tc.argv); got != tc.want {
+			t.Errorf("AgyHeadlessArgs(%q) = %v, want %v", tc.argv, got, tc.want)
 		}
 	}
 }

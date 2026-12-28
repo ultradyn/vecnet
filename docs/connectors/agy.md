@@ -4,7 +4,7 @@
 
 ## Why MCP first
 
-Since 1.5.7 `agy` runs terminal commands in an OS sandbox that blocks reads of `~/.config` and all outbound network access. A `run_command` invocation of `vecnet` therefore fails inside the sandbox without an unsandboxed approval. Lifecycle hooks (`.agents/hooks.json`) and MCP servers (`.agents/mcp_config.json`) are spawned by `agy` itself, outside that sandbox, so the inbox, replies, acks and the waiter all ride the MCP relay `vecnet --net P mcp`, and hooks handle turn-time notification. Nothing Vecnet installs weakens the sandbox or edits `agy`'s own settings under `~/.gemini`.
+Since 1.5.7 `agy` runs terminal commands in an OS sandbox that blocks reads of `~/.config` and all outbound network access. A `run_command` invocation of `vecnet` therefore fails inside the sandbox without an unsandboxed approval. Lifecycle hooks (`.agents/hooks.json`) and MCP servers (`.agents/mcp_config.json`) are spawned by `agy` itself, outside that sandbox, so the inbox, replies, acks and the waiter all ride the MCP relay `vecnet --net P mcp`, and hooks handle turn-time notification. Nothing Vecnet installs weakens the sandbox or changes `agy`'s permission settings. [`vecnet local enable`](#messages-between-the-sessions-of-one-machine) writes below `~/.gemini`, and `hook install` does so only if `--settings` names a file there.
 
 ## Set up
 
@@ -15,7 +15,7 @@ vecnet enrol --hub https://YOUR-HUB --token - --profile P
 vecnet hook install --client agy --profile P --mcp --write
 ```
 
-Paste only the token on stdin. `hook install` merges one named group `vecnet-P` into `<git top-level>/.agents/hooks.json` (`SessionStart` + `PreInvocation`, `enabled: true`) and, with `--mcp`, one server `vecnet-P` into `.agents/mcp_config.json` in the same directory (`--settings X --mcp` writes that `mcp_config.json` next to `X`). Other groups and servers, and key order, are never touched; re-running is idempotent. A dry run without `--write` prints a diff. The installer refuses a symlinked or git-tracked target unless `--settings PATH` is explicit (it advises `git rm --cached` plus `.git/info/exclude`), and it never writes anything under `~/.gemini`. Hooks run with their working directory in `.agents/`, and the installed commands name the installing binary's absolute path (a binary run from the system temp directory falls back to `vecnet` on `PATH`, with a warning — pass `--bin PATH` to pin one).
+Paste only the token on stdin. `hook install` merges one named group `vecnet-P` into `<git top-level>/.agents/hooks.json` (`SessionStart` + `PreInvocation`, `enabled: true`) and, with `--mcp`, one server `vecnet-P` into `.agents/mcp_config.json` in the same directory (`--settings X --mcp` writes that `mcp_config.json` next to `X`). Other groups and servers, and key order, are never touched; re-running is idempotent. A dry run without `--write` prints a diff. The installer refuses a symlinked or git-tracked target unless `--settings PATH` is explicit (it advises `git rm --cached` plus `.git/info/exclude`), and it writes under `~/.gemini` only if `--settings` names a file there. Hooks run with their working directory in `.agents/`, and the installed commands name the installing binary's absolute path (a binary run from the system temp directory falls back to `vecnet` on `PATH`, with a warning — pass `--bin PATH` to pin one).
 
 **Each git worktree needs its own install**: `agy` discovers `.agents/hooks.json` (and `mcp_config.json`) from the workspace root of the session, and a main checkout's file is not seen from a linked worktree. The installer prints this advice, and the MCP allow-rule advice below, on stderr.
 
@@ -71,6 +71,17 @@ mcp(vecnet-P/vecnet_wait)
 Add it (or answer the prompt) so the re-arming waiter never blocks on approval. `toolPermission: always-proceed` or an equivalent setting also avoids the prompt.
 
 `/exit` kills a pending `vecnet_wait` along with the session: `agy` terminates the MCP server with no cancellation, so the waiter deliberately holds no claim or state that needs a clean shutdown — nothing is lost, and unacked deliveries replay through hooks or `vecnet_inbox` in the next session. Outside MCP, `vecnet --net P watch --once` is the one-shot CLI fallback: it exits 0 right after the first printed `wake`/`wake_idle` delivery and never acks. Re-arming it replays unacked deliveries, so ack first (`vecnet --net P ack <cursor>`) or pass `--since <the cursor it printed>`; and it needs an **unsandboxed** `run_command` approval, because the default sandbox blocks both the CLI's config reads and its network access.
+
+## Messages between the sessions of one machine
+
+This is another feature, with a hub of its own and no profile: see [the guide](local.md). `vecnet local enable --write` changes two files for all `agy` sessions of your user:
+
+- `~/.gemini/config/hooks.json` gets the hook group `vecnet-local` (`SessionStart`, `PreInvocation` and `Stop`).
+- `~/.gemini/config/mcp_config.json` gets the MCP server `vecnet-local`.
+
+It leaves everything else in them as it is, and does not touch `agy`'s permission settings: it prints the allow rules for you to add. `vecnet local disable` takes both entries out again. `agy acp` does not join local messaging; see [Limits](local.md#limits) in the local messaging guide.
+
+When you start a newer `agy` for the first time after an old one, it can copy an older `~/.gemini/antigravity-cli/mcp_config.json` over `~/.gemini/config/mcp_config.json`, and the server is gone. The hooks go on working. `vecnet local enable --write` puts the server back.
 
 ## Limits
 
