@@ -109,6 +109,22 @@ func TestLocalRegistryContextErrorLabels(t *testing.T) {
 	})
 }
 
+// Git's own time limit is no fault of the project: the message says what to do.
+func TestSlowGitDiscoveryAsksForAnotherTry(t *testing.T) {
+	a, root, _ := localRegistryFixture(t)
+	ExtendLocalGitProbeBudget(t, 0)
+	_, err := a.localProjectIdentity()
+	want := "git did not answer within 0s in " + root + " (context deadline exceeded), perhaps because the machine is busy; run the command again"
+	if !errors.Is(err, context.DeadlineExceeded) || err.Error() != want {
+		t.Fatalf("got %v, want %s", err, want)
+	}
+	var stderr bytes.Buffer
+	a.stderr = &stderr
+	if code := a.exit(err); code != exitUsage || stderr.String() != "vecnet: "+want+"\n" {
+		t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+	}
+}
+
 func TestLauncherSchedulerContextErrorLabels(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("native Windows Task Scheduler boundary")
