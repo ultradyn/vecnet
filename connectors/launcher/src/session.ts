@@ -952,7 +952,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   async function askFirst() {
     if (!owed || !handle || stopped || jobOver) return;
-    if (closing()) { awaitFirst(); return; } // Nothing goes out meanwhile, and with T3 and Paseo each question starts a program.
+    // Nothing goes out meanwhile, and with T3 and Paseo each question starts a program. If that end is withdrawn the 10 s begin anew: nobody has looked.
+    if (closing()) { answered = undefined; awaitFirst(); return; }
     // Asked, not read from state(), which can still say what it was when the session came. The lane does not wait for a slow answer.
     const said = await handle.activity().then(a => a.turnRunning || a.openApprovals > 0, () => undefined);
     await serial(async () => {

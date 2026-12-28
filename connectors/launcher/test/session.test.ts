@@ -2683,11 +2683,16 @@ test('a backend that is away is asked for the first turn every 5 s', async t => 
 test('input that waits for the first turn stays when a queued cancel comes while the backend is asked, and goes out when it is not taken', async t => {
   let slow = false; const { s, d, sent } = await owedFirst(t, s => { s.handle.activity = async () => { if (slow) await s.clock.sleep(3000); return busyWith(false); }; });
   await seconds(s, 9); slow = true; await seconds(s, 3); const cancel = queueCancel(s); await seconds(s, 4); assert.deepEqual(sent(), []);
-  slow = false; cancel.refuse(); await seconds(s, 6); assert.deepEqual(s.statuses(), []); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+  slow = false; cancel.refuse(); await seconds(s, 16); assert.deepEqual(s.statuses(), []); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
 });
 test('input that waits for a first turn that never comes goes out behind a queued cancel that the ledger did not take', async t => {
   const { s, d, sent } = await owedFirst(t); await seconds(s, 8); const cancel = queueCancel(s); await seconds(s, 8); assert.deepEqual(sent(), []);
-  cancel.refuse(); await seconds(s, 5); assert.deepEqual(s.statuses(), []); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+  cancel.refuse(); await seconds(s, 16); assert.deepEqual(s.statuses(), []); assert.deepEqual(sent(), [['start', [d.delivery_id]]]);
+});
+test('time in which a queued cancel holds the wait does not count: a first turn that ran meanwhile is waited for', async t => {
+  let runs = false; const { s, sent } = await owedFirst(t, s => { s.handle.activity = async () => busyWith(runs); });
+  await seconds(s, 3); const cancel = queueCancel(s); await seconds(s, 1); runs = true; await seconds(s, 4); runs = false; await seconds(s, 1);
+  cancel.refuse(); await seconds(s, 6); assert.deepEqual(sent(), []);
 });
 test('input waits for a first turn that the stream has given and has to give again, also when that takes 40 s', async t => {
   let calls = 0; const { s, d, sent, consumed } = await owedFirst(t, s => { const turns = s.handle.turns.bind(s.handle); s.handle.turns = async function* (after, signal) { if (++calls > 1) await s.clock.sleep(40_000, signal); yield* turns(after, signal); }; });
