@@ -1894,10 +1894,14 @@ async function heldTurn(t: TestContext, text = 'the result') {
   return { ...s, d, answers: () => { lost = false; }, stored: () => s.ledger.kv('lane:job_one').get('held') };
 }
 /** An end whose first try met the end of a turn (ACP), so it waits for the next one. The backend answers that with `again`. */
-async function unfinishedEnd(t: TestContext, resume: BackendCapabilities['resume'], again: () => Promise<void>, o: { unread?: true } = {}) {
+async function unfinishedEnd(t: TestContext, resume: BackendCapabilities['resume'], again: () => Promise<void>, o: { unread?: true; endless?: () => void } = {}) {
   const s = await setup(t, { kind: 'turn_running', caps: { resume }, input: { deliver: { push_branch: true } } }), end = s.handle.settle, turns = s.handle.turns; let tries = 0;
   s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
   if (o.unread) s.handle.turns = async function* (after, signal) { for await (const x of turns(after, signal)) if (x.event.type !== 'turn_finished') yield x; };
+  if (o.endless) { // Each event stands behind something else that the lane has to do, so one is always in hand.
+    const { activity } = s.handle; s.handle.activity = async () => { await new Promise<void>(resolve => { setImmediate(resolve); }); return activity(); };
+    s.handle.turns = async function* (_after, signal) { for (let i = 1; !signal?.aborted; i++) { o.endless!(); void s.lane.activity().catch(() => {}); yield { cursor: { value: String(i) }, event: { type: 'progress', turnId: 'T', summary: `step ${i}` } }; } };
+  }
   s.handle.settle = async mode => { if (++tries === 1) { s.publish(finished('T', 'the result')); throw new SettleUnfinished('turn_ended'); } await again(); return end(mode); };
   await s.lane.settle('requested', 'settled').catch(() => {}); await tick(); assert.deepEqual(s.statuses(), []);
   return { ...s, tries: () => tries, open: () => s.ledger.job('job_one')!.state !== 'ended' };
@@ -1936,6 +1940,30 @@ test('a launcher that stops during an end that meets the end of a turn posts tha
   s.handle.settle = mode => ++tries > 1 ? end(mode) : new Promise((_resolve, reject) => { meets = () => { s.publish(finished('T', 'the result')); reject(new SettleUnfinished('turn_ended')); }; });
   void s.lane.settle('wrapup', 'deadline').catch(() => {}); await tick(); const stopped = s.lane.stop(); await tick(); meets(); await stopped;
   assert.deepEqual([tries, lastEnd(s), results(s)], [2, [['succeeded', 'deadline']], ['the result']]);
+});
+for (const stop of ['during that end', 'during that end, with the lane still busy,', 'directly behind it'] as const) test(`a launcher that stops ${stop} posts the last turn also when other events of the turn stand before its end`, async t => {
+  const s = await setup(t, { kind: 'turn_running', caps: { resume: 'none' } }), end = s.handle.settle; let tries = 0, meets!: () => void; s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
+  s.handle.settle = mode => ++tries > 1 ? end(mode) : new Promise((_resolve, reject) => { meets = () => {
+    for (const summary of ['one', 'two', 'three']) s.publish({ type: 'progress', turnId: 'T', summary }); s.publish(finished('T', 'the result')); reject(new SettleUnfinished('turn_ended'));
+  }; });
+  const ending = s.lane.settle('requested', 'settled').catch(() => {}); await tick(); let stopped = stop.startsWith('during') ? s.lane.stop() : undefined;
+  if (stop.includes('busy')) { // The lane does this behind the first of the two tries, before it looks at the events.
+    const { activity } = s.handle; let asked = 0; s.handle.activity = async () => { if (asked++) await new Promise(resolve => setTimeout(resolve, 30)); return activity(); }; void s.lane.activity().catch(() => {});
+  }
+  meets(); await ending; stopped ??= s.lane.stop(); await stopped;
+  assert.deepEqual([tries, lastEnd(s), results(s)], [2, [['succeeded', 'settled']], ['the result']]);
+});
+test('a launcher that stops waits 10 s at most for what the lane has to do before the last events of the turn', async t => {
+  const s = await setup(t, { kind: 'turn_running', caps: { resume: 'none' } }); let meets!: () => void, tries = 0, stopped = false; s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
+  s.handle.settle = () => { tries++; return new Promise((_resolve, reject) => { meets = () => { s.publish({ type: 'progress', turnId: 'T', summary: 'one' }); s.publish(finished('T', 'the result')); reject(new SettleUnfinished('turn_ended')); }; }); };
+  void s.lane.settle('requested', 'settled').catch(() => {}); await tick(); void s.lane.stop().then(() => { stopped = true; });
+  const { activity } = s.handle; let asked = 0; s.handle.activity = () => asked++ ? new Promise(() => {}) : activity(); void s.lane.activity().catch(() => {});
+  meets(); await tick(); await seconds(s, 9); assert.deepEqual([stopped, asked], [false, 2]); await seconds(s, 1); assert.deepEqual([stopped, tries, s.statuses()], [true, 1, []]); assert.ok(s.ledger.kv('lane:job_one').get('ending'));
+});
+test('a launcher that stops is not held up by a stream that gives events without end', async t => {
+  let given = 0, stopped = false; const s = await unfinishedEnd(t, 'none', async () => {}, { endless: () => { given++; } }), before = given; assert.ok(before > 0);
+  void s.lane.stop().then(() => { stopped = true; }); for (let i = 0; i < 5000 && !stopped; i++) await new Promise<void>(resolve => { setImmediate(resolve); }); // The clock stands still.
+  assert.ok(stopped, `not stopped after ${given - before} more events`); assert.deepEqual([s.tries(), lastEnd(s)], [2, [['succeeded', 'settled']]]);
 });
 test('a launcher that stops ends an idle session that nobody can resume without asking it for a summary', async t => {
   const s = await setup(t, { caps: { resume: 'none' }, input: { idle: { wrapup_turn: true } } }); s.ledger.kv('lane:job_one').set('awaitingTurn', '1');

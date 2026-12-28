@@ -665,16 +665,16 @@ for (const how of ['settle', 'idle clock', 'cancel'] as const) for (const restar
 }
 
 /** An agent that ends its turn by itself directly before it reads that it is to stop. Its answer has 20 s instead of 1 s: a busy machine can be slow. */
-async function endsItself(t: TestContext) {
-  const f = await fixture(t, 'ends-first'), { sleep } = f.ctx; f.ctx.sleep = (ms, signal) => sleep(20 * ms, signal); return f;
+async function endsItself(t: TestContext, scenario = 'ends-first') {
+  const f = await fixture(t, scenario), { sleep } = f.ctx; f.ctx.sleep = (ms, signal) => sleep(20 * ms, signal); return f;
 }
-/** A job of the daemon with that agent. */
-async function endsFirst(t: TestContext) {
-  const f = await endsItself(t); await mkdir(join(f.dir, 'repo'));
+/** A job of the daemon with that agent. `speed`: so many times as fast as the real one the clock of the plugin goes on beside that of the launcher. */
+async function endsFirst(t: TestContext, scenario?: string, speed = 0) {
+  const f = await endsItself(t, scenario), began = Date.now(); await mkdir(join(f.dir, 'repo'));
   f.ctx.exec = async argv => { if (argv.includes('worktree')) await mkdir(argv.at(-2)!, { recursive: true }); return { code: 0, stdout: argv.includes('rev-parse') ? 'deadbeef\n' : '', stderr: '' }; };
   const h = await daemonHarness(t, { cfg: { backends: [{ id: 'acp', module: 'unused', config: {} }], projects: { repo: { repo_root: join(f.dir, 'repo'), base_ref: 'base' } },
     policies: { default: { backends: ['acp'], permission_modes: ['ask'], projects: ['repo'], max_sessions: 3, max_open_sessions: 5, launches_per_hour: 30 } } } });
-  f.ctx.now = () => new Date(h.clock.now());
+  f.ctx.now = () => new Date(h.clock.now() + speed * (Date.now() - began));
   const b = await plugin.create(f.config, f.ctx), start = b.launch.bind(b), settles: string[] = [], answers: Array<Promise<unknown>> = [];
   b.launch = async (...args) => {
     const handle = await start(...args), end = handle.settle.bind(handle); fixtureHandles.get(t)!.add(handle);
@@ -702,6 +702,17 @@ for (const when of ['during that settle', 'directly behind it', '300 ms behind i
     const end = h.statuses(job.jobId)[2], output = end.output as Record<string, unknown>;
     const texts = new Map(h.replies(job.thread).map(r => [r.idempotency_key, r.content.text])); // A stop can cut off the answer to a post, which then goes out again with its key.
     assert.deepEqual([end.state, output.ended, output.turns, [...texts.values()]], ['succeeded', 'settled', 1, ['Hi 🌊 there']]);
+  });
+// ACP gives the text that a turn wrote since its last note as one more note before the end of the turn: here a piece that came seconds behind the last one, or all of a turn that was running for a day.
+for (const by of ['a settle, behind which the turn writes on', 'its deadline'] as const) for (const when of ['during that settle', 'directly behind it'] as const)
+  test(`ACP: ${by} ends a job whose turn then ends by itself, and the launcher is stopped ${when}: the job ends with the result`, async t => {
+    const late = by === 'its deadline', { h, settles, answers, next, job } = await endsFirst(t, late ? 'ends-late-0' : 'ends-late-1', late ? 0 : 40), d = message(job.thread, REQUESTER, 'settle'); d.message.metadata = { 'launch.control': 'settle' };
+    if (late) h.clock.advance(h.inspect(l => l.job(job.jobId)!.deadlineAt) - h.clock.now() - 6 * 60_000); else void h.push('delivery', d).catch(() => {});
+    await until(() => { if (late && !answers.length) h.clock.advance(1000); return answers.length === 1; }, 'the settle'); if (when === 'directly behind it') await answers[0];
+    await h.daemon.stop(); assert.equal(settles.length, 2); await next(); await until(() => h.statuses(job.jobId).length > 2, 'the end of the job');
+    const end = h.statuses(job.jobId)[2], output = end.output as Record<string, unknown>, texts = new Map(h.replies(job.thread).map(r => [r.idempotency_key, r.content.text]));
+    assert.deepEqual([end.state, output.ended, output.turns, [...texts.values()]], ['succeeded', late ? 'deadline' : 'settled', 1, ['Hi 🌊 there']]);
+    await until(() => h.receipts().some(r => r.state === 'processed'), 'the receipt of the launch'); assert.ok(!h.receipts().some(r => r.state === 'failed'));
   });
 test('ACP: a cancel does not wait for the result of a turn that ends by itself directly behind it', async t => {
   const { h, settles, job } = await endsFirst(t), d = message(job.thread, REQUESTER, 'cancel');

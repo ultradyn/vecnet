@@ -129,13 +129,17 @@ lines.on('line', line => {
       finish(m.id); return;
     }
     if (scenario.startsWith('reuse-')) { reusedPermission(m.id); return; }
-    if (scenario === 'hold' || scenario === 'ends-first' || scenario === 'hold-after-first' && prompts > 1) return;
+    if (scenario === 'hold' || scenario === 'ends-first' || scenario.startsWith('ends-late-') || scenario === 'hold-after-first' && prompts > 1) return;
     if (scenario === 'permission' || scenario === 'unknown-option' || scenario === 'long-label') { permission(m.id); return; }
     reply(m.id);
     if (scenario === 'mode-change-idle') setTimeout(() => update({ sessionUpdate: 'current_mode_update', currentModeId: 'bypassPermissions' }), 5);
   } else if (m.method === 'session/cancel') {
     if (m.id !== undefined) { error(m.id); return; }
-    if (active !== undefined && scenario === 'ends-first') reply(active); // The turn was over before the cancel was read.
+    if (active !== undefined && scenario.startsWith('ends-late-')) { // It writes so many pieces of text more, and then its turn ends.
+      const id = active, pieces = Number(scenario.slice('ends-late-'.length));
+      for (let i = 1; i <= pieces; i++) setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `piece ${i}` } }), 40 * i);
+      setTimeout(() => reply(id), 40 * (pieces + 1));
+    } else if (active !== undefined && scenario === 'ends-first') reply(active); // The turn was over before the cancel was read.
     else if (active !== undefined) {
       update({ sessionUpdate: 'tool_call_update', toolCallId: 'tool-cancel', status: 'failed' });
       if (scenario !== 'permission' && scenario !== 'unknown-option' && scenario !== 'stream-hold') finish(active, 'cancelled');

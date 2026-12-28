@@ -1116,11 +1116,20 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     let late = false, limit: ReturnType<Clock['timer']> | undefined;
     const over = new Promise<void>(resolve => { limit = clock.timer(LAST_TRY_MS, () => { if (endsHere()) { late = true; resolve(); } }); }); // A push has its own limit.
     const tries = (async () => {
-      for (const waits of [true, false]) await serial(async () => {
-        if (late || !endsHere()) return;
-        if (!waits) unreadUntil = clock.now();
-        await end(ending!.mode, ending!.ended);
-      });
+      for (const waits of [true, false]) {
+        await serial(async () => {
+          if (late || !endsHere()) return;
+          if (!waits) unreadUntil = clock.now();
+          await end(ending!.mode, ending!.ended);
+        });
+        // The end of that turn can stand behind other events, which the stream gives one by one, each behind what is in the lane. ACP has them all
+        // in memory by now, so none is left when none is in hand behind a turn of the event loop. The count is for a stream without end.
+        for (let i = 0; waits && i < 100; i++) {
+          await new Promise<void>(resolve => { setImmediate(resolve); });
+          if (!inHand) break;
+          await serial(() => {}); // Behind the one in hand.
+        }
+      }
     })().catch(() => {});
     await Promise.race([tries, over]); limit?.cancel();
     if (late) letGo?.(); // The backend gives no answer. The end stays in the ledger.
