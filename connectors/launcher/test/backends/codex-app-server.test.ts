@@ -3410,12 +3410,14 @@ test('an accepted job launched by retryPending after a slow backend check also a
   let releaseCheck!: () => void;
   const checkHeld = new Promise<void>(r => { releaseCheck = r; });
   const b2 = await f.create(), origCaps2 = b2.capabilities.bind(b2);
-  let firstCheck = true;
-  b2.capabilities = async () => { if (firstCheck) { firstCheck = false; await checkHeld; } return origCaps2(); };
-  const restarting = h.restart({ backends: new Map([['codex-app-server', b2]]) });
-  await settle(20);
-  h.clock.advance(10_000);
+  let firstCheck = true, checkOut = false, up = false;
+  b2.capabilities = async () => { if (firstCheck) { firstCheck = false; checkOut = true; await checkHeld; checkOut = false; } return origCaps2(); };
+  t.after(() => releaseCheck());
+  const restarting = h.restart({ backends: new Map([['codex-app-server', b2]]) }).finally(() => { up = true; });
+  // In small steps: nobody knows when the launcher begins to wait its 10 s for the check.
+  await until(() => { h.clock.advance(500); return up; }, 'the launcher, which gives the first check 10 s');
   await restarting;
+  assert.deepEqual([checkOut, ...h.inspect(l => [l.job(jobId)!.state, l.job(jobId)!.reattachPending])], [true, 'accepted', true], 'the check is still out, and the job is left to retryPending');
   // Now let the check finish -> retryPending calls startLaunch(job, launchDeps) concurrently with the dispatcher.
   const hold = f.daemon.holdNextResponse('thread/start');
   releaseCheck();
