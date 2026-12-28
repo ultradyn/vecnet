@@ -18,6 +18,9 @@
       "connectors/hub-client/test/client.test.ts": {
         "seconds": 0.5
       },
+      "connectors/hub-client/test/real-hub.test.ts": {
+        "seconds": 0.3
+      },
       "connectors/hub-client/test/retry.test.ts": {
         "seconds": 0.2
       },
@@ -255,6 +258,9 @@
       },
       "connectors/hub-client/test/client.test.ts": {
         "seconds": 0.9
+      },
+      "connectors/hub-client/test/real-hub.test.ts": {
+        "seconds": 0.3
       },
       "connectors/hub-client/test/retry.test.ts": {
         "seconds": 0.6

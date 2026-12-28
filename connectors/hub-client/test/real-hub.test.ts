@@ -41,7 +41,8 @@ test('a stopped test hub does not wait for a connection that fetch left unused',
   const response = await fetch(hub.url, { signal: stream.signal });
   await response.body!.getReader().read();
   stream.abort();
-  await second;
+  // A fetch that opens none leaves the hub nothing to wait for.
+  await Promise.race([second, new Promise(resolve => setTimeout(resolve, 2_000))]);
   const started = performance.now();
   await hub.stop();
   const took = Math.round(performance.now() - started);
