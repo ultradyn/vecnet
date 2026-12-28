@@ -35,6 +35,7 @@ const assemble = process.argv[2] === '--assemble' ? process.argv[3] : null;
 if (process.argv.length > 2 && (!assemble || process.argv.length !== 4)) throw new Error('usage: build.mjs [--assemble target-directory]');
 if(assemble && !revision)throw new Error('assembly requires exact Git source revision');
 const validated = assemble ? await validateTargets(path.resolve(assemble), {revision, version: manifest.version}) : null;
+// Installed hubs check later releases by version, binaries and launcher.assets: keep these names, or automatic updates stop.
 const info = { version: manifest.version, revision, go: validated?.go || go(['version']), binaries: {} };
 
 const schemas = ['launch-input','launch-permission','launch-question','launch-answers','launch-approval-closed'];

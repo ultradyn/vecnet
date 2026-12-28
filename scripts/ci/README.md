@@ -507,11 +507,11 @@ is going: its three runners made Release 24 to 31 s longer in a simulation. When
 job fails, look for `WARNING: DATA RACE` in the log. Without it, the likely cause is a
 test that is too slow under the detector: run it again, and treat a second failure
 as a bug. It covers `hub`, `cli`,
-`store`, `oauth`, `httpapi`, `mcpserver` and `blob` under `internal/`: the packages
-with the most shared state, and those that serve requests. Every other package is
-left out to save time, among them `tui`, `push`, `events`, `opview` and
-`cmd/vecnet-hub`; run `go test -race` for those by hand after a change to their
-concurrency. One hub test is skipped there as well,
+`store`, `oauth`, `httpapi`, `mcpserver`, `blob`, `localhub` and `localmcp` under
+`internal/`: the packages with the most shared state, and those that serve requests.
+Every other package is left out to save time, among them `tui`, `push`, `events`,
+`opview` and `cmd/vecnet-hub`; run `go test -race` for those by hand after a change to
+their concurrency. One hub test is skipped there as well,
 `TestRetentionOneRowSliceIndependentOfPolicyHistory`: it starts no goroutine of its
 own and took 14 of the hub's 25 minutes.
 

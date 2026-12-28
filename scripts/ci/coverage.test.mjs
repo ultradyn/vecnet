@@ -83,7 +83,7 @@ test('the race detector never runs for a pull request or a push', () => {
   }
   assert.match(jobs.get('race'), /go test -race /);
   const packages = [...jobs.get('race').matchAll(/^ +packages: (.+)$/gm)].flatMap(match => match[1].split(' '));
-  assert.deepEqual(packages.toSorted(), ['blob', 'cli', 'httpapi', 'hub', 'mcpserver', 'oauth', 'store'].map(name => `./internal/${name}`));
+  assert.deepEqual(packages.toSorted(), ['blob', 'cli', 'httpapi', 'hub', 'localhub', 'localmcp', 'mcpserver', 'oauth', 'store'].map(name => `./internal/${name}`));
   assert.doesNotMatch(jobs.get('scripts'), /-race\b/);
   for (const [name, job] of jobs) assert.match(job, /^    timeout-minutes: \d+$/m, name);
 });
