@@ -2496,7 +2496,7 @@ test('a queued cancel that the ledger did not take leaves no trace in the end th
 test('a message that a queued cancel held back goes out once that cancel is refused', async t => {
   const s = await setup(t, { kind: 'turn_running' }), d = s.message('the second task', 'wake_idle');
   assert.equal(await s.lane.handleMessage(d), 'buffered'); const cancel = queueCancel(s);
-  await s.emit(finished('one', 'the result')); await seconds(s, 40); assert.deepEqual(s.sends, []);
+  await s.emit(finished('one', 'the result')); await seconds(s, 40); assert.equal(s.sends.length, 0);
   cancel.refuse(); await seconds(s, 40); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]);
 });
 test('a turn whose record failed is read again once the cancel that was queued meanwhile is refused', async t => {
@@ -2509,14 +2509,14 @@ test('a batch that the backend refuses behind a queued cancel is sent in parts o
   const s = await setup(t, { kind: 'turn_running' }), send = s.handle.send.bind(s.handle); let cancel: ReturnType<typeof queueCancel> | undefined;
   s.handle.send = async (input, mode) => { if (input.items.length > 1) { cancel = queueCancel(s); throw new Error('input_too_large'); } return send(input, mode); };
   const first = s.message('first', 'wake_idle'), second = s.message('second', 'wake_idle'); await s.lane.handleMessage(first); await s.lane.handleMessage(second);
-  await s.emit(finished('one', 'the result')); assert.ok(cancel); await seconds(s, 40); assert.deepEqual(s.sends, []);
+  await s.emit(finished('one', 'the result')); assert.ok(cancel); await seconds(s, 40); assert.equal(s.sends.length, 0);
   cancel.refuse(); await seconds(s, 40); await s.emit(finished('two')); await seconds(s, 5);
   assert.deepEqual(s.sends.flatMap(x => x.input.items.map(i => i.deliveryId)), [first.delivery_id, second.delivery_id]);
 });
 test('a batch of unknown fate that a queued cancel held back is sent again once that cancel is refused', async t => {
   const s = await setup(t), send = s.handle.send.bind(s.handle); let away = true, cancel: ReturnType<typeof queueCancel> | undefined;
   s.handle.send = async (input, mode) => { if (away) { cancel = queueCancel(s); away = false; throw new Error('the connection was lost'); } return send(input, mode); };
-  const d = s.message('a task'); await s.lane.handleMessage(d).catch(() => {}); assert.ok(cancel); await seconds(s, 40); assert.deepEqual(s.sends, []);
+  const d = s.message('a task'); await s.lane.handleMessage(d).catch(() => {}); assert.ok(cancel); await seconds(s, 40); assert.equal(s.sends.length, 0);
   cancel.refuse(); await seconds(s, 40); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[d.delivery_id]]);
 });
 test('a session that exits behind a queued cancel which the ledger did not take still ends its job, with the exit', async t => {
