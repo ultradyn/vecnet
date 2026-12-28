@@ -1,7 +1,12 @@
 package platform
 
 import (
+	"bytes"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -54,6 +59,76 @@ func TestFlushesReachTheDiskByDefault(t *testing.T) {
 	}
 	if !ReplaceDurably {
 		t.Fatal("Replace does not wait for the disk")
+	}
+}
+
+// An assignment in the product would turn the flushes off without a failing test.
+func TestOnlyTestsReplaceTheFlushes(t *testing.T) {
+	flush := func(e ast.Expr) bool {
+		switch e := ast.Unparen(e).(type) {
+		case *ast.Ident:
+			return e.Name == "SyncFile" || e.Name == "ReplaceDurably"
+		case *ast.SelectorExpr:
+			return e.Sel.Name == "SyncFile" || e.Sel.Name == "ReplaceDurably"
+		}
+		return false
+	}
+	root, files, declared := filepath.Join("..", ".."), token.NewFileSet(), 0
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			// Other checkouts can be in a directory with a dot.
+			if path != root && (strings.HasPrefix(d.Name(), ".") || d.Name() == "node_modules") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Contains(src, []byte("SyncFile")) && !bytes.Contains(src, []byte("ReplaceDurably")) {
+			return nil
+		}
+		file, err := parser.ParseFile(files, path, src, 0)
+		if err != nil {
+			return err
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			var set []ast.Expr
+			switch n := n.(type) {
+			case *ast.AssignStmt:
+				set = n.Lhs
+			case *ast.UnaryExpr:
+				if n.Op == token.AND {
+					set = []ast.Expr{n.X}
+				}
+			case *ast.ValueSpec:
+				for _, name := range n.Names {
+					if flush(name) {
+						declared++
+					}
+				}
+			}
+			for _, e := range set {
+				if flush(e) {
+					t.Errorf("%s: only tests may replace SyncFile and ReplaceDurably", files.Position(e.Pos()))
+				}
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if declared != 2 {
+		t.Fatalf("found %d of the 2 declarations below %s", declared, root)
 	}
 }
 
