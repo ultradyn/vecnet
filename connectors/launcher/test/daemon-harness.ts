@@ -245,8 +245,9 @@ export async function endBehindFirstTurn(h: Harness, id: string, o: { make(): Pr
   if (o.how === 'settle') control.message.metadata = { 'launch.control': 'settle' };
   else Object.assign(control.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
   if (o.how !== 'idle clock') await h.push('delivery', control);
-  // Real time for the stand-in processes between the steps of the clock, which stands still for a cancel.
-  for (const end = Date.now() + 30_000; o.how !== 'cancel' && over().length === 0 && Date.now() < end;) { if (h.inspect(l => l.job(jobId)!.state !== 'ended')) h.clock.advance(250); await (o.quiet ?? settle)(5); }
+  // Real time for the stand-in processes between the steps of the clock, which stands still for a cancel. Each step starts some:
+  // behind the 3 s of the stream and the wrap-up time the steps are longer.
+  for (const end = Date.now() + 30_000; o.how !== 'cancel' && over().length === 0 && Date.now() < end;) { if (h.inspect(l => l.job(jobId)!.state !== 'ended')) h.clock.advance(h.clock.now() - began < 5000 ? 250 : 2500); await (o.quiet ?? settle)(5); }
   await until(() => over().length > 0, 'the end of the job', 15_000); const ms = h.clock.now() - began;
   await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the posts');
   return { ms, ends: over().map(s => [s.state, (s.output as Record<string, unknown>).ended, (s.output as Record<string, unknown>).turns]), texts: h.replies(thread).map(r => r.content.text) };
