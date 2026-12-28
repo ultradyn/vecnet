@@ -57,7 +57,9 @@ func TestRetentionOneRowSliceIndependentOfPolicyHistory(t *testing.T) {
 	// The upgrade takes one transaction for each boundary, which is nearly all the
 	// time of this test, and leaves the same few intervals for any number of them.
 	// What a slice could scan by mistake is the activations: they stay at 10000.
-	const extraPages = 16
+	// The slice reads 2 more pages in the large run. One id kept for each of the
+	// 3000 boundaries and read by the slice would already be 10.
+	const extraPages = 5
 	var small int
 	for _, size := range []struct{ boundaries, activations int }{{100, 100}, {3000, 10000}} {
 		n := size.boundaries
