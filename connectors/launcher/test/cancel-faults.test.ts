@@ -162,10 +162,10 @@ async function run(c: Case): Promise<{ reached: boolean; problems: string[] }> {
   return { reached: seen >= c.nth, problems };
 }
 
-/** All cases, or with `every` only each so many of them. FAULTS_ALL=1 runs all and prints the numbers. */
-test('a cancel, any other end of the job and a failing ledger: one result, one receipt, and the two agree', { timeout: 1_800_000 }, async t => {
+/** All cases, or with `every` only each so many of them. FAULTS_ALL=1 runs all and prints the numbers. One test for each other end, so that CI can divide them. */
+for (const trigger of TRIGGERS) test(`a cancel, ${trigger} and a failing ledger: one result, one receipt, and the two agree`, { timeout: 1_800_000 }, async t => {
   const every = process.env.FAULTS_ALL ? 1 : 7, bad: string[] = []; let runs = 0, at = 0;
-  for (const trigger of TRIGGERS) for (const push of PUSHES) for (const cancel of CANCELS) for (const point of POINTS) for (const fault of FAULTS) {
+  for (const push of PUSHES) for (const cancel of CANCELS) for (const point of POINTS) for (const fault of FAULTS) {
     if ((!push || trigger === 'last call') && point.endsWith('the push') || trigger !== 'summary' && point === 'with the summary') continue;
     for (let nth = 1; ; nth++) {
       if (at++ % every) { if (nth > 60) break; continue; }
