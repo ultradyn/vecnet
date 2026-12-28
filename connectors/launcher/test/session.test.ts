@@ -2522,3 +2522,8 @@ test('a cancel that stops the push and is then refused leaves the push to the en
   assert.deepEqual(s.statuses(), []); cancel.refuse(); heal(); record(); await seconds(s, 5);
   assert.deepEqual(s.statuses().map(x => [x.state, (x.output as Record<string, unknown>).pushed]), [['succeeded', true]]); assert.equal(tries, 2);
 });
+test('a job that was never started gets no pending mark at its deadline, also when its end could not be recorded before', async t => {
+  const s = await setup(t, { attach: false }); s.ledger.updateJob('job_one', { state: 'accepted' }); refuseEnd(s);
+  await s.lane.settle('requested', 'settled'); assert.equal(s.ledger.job('job_one')!.state, 'settling'); await s.lane.expire();
+  const job = s.ledger.job('job_one')!; assert.deepEqual([job.state, job.terminal, job.reattachPending], ['ended', 'failed', false]); assert.equal(s.ledger.kv('reattach').get('job_one'), undefined);
+});
