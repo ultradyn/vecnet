@@ -2641,7 +2641,7 @@ for (const what of ['settle', 'cancel'] as const) test(`the session of a failed 
   const d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string; await h.push('delivery', d); await until(() => tries > 0, 'the call that ends it');
   await h.push('delivery', control(d.message.thread_id, jobId, what)); await until(() => ends(h, jobId).length > 0, 'the end of the job'); h.daemon.crash(); hangs = false; await h.restart();
   for (let n = 0; n < 60 && h.backend.sessions()[0].state.kind !== 'ended'; n++) await tick(h, 10_000);
-  assert.equal(h.backend.sessions()[0].state.kind, 'ended'); assert.equal(ends(h, jobId).length, 1);
+  assert.equal(h.backend.sessions()[0].state.kind, 'ended'); assert.equal(new Set(ends(h, jobId).map(s => s.sequence)).size, 1); // One that the crash cut off goes out again under its key.
 });
 test('a ledger read that fails directly before git push does not lose the push', async t => {
   const root = mkdtempSync(join(tmpdir(), 'launcher-push-')); t.after(() => removeTree(root));
