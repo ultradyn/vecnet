@@ -2794,6 +2794,13 @@ test('a settle that a failed read keeps from replacing a stored idle end is answ
   await h.push('delivery', more); await settle(50); backend.finishTurn(jobId, 'wrapped up'); await until(() => backend.sessions()[0].sent.length === 2, 'the message'); backend.finishTurn(jobId, 'done'); await until(() => h.replies(thread).length === 3, 'the replies');
   await h.restart(); for (let n = 0; n < 6; n++) await tick(h, 10_000, 20); assert.deepEqual([ends(h, jobId), h.inspect(l => l.counts().open), finals(h, d)], [[], 1, ['failed internal_error']]); // The session goes on, and nothing takes the refused settle up again.
 });
+test('a launcher that started while its clock was 11 hours ahead pushes the branch of a job that is launched after the clock was set right', async t => {
+  const s = await endStored(t, 'settled'), { h, jobId } = s, { now } = h.clock, repo = h.inspect(l => l.job(jobId)!.workspace!), d = launch(now(), { deliver: { push_branch: true } }), id = 'job_01JD3Q5H2A4C6E8G0J2M4N6P9Z';
+  h.inspect(l => { l.kv(`lane:${jobId}`).delete('ending'); l.updateJob(jobId, { state: 'ended', terminal: 'cancelled' }); }); h.clock.now = () => now() + 11 * 3_600_000; await h.restart(); h.clock.now = now;
+  Object.assign(d.message.metadata, { 'vecnet.job_id': id }); d.message.loop.expires_at = new Date(now() + 8 * 3_600_000).toISOString(); await h.push('delivery', d); await until(() => h.statuses(id).some(x => x.state === 'running'), 'the job');
+  h.inspect(l => l.updateJob(id, { workspace: repo, branch: `launch/${id}` })); execFileSync('git', ['-C', repo, 'branch', `launch/${id}`]); h.backend.finishTurn(id, 'done'); await until(() => h.replies(d.message.thread_id).length === 1, 'the reply');
+  await h.push('delivery', control(d.message.thread_id, id, 'settle')); await until(() => ends(h, id).length > 0, 'the end of the job', GIT_MS); assert.deepEqual([ends(h, id)[0].state, (ends(h, id)[0].output as Record<string, unknown>).pushed, s.landed()], ['succeeded', true, true]);
+});
 for (const [who, answer] of [['somebody who may not send it', 'processed not_relayed'], ['the requester, and the ledger did not take it on', 'failed internal_error']] as const) test(`a settle that does nothing to a stored end is answered at once also when a write about it fails: it is from ${who}`, async t => {
   const s = await endLeft(t, WAYS[0]), { h, thread, jobId } = s, d = control(thread, jobId, 'settle'), stranger = answer.endsWith('relayed'); if (stranger) d.message.sender = STRANGER;
   const left = refuse(t, 1, stranger ? marksDone(d.delivery_id) : (sql, args) => /INTO kv/.test(sql) && args.includes(`control:${d.delivery_id}`)); await s.start(); await h.push('delivery', d);

@@ -29,7 +29,7 @@ export interface LaneDeps {
   hubUnread?: () => Promise<void> | undefined;
   /** Whether this delivery was sent since the start of the launcher. Known while hubUnread() is given. */
   arrived?: (deliveryId: string) => boolean;
-  /** When the launcher started. */
+  /** When the launcher started, for a job from before that. A clock that was ahead then and is set right later must not hold back the push of a newer one. */
   startedAt?: number;
   /** Whether the launch prompt has already gone out to the backend for this job. */
   launchPrompted?: () => boolean;
