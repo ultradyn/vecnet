@@ -25,9 +25,9 @@ export interface LaneDeps {
   deadlineMarginMs?: number;
   /** The daemon stops. It waits for the work in its lanes before it stops them, and an upload can hold that work. */
   stopping?: AbortSignal;
-  /** Ends when the launcher has read what waited at the hub at its start; absent = it has. Until then a cancel can still lie there. */
+  /** For a job from before the start of the launcher: ends when that has read what waited at the hub. Absent = it has. Until then a cancel can still lie there. */
   hubUnread?: () => Promise<void> | undefined;
-  /** Whether this delivery is one that the hub brought while hubUnread() was given, not one from the ledger. */
+  /** Whether this delivery was sent since the start of the launcher. Known while hubUnread() is given. */
   arrived?: (deliveryId: string) => boolean;
   /** When the launcher started. */
   startedAt?: number;

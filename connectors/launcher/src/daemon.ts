@@ -247,8 +247,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     let first: ReadonlyMap<string, unknown> = new Map(), look = () => {};
     const due = new Set<string>();
     let hubRead = false, tellRead!: () => void; // What waited at the hub at the start is in the ledger.
-    const untilRead = new Promise<void>(resolve => { tellRead = resolve; }), arrived = new Set<string>(); // And: the new deliveries that came until then.
-    const startedAt = clock.now();
+    const untilRead = new Promise<void>(resolve => { tellRead = resolve; }), arrived = new Set<string>(); // And: the deliveries that were sent since the start and came until then.
+    const startedAt = clock.now(), before = new Set(ledger.openJobs().map(j => j.jobId)); // And: the jobs from before the start.
     function check(id: string, backend: Backend): void {
       const entry = { began: clock.now(), done: Promise.resolve() };
       checks.set(id, entry);
@@ -468,7 +468,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
         ledger, outbox, jobs, dir, hub, uploads, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms, stopping: signal,
-        launchPrompted: () => launchPrompted.has(jobId), hubUnread: () => hubRead ? undefined : untilRead, arrived: id => arrived.has(id), startedAt,
+        launchPrompted: () => launchPrompted.has(jobId), hubUnread: () => hubRead || !before.has(jobId) ? undefined : untilRead, arrived: id => arrived.has(id), startedAt,
         onActivity: id => idle.touch(id),
         onEnded(id) {
           ended(id);
@@ -701,7 +701,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       backends: () => info, lane: laneFor, changed, accept: restartFiles.accept,
       accepted: jobId => detach(startJob(jobId).catch(error => { startAgain(jobId); throw error; }), 'launch', jobId),
     });
-    const ingress = createIngress({ ledger, hub, log, self, clock, kick: () => outbox.kick(), onNew: id => { if (!hubRead) arrived.add(id); }, onDirectory: data => { detach(dir.onDirectoryUpdated(data), 'directory refresh'); } });
+    const ingress = createIngress({ ledger, hub, log, self, clock, kick: () => outbox.kick(), onNew: d => { if (!hubRead && Date.parse(d.message.created_at) >= startedAt) arrived.add(d.delivery_id); }, onDirectory: data => { detach(dir.onDirectoryUpdated(data), 'directory refresh'); } });
     const stream = o.stream ?? createEventStream({
       baseUrl: cfg.hub.url, credential: credential!, cursors: ingress.cursors, clock, log,
       onCursorPurged: cursorPurgedHook(daemonKv, log, clock),
