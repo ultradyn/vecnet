@@ -381,7 +381,7 @@ for (const answered of [true, false]) test(`a settle that the dispatcher has in 
     ledger.tx(() => { if (answered) outbox.enqueue('receipt', `vl.rc.${d.delivery_id}.processed`, { delivery_id: d.delivery_id, state: 'processed' }, 'job_one'); jobs.report('job_one', 'succeeded', { ended: 'settled' }); });
     return 'ignored';
   } };
-  void createDispatcher({ ledger, outbox, jobs, clock, log, bridge, cfg: testConfig(), host: 'test-host', self: LAUNCHER, dir: { name: () => 'requester', isOperator: () => false }, backends: () => new Map(), lane: () => undefined, accepted() {} } as unknown as DispatchDeps).run(stop.signal);
+  void createDispatcher({ ledger, outbox, jobs, clock, log, bridge, cfg: testConfig(), host: 'test-host', self: LAUNCHER, dir: { name: () => 'requester', isOperator: () => false, loaded: () => true }, backends: () => new Map(), lane: () => undefined, accepted() {} } as unknown as DispatchDeps).run(stop.signal);
   await until(() => ledger.queued(9).length === 0, 'the end of the row');
   assert.deepEqual(ledger.pendingOutbox(9, 1e15).filter(r => r.kind === 'receipt').map(r => r.payload), [{ delivery_id: d.delivery_id, ...(answered ? { state: 'processed' } : { state: 'failed', note: 'session_ended' }) }]);
 });
@@ -769,7 +769,16 @@ test('an orderly stop leaves the messages that wait for the peers to the next la
 test('more messages than one look at the queue takes, all waiting for the peers, do not hold up another job', async t => {
   const h = await harness(t), a = await launched(h), d = launch(h.clock.now()), id = 'job_01JD3Q5H2A4C6E8G0J2M4N6P2B'; d.delivery_id = 'dly_01JD3Q5H2A4C6E8G0J2M4N6P2B'; Object.assign(d.message, { message_id: 'msg_01JD3Q5H2A4C6E8G0J2M4N6P2B', thread_id: 'thr_01JD3Q5H2A4C6E8G0J2M4N6P2B' }); d.message.metadata['vecnet.job_id'] = id;
   await h.push('delivery', d); await until(() => h.statuses(id).some(s => s.state === 'running'), 'the second job'); h.daemon.crash();
-  h.inspect(l => l.tx(() => { for (let n = 0; n < 1001; n++) { const x = message(a.thread, STRANGER, `m${n}`); l.admit({ cursor: `e1.${1000 + n}`, deliveryId: x.delivery_id, messageId: x.message.message_id, threadId: a.thread, sender: STRANGER, delivery: x, receivedAt: h.clock.now() }); } }));
-  for (let n = 0; n < 200; n++) h.hub.failNext('/v1/peers', 503); await h.restart(); await settle(20); const cancel = message(d.message.thread_id, REQUESTER, 'cancelled'); cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: id, sequence: 1, state: 'cancelled' };
-  await h.push('delivery', cancel); await until(() => h.statuses(id).some(s => s.state === 'cancelled'), 'the cancel'); assert.equal(h.inspect(l => l.queued(5000).length), 1001);
+  h.inspect(l => l.tx(() => { for (let n = 0; n < 1001; n++) { const x = message(a.thread, STRANGER, `m${n}`); l.admit({ cursor: `e1.${1000 + n}`, deliveryId: x.delivery_id, messageId: x.message.message_id, threadId: a.thread, sender: STRANGER, delivery: x, receivedAt: h.clock.now() }); }
+    const cancel = message(d.message.thread_id, REQUESTER, 'cancelled'); cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: id, sequence: 1, state: 'cancelled' };
+    l.admit({ cursor: 'e1.2001', deliveryId: cancel.delivery_id, messageId: cancel.message.message_id, threadId: d.message.thread_id, sender: REQUESTER, delivery: cancel, receivedAt: h.clock.now() }); }));
+  for (let n = 0; n < 200; n++) h.hub.failNext('/v1/peers', 503); await h.restart(); await until(() => h.statuses(id).some(s => s.state === 'cancelled'), 'the cancel'); assert.equal(h.inspect(l => l.queued(5000).length), 1001);
+});
+test('a message that waits for the peers goes on as soon as they are read for another reason, without the clock moving', async t => {
+  const s = await unreadDirectory(t, 1), d = s.from(OPERATOR, 'go on'); await s.send(d); assert.equal(s.reached(d), false);
+  await s.h.push('directory_updated', { change: 'added', peer_id: STRANGER }); await until(() => s.reached(d), 'the message at the agent');
+});
+test('a second launch in the thread of a job is refused at once, also before the peers are read', async t => {
+  const s = await unreadDirectory(t, 200), d = launch(s.h.clock.now()), id = 'job_01JD3Q5H2A4C6E8G0J2M4N6P3C'; d.delivery_id = 'dly_01JD3Q5H2A4C6E8G0J2M4N6P3C'; Object.assign(d.message, { message_id: 'msg_01JD3Q5H2A4C6E8G0J2M4N6P3C', thread_id: s.thread, sender: STRANGER });
+  d.message.metadata['vecnet.job_id'] = id; await s.h.push('delivery', d); await until(() => s.h.statuses(id).length > 0, 'the refusal'); assert.deepEqual(s.h.statuses(id).map(x => [x.state, (x.output as { reason: string }).reason]), [['failed', 'one job per thread']]);
 });
