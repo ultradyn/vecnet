@@ -2054,6 +2054,12 @@ test('a lane leaves a settle whose delivery is still queued to that delivery', a
   const next = createLane(s.job, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick(); await seconds(s, 2); assert.deepEqual([s.statuses(), s.calls, store.get('ending')], [[], [], undefined]);
   await next.handleMessage(d); assert.deepEqual([lastEnd(s), s.calls], [[['succeeded', 'settled']], ['settle:requested']]);
 });
+test('a settle whose end was not stored does not overtake an idle end whose session is over behind a restart', async t => {
+  const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('control:dly_one', JSON.stringify({ command: 'settle', state: 'claimed', turnSeq: 0 }));
+  store.set('ending', JSON.stringify({ mode: 'wrapup', ended: 'idle_wrapup', extra: { quiescence: 'proven' }, result: { headSha: 'def', workspaceKept: true, summary: 'all done' } }));
+  const next = createLane(s.job, s.deps); t.after(() => next.stop()); await tick(); const output = s.statuses()[0].output as Record<string, unknown>;
+  assert.deepEqual([lastEnd(s), output.head_sha, output.summary, s.calls], [[['succeeded', 'idle_wrapup']], 'def', 'all done', []]); assert.deepEqual(s.receipts().filter(r => r.delivery_id === 'dly_one').map(r => r.state), ['processed']);
+});
 for (const [what, decision] of [['a settle of somebody else', { command: 'settle', state: 'done' }], ['an interrupt that was cut off', { command: 'interrupt', state: 'claimed' }]] as const) test(`a lane does not take ${what} for a settle whose end was not stored`, async t => {
   const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('control:dly_one', JSON.stringify({ ...decision, turnSeq: 0 }));
   const next = createLane(s.job, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick(); await seconds(s, 2); assert.deepEqual([s.statuses(), s.calls, store.get('ending')], [[], [], undefined]);
