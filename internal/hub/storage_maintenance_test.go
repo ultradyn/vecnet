@@ -32,8 +32,11 @@ func TestStorageMaintenanceOptInAndStatus(t *testing.T) {
 	if err != nil || s.ElapsedNanos != 0 {
 		t.Fatalf("fast tick ran maintenance: %+v %v", s, err)
 	}
-	h.Tick(ctx, true)
-	s, err = h.StorageMaintenanceStatus(auth.Caller{Kind: "operator"})
+	// The clock of Windows moves in steps, so a short slice can take no time at all.
+	for end := time.Now().Add(20 * time.Second); err == nil && s.ElapsedNanos == 0 && time.Now().Before(end); {
+		h.Tick(ctx, true)
+		s, err = h.StorageMaintenanceStatus(auth.Caller{Kind: "operator"})
+	}
 	if err != nil || s.After.AutoVacuum != 2 || s.After.Synchronous != 2 || s.ElapsedNanos <= 0 {
 		t.Fatalf("slow slice status: %+v %v", s, err)
 	}
