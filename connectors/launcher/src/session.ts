@@ -85,8 +85,8 @@ export function storedEnd(ledger: Pick<Ledger, 'kv'>, jobId: string): 'begun' | 
   const saved = laneStore(ledger, jobId).get('ending');
   return saved === undefined ? undefined : (JSON.parse(saved) as Ending).result ? 'over' : 'begun';
 }
-/** At the start: takes each stored end that cannot be read out of the way, because every look at such a job would throw. The job then goes on as if
- * that end had not begun. A settle or a cancel that the lane has taken on is stored beside it, and ends the job again. */
+/** At the start: takes each stored end that cannot be read out of the way, because every look at such a job would throw. A settle
+ * that the lane has taken on and not answered is stored beside it: that end begins again. Without one the job goes on as if no end had begun. */
 export function setUnreadableEndsAside(ledger: Ledger, log: Pick<Log, 'warn'>): void {
   for (const job of ledger.openJobs()) {
     const store = laneStore(ledger, job.jobId), saved = store.get('ending');
@@ -94,7 +94,10 @@ export function setUnreadableEndsAside(ledger: Ledger, log: Pick<Log, 'warn'>): 
     try { if (typeof (JSON.parse(saved) as Ending).ended === 'string') continue; } catch { /* Damaged. */ }
     ledger.tx(() => {
       ledger.kv('ending:unreadable').set(job.jobId, saved); store.delete('ending');
-      if (job.state === 'settling' && job.sessionRef) ledger.updateJob(job.jobId, { state: 'running' });
+      // A settle that was taken on and has no answer: its end is known, also when the session is over already.
+      if (store.keys('control:').some(key => { try { const c = JSON.parse(store.get(key)!) as ControlDecision; return c.command === 'settle' && c.state === 'claimed' && !ledger.enqueued(`vl.rc.${key.slice('control:'.length)}.failed`); } catch { return false; } }))
+        store.set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {} } satisfies Ending));
+      else if (job.state === 'settling' && job.sessionRef) ledger.updateJob(job.jobId, { state: 'running' });
     });
     log.warn('took a stored end that cannot be read out of the way; the ledger keeps it under kv ending:unreadable', { jobId: job.jobId });
   }
