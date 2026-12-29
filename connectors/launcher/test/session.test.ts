@@ -2024,6 +2024,23 @@ test('a launcher that has given up the last try of an end opens no stream when t
   void s.lane.settle('requested', 'settled').catch(() => {}); await tick(); const stopped = s.lane.stop(); await seconds(s, 10); await stopped;
   s.handle.turns = (after, signal) => { streams++; return turns(after, signal); }; letGo(); await tick(); assert.deepEqual([streams, s.statuses()], [0, []]);
 });
+for (const what of ['an idle end that it overtook is stored', 'the ledger cannot be read at first'] as const) test(`a lane takes up a settle whose end was not stored although ${what}`, async t => {
+  const s = await setup(t, { attach: false, input: { idle: { wrapup_turn: true } } }), store = s.ledger.kv('lane:job_one'), { kv } = s.ledger, stored = what.startsWith('an idle'); let fails = stored ? 0 : 1;
+  store.set('control:dly_one', JSON.stringify({ command: 'settle', state: 'claimed', turnSeq: 0 })); if (stored) store.set('ending', JSON.stringify({ mode: 'wrapup', ended: 'idle_wrapup', extra: {} }));
+  s.ledger.kv = ns => { const own = kv(ns); return { ...own, keys: prefix => { if (prefix === 'control:' && fails-- > 0) throw new Error('disk I/O error'); return own.keys(prefix); } }; };
+  const next = createLane(s.job, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick(); if (!stored) { assert.deepEqual(s.statuses(), []); await seconds(s, 2); }
+  assert.deepEqual([lastEnd(s), s.sends.length, s.calls], [[['succeeded', 'settled']], 0, ['settle:requested']]);
+});
+for (const [what, decision] of [['a settle of somebody else', { command: 'settle', state: 'done' }], ['an interrupt that was cut off', { command: 'interrupt', state: 'claimed' }]] as const) test(`a lane does not take ${what} for a settle whose end was not stored`, async t => {
+  const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('control:dly_one', JSON.stringify({ ...decision, turnSeq: 0 }));
+  const next = createLane(s.job, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick(); await seconds(s, 2); assert.deepEqual([s.statuses(), s.calls, store.get('ending')], [[], [], undefined]);
+});
+for (const over of [false, true]) test(`a settle that joined the end by the deadline changes nothing about that end behind a restart${over ? ', whose session is over' : ''}`, async t => {
+  const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('control:dly_one', JSON.stringify({ command: 'settle', state: 'claimed', turnSeq: 0 }));
+  store.set('ending', JSON.stringify({ mode: 'wrapup', ended: 'deadline', extra: {}, ...(over ? { result: { headSha: 'def', workspaceKept: true } } : {}) }));
+  const next = createLane(s.job, s.deps); t.after(() => next.stop()); if (!over) next.attach(s.handle); await tick();
+  assert.deepEqual([lastEnd(s), (s.statuses()[0].output as Record<string, unknown>).head_sha, s.calls], [[['succeeded', 'deadline']], over ? 'def' : 'abc', over ? [] : ['settle:wrapup']]);
+});
 test('a launcher that stops is not held up by a stream that gives events without end', async t => {
   let given = 0, stopped = false; const s = await unfinishedEnd(t, 'none', async () => {}, { endless: () => { given++; } }), before = given; assert.ok(before > 0);
   void s.lane.stop().then(() => { stopped = true; }); for (let i = 0; i < 5000 && !stopped; i++) await new Promise<void>(resolve => { setImmediate(resolve); }); // The clock stands still.

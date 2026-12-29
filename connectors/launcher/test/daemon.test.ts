@@ -1582,6 +1582,27 @@ test('a launcher that dies between the end of the session and its record reports
   await until(() => h.receipts().some(r => r.delivery_id === control.delivery_id), 'the receipt'); assert.deepEqual(h.receipts().filter(r => r.delivery_id === control.delivery_id).map(r => r.state), ['processed']);
 });
 
+for (const resume of ['transcript', 'none'] as const) for (const times of [1, 2]) for (const row of ['done', 'still queued'] as const) {
+  if (times === 2 && row === 'still queued') continue; // The second would wait behind it.
+  test(`a settle whose end the ledger refused goes on when the launcher dies before its next try (resume: ${resume}, ${times === 2 ? 'sent twice' : 'sent once'}, its delivery is ${row})`, async t => {
+    const h = await harness(t, { backend: createFakeBackend({ clock: fakeClock(T0), caps: { resume } }) }), { jobId, thread } = await launched(h); h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply');
+    const stops = Array.from({ length: times }, () => control(thread, jobId, 'settle')), queued = () => h.inspect(l => l.queued(9).length);
+    const heals = [failWrites(h, 'INSERT ON kv', "NEW.key = 'ending'"), ...(row === 'done' ? [] : [failWrites(h, 'INSERT ON ingress', "json_extract(NEW.data, '$.state') <> 'queued'")])];
+    for (const d of stops) { await h.push('delivery', d); await until(() => h.inspect(l => l.kv(`lane:${jobId}`).get(`control:${d.delivery_id}`)) !== undefined && (row !== 'done' || queued() === 0), 'the claim'); }
+    await settle(); assert.deepEqual([h.inspect(l => l.kv(`lane:${jobId}`).get('ending')), h.statuses(jobId).length, queued()], [undefined, 2, row === 'done' ? 0 : 1]); await until(() => h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the posts noted as sent');
+    h.daemon.crash(); for (const heal of heals) heal(); if (resume === 'none') h.backend.reattach = async () => { throw new Error('acp_reconnect_outcome_unknown'); };
+    await h.restart(); await until(() => h.statuses(jobId).length > 2, 'the end of the job'); await until(() => stops.every(d => finals(h, d).length > 0), 'the receipts'); for (let n = 0; n < 5; n++) await tick(h, 60_000, 5);
+    assert.deepEqual(h.statuses(jobId).slice(2).map(x => [x.state, (x.output as Record<string, unknown>).ended]), [['succeeded', 'settled']]); assert.deepEqual(stops.map(d => finals(h, d)), stops.map(() => ['processed undefined']));
+    assert.deepEqual([h.backend.sessions()[0].settles, queued(), h.inspect(l => l.counts().open)], [resume === 'none' ? 0 : 1, 0, 0]);
+  });
+}
+test('a settle that the backend refused is not taken up again behind a restart: its requester was told that it failed', async t => {
+  const backend = createFakeBackend({ clock: fakeClock(T0) }), launchIt = backend.launch.bind(backend); backend.launch = async (...args) => { const x = await launchIt(...args); x.settle = async () => { throw new Error('busy'); }; return x; };
+  const h = await harness(t, { backend }), { jobId, thread } = await launched(h), stop = control(thread, jobId, 'settle'); backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply');
+  await h.push('delivery', stop); await until(() => finals(h, stop).length > 0, 'the receipt'); assert.deepEqual(finals(h, stop), ['failed internal_error']);
+  await h.restart(); for (let n = 0; n < 3; n++) await tick(h, 60_000, 10); assert.deepEqual([h.statuses(jobId).length, backend.sessions()[0].settles, h.inspect(l => l.job(jobId)!.state)], [2, 0, 'running']);
+});
+
 /** What `vecnet repair` reads before it restarts the launcher. */
 function restartStatus(h: Harness): { sessions: number; written_at: number; pid: number; process_start: string } {
   return JSON.parse(readFileSync(join(h.dir, 'status.json'), 'utf8'));

@@ -1357,6 +1357,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       await chain; await pump;
     },
   };
+  /** Whether a settle was taken on and has no answer. Its end has begun then: one that the backend refused has its receipt. */
+  const openSettle = () => store.keys('control:').some(key => {
+    const { command, state } = JSON.parse(store.get(key)!) as ControlDecision;
+    return command === 'settle' && state === 'claimed' && !ledger.enqueued(`vl.rc.${key.slice('control:'.length)}.failed`);
+  });
   // After a restart no handle comes for a session that is over.
   const resume = () => {
     try {
@@ -1368,7 +1373,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         unrecorded = undefined; // If the ledger refused it, the stream gives it again, or the end takes it from the store.
         if (awaiting) store.set('awaitingTurn', '1');
       });
-      if (begun()?.result) void serial(endNow).catch(() => {});
+      // The ledger refused the end of a settle, and the launcher died before the next try. Its delivery is done, so nobody else goes on with it.
+      const e = begun(), again = (!e || e.ended === 'idle_wrapup' && !e.result) && openSettle();
+      if (again) { const settled: Ending = { mode: 'requested', ended: 'settled', extra: {} }; store.set('ending', JSON.stringify(settled)); ending = settled; }
+      if (e?.result || again && handle) void serial(endNow).catch(() => {});
     }
     catch { if (!stopped) cancelRetry ??= clock.timer(backoff(cancelAttempts++), () => { cancelRetry = undefined; resume(); }); }
   };
