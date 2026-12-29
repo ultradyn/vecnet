@@ -85,6 +85,20 @@ export function storedEnd(ledger: Pick<Ledger, 'kv'>, jobId: string): 'begun' | 
   const saved = laneStore(ledger, jobId).get('ending');
   return saved === undefined ? undefined : (JSON.parse(saved) as Ending).result ? 'over' : 'begun';
 }
+/** At the start: takes each stored end that cannot be read out of the way, because every look at such a job would throw. The job then goes on as if
+ * that end had not begun. A settle or a cancel that the lane has taken on is stored beside it, and ends the job again. */
+export function setUnreadableEndsAside(ledger: Ledger, log: Pick<Log, 'warn'>): void {
+  for (const job of ledger.openJobs()) {
+    const store = laneStore(ledger, job.jobId), saved = store.get('ending');
+    if (saved === undefined) continue;
+    try { if (typeof (JSON.parse(saved) as Ending).ended === 'string') continue; } catch { /* Damaged. */ }
+    ledger.tx(() => {
+      ledger.kv('ending:unreadable').set(job.jobId, saved); store.delete('ending');
+      if (job.state === 'settling' && job.sessionRef) ledger.updateJob(job.jobId, { state: 'running' });
+    });
+    log.warn('took a stored end that cannot be read out of the way; the ledger keeps it under kv ending:unreadable', { jobId: job.jobId });
+  }
+}
 /** Whether the session of an open job is over, for those who count sessions. An end that cannot be read says no: one such job must not stop the count. */
 export const sessionOver = (ledger: Pick<Ledger, 'kv'>, jobId: string) => { try { return storedEnd(ledger, jobId) === 'over'; } catch { return false; } };
 /** Whether the end of the job answers this settle: the lane has taken it on, and that end, or a cancel, is stored, so it goes on also after a restart. */

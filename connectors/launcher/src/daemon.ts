@@ -35,7 +35,7 @@ import { redactingLog } from './redact.ts';
 import { createRestartFiles, STATUS_EVERY_MS } from './restart-files.ts';
 import { userHome } from '../../hub-client/src/platform.ts';
 import { localPlatform, readPrivateFile } from './private-files.ts';
-import { createLane, hasCancelFor, sessionOver, storedEnd } from './session.ts';
+import { createLane, hasCancelFor, sessionOver, setUnreadableEndsAside, storedEnd } from './session.ts';
 import type { SessionLane } from './session.ts';
 import { sweep } from './sweep.ts';
 import { createUploadGate } from './uploads.ts';
@@ -220,6 +220,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       });
       log.warn('operator accepted the event cursor gap; resuming from the oldest retained cursor');
     }
+    setUnreadableEndsAside(ledger, log);
 
     // 3. Backends and their health.
     const backends = o.backends ?? await loadBackends(cfg, id => pluginContext({ host: cfg.host, log, ledger, id, clock }));
