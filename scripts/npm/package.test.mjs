@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, copyFile, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { installPackage, manifest, removeFixture, root, tarball, windows } from './package-fixture.mjs';
+import { installPackage, manifest, removeFixture, root, scratch, tarball, windows } from './package-fixture.mjs';
 import { nativeTargets } from './platforms.mjs';
 
 const commands = ['vecnet', 'vecnet-hub'];
+// What the wrapper tests need: they bring a program of their own.
+const wrapper = ['package/package.json', 'package/bin'];
 
 test('release contains only runtime files and complete native binaries', async t => {
   const packed = execFileSync('tar', ['-tzf', tarball], { encoding: 'utf8' }).trim().split(/\r?\n/).sort();
@@ -20,7 +22,7 @@ test('release contains only runtime files and complete native binaries', async t
   const runtime = packed.filter(file => file.startsWith('package/connectors/'));
   for (const file of runtime) assert.match(file, /^package\/connectors\/(launcher|hub-client)\/(package\.json|src\/[A-Za-z0-9_./-]+\.ts|schema\/launch-(input|permission|question|answers|approval-closed)\.v1\.schema\.json|systemd\/vecnet-launcher-profile\.service\.in)$/);
   assert.deepEqual(packed.filter(file => !file.startsWith('package/connectors/')), expected);
-  const extracted = await mkdtemp(path.join(os.tmpdir(), 'vecnet-npm-inspect-'));
+  const extracted = await mkdtemp(path.join(scratch, 'vecnet-npm-inspect-'));
   t.after(() => removeFixture(extracted));
   execFileSync('tar', ['-xzf', tarball, '-C', extracted]);
   const contents = path.join(extracted, 'package');
@@ -129,8 +131,9 @@ test('packed npm installation runs both commands and exchanges messages through 
 test('real native wrapper preserves arguments and arbitrary nonzero exit codes', async t => {
   const fixture = await mkdtemp(path.join(os.tmpdir(), 'vecnet npm native child & '));
   t.after(() => removeFixture(fixture));
-  execFileSync('tar', ['-xzf', tarball, '-C', fixture]);
+  execFileSync('tar', ['-xzf', tarball, '-C', fixture, ...wrapper]);
   const binary = path.join(fixture, 'package', 'native', process.platform + '-' + process.arch, 'vecnet' + (windows ? '.exe' : ''));
+  await mkdir(path.dirname(binary), { recursive: true });
   await copyFile(process.execPath, binary);
   await chmod(binary, 0o755);
   const args = ['a b', 'c&d', 'e|f', '%PATH%', 'a"b', '$(echo no-shell)', 'trailing\\'];
@@ -145,8 +148,9 @@ test('real native wrapper preserves arguments and arbitrary nonzero exit codes',
 test('wrapper preserves failure when a native process is killed by SIGPIPE', { skip: windows ? 'POSIX signals; Windows process-tree shutdown is tested in the live installation test' : false }, async t => {
   const fixture = await mkdtemp(path.join(os.tmpdir(), 'vecnet-npm-signal-'));
   t.after(() => removeFixture(fixture));
-  execFileSync('tar', ['-xzf', tarball, '-C', fixture]);
+  execFileSync('tar', ['-xzf', tarball, '-C', fixture, ...wrapper]);
   const binary = path.join(fixture, 'package', 'native', `${process.platform}-${process.arch}`, 'vecnet');
+  await mkdir(path.dirname(binary), { recursive: true });
   await writeFile(binary, '#!/bin/sh\nkill -PIPE "$$"\n', { mode: 0o755 });
   const result = spawnSync(process.execPath, [path.join(fixture, 'package', 'bin', 'vecnet.cjs')], {
     encoding: 'utf8', timeout: 5000,
@@ -158,7 +162,7 @@ test('wrapper preserves failure when a native process is killed by SIGPIPE', { s
 test('npm package includes complete launcher runtime and dynamic builtins', async t => {
   const extracted = await mkdtemp(path.join(os.tmpdir(),'vecnet-npm-launcher-assets-'));
   t.after(() => removeFixture(extracted));
-  execFileSync('tar',['-xzf',tarball,'-C',extracted]);
+  execFileSync('tar',['-xzf',tarball,'-C',extracted,'package/BUILD_INFO.json','package/connectors']);
   const contents = path.join(extracted,'package');
   const metadata = JSON.parse(await readFile(path.join(contents,'BUILD_INFO.json'),'utf8'));
   assert.equal(metadata.launcher?.entry,'connectors/launcher/src/main.ts');
