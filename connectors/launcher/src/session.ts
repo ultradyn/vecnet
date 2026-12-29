@@ -991,8 +991,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   /** The job is to end, so the stream must not send the launch prompt any more. One that has sent it goes on. */
   function holdPrompt() { if (promptOpen && !promptHere) hush?.abort(); }
   function startPump() {
-    // A lane that stops reads on only for the last tries of an end.
-    if (!handle || pump || stopped && !(endsHere() && !controller!.signal.aborted) || known()?.state === 'ended') return;
+    // A lane that stops reads on only for the last tries of an end, and sends no launch prompt any more.
+    if (!handle || pump || stopped && !(endsHere() && !promptOpen && !controller!.signal.aborted) || known()?.state === 'ended') return;
     // The stream begins with the launch prompt, which must not go out any more, or with the turn that the end records first.
     try { if ((promptOpen || unrecorded) && heldBack()) return; } catch { streamLater(); return; }
     if (unrecorded) { unrecorded = undefined; missed = true; } // It comes again, and two copies of a long text are too many.

@@ -2018,6 +2018,15 @@ test('a launcher that stops ends a download of the lane at once when no end of t
   s.deps.hub.fetchBlob = (_locator, { signal }) => new Promise((_resolve, reject) => { stop = () => reject(new Error('aborted')); signal!.addEventListener('abort', stop); });
   void s.lane.handleMessage(d).catch(() => {}); await tick(); void s.lane.stop().then(() => { stopped = true; }); await tick(); assert.equal(stopped, true); // The clock stands still.
 });
+test('a launcher that stops opens no stream that would begin with the launch prompt when the backend refuses one end and another waits', async t => {
+  const s = await setup(t, { attach: false, caps: { resume: 'none' } }), { turns } = s.handle; let streams = 0, answer = () => {}; t.after(() => answer());
+  s.handle.promptArrival = () => new Promise(() => {}); s.handle.promptTaken = async () => { throw new Error('input_unresolved'); };
+  s.handle.turns = (after, signal) => { streams++; return turns(after, signal); }; // As with Codex, this sends the prompt.
+  s.handle.settle = () => new Promise((_resolve, reject) => { answer = () => reject(new Error('busy')); });
+  const next = createLane(s.job, s.deps); next.attach(s.handle); await tick(); const before = streams;
+  void next.settle('cancel', 'requester_retired').catch(() => {}); await tick(); void next.settle('wrapup', 'expired').catch(() => {});
+  const stopped = next.stop(); await tick(); answer(); await tick(); answer(); await tick(); await seconds(s, 12); answer(); await stopped; assert.equal(streams - before, 0);
+});
 test('a launcher that has given up the last try of an end opens no stream when the backend answers after all', async t => {
   let letGo = () => {}, streams = 0; t.after(() => letGo()); // Before the hook that stops the lane.
   const s = await setup(t, { kind: 'turn_running', caps: { resume: 'none' } }), { turns } = s.handle; s.handle.settle = () => new Promise((_resolve, reject) => { letGo = () => reject(new SettleUnfinished('late')); });
