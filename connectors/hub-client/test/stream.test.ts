@@ -208,6 +208,48 @@ test('idle is said at a poll whose page is not full, behind the handler of its l
   assert.deepEqual(h.requests.slice(3).map(r=>r.headers.get('accept')),Array(5).fill('application/json'));
   assert.deepEqual(seen.filter(s=>s.startsWith('idle')),['idle behind 999','idle behind 999','idle behind 1000','idle behind 1000']);h.abort.abort();await run;
 });
+const asked = (r: {url: URL; headers: Headers}) => [r.headers.get('accept'),r.url.searchParams.get('wait'),r.url.searchParams.get('after') ?? r.headers.get('last-event-id')];
+const POLL = 'application/json', STREAM = 'text/event-stream', answer = (status: number, body = '{}') => new Response(status === 204 ? null : body,{status,headers:{'Content-Type':'application/json'}});
+test('a caller that waits for idle has the hub read by plain polls first, and the stream goes on behind the last event of them', async () => {
+  const seen:string[]=[],h=harness([page(2,500),page(502,3),`${frame('e1.505')}: hb\n\n`],'e1.1');
+  const run=h.stream.run(async e=>{await setImmediate();seen.push(e.cursor);},h.abort.signal,()=>{seen.push(`idle, ${h.requests.length} requests`);});
+  await eventually(()=>h.waits.length===1);assert.deepEqual(h.requests.map(asked),[[POLL,'0','e1.1'],[POLL,'0','e1.501'],[STREAM,null,'e1.504']]);
+  assert.deepEqual(seen,[...Array.from({length:503},(_,n)=>`e1.${n+2}`),'idle, 2 requests','e1.505','idle, 3 requests']);assert.equal(h.saved.at(-1),'e1.505');h.abort.abort();await run;
+});
+for (const [what,initial,waits] of [['does not wait for idle','e1.1',false],['has no saved cursor',null,true]] as const) test(`a caller that ${what} gets the stream at once`, async () => {
+  const h=harness([],initial),run=h.stream.run(async()=>{},h.abort.signal,waits ? ()=>{} : undefined);await h.next(1);assert.deepEqual(asked(h.requests[0]!),[STREAM,null,initial]);h.abort.abort();await run;
+});
+test('a first poll whose connection is refused twice is asked again each time, behind the pauses of today', async () => {
+  let idle=0;const h=harness([new Error('refused'),new Error('refused'),page(2,1)],'e1.1'),run=h.stream.run(async()=>{},h.abort.signal,()=>{idle++;});
+  await until(()=>h.waits.length===1);assert.equal(h.requests.length,1);await h.retry(1);await until(()=>h.waits.length===2);assert.equal(idle,0);await h.retry(2);await h.next(4);
+  assert.deepEqual(h.requests.map(asked),[[POLL,'0','e1.1'],[POLL,'0','e1.1'],[POLL,'0','e1.1'],[STREAM,null,'e1.2']]);between(h.waits[0],1500,3000);between(h.waits[1],3000,6000);
+  assert.deepEqual([idle,h.waits.length,h.log.entries.map(e=>e.msg)],[1,2,['Event stream interrupted','Event stream interrupted']]);h.abort.abort();await run;
+});
+for (const [what,step] of [['is refused by a proxy whose hub is away',()=>answer(502,'<html>')],['is refused',()=>answer(422)],['is answered with something else',()=>answer(200,'"x"')]] as const)
+  test(`a first poll that ${what} costs one pause, then comes the stream, and the poll again when that ends before its heartbeat`, async () => {
+    let idle=0;const h=harness([step(),frame('e1.2'),page(3,0)],'e1.1'),run=h.stream.run(async()=>{},h.abort.signal,()=>{idle++;});
+    await until(()=>h.waits.length===1);assert.equal(h.requests.length,1);between(h.waits[0],1500,3000);await h.retry(1);await h.retry(2);await until(()=>idle===1);await h.next(4);
+    assert.deepEqual(h.requests.map(asked),[[POLL,'0','e1.1'],[STREAM,null,'e1.1'],[POLL,'0','e1.2'],[STREAM,null,'e1.2']]);assert.equal(idle,1);h.abort.abort();await run;
+  });
+test('no first poll is asked any more once a heartbeat has said idle', async () => {
+  let idle=0;const h=harness([answer(422),`${frame('e1.2')}: hb\n\n`],'e1.1'),run=h.stream.run(async()=>{},h.abort.signal,()=>{idle++;});await h.retry(1);await until(()=>idle===1);await h.retry(2);
+  assert.deepEqual(h.requests.map(asked),[[POLL,'0','e1.1'],[STREAM,null,'e1.1'],[STREAM,null,'e1.2']]);h.abort.abort();await run;
+});
+test('a server that takes the first poll and never answers it, but streams well, is read by the stream', async () => {
+  const h=harness([]),{clock}=h,abort=new AbortController(),seen:string[]=[],requests:Array<{url:URL;headers:Headers}>=[];
+  const stream=createEventStream({baseUrl:'http://hub.invalid',credential:'bearer',clock,log:h.log,cursors:{async load(){return 'e1.1';},async save(){}},fetch:(input,init)=>{
+    requests.push({url:new URL(String(input)),headers:new Headers(init?.headers)});if(requests.length===1)return new Promise<Response>(()=>{});
+    return Promise.resolve(new Response(new ReadableStream<Uint8Array>({start(c){c.enqueue(encode(`${frame('e1.2')}: hb\n\n`));}}),{headers:{'Content-Type':'text/event-stream'}}));}});
+  const run=stream.run(async e=>{seen.push(e.cursor);},abort.signal,()=>{seen.push('idle');});await until(()=>requests.length===1);await setImmediate();clock.advance(44_999);await setImmediate();assert.equal(h.waits.length,0);
+  clock.advance(1);await until(()=>h.waits.length===1);clock.advance(3000);await until(()=>seen.length===2);assert.deepEqual(requests.map(asked),[[POLL,'0','e1.1'],[STREAM,null,'e1.1']]);assert.deepEqual(seen,['e1.2','idle']);abort.abort();await run;
+});
+for (const [status,result] of [[401,{reason:'auth',status:401}],[403,{reason:'auth',status:403}],[410,{reason:'moved',status:410}],[204,{reason:'disabled'}]] as const) test(`${status} ends the stream also as the answer to the first poll`, async () => {
+  let idle=0;const h=harness([answer(status)],'e1.1');assert.deepEqual(await h.stream.run(async()=>{},h.abort.signal,()=>{idle++;}),result);assert.deepEqual([h.requests.length,idle],[1,0]);
+});
+test('409 as the answer to the first poll waits for the reconciliation, and the poll is asked again from there', async () => {
+  let idle=0;const oldest:string[]=[],h=harness([answer(409,JSON.stringify({error:{code:'cursor_purged',details:{oldest_cursor:'e1.40'}}})),page(41,1)],'e1.1',{async onCursorPurged(a){oldest.push(a.oldestCursor);}});
+  const run=h.stream.run(async()=>{},h.abort.signal,()=>{idle++;});await h.next(3);assert.deepEqual(h.requests.map(asked),[[POLL,'0','e1.1'],[POLL,'0','e1.40'],[STREAM,null,'e1.41']]);assert.deepEqual([oldest,idle,h.waits.length],[['e1.40'],1,0]);h.abort.abort();await run;
+});
 test('idle is not said at a poll whose page is broken off by a stop', async () => {
   const seen:string[]=[],h=harness(['','','',page(2,3)],'e1.1');
   const run=h.stream.run(async e=>{seen.push(e.cursor);h.abort.abort();},h.abort.signal,()=>{seen.push('idle');});

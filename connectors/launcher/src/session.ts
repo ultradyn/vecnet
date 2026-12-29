@@ -27,8 +27,6 @@ export interface LaneDeps {
   stopping?: AbortSignal;
   /** For a job from before the start of the launcher: ends when that has read what waited at the hub. Absent = it has. Until then a cancel can still lie there. */
   hubUnread?: () => Promise<void> | undefined;
-  /** Whether this delivery was sent since the start of the launcher. Known while hubUnread() is given. */
-  arrived?: (deliveryId: string) => boolean;
   /** When the launcher started, for a job from before that. A clock that was ahead then and is set right later must not hold back the push of a newer one. */
   startedAt?: number;
   /** Whether the launch prompt has already gone out to the backend for this job. */
@@ -205,7 +203,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   type Upload = { ev: Finished; cursor: string; place?: UploadPlace; signal: AbortSignal; end(): void; endsIn(ms: number): void; close(): void };
   let upload: Upload | undefined, deliverStop: AbortController | undefined, cancelling = 0; // And the cancels in the chain.
   let recoveredDeliver = false;
-  let askedNow = false, heldPush: Promise<void> | undefined; // A settle was sent since the start. And: the push waits for the hub.
+  let heldPush: Promise<void> | undefined; // The push waits for the hub.
   let fence: { promise: Promise<void>; release(): void } | undefined;
   // The finished turn that the stream gave last, until it is recorded. A backend does not give it again once its session is over.
   let unrecorded: { ev: Finished; cursor: string } | undefined, missed = false; // Missed: the stream has to give it again.
@@ -688,7 +686,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (job().input.deliver?.push_branch && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(final.ended)) {
         // Nobody takes a push back. So it waits for a cancel that was sent while no launcher ran, and a launcher that started behind the
         // deadline pushes nothing: the hub may take no post about it any more. Whether the killed launcher has pushed is asked all the same.
-        const late = (deps.startedAt ?? 0) >= job().deadlineAt, hold = late || askedNow ? undefined : deps.hubUnread?.();
+        const late = (deps.startedAt ?? 0) >= job().deadlineAt, hold = late ? undefined : deps.hubUnread?.();
         const ac = deliverStop = new AbortController();
         if (hasCancel()) ac.abort();
         let res: { pushed: boolean; started?: boolean } = { pushed: false };
@@ -1061,7 +1059,6 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   async function deliveryControl(id: string, command: ControlDecision['command'], from: string) {
     const key = `control:${id}`, saved = store.get(key);
-    if (command === 'settle' && authorized(from) && deps.arrived?.(id)) askedNow = true; // The hub keeps the order: a cancel that is older is here.
     const runInterrupt = async (decision: ControlDecision): Promise<boolean> => {
       try { await control('interrupt', from); return true; }
       catch (error) {

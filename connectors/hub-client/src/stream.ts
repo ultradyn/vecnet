@@ -26,6 +26,10 @@ export function createEventStream(opts: {
       let recoveryAfter: string | undefined;
       let retryMs = 3000, failures = 0, frameless = 0, pollUntil = 0;
       let refusalLogged = false; // One line for each outage; a connection ends it.
+      // A caller with onIdle waits until what lies at the hub is read. A plain poll says at once when that is all; a stream says it at its
+      // first heartbeat, if it lasts so long. streamNext: the last such poll was answered with no page, or not at all in 45 s. A stream can pass where it does not.
+      let read = false, streamNext = false;
+      const idle = () => {read = true;onIdle?.();};
       // PROTOCOL 21.3: a restart that the hub announced is no failure. Wait about
       // its hint once, then retry without growth until restartUntil.
       let restartDelay: number | undefined, restartUntil = 0;
@@ -62,12 +66,13 @@ export function createEventStream(opts: {
         opts.log.warn('Event stream refused',{status,code:errorCode(body)});
       }
       while (!signal.aborted) {
-        const polling = opts.clock.now() < pollUntil;
+        const asking: boolean = !!onIdle && !!cursor && !read && !streamNext, polling = asking || opts.clock.now() < pollUntil;
+        streamNext = false;
         const controller = new AbortController();
         const connectionSignal = AbortSignal.any([signal,controller.signal]);
         let watchdog: {cancel():void} | undefined;
         let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-        let receivedFrame = false, pollSucceeded = false, resync = false;
+        let receivedFrame = false, pollSucceeded = false, resync = false, streamed = false;
         function armWatchdog() {
           watchdog?.cancel();
           watchdog = opts.clock.timer(opts.silenceMs ?? 45_000, () => controller.abort());
@@ -81,8 +86,10 @@ export function createEventStream(opts: {
             if (polling) url.searchParams.set('after',cursor);
             else headers.set('Last-Event-ID',cursor);
           }
-          if (polling) url.searchParams.set('wait','25');
+          if (polling) url.searchParams.set('wait',asking ? '0' : '25');
           const response = await abortable(fetcher(url,{headers,signal:connectionSignal,redirect:'error'}),connectionSignal);
+          streamNext = asking; // Until its page is here. When the connection fails, a stream would fail too, and the poll is asked again.
+          streamed = !!response.headers.get('Content-Type')?.toLowerCase().startsWith('text/event-stream');
           if (response.status === 401 || response.status === 403) {
             await response.body?.cancel();
             return {reason:'auth',status:response.status};
@@ -107,13 +114,14 @@ export function createEventStream(opts: {
               if (signal.aborted) break;
               recoveryAfter = oldest;
               resync = true;
+              streamNext = false;
             } else refused(409,body);
           } else if (response.ok) {
             refusalLogged = false;
             restartUntil = 0;
             if (recoveryAfter !== undefined) {cursor = recoveryAfter;recoveryAfter = undefined;}
             opts.onState?.('connected');
-            if (polling) {
+            if (polling && !streamed) {
               const body: unknown = await abortable(response.json(),connectionSignal);
               if (!body || typeof body !== 'object' || !('events' in body) || !Array.isArray(body.events)) throw new Error('bad poll response');
               watchdog?.cancel(); // The complete poll response has arrived.
@@ -123,11 +131,12 @@ export function createEventStream(opts: {
               }
               if (!signal.aborted && 'next_cursor' in body && typeof body.next_cursor === 'string' && body.next_cursor !== cursor) await advance(body.next_cursor);
               if ('hub_restarting' in body) restartHint(body.hub_restarting);
-              if (!signal.aborted && body.events.length < FULL_PAGE) onIdle?.(); // The hub answers a poll at once with what waits.
+              if (!signal.aborted && body.events.length < FULL_PAGE) idle(); // The hub answers a poll at once with what waits.
               pollSucceeded = true;
+              streamNext = false;
               failures = 0;
             } else {
-              if (!response.headers.get('Content-Type')?.toLowerCase().startsWith('text/event-stream') || !response.body) {
+              if (!streamed || !response.body) {
                 await response.body?.cancel();
                 throw new Error('bad stream response');
               }
@@ -140,7 +149,7 @@ export function createEventStream(opts: {
                   receivedFrame = true;
                   failures = 0;
                   armWatchdog();
-                  if (frame.kind === 'comment') {onIdle?.();continue;} // A heartbeat: the hub sends it only behind a read that found no more.
+                  if (frame.kind === 'comment') {idle();continue;} // A heartbeat: the hub sends it only behind a read that found no more.
                   if (frame.event === 'hub_restarting') {restartHint({retry_after_ms:frame.retryMs});continue;}
                   if (frame.retryMs !== undefined) retryMs = frame.retryMs;
                   // Priming and retry-only frames carry no application Event.
@@ -164,6 +173,7 @@ export function createEventStream(opts: {
         } catch (err) {
           if (!signal.aborted && err === reconciliationFailed) throw new HubError(409,'cursor_purged');
           if (!signal.aborted && !restarting()) opts.log.warn('Event stream interrupted');
+          if (asking && connectionSignal.aborted) streamNext = true; // No answer in 45 s.
         } finally {
           watchdog?.cancel();
           controller.abort();
@@ -177,7 +187,7 @@ export function createEventStream(opts: {
           await pause(delay);
           continue;
         }
-        if (!polling && !restarting()) {
+        if ((!polling || streamed) && !restarting()) {
           frameless = receivedFrame ? 0 : frameless + 1;
           if (frameless >= 3) {pollUntil = opts.clock.now()+300_000;frameless=0;}
         }
