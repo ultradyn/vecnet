@@ -228,13 +228,13 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
   }
   /** The rows that wait for the peers, and since when. They stay queued, and the others of their thread pass them. */
   const waiting = new Map<string, number>();
-  function waitsForPeers(row: IngressRow): boolean {
+  function waitsForPeers(row: IngressRow, ahead: boolean): boolean {
     if (waiting.has(row.deliveryId)) return true;
     try { if (!senderUnknown(row)) return false; } catch { return false; } // Its turn says what is wrong with it.
     waiting.set(row.deliveryId, clock.now());
     try {
       const job = row.delivery.message.metadata['launch.control'] === 'interrupt' ? ledger.jobByThread(row.threadId) : undefined;
-      if (job && job.state !== 'ended') deps.lane(job.jobId)?.interruptWaits(row.deliveryId);
+      if (job && job.state !== 'ended') deps.lane(job.jobId)?.interruptWaits(row.deliveryId, ahead);
     } catch { log.warn('turn of a waiting interrupt not noted', named(row)); }
     return true;
   }
@@ -244,7 +244,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     if (!late.length) return;
     let refused = 0;
     try {
-      ledger.tx(() => { for (const row of late) try { ledger.tx(() => failed(row, 'directory_unavailable')); refused++; } catch { /* One that cannot be judged does not keep the others. */ } });
+      ledger.tx(() => { for (const row of late) try { failed(row, 'directory_unavailable'); refused++; } catch { /* One that cannot be judged does not keep the others. */ } });
     } catch { refused = 0; }
     log.warn('messages refused: peer directory unavailable', { messages: refused, ...(refused < late.length ? { not_recorded: late.length - refused } : {}) }); // Those come again with the next look.
     try { deps.changed?.(); } catch { /* presence is best effort */ }
@@ -355,9 +355,11 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
         const queued = new Set(rows.map(row => row.deliveryId));
         for (const id of waiting.keys()) if (dir.loaded() || !queued.has(id)) waiting.delete(id);
         refuseLate(rows);
-        const blocked = new Set<string>(), waited = waiting.size;
+        const blocked = new Set<string>(), waited = waiting.size, ahead = new Set(threads);
         for (const row of rows) {
-          if (waitsForPeers(row)) continue;
+          const waits = waitsForPeers(row, ahead.has(row.threadId));
+          ahead.add(row.threadId);
+          if (waits) continue;
           // One row at a time per thread, in admission order; threads run in parallel.
           if (blocked.has(row.threadId) || threads.has(row.threadId)) {
             blocked.add(row.threadId);

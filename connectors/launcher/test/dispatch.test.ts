@@ -696,8 +696,9 @@ for (const restart of [false, true]) {
 }
 
 /** A job of the requester, and a launcher that started again but could not read who its peers are, `fails` times. */
-async function unreadDirectory(t: TestContext, fails: number, o: { launch?: Record<string, unknown>; retryAfter?: string } = {}) {
+async function unreadDirectory(t: TestContext, fails: number, o: { launch?: Record<string, unknown>; retryAfter?: string; send?: (first: boolean) => Promise<void> } = {}) {
   const h = await harness(t), job = await launched(h, o.launch ?? {}); h.backend.finishTurn(job.jobId, 'the result'); await until(() => h.replies(job.thread).length === 1, 'the reply');
+  const reattach = h.backend.reattach.bind(h.backend); let sends = 0; if (o.send) h.backend.reattach = async (...a) => { const r = await reattach(...a); if (r.found !== 'none') { const send = r.handle.send.bind(r.handle); r.handle.send = async (...x) => { await o.send!(sends++ === 0); return send(...x); }; } return r; };
   h.daemon.crash(); const first = h.peersCalls(); for (let n = 0; n < fails; n++) h.hub.failNext('/v1/peers', 503, undefined, o.retryAfter ? { 'Retry-After': o.retryAfter } : undefined); await h.restart(); await settle(20);
   const from = (sender: string, text: string, metadata: Record<string, unknown> = {}) => { const d = message(job.thread, sender, text); Object.assign(d.message.metadata, metadata); return d; };
   const answer = (d: { delivery_id: string }) => h.receipts().filter(r => r.delivery_id === d.delivery_id && ['processed', 'failed'].includes(r.state)).map(r => `${r.state} ${r.note}`);
@@ -792,12 +793,16 @@ for (const when of ['at its first look', 'while it waits'] as const) test(`a rea
   const s = await unreadDirectory(t, 4), d = s.from(OPERATOR, 'settle', { 'launch.control': 'settle' }), fail = () => failReads(/FROM jobs WHERE json_extract\(data, '\$\.threadId'\)/, 1); let heal = when === 'at its first look' ? fail() : () => {}; t.after(() => heal());
   await s.send(d); if (when === 'while it waits') { heal = fail(); await s.pass(10_000); } heal(); assert.deepEqual(s.answer(d), []); await s.read(); await s.pass(20_000); assert.deepEqual(s.answer(d), ['processed undefined']); assert.deepEqual(s.h.statuses(s.jobId).slice(2).map(x => x.state), ['succeeded']);
 });
-for (const what of ['still runs', 'is over, and another one runs', 'is over, and another one runs behind a second restart', 'had not begun'] as const) test(`an interrupt of the operator that waited for the peers stops only the turn it was meant for: that one ${what}`, async t => {
-  const s = await unreadDirectory(t, what.endsWith('restart') ? 5 : 3), d = s.from(OPERATOR, 'stop', { 'launch.control': 'interrupt' }), session = () => s.h.backend.sessions()[0], turn = async (n: number) => { const go = s.from(REQUESTER, `part ${n}`); await s.send(go); await until(() => session().state.kind === 'turn_running', `turn ${n}`); return go; };
-  if (what !== 'had not begun') await turn(2); await s.send(d); assert.deepEqual(s.answer(d), []);
+for (const what of ['still runs', 'still runs behind a second restart', 'was still being sent', 'was to be sent again', 'comes by a message that waits too', 'is over, and another one runs', 'is over, and another one runs behind a second restart', 'was over, and another one runs'] as const) test(`an interrupt of the operator that waited for the peers stops only the turn it was meant for: that one ${what}`, async t => {
+  let sent!: () => void, tried = false; const gate = new Promise<void>(done => { sent = done; }); t.after(() => sent());
+  const send = what === 'was still being sent' ? async () => { tried = true; await gate; } : what === 'was to be sent again' ? async (first: boolean) => { tried = true; if (first) throw new Error('injected'); } : undefined;
+  const s = await unreadDirectory(t, what.endsWith('restart') ? 5 : 3, { send }), d = s.from(OPERATOR, 'stop', { 'launch.control': 'interrupt' }), session = () => s.h.backend.sessions()[0], turn = async (n: number) => { const go = s.from(REQUESTER, `part ${n}`); await s.send(go); await until(() => session().state.kind === 'turn_running', `turn ${n}`); return go; };
+  if (send) { await s.send(s.from(REQUESTER, 'part 2')); await until(() => tried, 'the send'); await settle(20); assert.equal(session().state.kind, 'idle'); }
+  else if (what.startsWith('comes by')) await s.send(s.from(OPERATOR, 'part 2')); else if (!what.startsWith('was over')) await turn(2);
+  await s.send(d); assert.deepEqual(s.answer(d), []); if (send) { sent(); await s.pass(3000, 1000); await until(() => session().state.kind === 'turn_running', 'turn 2'); }
   if (what.startsWith('is over')) { s.h.backend.finishTurn(s.jobId, 'two'); await until(() => s.h.replies(s.thread).length === 2, 'the second reply'); }
-  if (what !== 'still runs') await turn(3); if (what.endsWith('restart')) { await s.h.restart(); await settle(20); assert.deepEqual(s.answer(d), []); }
-  await s.read(); assert.deepEqual(s.answer(d), ['processed undefined']); assert.equal(session().interrupts, what === 'still runs' ? 1 : 0);
+  if (what.endsWith('another one runs') || what.startsWith('is over')) await turn(3); if (what.endsWith('restart')) { await s.h.restart(); await settle(20); assert.deepEqual(s.answer(d), []); }
+  await s.read(); assert.deepEqual(s.answer(d), ['processed undefined']); assert.equal(session().interrupts, /^(is|was) over/.test(what) ? 0 : 1);
 });
 test('many messages whose wait for the peers ends together are refused in a few looks at the queue, and one that cannot be answered does not keep the others', async t => {
   const h = await harness(t), a = await launched(h); h.backend.finishTurn(a.jobId, 'the result'); await until(() => h.replies(a.thread).length === 1, 'the reply'); h.daemon.crash(); const all = Array.from({ length: 300 }, (_, n) => message(a.thread, STRANGER, `m${n}`));
