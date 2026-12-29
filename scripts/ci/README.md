@@ -268,7 +268,8 @@ The hosted Windows runners have a slow system disk (C:) and a faster work disk
 to a private directory at the root of the work disk. It is not below the
 workspace, because the launcher tests refuse a parent directory that other users
 can write to. A runner with one disk keeps its system directory. The package
-tests keep it too, because they install as a user would. The twelve Windows Go
+tests keep it too, because they install as a user would; only npm's cache and the
+package that a test unpacks to read go to the work disk. The twelve Windows Go
 lanes took 60s to 95s in run 51737857787, with this change, and 90s to 150s in
 run 51734304442, before it. Two things are no longer covered outside the package
 tests: a launcher or runtime below C:\Users, and in the Node and e2e jobs a
@@ -327,8 +328,12 @@ The installed package is tested in two files, each in a step of its own:
 `package.test.mjs` (commands, wrapper, messages) and `package-launcher.test.mjs`
 (launcher install). Each installs the tarball for itself, on the slow system disk
 of the Windows runners. Beside each other they took up to 53s there. Both print the time of
-each phase to stderr as it ends, so a step that is cut off still shows how far it
-got and what was slow.
+each phase to stderr as it ends, and npm prints its own, so a step that is cut off
+still shows how far it got and what was slow. To install the 73 MB package npm
+writes 365 MB to its cache and 183 MB to the installation (measured on Linux). In run 52452944100
+an install took 5.5s on x64 and 7.9s on ARM64 (medians of 12), and 4.1s and 5.6s
+with the cache on the work disk. The step itself needed 13s to 28s in 44 of 46 runs
+on x64, 50s in one, and was cut off in run 52449604595 before npm had ended.
 
 The Linux build stages the already-pinned npm 12.0.1 package after packing
 vecnet. `npm-release` carries it as `npm-tool/npm.tgz` next to the exact

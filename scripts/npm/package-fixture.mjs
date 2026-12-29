@@ -14,6 +14,9 @@ export const root = fileURLToPath(new URL('../../', import.meta.url));
 export const manifest = JSON.parse(await readFile(path.join(root, 'npm', 'package.json'), 'utf8'));
 export const tarball = path.join(root, 'dist', `vecnet-${manifest.version}.tgz`);
 export const windows = process.platform === 'win32';
+// GitHub's Windows machines have a slow system disk. The installation goes there, as a user's would, but
+// npm's cache and what a test only unpacks to read go to the work disk.
+export const scratch = windows && process.env.RUNNER_TEMP || os.tmpdir();
 
 // Disposable fixture removal. On Windows an exited child's image can stay
 // mapped briefly, so unlinking it raises EBUSY after the test itself passed.
@@ -41,6 +44,7 @@ export async function installPackage(t, label) {
   };
   // The installer intentionally rejects group-writable build-lane ancestors.
   const temporary = await mkdtemp(path.join(await realpath(windows ? os.tmpdir() : '/tmp'), 'vecnet npm smoke '));
+  const cache = await mkdtemp(path.join(scratch, 'vecnet npm cache '));
   const state = { stopHub: undefined, cleanupTask: undefined, completed: false };
   t.after(async () => {
     try { if (state.stopHub) await state.stopHub(); }
@@ -52,6 +56,7 @@ export async function installPackage(t, label) {
       }
     }
   });
+  t.after(() => removeFixture(cache)); // Behind the hook that stops the hub: one that fails ends the others.
   const prefix = path.join(temporary, 'prefix with spaces');
   const env = { ...process.env };
   const searchPath = Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] || '';
@@ -77,10 +82,11 @@ export async function installPackage(t, label) {
   env.XDG_CACHE_HOME = path.join(temporary, 'cache');
   env.VECNET_CONFIG = path.join(temporary, 'unused-config.toml');
   const npm = npmInvocation([
-    'install', '--global', '--prefix', prefix, '--offline', '--ignore-scripts',
-    '--no-audit', '--no-fund', tarball,
+    'install', '--global', '--prefix', prefix, '--cache', cache, '--offline', '--ignore-scripts',
+    '--no-audit', '--no-fund', '--timing', '--loglevel', 'http', tarball,
   ], { env });
-  execFileSync(npm.file, npm.args, { cwd: temporary, env, encoding: 'utf8', timeout: 60_000, windowsHide: true });
+  // npm's own times go to stderr as they come, so a step that is cut off shows how far npm got.
+  execFileSync(npm.file, npm.args, { cwd: temporary, env, timeout: 60_000, windowsHide: true, stdio: ['ignore', 'ignore', 'inherit'] });
 
   const installedRoot = windows ? path.join(prefix, 'node_modules', 'vecnet') : path.join(prefix, 'lib', 'node_modules', 'vecnet');
   env.PATH = (windows ? prefix : path.join(prefix, 'bin')) + path.delimiter + env.PATH;
