@@ -125,6 +125,7 @@ func streamOptionsFor(q url.Values) (pollOptions, error) {
 // getEvents is GET /v1/events (PROTOCOL §2.3): SSE when Accept names
 // text/event-stream, else long-poll JSON.
 func (s *server) getEvents(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store") // the same request has another answer as soon as something arrives
 	ctx := r.Context()
 	c := callerFrom(ctx)
 	owners, ackOwner, ackScope, err := s.Hub.StreamOwners(ctx, c, r.URL.Query().Get("peer"))

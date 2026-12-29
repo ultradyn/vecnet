@@ -1270,6 +1270,9 @@ func (a *app) printLocalRepair(report localRepairReport) {
 	for _, u := range report.Unasked {
 		fmt.Fprintln(a.stdout, u.Reason)
 	}
+	if note := a.repairLocalHubNote(); note != "" {
+		fmt.Fprintln(a.stdout, oneLine(note))
+	}
 }
 func mustLocalJSON(v any) []byte { raw, _ := json.Marshal(v); return raw }
 

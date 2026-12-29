@@ -227,6 +227,9 @@ func TestLongPollReturnsImmediatelyAndThenWaits(t *testing.T) {
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		t.Fatalf("Content-Type = %q", ct)
 	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q; a cache could hand out an old page", cc)
+	}
 	var pr pollResp
 	if err := json.Unmarshal(body, &pr); err != nil {
 		t.Fatal(err)

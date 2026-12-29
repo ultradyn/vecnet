@@ -25,6 +25,9 @@ import (
 // siblingTime is the limit for each command after an update.
 const siblingTime = 3 * time.Minute
 
+// repairAgain is the pause before commands that failed after an update are run again.
+const repairAgain = 30 * time.Minute
+
 // maxUnchecked is how long npm may leave the hub without an answer before the state of
 // the updates is failed.
 const maxUnchecked = 24 * time.Hour
@@ -32,7 +35,7 @@ const maxUnchecked = 24 * time.Hour
 type updates struct {
 	mu     sync.Mutex // everything below, and the file
 	file   localapi.UpdateFile
-	repair string // what went wrong after the update to this version
+	repair string // what went wrong after the update to this version, "" for nothing
 }
 
 // readUpdates returns the content of update.json. It forgets a failed version that is
@@ -136,9 +139,9 @@ func (s *Service) RunUpdates(ctx context.Context) {
 		}
 	})
 	s.o.Update.Detect(ctx)
-	if due {
-		s.afterUpdate(ctx) // not beside an update, which replaces the program that this runs
-	}
+	// Not beside an update, which replaces the program that this runs.
+	left := due && !s.afterUpdate(ctx)
+	again := time.Now().Add(repairAgain)
 	s.o.Update.RunAuto(ctx, selfupdate.AutoOptions{
 		Enabled: func() bool {
 			c, err := localconfig.Load(s.o.Paths.Config)
@@ -158,6 +161,16 @@ func (s *Service) RunUpdates(ctx context.Context) {
 		Starting: func(version string) {
 			s.changeUpdates(func(f *localapi.UpdateFile) { f.StartingVersion = version })
 		},
+		Between: func(ctx context.Context) {
+			if !left || time.Now().Before(again) {
+				return
+			}
+			// A person can have installed another version meanwhile. Its commands are not for this hub.
+			if s.siblingIsOurs(ctx) {
+				left = !s.afterUpdate(ctx)
+			}
+			again = time.Now().Add(repairAgain)
+		},
 	})
 	// A later try to go back changes the text of the job.
 	job := s.o.Update.Status().Job
@@ -173,8 +186,9 @@ func failedReason(f localapi.UpdateFile, job *selfupdate.Job) string {
 }
 
 // afterUpdate moves what vecnet installed on this machine to this release, with the
-// vecnet beside this hub. What fails is done again at the next start.
-func (s *Service) afterUpdate(ctx context.Context) {
+// vecnet beside this hub. It returns whether all of it worked. What did not is done again
+// after repairAgain, and at the next start.
+func (s *Service) afterUpdate(ctx context.Context) (done bool) {
 	var failed []string
 	for _, c := range []struct{ args, byHand string }{
 		// --background leaves what a newer vecnet installed. While another repair runs, it
@@ -184,28 +198,40 @@ func (s *Service) afterUpdate(ctx context.Context) {
 	} {
 		why := s.runSibling(ctx, strings.Fields(c.args)...)
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		if why == "" {
 			slog.Info("vecnet-hub: a command after the update is done", "command", "vecnet "+c.args, "result", "ended with exit code 0")
 			continue
 		}
 		slog.Warn("vecnet-hub: a command after the update failed", "command", "vecnet "+c.args, "result", why)
-		failed = append(failed, fmt.Sprintf("after the update to %s, vecnet %s %s. The hub tries again at its next start. To do it now, run: %s. To clear this message after that: systemctl --user restart %s",
-			s.o.Version, c.args, why, c.byHand, filepath.Base(s.o.Paths.Unit)))
+		failed = append(failed, fmt.Sprintf("after the update to %s, vecnet %s %s. The hub tries again every %.0f minutes, and this message goes when that works. To do it now, run: %s. To clear this message at once after that: systemctl --user restart %s",
+			s.o.Version, c.args, why, repairAgain.Minutes(), c.byHand, filepath.Base(s.o.Paths.Unit)))
 	}
 	if len(failed) == 0 {
 		s.changeUpdates(func(f *localapi.UpdateFile) { f.RepairedVersion = s.o.Version })
-		return
 	}
 	s.updates.mu.Lock()
 	defer s.updates.mu.Unlock()
 	s.updates.repair = strings.Join(failed, "; ")
+	return len(failed) == 0
+}
+
+// siblingIsOurs reports whether the vecnet beside this hub has the hub's version.
+func (s *Service) siblingIsOurs(ctx context.Context) bool {
+	out, failed := s.askSibling(ctx, "--version")
+	return failed == "" && strings.TrimSpace(string(out)) == "vecnet "+s.o.Version
 }
 
 // runSibling runs the vecnet beside this hub. It returns how that failed, without what
 // the program printed, which can be private.
 func (s *Service) runSibling(ctx context.Context, args ...string) (failed string) {
+	_, failed = s.askSibling(ctx, args...)
+	return failed
+}
+
+// askSibling is runSibling for a command whose output the hub needs.
+func (s *Service) askSibling(ctx context.Context, args ...string) (out []byte, failed string) {
 	ctx, cancel := context.WithTimeout(ctx, siblingTime)
 	defer cancel()
 	run := s.o.Run
@@ -214,17 +240,17 @@ func (s *Service) runSibling(ctx context.Context, args ...string) (failed string
 			return selfupdate.ExecRunner(ctx, name, args, siblingEnv(s.o.Paths.Home))
 		}
 	}
-	_, err := run(ctx, s.o.Sibling, args...)
+	out, err := run(ctx, s.o.Sibling, args...)
 	var exit *exec.ExitError
 	switch {
 	case err == nil:
-		return ""
+		return out, ""
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		return fmt.Sprintf("did not end within %.0f minutes", siblingTime.Minutes())
+		return nil, fmt.Sprintf("did not end within %.0f minutes", siblingTime.Minutes())
 	case errors.As(err, &exit) && exit.ExitCode() >= 0:
-		return fmt.Sprintf("ended with exit code %d", exit.ExitCode())
+		return nil, fmt.Sprintf("ended with exit code %d", exit.ExitCode())
 	}
-	return "could not be run to its end"
+	return nil, "could not be run to its end"
 }
 
 // siblingEnv has no VECNET_NODE, so each service keeps the Node that it has.

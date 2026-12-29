@@ -466,6 +466,41 @@ func TestAutoTurnedOffBeforeTheRestart(t *testing.T) {
 	}
 }
 
+// A hub that is stopped during Between begins nothing more. Between is called with updates
+// off too, and an update waits for it.
+func TestAutoBetween(t *testing.T) {
+	h := selfupdatetest.New("0.3.0")
+	s, log := autoService(t, h, "0.3.1")
+	h.Replace("0.3.1")
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		calls := 0
+		s.opts.Between = func(context.Context) { calls++; cancel() }
+		s.RunAuto(ctx, s.opts)
+		if calls != 1 || s.npm.requests() != 0 || log.restarts != 0 {
+			t.Errorf("%d calls, %d registry requests, %+v", calls, s.npm.requests(), log)
+		}
+	})
+	s.opts.Enabled = func() bool { return false }
+	calls := 0
+	s.opts.Between = func(context.Context) { calls++ }
+	runAuto(t, s, time.Minute)
+	if calls < 25 || s.npm.requests() != 0 || log.restarts != 0 {
+		t.Errorf("updates off: %d calls, %d registry requests, %+v", calls, s.npm.requests(), log)
+	}
+	s.opts.Enabled = func() bool { return true }
+	s.opts.Between = func(context.Context) {
+		if time.Sleep(time.Minute); log.restarts != 0 {
+			t.Error("restarted during Between")
+		}
+	}
+	runAuto(t, s, 2*time.Minute)
+	if log.restarts != 1 {
+		t.Errorf("not started afterwards: %+v", log)
+	}
+}
+
 func TestRestartIfNewer(t *testing.T) {
 	for name, tc := range map[string]struct {
 		change   func(h *selfupdatetest.Host)

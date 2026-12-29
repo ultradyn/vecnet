@@ -468,10 +468,8 @@ func (a *app) localStatus() error {
 		fmt.Sprintf("local hub %s, running since %s", st.Version, st.StartedAt),
 		fmt.Sprintf("sessions: %d running, %d listed", st.Sessions.Running, st.Sessions.Listed),
 	}
-	// Not while the hub installs this version, or when it has found that it does not work.
-	if own := buildinfo.Current().Version; selfupdate.Newer(own, st.Version) &&
-		!(st.Updates.State == "installing" && st.Updates.Latest == own) && own != st.Updates.FailedVersion {
-		lines = append(lines, fmt.Sprintf("this vecnet is %s, and the hub still runs %s. Run: %s", own, st.Version, localEnableAgain))
+	if older := localHubOlder(st); older != "" {
+		lines = append(lines, "this vecnet is "+older)
 	}
 	for _, line := range [][2]string{
 		{localapi.ClientClaude, st.Formats[localapi.ClientClaude]},
@@ -491,6 +489,42 @@ func (a *app) localStatus() error {
 	}
 	_, err = fmt.Fprintln(a.stdout, strings.Join(lines, "\n"))
 	return err
+}
+
+// localHubOlder says that the hub still runs an older version than this vecnet, and what to
+// do. It is "" when the hub does not, installs this version, or has found that this one
+// does not work.
+func localHubOlder(st localapi.Status) string {
+	own := buildinfo.Current().Version
+	if !selfupdate.Newer(own, st.Version) || st.Updates.State == "installing" && st.Updates.Latest == own || own == st.Updates.FailedVersion {
+		return ""
+	}
+	return fmt.Sprintf("%s, and the hub still runs %s. Run: %s", own, st.Version, localEnableAgain)
+}
+
+// repairLocalHubNote is that for `vecnet repair`, which does not move the hub of vecnet
+// local. It is "" where that is not enabled or does not answer.
+func (a *app) repairLocalHubNote() string {
+	if localHubOS != "linux" {
+		return ""
+	}
+	p, err := a.localPaths()
+	if err != nil {
+		return ""
+	}
+	if in, err := readInstall(p); err != nil || in == nil || in.Disabled {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second) // the repair is done, and this is only a note
+	defer cancel()
+	var st localapi.Status
+	if a.localDo(ctx, http.MethodGet, "/v1/local/status", nil, &st) != nil {
+		return ""
+	}
+	if older := localHubOlder(st); older != "" {
+		return "vecnet local: this vecnet is " + older
+	}
+	return ""
 }
 
 // localNotEnabled replaces TextHubDown, which sends people to status, when there is no

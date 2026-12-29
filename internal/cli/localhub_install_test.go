@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1800,7 +1801,7 @@ func npmInstalled(t *testing.T, u *localUserEnv) *selfupdate.System {
 }
 
 func TestEnableAutoUpdate(t *testing.T) {
-	const config, about = ".config/vecnet/local.toml", "about 63 MB"
+	const config, about = ".config/vecnet/local.toml", "about 75 MB"
 	const again = ". The hub looks again at its next check. To make it look at once: systemctl --user restart vecnet-local.service."
 	auto := func(u *localUserEnv) bool {
 		t.Helper()
@@ -1999,6 +2000,70 @@ func TestStatusSaysThatTheHubIsOlder(t *testing.T) {
 			t.Errorf("%+v:\n%s", c, out)
 		}
 	}
+}
+
+// `vecnet repair` does not move the hub of vecnet local, so it says when that is older.
+func TestRepairNamesAnOlderLocalHub(t *testing.T) {
+	u := localUser(t)
+	repair := func(args ...string) string {
+		t.Helper()
+		u.settle()
+		defer u.settle()
+		var out, errs bytes.Buffer
+		if code := RunContext(context.Background(), append([]string{"repair"}, args...), strings.NewReader(""), &out, &errs, func(k string) string { return u.Env[k] }); code != 0 {
+			t.Fatalf("vecnet repair %q: exit %d\n%s%s", args, code, out.String(), errs.String())
+		}
+		return out.String()
+	}
+	const line = "vecnet local: this vecnet is 0.3.10, and the hub still runs 0.3.9. Run: vecnet local enable --write\n"
+	check := func(when string, says bool) {
+		t.Helper()
+		for _, args := range [][]string{{}, {"--status"}} {
+			out := repair(args...)
+			if !strings.HasPrefix(out, "local repair ") || strings.Contains(out, line) != says || strings.Contains(out, "vecnet local") != says {
+				t.Errorf("%s, repair %q:\n%s", when, args, out)
+			}
+		}
+	}
+	buildinfo.Version = "0.3.10"
+	u.HubVersion("0.3.9")
+	check("not enabled", false)
+	buildinfo.Version = packageVersion
+	u.HubVersion(packageVersion)
+	u.Run(0, "enable", "--write")
+	check("same version", false)
+	buildinfo.Version = "0.3.10"
+	u.HubVersion("0.3.9")
+	check("older hub", true)
+	if out := repair("--json"); strings.Contains(out, "still runs") || !strings.Contains(out, `"state"`) {
+		t.Errorf("--json:\n%s", out)
+	}
+	// A hub that still runs although a disable did not come to its end, or that nobody enabled.
+	const path = ".local/share/vecnet/local/install.json"
+	raw := u.Read(path).(string)
+	var in map[string]any
+	if err := json.Unmarshal([]byte(raw), &in); err != nil {
+		t.Fatal(err)
+	}
+	in["disabled"] = true
+	off, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Write(path, string(off))
+	if in := u.Installed(); in == nil || !in.Disabled {
+		t.Fatalf("install.json: %+v", in)
+	}
+	check("half disabled", false)
+	u.Write(path, nil)
+	check("no install.json", false)
+	u.Write(path, raw)
+	check("again", true)
+	buildinfo.Version = packageVersion
+	u.HubVersion(packageVersion)
+	u.Run(0, "disable")
+	buildinfo.Version = "0.3.10"
+	check("disabled", false)
 }
 
 func TestStatusText(t *testing.T) {

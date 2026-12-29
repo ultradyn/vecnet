@@ -609,7 +609,7 @@ func (s *localSetup) autoUpdate(write bool) (change, note string, err error) {
 	}
 	var st localapi.Status
 	if change != "" {
-		note = "the hub installs new vecnet releases from npm by itself. The first time it also downloads the version that runs now, about 63 MB, so that it can go back to it without a network."
+		note = "the hub installs new vecnet releases from npm by itself. The first time it also downloads the version that runs now, about 75 MB, so that it can go back to it without a network."
 	} else if _, err := s.a.localGet("/v1/local/status", &st); err == nil {
 		if why, _ := localUnavailable(st.Updates); why != "" { // its next look can be 6 hours away
 			note = "the hub could not update itself when it last looked: " + why + localLooksAgain + "."

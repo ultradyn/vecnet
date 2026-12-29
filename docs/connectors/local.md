@@ -195,7 +195,7 @@ They are off. To turn them on:
 vecnet local enable --auto-update --write
 ```
 
-The hub then asks npm every 6 hours for the latest vecnet release. If there is a newer one, it downloads and installs it, checks it, and restarts itself. The first update also downloads the version that runs now, about 63 MB, so that the hub can go back to it without a network. It never moves to an older release by itself.
+The hub then asks npm every 6 hours for the latest vecnet release. If there is a newer one, it downloads and installs it, checks it, and restarts itself. The first update also downloads the version that runs now, about 75 MB, so that the hub can go back to it without a network. It never moves to an older release by itself.
 
 If the new version does not pass the check, the hub puts the previous one back and skips that release. `vecnet local status` then says what happened:
 
