@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -446,11 +447,14 @@ func TestRepairIsTriedAgain(t *testing.T) {
 		for _, broken := range []string{"repair", "local"} {
 			t.Run(fmt.Sprintf("auto %t, %s fails", auto, broken), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
+					var mu sync.Mutex
 					answer, answerErr, fails := "vecnet 0.3.1\n", error(nil), true
 					var runs []string
 					begun := time.Now()
 					e := updatingHub(t, "0.3.1", selfupdatetest.New("0.3.1"), tagged("0.3.1"), func(o *localhub.Options) {
 						o.Run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+							mu.Lock()
+							defer mu.Unlock()
 							if args[0] == "--version" {
 								return []byte(answer), answerErr
 							}
@@ -468,6 +472,8 @@ func TestRepairIsTriedAgain(t *testing.T) {
 						t.Helper()
 						time.Sleep(after - time.Since(begun))
 						synctest.Wait()
+						mu.Lock()
+						defer mu.Unlock()
 						if !slices.Equal(runs, want) {
 							t.Errorf("after %s: runs %q, want %q", after, runs, want)
 						}
@@ -478,15 +484,21 @@ func TestRepairIsTriedAgain(t *testing.T) {
 					check(29*time.Minute, true, "0.3.0", "repair 0s", "local 0s")
 					all := []string{"repair 0s", "local 0s", broken + " 30m0s"}
 					check(35*time.Minute, true, "0.3.0", all...)
+					mu.Lock()
 					fails = false
+					mu.Unlock()
 					for i, other := range []struct {
 						says string
 						err  error
 					}{{"vecnet 0.3.2\n", nil}, {"vecnet 0.3.10\n", nil}, {"vecnet 0.3.1\n", errors.New("private")}} {
+						mu.Lock()
 						answer, answerErr = other.says, other.err
+						mu.Unlock()
 						check(time.Duration(65+30*i)*time.Minute, true, "0.3.0", all...)
 					}
+					mu.Lock()
 					answer, answerErr = "vecnet 0.3.1\n", nil
+					mu.Unlock()
 					all = append(all, broken+" 2h30m0s")
 					check(155*time.Minute, false, "0.3.1", all...)
 					check(24*time.Hour, false, "0.3.1", all...)
