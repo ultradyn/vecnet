@@ -240,7 +240,8 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     if (!late.length) return;
     let refused = 0;
     try {
-      ledger.tx(() => { for (const row of late) try { failed(row, 'directory_unavailable'); refused++; } catch { /* One that cannot be judged does not keep the others. */ } });
+      // Each whole or not at all: a row that has its receipt and stays queued would be passed on once the peers are read.
+      ledger.tx(() => { for (const row of late) try { ledger.tx(() => failed(row, 'directory_unavailable')); refused++; } catch { /* It does not keep the others. */ } });
     } catch { refused = 0; }
     log.warn('messages refused: peer directory unavailable', { messages: refused, ...(refused < late.length ? { not_recorded: late.length - refused } : {}) }); // Those come again with the next look.
   }

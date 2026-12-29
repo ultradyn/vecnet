@@ -1304,6 +1304,10 @@ for (const how of ['on his card', 'in words, on the card of the requester'] as c
   s.read(false); if (then === 'is another one') { const before = s.dir.operatorPeerId; s.dir.operatorPeerId = () => before() && 'peer_other'; } const cards = s.prompts().length, again = s.ask(); await s.pass(3); assert.deepEqual([again.answer, s.prompts().length], [undefined, cards]); s.read(true); await s.pass(2);
   if (then === 'is the same') { assert.deepEqual(again.answer, { optionId: 'allow-once', decidedBy: 'peer_operator' }); assert.equal(s.prompts().length, cards); } else { assert.equal(again.answer, undefined); assert.equal(s.prompts().length, cards + 1); assert.equal(s.to().at(-1), 'peer_parent'); }
 });
+for (const denied of [false, true]) test(`a permission request that a launcher without its peers asked the requester${denied ? ', who denied it,' : ''} does not wait for them at the next launcher without them`, async t => {
+  const s = unreadBridge(t, {}, false); s.ask(); await s.pass(1); const first = s.prompts()[0]; if (denied) { s.deliverSend(first); await s.bridge.handleApprovalResponse(s.response(first, 'Deny')); } s.bridge.abandonAll(s.job.jobId, 'restart');
+  const cards = s.prompts().length, again = s.ask(); await s.pass(1); assert.deepEqual(again.answer, denied ? { optionId: 'deny', decidedBy: 'peer_parent' } : undefined); assert.deepEqual(s.to().slice(cards), denied ? [] : ['peer_parent']);
+});
 test('a permission request does not wait for the peers because of another one from before a restart', async t => {
   const s = unreadBridge(t); s.ask(); await s.pass(1); s.bridge.abandonAll(s.job.jobId, 'restart'); s.read(false); void s.hooks.onPermissionRequest({ ...permission(), requestId: 'another' }, signal()); await s.pass(1); assert.deepEqual(s.to(), ['peer_parent', 'peer_parent']);
 });
