@@ -2810,6 +2810,12 @@ test('a stored end that cannot be read refuses no launch of another job, and its
   await until(() => h.statuses(id).some(x => x.state === 'running') || finals(h, next).length > 0, 'what became of the launch'); assert.deepEqual([h.statuses(id).map(x => x.state), finals(h, next)], [['accepted', 'running'], []]);
   await tick(h, 31_000, 50); assert.deepEqual([h.inspect(l => l.counts()).unparked, file()], [2, 2]);
 });
+test('a stored end that cannot be read does not keep the launcher from starting while the first check of its backend does not answer', async t => {
+  const h = await harness(t), { jobId } = await launched(h), b = createFakeBackend({ clock: h.clock }), other = createFakeBackend({ clock: h.clock }); let asked = false, letGo!: () => void; const never = new Promise<void>(r => { letGo = r; }); t.after(() => letGo());
+  h.daemon.crash(); h.inspect(l => l.kv(`lane:${jobId}`).set('ending', '{"mode":"requ')); b.health = async () => { asked = true; await never; return { ok: true, version: 'late' }; };
+  const start = h.restart({ backends: new Map([['fake', b], ['other', other]]) }); await until(() => asked, 'the check'); await settle(5); h.clock.advance(10_000); await start;
+  assert.deepEqual(h.inspect(l => [l.job(jobId)!.state, l.job(jobId)!.reattachPending]), ['running', true]);
+});
 test('a launcher that started while its clock was 11 hours ahead pushes the branch of a job that is launched after the clock was set right', async t => {
   const s = await endStored(t, 'settled'), { h, jobId } = s, { now } = h.clock, repo = h.inspect(l => l.job(jobId)!.workspace!), d = launch(now(), { deliver: { push_branch: true } }), id = 'job_01JD3Q5H2A4C6E8G0J2M4N6P9Z';
   h.inspect(l => { l.kv(`lane:${jobId}`).delete('ending'); l.updateJob(jobId, { state: 'ended', terminal: 'cancelled' }); }); h.clock.now = () => now() + 11 * 3_600_000; await h.restart(); h.clock.now = now;

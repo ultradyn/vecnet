@@ -633,7 +633,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         laneFor(job.jobId); armLastCall(job.jobId);
         // Left to retryPending, unless the backend is ready before its turn below.
         // Not a job whose session is over: its lane needs no backend, and nobody is to be told that it waits for one.
-        if (checks.has(job.backend) && storedEnd(ledger, job.jobId) !== 'over') { markPending(job.jobId, launchDeps); noAnswer(job.jobId); }
+        if (checks.has(job.backend) && !sessionOver(ledger, job.jobId)) { markPending(job.jobId, launchDeps); noAnswer(job.jobId); }
       }
     }
     pass.began = clock.now();
