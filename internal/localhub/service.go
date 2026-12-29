@@ -20,7 +20,6 @@ import (
 )
 
 const (
-	endGoneEvery = time.Minute
 	recheckEvery = time.Minute // while it fails
 	pruneEvery   = time.Hour
 )
@@ -61,8 +60,10 @@ type Service struct {
 	wakes    map[clientproc.ID]*wake     // the last wake of a process, until it is checked
 
 	processes map[clientproc.ID]*process // nil at first; see Service.process
+	scanSeen  map[scanKey]time.Time      // when each live unreported process and id was first seen
 
 	updates updates
+	report  reporter
 }
 
 // New returns a Service. Its timers need Run, and its updates RunUpdates.
@@ -74,7 +75,8 @@ func New(o Options) *Service {
 		last: map[clientproc.ID]chan struct{}{}, active: map[string]time.Time{},
 		leases: map[string]*lease{}, missed: map[string]missed{}, atStop: map[string][]string{},
 		routes: map[string]*wait{}, parked: map[clientproc.ID]int{}, prompted: map[clientproc.ID]time.Time{}, wakes: map[clientproc.ID]*wake{},
-		updates: updates{file: readUpdates(o.Paths, o.Version)},
+		scanSeen: map[scanKey]time.Time{},
+		updates:  updates{file: readUpdates(o.Paths, o.Version)},
 	}
 }
 
@@ -116,7 +118,27 @@ func (s *Service) Run(ctx context.Context) {
 		do("delete old messages", s.prune)
 		every(pruneEvery, "delete old messages", s.prune)
 	})
-	every(endGoneEvery, "end sessions", s.endGone)
+	others.Go(func() {
+		s.runReporter(ctx)
+	})
+	// Reset a timer after each pass instead of using a fixed-grid ticker so
+	// every gap is at least scanEvery and three passes always reach scanSettle.
+	t := time.NewTimer(scanEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			do("scan sessions", func(ctx context.Context) error {
+				return s.scanOnce(ctx, s.o.Hub.Now())
+			})
+			if ctx.Err() != nil {
+				return
+			}
+			t.Reset(scanEvery)
+		}
+	}
 }
 
 func (s *Service) prune(ctx context.Context) error {

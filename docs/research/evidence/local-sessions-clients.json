@@ -112,6 +112,75 @@
       },
       "question": "Does a hook with both async and asyncRewake still wake an idle session?"
     },
+    "claude-daemon": {
+      "answers": {
+        "2.1.318": {
+          "ancestors": [
+            {
+              "argv0_base": "sh",
+              "argv1": "-c",
+              "comm": "sh",
+              "overwrote_args": false,
+              "under_claude_versions": false
+            },
+            {
+              "argv0_base": "2.1.318",
+              "argv1": "--session-id",
+              "comm": "2.1.318",
+              "overwrote_args": false,
+              "under_claude_versions": true
+            },
+            {
+              "argv0_base": "claude bg-pty-host",
+              "argv1": "--bg-pty-host",
+              "comm": "2.1.318",
+              "overwrote_args": false,
+              "under_claude_versions": true
+            },
+            {
+              "argv0_base": "2.1.318",
+              "argv1": "daemon",
+              "comm": "2.1.318",
+              "overwrote_args": false,
+              "under_claude_versions": true
+            }
+          ]
+        },
+        "2.1.357": {
+          "ancestors": [
+            {
+              "argv0_base": "sh",
+              "argv1": "-c",
+              "comm": "sh",
+              "overwrote_args": false,
+              "under_claude_versions": false
+            },
+            {
+              "argv0_base": "claude bg-spare",
+              "argv1": "--bg-spare",
+              "comm": "2.1.357",
+              "overwrote_args": false,
+              "under_claude_versions": true
+            },
+            {
+              "argv0_base": "claude bg-pty-host",
+              "argv1": "--bg-pty-host",
+              "comm": "2.1.357",
+              "overwrote_args": false,
+              "under_claude_versions": true
+            },
+            {
+              "argv0_base": "2.1.357",
+              "argv1": "daemon",
+              "comm": "2.1.357",
+              "overwrote_args": false,
+              "under_claude_versions": true
+            }
+          ]
+        }
+      },
+      "question": "What are the ancestors of a Claude background session (`claude --bg`)?"
+    },
     "claude-hook-stdout": {
       "answers": {
         "2.1.318": {

@@ -41,6 +41,7 @@ const (
 	CodeSessionNotRegistered  = "session_not_registered"
 	CodeHiddenConversation    = "hidden_conversation"
 	CodeNotMainSession        = "not_main_session"
+	CodeNotASession           = "not_a_session"
 	CodeNotYourPeer           = "not_your_peer"
 	CodeUnknownAddress        = "unknown_address"
 	CodeAmbiguousAddress      = "ambiguous_address"
@@ -68,6 +69,11 @@ var sessionID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 // ValidSessionID reports whether s can be a client's session id. Such an id
 // never contains the ':' of an address.
 func ValidSessionID(s string) bool { return sessionID.MatchString(s) }
+
+var launchToken = regexp.MustCompile(`^vn_launch_[A-Za-z0-9_-]{43}$`)
+
+// ValidLaunchToken reports whether s has the form of a single-use launch token.
+func ValidLaunchToken(s string) bool { return launchToken.MatchString(s) }
 
 // Address is how other sessions name this one. A machine has one terminal
 // peer, so its address has no id.

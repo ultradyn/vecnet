@@ -568,7 +568,7 @@ func TestLocalHookSendsWhatItWasGiven(t *testing.T) {
 			t.Errorf("%s %s without --event: %t %+v", c.client, c.event, ok, req)
 		}
 		for name := range read {
-			if !slices.Contains([]string{"HOME", "CLAUDE_CONFIG_DIR", "TMUX_PANE", "VECNET_LOCAL"}, name) {
+			if !slices.Contains([]string{"HOME", "CLAUDE_CONFIG_DIR", "TMUX_PANE", "VECNET_LOCAL", localapi.EnvLaunch}, name) {
 				t.Errorf("%s %s reads $%s", c.client, c.event, name)
 			}
 		}
@@ -578,6 +578,12 @@ func TestLocalHookSendsWhatItWasGiven(t *testing.T) {
 	localHookRun(t, env, strings.NewReader(claudePrompt), localHookClients["claude"].args...)
 	if _, bodies := hub.take(); len(bodies) != 1 || !strings.Contains(bodies[0], `"client_dir":"/other/claude"`) {
 		t.Errorf("%s", bodies)
+	}
+
+	env["CLAUDE_CONFIG_DIR"] = "/other/claude/"
+	localHookRun(t, env, strings.NewReader(claudePrompt), localHookClients["claude"].args...)
+	if _, bodies := hub.take(); len(bodies) != 1 || !strings.Contains(bodies[0], `"client_dir":"/other/claude"`) {
+		t.Errorf("trailing slash not cleaned: %s", bodies)
 	}
 }
 
@@ -770,6 +776,162 @@ func TestLocalHookUnregistered(t *testing.T) {
 		out := localHookRun(t, localEnv(p.Home), strings.NewReader(c.stdin), c.args...)
 		if paths, _ := hub.take(); out != c.silent || !slices.Equal(paths, []string{hookPath}) {
 			t.Errorf("%s: %q, requests %q", client, out, paths)
+		}
+	}
+}
+
+func TestHookAndWaiterSendLaunchToken(t *testing.T) {
+	localHookTime(t, 20*time.Second)
+	waiterEnv(t)
+	hub := &localRequests{answers: map[string]any{
+		"/v1/local/hook":    localapi.HookResponse{API: 1, Registered: true},
+		"/v1/local/waiter":  localapi.WaitResponse{API: 1, Result: localapi.WaitNotNeeded},
+		"/v1/local/exclude": http.StatusNoContent,
+	}}
+	p := standIn(t, hub)
+	installed(t, p, `{"schema": 1, "disabled": false}`)
+
+	validToken := "vn_launch_" + strings.Repeat("A", 43)
+	claudeSessionStart := `{"hook_event_name":"SessionStart","source":"startup","session_id":"` + idA + `","cwd":"/work/app"}`
+	claudeSubagentStart := `{"hook_event_name":"SessionStart","source":"startup","session_id":"` + idA + `","agent_id":"sub-1","cwd":"/work/app"}`
+
+	envWith := func(extra map[string]string) map[string]string {
+		env := localEnv(p.Home)
+		maps.Copy(env, extra)
+		return env
+	}
+	decodeReq := func(t *testing.T, bodies []string) localapi.HookRequest {
+		t.Helper()
+		if len(bodies) != 1 {
+			t.Fatalf("got %d bodies, want 1: %q", len(bodies), bodies)
+		}
+		var req localapi.HookRequest
+		if err := json.Unmarshal([]byte(bodies[0]), &req); err != nil {
+			t.Fatalf("unmarshal %q: %v", bodies[0], err)
+		}
+		return req
+	}
+
+	// 1. claude session-start hook with valid token.
+	out := localHookRun(t, envWith(map[string]string{localapi.EnvLaunch: validToken}), strings.NewReader(claudeSessionStart), "--client", "claude", "--event", "session-start")
+	paths, bodies := hub.take()
+	if out != "" || !slices.Equal(paths, []string{hookPath}) || decodeReq(t, bodies).LaunchToken != validToken {
+		t.Errorf("claude session-start: out=%q paths=%q bodies=%q", out, paths, bodies)
+	}
+
+	// 2. claude waiter with valid token.
+	if localWaiterRun(t, t.Context(), envWith(map[string]string{localapi.EnvLaunch: validToken}), strings.NewReader(claudeSessionStart), waiterArgs...) {
+		t.Error("waiter unexpectedly woke")
+	}
+	paths, bodies = hub.take()
+	if !slices.Equal(paths, []string{waiterPath}) || decodeReq(t, bodies).LaunchToken != validToken {
+		t.Errorf("claude waiter: paths=%q bodies=%q", paths, bodies)
+	}
+
+	// 3. agy pre-invocation hook with valid token.
+	out = localHookRun(t, envWith(map[string]string{localapi.EnvLaunch: validToken}), strings.NewReader(agyPrompt), "--client", "agy", "--event", "pre-invocation")
+	paths, bodies = hub.take()
+	if out != "{}\n" || !slices.Equal(paths, []string{hookPath}) || decodeReq(t, bodies).LaunchToken != validToken {
+		t.Errorf("agy pre-invocation: out=%q paths=%q bodies=%q", out, paths, bodies)
+	}
+
+	// 4. claude prompt hook with malformed token: sent as "", request still sent, never printed.
+	out = localHookRun(t, envWith(map[string]string{localapi.EnvLaunch: "vn_launch_short"}), strings.NewReader(claudePrompt), "--client", "claude", "--event", "prompt")
+	paths, bodies = hub.take()
+	if out != "" || !slices.Equal(paths, []string{hookPath}) || decodeReq(t, bodies).LaunchToken != "" {
+		t.Errorf("claude prompt malformed token: out=%q paths=%q bodies=%q", out, paths, bodies)
+	}
+
+	// Waiter with malformed token: sent as "", request still sent.
+	if localWaiterRun(t, t.Context(), envWith(map[string]string{localapi.EnvLaunch: "vn_launch_short"}), strings.NewReader(claudeSessionStart), waiterArgs...) {
+		t.Error("waiter with malformed token unexpectedly woke")
+	}
+	paths, bodies = hub.take()
+	if !slices.Equal(paths, []string{waiterPath}) || decodeReq(t, bodies).LaunchToken != "" {
+		t.Errorf("waiter malformed token: paths=%q bodies=%q", paths, bodies)
+	}
+
+	// 5. claude session-start with agent_id and valid token: no request at all.
+	out = localHookRun(t, envWith(map[string]string{localapi.EnvLaunch: validToken}), strings.NewReader(claudeSubagentStart), "--client", "claude", "--event", "session-start")
+	paths, _ = hub.take()
+	if out != "" || len(paths) != 0 {
+		t.Errorf("claude subagent: out=%q paths=%q", out, paths)
+	}
+
+	// 6. session-start and pre-invocation hooks with VECNET_LOCAL=0 and valid token:
+	// only /v1/local/exclude, and the body must not contain vn_launch_.
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		stdin  string
+		silent string
+	}{
+		{"claude session-start", []string{"--client", "claude", "--event", "session-start"}, claudeSessionStart, ""},
+		{"agy pre-invocation", []string{"--client", "agy", "--event", "pre-invocation"}, agyPrompt, "{}\n"},
+	} {
+		out = localHookRun(t, envWith(map[string]string{localapi.EnvOptOut: "0", localapi.EnvLaunch: validToken}), strings.NewReader(tc.stdin), tc.args...)
+		paths, bodies = hub.take()
+		if out != tc.silent || !slices.Equal(paths, []string{excludePath}) || len(bodies) != 1 || strings.Contains(bodies[0], "vn_launch_") {
+			t.Errorf("%s opted out: out=%q paths=%q bodies=%q", tc.name, out, paths, bodies)
+		}
+	}
+
+	// 7. waiter with VECNET_LOCAL=0 and valid token: no request at all.
+	if localWaiterRun(t, t.Context(), envWith(map[string]string{localapi.EnvOptOut: "0", localapi.EnvLaunch: validToken}), strings.NewReader(claudeSessionStart), waiterArgs...) {
+		t.Error("opted-out waiter unexpectedly woke")
+	}
+	if paths, _ := hub.take(); len(paths) != 0 {
+		t.Errorf("opted-out waiter made requests: %q", paths)
+	}
+
+	// End-to-end: a hook with a well-formed unknown token still registers with the hub.
+	e := testhub.StartLocal(t)
+	e.Proc(250, 1, "claude")
+	e.Self(250)
+	hubEnv := localEnv(e.Paths.Home)
+	hubEnv[localapi.EnvLaunch] = validToken
+	if out := localHookRun(t, hubEnv, strings.NewReader(claudeSessionStart), "--client", "claude", "--event", "session-start"); out != "" {
+		t.Errorf("end-to-end hook output: %q", out)
+	}
+	if n := e.Count(`SELECT count(*) FROM local_sessions WHERE session_id = ?`, idA); n != 1 {
+		t.Errorf("end-to-end hook with unknown launch token registered %d sessions, want 1", n)
+	}
+}
+
+func TestHookIgnoresInheritedSessionIDs(t *testing.T) {
+	localHookTime(t, 20*time.Second)
+	hub := &localRequests{answers: map[string]any{"/v1/local/hook": localapi.HookResponse{API: 1, Registered: true}}}
+	p := standIn(t, hub)
+
+	clean := map[string]string{"HOME": p.Home}
+	dirty := map[string]string{
+		"HOME":                             p.Home,
+		"CLAUDE_CODE_SESSION_ID":           idB,
+		"CLAUDE_PID":                       "4242",
+		"ANTIGRAVITY_CONVERSATION_ID":      idB,
+		"ANTIGRAVITY_ROOT_CONVERSATION_ID": idB,
+		"CODEX_THREAD_ID":                  idB,
+	}
+
+	claudeSessionStart := `{"hook_event_name":"SessionStart","source":"startup","session_id":"` + idA + `","cwd":"/work/app"}`
+	agySessionStart := `{"hookEventName":"SessionStart","conversationId":"` + idA + `","rootConversationId":"` + idA + `","cwd":"/work/app"}`
+
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		stdin string
+	}{
+		{"claude session-start", []string{"--client", "claude", "--event", "session-start"}, claudeSessionStart},
+		{"claude prompt", []string{"--client", "claude", "--event", "prompt"}, claudePrompt},
+		{"agy session-start", []string{"--client", "agy", "--event", "session-start"}, agySessionStart},
+		{"agy pre-invocation", []string{"--client", "agy", "--event", "pre-invocation"}, agyPrompt},
+	} {
+		localHookRun(t, clean, strings.NewReader(tc.stdin), tc.args...)
+		_, cleanBodies := hub.take()
+		localHookRun(t, dirty, strings.NewReader(tc.stdin), tc.args...)
+		_, dirtyBodies := hub.take()
+		if len(cleanBodies) != 1 || len(dirtyBodies) != 1 || cleanBodies[0] != dirtyBodies[0] {
+			t.Errorf("%s:\nclean: %q\ndirty: %q", tc.name, cleanBodies, dirtyBodies)
 		}
 	}
 }

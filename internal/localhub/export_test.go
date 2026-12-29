@@ -5,6 +5,8 @@ package localhub
 import (
 	"context"
 	"database/sql"
+	"net/http"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/clientproc"
 	"github.com/XertroV/vecnet/internal/envelope"
@@ -20,6 +22,40 @@ const (
 )
 
 func (s *Service) EndGone(ctx context.Context) error { return s.endGone(ctx) }
+
+func (s *Service) ScanOnce(ctx context.Context, now time.Time) error { return s.scanOnce(ctx, now) }
+
+func (s *Service) ReportOnce(ctx context.Context, now time.Time) { s.reportOnce(ctx, now) }
+
+func (s *Service) CloseReportIdle() { s.closeReportIdle() }
+
+// SetReportTransportHook replaces reportTransportHook until the returned function runs.
+func SetReportTransportHook(f func(*http.Transport)) func() {
+	old := reportTransportHook
+	reportTransportHook = f
+	return func() { reportTransportHook = old }
+}
+
+// SetReportTimeout replaces reportTimeoutOverride until the returned function runs.
+func SetReportTimeout(d time.Duration) func() {
+	old := reportTimeoutOverride
+	reportTimeoutOverride = d
+	return func() { reportTimeoutOverride = old }
+}
+
+// ScanSeen is the number of live unregistered candidates tracked by the scan.
+func (s *Service) ScanSeen() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.scanSeen)
+}
+
+// SetBeforeRecheckScan replaces beforeRecheckScan until the returned function runs.
+func SetBeforeRecheckScan(f func(pid int)) func() {
+	old := beforeRecheckScan
+	beforeRecheckScan = f
+	return func() { beforeRecheckScan = old }
+}
 
 // Tail stands for the last call in proc's queue; it is nil when there is none.
 func (s *Service) Tail(proc clientproc.ID) <-chan struct{} {
@@ -118,4 +154,28 @@ func (s *Service) Scan(ctx context.Context, pid int, id, lastActive string) (pee
 // Notice adds a notice for peer.
 func (s *Service) Notice(ctx context.Context, peer, kind, ref string) error {
 	return s.o.Hub.DB.Tx(ctx, func(tx *sql.Tx) error { return s.notice(ctx, tx, peer, kind, ref) })
+}
+
+// SetBeforeRecheckChild replaces beforeRecheckChild until the returned function runs.
+func SetBeforeRecheckChild(f func()) func() {
+	old := beforeRecheckChild
+	beforeRecheckChild = f
+	return func() { beforeRecheckChild = old }
+}
+
+// SetBeforeNextAncestor replaces beforeNextAncestor until the returned function runs.
+func SetBeforeNextAncestor(f func()) func() {
+	old := beforeNextAncestor
+	beforeNextAncestor = f
+	return func() { beforeNextAncestor = old }
+}
+
+// HookParent runs hookRecord and returns the parent peer on the returned record.
+func (s *Service) HookParent(ctx context.Context, pid int, r localapi.HookRequest) (string, error) {
+	proc, err := s.clientOf(pid, r.Client, r.SessionID)
+	if err != nil {
+		return "", err
+	}
+	rec, err := s.hookRecord(ctx, proc, r)
+	return rec.parent, err
 }

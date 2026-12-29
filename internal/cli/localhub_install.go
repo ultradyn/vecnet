@@ -200,6 +200,49 @@ func (a *app) lockInstall(p localapi.Paths) (unlock func(), err error) {
 	return unlock, err
 }
 
+// localInstallTemp matches only temporary file names that platform.CreateTemp
+// makes for host.json and install.json (12 random bytes as 24 lowercase hex digits).
+var localInstallTemp = regexp.MustCompile(`^\.(?:host|install)\.json\.[0-9a-f]{24}$`)
+
+// sweepLocalInstallTemps removes leftover temporary files that a killed run left
+// beside host.json and install.json. Call only while holding lockInstall.
+func (a *app) sweepLocalInstallTemps(p localapi.Paths) {
+	dirs := []string{filepath.Dir(p.Host)}
+	if d := filepath.Dir(p.Install); d != dirs[0] {
+		dirs = append(dirs, d)
+	}
+	for _, dir := range dirs {
+		st, err := os.Lstat(dir)
+		if err != nil || !st.IsDir() {
+			continue
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			a.warn("could not read %s to remove leftover temporary files: %v", dir, err)
+			continue
+		}
+		removed := false
+		for _, entry := range entries {
+			name := entry.Name()
+			if !localInstallTemp.MatchString(name) || !entry.Type().IsRegular() {
+				continue
+			}
+			path := filepath.Join(dir, name)
+			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				a.warn("could not remove temporary file %s: %v", path, err)
+				continue
+			}
+			removed = true
+		}
+		if removed {
+			if d, err := os.Open(dir); err == nil {
+				_ = syncDir(d)
+				_ = d.Close()
+			}
+		}
+	}
+}
+
 // localFind returns the path of a program on the PATH of this command. Its
 // directory is resolved: some version managers give each shell a symlink of its own.
 func (a *app) localFind(name string) string {
@@ -604,7 +647,11 @@ func (s *localSetup) findAgy() {
 	s.in.Agy = &agyInstall{Hooks: filepath.Join(dir, "hooks.json"), MCP: filepath.Join(dir, "mcp_config.json")}
 }
 
-func (a *app) localEnable(write, autoUpdate bool, configDirs []string) error {
+func (a *app) localEnable(write, autoUpdate bool, configDirs []string, web localWebOptions) error {
+	hubURL, err := web.validate()
+	if err != nil {
+		return err
+	}
 	p, err := a.localPaths()
 	if err != nil {
 		return err
@@ -613,6 +660,17 @@ func (a *app) localEnable(write, autoUpdate bool, configDirs []string) error {
 	if err := s.begin(); err != nil {
 		return err
 	}
+	var webToken string
+	if write && web.enabled {
+		if _, err := checkLocalConfigWritable(p.Config); err != nil {
+			return err
+		}
+		if web.hasToken {
+			if webToken, err = a.readHostInvite(); err != nil {
+				return err
+			}
+		}
+	}
 	bin, hub := s.in.Bin, s.in.Hub
 	if write {
 		unlock, err := a.lockInstall(p)
@@ -620,6 +678,11 @@ func (a *app) localEnable(write, autoUpdate bool, configDirs []string) error {
 			return err
 		}
 		defer unlock()
+		a.sweepLocalInstallTemps(p)
+	}
+	webPlan, err := prepareLocalWeb(p, web, hubURL, webToken)
+	if err != nil {
+		return err
 	}
 	old, err := readInstall(p)
 	if err != nil {
@@ -675,6 +738,8 @@ func (a *app) localEnable(write, autoUpdate bool, configDirs []string) error {
 			}
 			updates, problems = note, append(problems, err)
 		}
+		webChanges, webNote := s.previewWeb(webPlan)
+		changes = append(changes, webChanges...)
 		for _, note := range append(open, awayNotes(away)...) {
 			s.say("%s", note)
 		}
@@ -691,6 +756,9 @@ func (a *app) localEnable(write, autoUpdate bool, configDirs []string) error {
 		s.clientNotes(claude, agy)
 		if updates != "" {
 			s.say("%s", updates)
+		}
+		if webNote != "" {
+			s.say("%s", webNote)
 		}
 		if len(changes) > 0 {
 			s.say("Nothing was changed. To do this, run it again with --write.")
@@ -755,7 +823,10 @@ func (a *app) localEnable(write, autoUpdate bool, configDirs []string) error {
 			s.say("%s", note)
 		}
 	}
-	return refuseAll(problems)
+	if err := refuseAll(problems); err != nil {
+		return err
+	}
+	return s.applyWeb(webPlan)
 }
 
 func (s *localSetup) clientNotes(claude *claudeInstaller, agy *agyInstaller) {
@@ -787,6 +858,7 @@ func (a *app) localRefresh() error {
 		return err
 	}
 	defer unlock()
+	a.sweepLocalInstallTemps(p)
 	in, err := readInstall(p)
 	if err != nil || in == nil || in.Disabled {
 		return err
@@ -818,6 +890,7 @@ func (a *app) localDisable(purge bool) error {
 		return err
 	}
 	defer unlock()
+	a.sweepLocalInstallTemps(p)
 	in, err := readInstall(p)
 	if err != nil {
 		return err
@@ -855,19 +928,38 @@ func (a *app) localDisable(purge bool) error {
 			return err
 		}
 		s.say("vecnet local is disabled. Its messages are still in %s. To delete them: vecnet local disable --purge", p.Dir)
+		cfg, _ := localconfig.Load(p.Config)
+		_, hostStatErr := os.Lstat(p.Host)
+		switch {
+		case cfg.WebList && hostStatErr == nil:
+			s.say("the host credential in %s and web.list in %s were kept. The main hub shows this machine as offline until you run: %s", p.Host, p.Config, localEnableAgain)
+		case cfg.WebList:
+			s.say("web.list in %s was kept", p.Config)
+		case hostStatErr == nil:
+			s.say("the host credential in %s was kept. The main hub shows this machine as offline until you run: vecnet local enable --web --write", p.Host)
+		}
 		return nil
 	}
 	if st, err := os.Lstat(p.Dir); err == nil && !st.IsDir() {
 		return &refusedError{msg: p.Dir + " is not a directory of vecnet's own, so nothing was deleted. Delete it, and what it points to, yourself"}
 	}
-	if err := os.RemoveAll(p.Dir); err != nil {
-		return err
-	}
+	host, hostErr := p.ReadHost()
+	// The host id is only in p.Dir. If this fails, the next run must still find it.
 	if err := os.Remove(p.Config); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	s.say("vecnet local is disabled, and %s and %s are deleted", p.Dir, p.Config)
-	return nil
+	err = os.RemoveAll(p.Dir)
+	if err == nil {
+		s.say("vecnet local is disabled, and %s and %s are deleted", p.Dir, p.Config)
+	} else if _, statErr := os.Lstat(p.Host); !errors.Is(statErr, fs.ErrNotExist) {
+		return err
+	}
+	if hostErr == nil {
+		s.say("the previous entry stays listed until you run: %s", hostRevokeCommand(host.HostID))
+	} else if !errors.Is(hostErr, fs.ErrNotExist) {
+		s.say("%s was damaged, so its host id could not be read. If this machine was listed on a main hub, check with: vecnet host list and remove it with: vecnet host revoke <host_id>", p.Host)
+	}
+	return err
 }
 
 // localEnabledLink returns the link that enables the service when the unit's file is

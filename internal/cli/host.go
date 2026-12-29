@@ -79,7 +79,7 @@ func (a *app) hostInvite(o opts) error {
 		return err
 	}
 	fmt.Fprintf(a.stderr, "the command works once and expires %s. Shown once.\n", displayText(inv.ExpiresAt))
-	fmt.Fprintln(a.stderr, "that machine needs a vecnet version that has `vecnet local enable --web`; no released version has it yet")
+	fmt.Fprintln(a.stderr, "that machine needs Linux and vecnet 0.4.0 or later")
 	if o.has("copy") {
 		if tool, err := copyClipboard(a.ctx, a.getenv, command); err != nil {
 			fmt.Fprintf(a.stderr, "not copied: %v\n", err)

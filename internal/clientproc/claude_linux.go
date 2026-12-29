@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -19,7 +20,10 @@ import (
 var ErrFormat = errors.New(localapi.TextUnsupportedVersion)
 
 // ClaudeRow is what Claude Code records about one running session.
-type ClaudeRow struct{ SessionID, Cwd, Status, Version, Name, Tmux string }
+type ClaudeRow struct {
+	SessionID, Cwd, Status, Version, Name, Tmux string
+	Updated                                     time.Time // statusUpdatedAt, else updatedAt; zero if absent
+}
 
 // ClaudeRow reads id's row, sessions/<pid>.json below the config directory. It
 // is fs.ErrNotExist when there is none, or only one that an earlier process with
@@ -58,13 +62,15 @@ func (t Tree) ClaudeRow(configDir string, id ID) (ClaudeRow, error) {
 		return ClaudeRow{}, err
 	}
 	var row struct {
-		SessionID string `json:"sessionId"`
-		ProcStart string `json:"procStart"`
-		Cwd       string `json:"cwd"`
-		Status    string `json:"status"`
-		Version   string `json:"version"`
-		Name      string `json:"name"`
-		Tmux      string `json:"tmux"`
+		SessionID       string          `json:"sessionId"`
+		ProcStart       string          `json:"procStart"`
+		Cwd             string          `json:"cwd"`
+		Status          string          `json:"status"`
+		Version         string          `json:"version"`
+		Name            string          `json:"name"`
+		Tmux            string          `json:"tmux"`
+		StatusUpdatedAt json.RawMessage `json:"statusUpdatedAt"`
+		UpdatedAt       json.RawMessage `json:"updatedAt"`
 	}
 	if err != nil || json.Unmarshal(raw, &row) != nil || !localapi.ValidSessionID(row.SessionID) {
 		return ClaudeRow{}, ErrFormat
@@ -75,10 +81,26 @@ func (t Tree) ClaudeRow(configDir string, id ID) (ClaudeRow, error) {
 	if row.ProcStart != id.Start {
 		return ClaudeRow{}, fs.ErrNotExist
 	}
+	updated := parseUnixMilli(row.StatusUpdatedAt)
+	if updated.IsZero() {
+		updated = parseUnixMilli(row.UpdatedAt)
+	}
 	return ClaudeRow{
 		SessionID: row.SessionID, Cwd: row.Cwd, Status: row.Status,
 		Version: row.Version, Name: row.Name, Tmux: row.Tmux,
+		Updated: updated,
 	}, nil
+}
+
+func parseUnixMilli(raw json.RawMessage) time.Time {
+	if len(raw) == 0 {
+		return time.Time{}
+	}
+	var ms int64
+	if json.Unmarshal(raw, &ms) != nil || ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms).UTC()
 }
 
 // ClaudeState translates the status of a row.

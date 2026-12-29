@@ -482,7 +482,7 @@
         "TestMCPRelayHTTP2ResetRecovery": 0.01,
         "TestMCPRelaySSEResponse": 0.01,
         "TestMCPRelayRefusesOperator": 0.01,
-        "TestLauncherInstallGenuineColdNode": 0.33,
+        "TestLauncherInstallGenuineColdNode": 2.96,
         "TestLauncherSetupRefusesConversationalPeer": 0.02,
         "TestLocalLegacyVerification": 0.01,
         "TestLocalLegacyProcessFailures": 0.01,
@@ -762,7 +762,7 @@
         "TestLauncherInstallSnapshotAndExplicitServiceActions": 0.08,
         "TestPrincipalScopeAndList": 0.18,
         "TestRouteAddGrokbotKeyFile": 0.14,
-        "TestWatchRefreshesNamesOnDirectoryUpdated": 0.18,
+        "TestWatchRefreshesNamesOnDirectoryUpdated": 2.49,
         "TestCodexAuthorityRejectsAmbiguousScalarSchema": 0.05,
         "TestCodexBindRefusesUnsafeFile": 0.08,
         "TestFollowRefusesReplay": 0.02,
@@ -1338,7 +1338,7 @@
         "TestHookRecoveryStartsBeforeEveryDelivery": 0.05,
         "TestHookInstallExplicitUserSettingsFileIsOrdinary": 0.01,
         "TestHookInstallCodexCaseFoldedProbeFailure": 0.01,
-        "TestClaudeSetupFullRecordsSettleOutsideTheSession": 0.39,
+        "TestClaudeSetupFullRecordsSettleOutsideTheSession": 4.08,
         "TestDiagFollowWaitsOutAnOutage": 0.01,
         "TestDiagEndsOnOtherErrors": 0.01,
         "TestFollowKeepsPinFoundLater": 0.01,
@@ -1618,7 +1618,7 @@
         "TestCodexHookBackupsOfARenamedExecutableGiveWay": 1.24,
         "TestCodexHookBackupsOfVecnetsHandlersKeepFour": 0.09,
         "TestCodexHookFirstBackupIsTheFirstWithForeignContent": 0.13,
-        "TestCodexHookFirstBackupKeepsItsResultBesideDamagedBackups": 0.09,
+        "TestCodexHookFirstBackupKeepsItsResultBesideDamagedBackups": 2.24,
         "TestCodexHookFirstBackupKeepsItsResultWhileItIsNotNeeded": 0.18,
         "TestCodexHookInstallMentionsBackupsBesideTheTarget": 0.05,
         "TestCodexHookInstallNeedsItsBackup": 0.01,
@@ -1736,11 +1736,11 @@
         "TestIsolateGitEnvKeepsTheCheckoutHidden": 0.01,
         "TestLateFirstUsePinKeepsMove": 0.01,
         "TestLauncherAutomaticRepairDoesNotAddUpSilence": 1.64,
-        "TestLauncherAutomaticRepairDoesNotWaitForever": 4.54,
+        "TestLauncherAutomaticRepairDoesNotWaitForever": 12.72,
         "TestLauncherAutomaticRepairIgnoresTimesToCome": 3.22,
         "TestLauncherAutomaticRepairKeepsANewerUnfinishedUpgrade": 0.34,
         "TestLauncherAutomaticRepairKeepsANewerUnrecordedGeneration": 0.79,
-        "TestLauncherAutomaticRepairLetsALauncherSpeak": 5.13,
+        "TestLauncherAutomaticRepairLetsALauncherSpeak": 13.58,
         "TestLauncherAutomaticRepairOfAStoppedLauncherAsksNothing": 1.39,
         "TestLauncherAutomaticRepairWaitsForALateSession": 0.88,
         "TestLauncherAutomaticRepairWaitsForSessions": 6.79,
@@ -1775,7 +1775,7 @@
         "TestLauncherRepairGivesAStartedLauncherItsOwnTime": 0.84,
         "TestLauncherRepairLeavesAFailedLauncherDown": 8.1,
         "TestLauncherRepairLeavesALauncherThatWasStartedAndStopped": 3.92,
-        "TestLauncherRepairSaysOnlyWhatItRestarted": 10.39,
+        "TestLauncherRepairSaysOnlyWhatItRestarted": 26.64,
         "TestLauncherRepairStartsALauncherAtTheStartLimit": 10.4,
         "TestLauncherRepairTakesOverALauncherThatDoesNotStayUp": 1.6,
         "TestLauncherRepairTakesOverThatTheLauncherWasStarted": 3.29,
@@ -2116,7 +2116,23 @@
         "TestUnknownKindErrorsNameAllowedValues": 0.37,
         "TestWaiterOfAnotherVersion": 0.29,
         "TestInstallAdviceOfAPrerelease": 0.01,
-        "TestLocalProjectIdentityIsWhatGitSays": 0.2
+        "TestLocalProjectIdentityIsWhatGitSays": 0.2,
+        "TestLauncherFixtureRemovalWaitsForABusyFile": 2.62,
+        "TestSlowGitDiscoveryAsksForAnotherTry": 0.01,
+        "TestDisableLeavesTheHostOffline": 0.16,
+        "TestDisablePurgeThatFailsNamesTheHost": 0.11,
+        "TestEnableWeb": 0.3,
+        "TestEnableWebConcurrent": 1.55,
+        "TestEnableWebFailuresAndValidation": 1.57,
+        "TestEnableWebKeepsTheInvite": 0.39,
+        "TestFrameGivesMessagesRoomFirst": 0.79,
+        "TestHookAndWaiterSendLaunchToken": 0.59,
+        "TestHookIgnoresInheritedSessionIDs": 0.01,
+        "TestLaunchTokenCommand": 0.2,
+        "TestLauncherSnippet": 0.01,
+        "TestLocalDisableWeb": 0.41,
+        "TestLocalStatusWeb": 0.01,
+        "TestSweepLocalInstallTemps": 0.19
       },
       "github.com/XertroV/vecnet/internal/httpapi": {
         "TestDrainInterruptsBackpressuredSend": 1,
@@ -2152,7 +2168,7 @@
         "TestCSPAllowsBlobImagesOnly": 0.02,
         "TestGetHubIdentityPublic": 0.15,
         "TestRelocatedMiddleware": 0.13,
-        "TestStalledSSEWriterDoesNotBlockSend": 1.37,
+        "TestStalledSSEWriterDoesNotBlockSend": 6.71,
         "TestStopEndsLongPollAndSSE": 0.18,
         "TestDisabledRecipientIdentityUnavailable": 0.02,
         "TestPostReactionsMessageIDShape": 0.03,
@@ -2456,7 +2472,8 @@
         "TestLocalThreadQuery": 0.2,
         "TestLocalUnsentBodyEnds": 6.59,
         "TestPreviousClientsStillWork": 0.05,
-        "TestQueuedHookGivesUp": 0.02
+        "TestQueuedHookGivesUp": 0.02,
+        "TestLaunchTokenEndpoint": 0.06
       },
       "github.com/XertroV/vecnet/internal/hub": {
         "TestRetentionOneRowSliceIndependentOfExpiredSubscriptions": 0.46,
@@ -3064,7 +3081,7 @@
         "TestIdleSweepSparesWorkingRoute": 0.21,
         "TestListRoutesNamesTheRouteInUse": 0.11,
         "TestOperatorStopBeforePeerCap": 0.02,
-        "TestOperatorStopIsFinalForPrincipal": 0.36,
+        "TestOperatorStopIsFinalForPrincipal": 4.22,
         "TestOperatorTakesOverPrincipalStop": 0.03,
         "TestPeerWritesEndWithTheirCredential": 0.21,
         "TestPrincipalAckOutlivesPeer": 0.1,
@@ -4579,7 +4596,7 @@
         "TestWaitsOfOnePeer": 0.17,
         "TestSubagentWait": 0.06,
         "TestDeadWait": 0.07,
-        "TestAutoSwitchIsReadLive": 1.56,
+        "TestAutoSwitchIsReadLive": 6.19,
         "TestRepairAfterUpdate": 0.67,
         "TestRepairEndsWithTheHub": 0.16,
         "TestStatusSaysRolledBack": 6.02,
@@ -4678,7 +4695,7 @@
         "TestSubCallers": 0.24,
         "TestTeammate": 0.06,
         "TestTeammateBeforeItsLead": 0.12,
-        "TestTeammateIsLinkedAtItsStart": 0.47,
+        "TestTeammateIsLinkedAtItsStart": 4.47,
         "TestTeammateResumedByAPerson": 0.05,
         "TestThreadPages": 0.17,
         "TestThreadPagesIncludeLostTexts": 0.38,
@@ -4692,7 +4709,122 @@
         "TestUnsureNoticeThatCameWithATool": 0.04,
         "TestUnsureNoticeWaitsForRoom": 0.06,
         "TestWaiterOfAPromptThatIsTakenBack": 0.05,
-        "TestWakeBesideABackgroundAgent": 0.21
+        "TestWakeBesideABackgroundAgent": 0.21,
+        "TestDoubtHasLimits": 0.02,
+        "TestLateStopChangesNothingOfTheNextSession": 0.14,
+        "TestLeadThatLeavesWhileItsTeammateStarts": 0.25,
+        "TestPromptsBelongToTheirSession": 0.44,
+        "TestSessionWithTheArgumentOfATeammate": 0.18,
+        "TestStayEndsWhenItsSessionOptsOut": 0.04,
+        "TestStayEndsWhenTheHookCame": 0.06,
+        "TestStayGoesOnWhenItsProcessIsBack": 0.09,
+        "TestStays": 0.03,
+        "TestTeammateOfAnotherBoot": 0.01,
+        "TestTeammateThatHasEndedIsForgotten": 0.18,
+        "TestTeammateWhoseArgumentsCannotBeRead": 0.28,
+        "TestWhoIsInDoubtBecauseOfATeammate": 11.85,
+        "TestAncestorEdgeCases": 1.4,
+        "TestAncestryBeatsToken": 0.27,
+        "TestAskWaitForEitherEndOfALink": 0.04,
+        "TestConcurrentHookAndWaiterWithLiveToken": 0.1,
+        "TestConcurrentSessionsRaceForOneToken": 0.1,
+        "TestEndedParentStillLinks": 0.1,
+        "TestFirstHookIsAPrompt": 0.05,
+        "TestLateLeadInACycleIsDoubted": 0.35,
+        "TestLaunchToken": 0.12,
+        "TestLinkByAncestry": 0.57,
+        "TestLinkByToken": 0.2,
+        "TestLinkDoesNotWakeParent": 0.02,
+        "TestLinkNeverChanges": 0.09,
+        "TestLinkNotices": 0.02,
+        "TestLinkedSessionKeepsItsParentAsATeammate": 0.71,
+        "TestLinksInListings": 0.13,
+        "TestMachineAppearsOnTheMainHub": 0.18,
+        "TestManyChildren": 0.19,
+        "TestMixedAndDeletedLinkNotices": 0.1,
+        "TestNoSelfLinkNoLoop": 0.11,
+        "TestNoticeUsesCurrentAddress": 0.02,
+        "TestOnlyTheProcessThatStartedATeammateIsDoubted": 0.38,
+        "TestParentAddress": 0.25,
+        "TestParentClearKeepsLink": 0.05,
+        "TestParentMessageIsUntrusted": 0.06,
+        "TestRecallIgnoresNonTeammateLinks": 0.05,
+        "TestReportAcceptedByHubAtLimits": 0.21,
+        "TestReportAfterHubRestart": 0.04,
+        "TestReportAgainstRealMainHub": 0.46,
+        "TestReportClockJumps": 0.1,
+        "TestReportClosesIdleConnWhenNotReporting": 0.27,
+        "TestReportClosesTheConnectionToTheHubBefore": 0.23,
+        "TestReportConnectionReuse": 0.03,
+        "TestReportDeadConnectionReplacedWithin90sSynctest": 0.03,
+        "TestReportDigestMatchesSameReport": 0.01,
+        "TestReportDropsMissingParents": 0.02,
+        "TestReportFailures": 0.09,
+        "TestReportFollowsNoRedirect": 0.03,
+        "TestReportGapAfterSwitchOffDuringASlowList": 0.03,
+        "TestReportHangingHub": 0.17,
+        "TestReportHoldsOnlyWhatTheSpecLists": 0.01,
+        "TestReportHostFilePermissionsSecretsAndLogHygiene": 0.07,
+        "TestReportIdleCostWhenOff": 0.05,
+        "TestReportInFlightRaces": 0.44,
+        "TestReportIsCutToTheNewest": 0.01,
+        "TestReportKeepaliveAfterARestart": 0.03,
+        "TestReportKeepaliveTimingAndSlowPass": 0.03,
+        "TestReportLabelFallback": 0.01,
+        "TestReportLeavesOutOptedOut": 0.04,
+        "TestReportOffSkipsClockReads": 0.24,
+        "TestReportOptOutLeavesReportOnNextChange": 0.03,
+        "TestReportPauseAfterASlowPassAtTheKeepalive": 0.02,
+        "TestReportPauseWhileTheListFails": 0.05,
+        "TestReportPrePostConfigReread": 0.06,
+        "TestReportRateCeiling": 0.04,
+        "TestReportRateCeilingSlowSnapshotAndHub": 0.09,
+        "TestReportResumes": 0.02,
+        "TestReportRetryWaitsFromTheEndOfTheRequest": 0.03,
+        "TestReportRunRealShutdownAndDeadTCP": 4.24,
+        "TestReportRunSynctestAndShutdown": 0.1,
+        "TestReportShutdownClosesIdleConnWhileServerOpen": 0.19,
+        "TestReportSwitchAndTiming": 0.04,
+        "TestReportSwitchOffEmptyTargetsLastAccepted": 0.08,
+        "TestReportTransportConfig": 0.01,
+        "TestReportValidErrorCode": 0.01,
+        "TestReporterStoresNoTitlesOrPaths": 0.01,
+        "TestRunScanTimerLongPassClockBackAndCancel": 0.08,
+        "TestRunScanTimerSurvivesWakeupJitter": 0.03,
+        "TestRunScansEveryTenSeconds": 0.03,
+        "TestSameReportIgnoresTimes": 0.01,
+        "TestSameSessionIDOfAnotherClientLinks": 0.02,
+        "TestScanClaudeConfigDir": 0.32,
+        "TestScanEndsTheStayBefore": 0.03,
+        "TestScanFindsAgy": 0.03,
+        "TestScanLinkNoticesDoNotWakeParent": 0.19,
+        "TestScanLinksParentBeforeChild": 0.03,
+        "TestScanListsOnlyWhatItMay": 0.04,
+        "TestScanNeverChangesAnID": 0.03,
+        "TestScanNoWriteWhenNothingNew": 0.03,
+        "TestScanOneErrorDoesNotStopOthersAndCancelEndsAtOnce": 0.02,
+        "TestScanOrdersStartTimeNumerically": 0.02,
+        "TestScanProcessReplacedMidPass": 0.04,
+        "TestScanRechecksClientInsideIDBracket": 0.04,
+        "TestScanRemembersNothingOfASessionWithoutARow": 0.01,
+        "TestScanResetsSettleWhenSessionIDChanges": 0.05,
+        "TestScanSeenBoundedAndClockSetBack": 0.03,
+        "TestScanSkipsClaudeWithUnreadableLaunch": 0.09,
+        "TestScanSkipsExcluded": 0.02,
+        "TestScanSymlinkHomeAndCustomConfigDir": 0.03,
+        "TestScanThenHookKeepsThePeer": 0.02,
+        "TestSessionsActivityUsesUpdatedAndClampsFuture": 0.03,
+        "TestTeammateChildLinksToLead": 1.21,
+        "TestTeammateGetsNoNotice": 0.17,
+        "TestTeammateLinkGuards": 0.26,
+        "TestTeammateWithoutALinkDoubtsItsLead": 0.41,
+        "TestTheLeadIsDoubtedWhateverElseRunsItsSession": 0.41,
+        "TestTokenExpiresAfterOneHour": 0.27,
+        "TestTokenGarbageStillRegisters": 0.13,
+        "TestTokenOnExistingRecord": 0.15,
+        "TestUnlinkedIsAddressable": 0.14,
+        "TestUnlinkedTeammateChildGetsNoParent": 0.19,
+        "TestUsedTokenWritesNothing": 0.27
       },
       "github.com/XertroV/vecnet/internal/localconfig": {
         "TestLocalConfig": 0.01,
@@ -4718,12 +4850,20 @@
         "TestReadsAreLimited": 0.01,
         "TestReadsNeverBlock": 0.01,
         "TestStdoutIsTerminal": 0.01,
-        "TestWaitExit": 0.21
+        "TestWaitExit": 0.21,
+        "TestNow": 0.01,
+        "TestCandidates": 0.01,
+        "TestClaudeProcessNames": 0.01,
+        "TestClaudeRowUpdated": 0.01,
+        "TestEnvChecksFileOwner": 0.01,
+        "TestEnvReturnsOnlyNamedVariables": 0.01,
+        "TestNamespaces": 0.01
       },
       "github.com/XertroV/vecnet/internal/agystate": {
         "TestAgyStateRead": 1.08,
         "TestAgyStateLocked": 0.27,
-        "TestAgyStateNames": 0.01
+        "TestAgyStateNames": 0.01,
+        "TestAgyUpdatedFormats": 0.01
       },
       "github.com/XertroV/vecnet/internal/localmcp": {
         "TestWaitTool": 0.55,
@@ -4784,7 +4924,9 @@
         "TestNextFor": 0.01,
         "TestPathsFor": 0.01,
         "TestStore": 2.01,
-        "TestTextsWithValues": 0.01
+        "TestTextsWithValues": 0.01,
+        "TestReadHost": 0.01,
+        "TestValidLaunchToken": 0.01
       },
       "github.com/XertroV/vecnet/internal/localsock": {
         "TestListen": 0.01,
@@ -7057,7 +7199,7 @@
         "TestProfileLauncherServiceConflicts": 0.01,
         "TestProbeAndSystemdFailuresPrecedeWrites": 0.01,
         "TestAutomaticEnsureOnlyMovesToNewerRelease": 0.01,
-        "TestWindowsAutomaticEnsureOnlyMovesToNewerRelease": 0.92,
+        "TestWindowsAutomaticEnsureOnlyMovesToNewerRelease": 4.36,
         "TestWindowsDefinitionEditedWhileWaitingIsKept": 0.01,
         "TestNodeThatSystemdDoesNotStartIsRefused": 0.01,
         "TestPruneKeepsBackupsOfToday": 0.12,
@@ -7079,7 +7221,7 @@
         "TestWindowsUpgradeRemovesTheStartOfTheOldRelease": 0.87,
         "TestWindowsUpgradesKeepTwoReleases": 0.51,
         "TestWindowsDeliveryStartWhileItsFileIsOpen": 2.93,
-        "TestWindowsHostEndsWithDeliveryThatDoesNotStart": 2.07,
+        "TestWindowsHostEndsWithDeliveryThatDoesNotStart": 9.23,
         "TestWindowsHostStartsEndedDeliveryAgain": 9.97,
         "TestWindowsNodeEnded": 0.16,
         "TestWindowsRepairLeavesAStartingTaskAlone": 0.97,
@@ -7721,7 +7863,7 @@
         "TestFlyMemoryLimitLeavesRoom": 0.01,
         "TestShutdownWritesRefusedLinkCodes": 1.04,
         "TestHelpIsNoFailure": 0.02,
-        "TestMainCommandsAcceptMissingEmptyAnd030Databases": 0.45,
+        "TestMainCommandsAcceptMissingEmptyAnd030Databases": 3.18,
         "TestMainCommandsRefuseALocalDatabase": 0.11,
         "TestMainCommandsRefuseALocalDatabaseWithoutWriting": 0.41,
         "TestOpenHubRefusesALocalStartDuringNew": 0.41,
@@ -9050,11 +9192,25 @@
         "TestCallerAgyMCP": 0.01,
         "TestNextFor": 0.01,
         "TestPathsFor": 0.01,
-        "TestTextsWithValues": 0.01
+        "TestTextsWithValues": 0.01,
+        "TestReadHost": 0.01,
+        "TestValidLaunchToken": 0.01
       },
       "github.com/XertroV/vecnet/internal/localconfig": {
         "TestLocalConfig": 0.01,
         "TestLocalConfigSet": 0.06
+      },
+      "github.com/XertroV/vecnet/internal/localhub": {
+        "TestReportAcceptedByHubAtLimits": 0.58,
+        "TestReportDigestMatchesSameReport": 0.01,
+        "TestReportDropsMissingParents": 0.01,
+        "TestReportHoldsOnlyWhatTheSpecLists": 0.01,
+        "TestReportIsCutToTheNewest": 0.01,
+        "TestReportLabelFallback": 0.01,
+        "TestReportTransportConfig": 0.01,
+        "TestReportValidErrorCode": 0.01,
+        "TestReporterStoresNoTitlesOrPaths": 0.01,
+        "TestSameReportIgnoresTimes": 0.01
       }
     },
     "packageElapsed": {},
@@ -11298,6 +11454,178 @@
               "id": 161820445129,
               "name": "test-go-windows-x64 (3)",
               "sha256": "9a47ae276a076c3cf0cb29d24f8d4d0044a1f024051f75af23be6271fb1894db"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "roots without a hint take the maximum complete PASS time of this run; a hint is raised to it when that is more than twice the hint and 2 s; hints of launcher tests that no longer exist are dropped; no other field changed",
+      "linux": {
+        "added": 16,
+        "raised": 3
+      },
+      "windows": {
+        "added": 0,
+        "raised": 1
+      },
+      "dropped": [],
+      "sources": [
+        {
+          "sha": "c1f06b8a5af9f39facd46f21c818f30add203fb2",
+          "run": 52442554903,
+          "attempt": 1,
+          "logs": [
+            {
+              "id": 162229257131,
+              "name": "test-go-linux (0)",
+              "sha256": "e26847b7a55aac81dbcc37826a67b828d31fbb364d6d305b85fd26fd8482de14"
+            },
+            {
+              "id": 162229257178,
+              "name": "test-go-linux (1)",
+              "sha256": "5d39f82ddc7b8d2fb3d85fd36977e694300b9a6983a7ee7530e4c2ecaeae4659"
+            },
+            {
+              "id": 162229257204,
+              "name": "test-go-linux (2)",
+              "sha256": "86de66de763785e92591e5a93579d9cda927d2d6013d2c69db4cb5a59b1ae507"
+            },
+            {
+              "id": 162229257207,
+              "name": "test-go-linux (3)",
+              "sha256": "721d2429338b0b98531e690135a72c3cd8f21ee7cc650e068e28fce433552842"
+            },
+            {
+              "id": 162229257156,
+              "name": "test-go-linux (4)",
+              "sha256": "810e6a68e094a8c67e628adc02c896b35bd6b90169e2b8adab529779f3811758"
+            },
+            {
+              "id": 162229227457,
+              "name": "test-go-windows-arm (0)",
+              "sha256": "4af8440d6c9c6061732e10948fe88d40d2a028aa8f36d1b5ee6d17f3a72bfc52"
+            },
+            {
+              "id": 162229227455,
+              "name": "test-go-windows-arm (1)",
+              "sha256": "11c09dce2b179c7d174994f05d8e17fc75b430ead7ddeed21dbece1d9bc997cd"
+            },
+            {
+              "id": 162229227477,
+              "name": "test-go-windows-arm (2)",
+              "sha256": "af2ca7f6333a2679e023203ccfe35af6ff959c787eb86ce012e4e490a101ce18"
+            },
+            {
+              "id": 162229227421,
+              "name": "test-go-windows-arm (3)",
+              "sha256": "9b7d73e5b9249b6478403cf28c7c278b46fd6ffbe4f28899f30014858532ea1a"
+            },
+            {
+              "id": 162229211016,
+              "name": "test-go-windows-x64 (0)",
+              "sha256": "3f0b398ece42f67143dad52e3120cf36e08c55870b1cf6892a85065037db8905"
+            },
+            {
+              "id": 162229210971,
+              "name": "test-go-windows-x64 (1)",
+              "sha256": "785429cf6c9e4515e031a5d2904d66e5d0af9c1e24766acc8904fa5a0d9af203"
+            },
+            {
+              "id": 162229211017,
+              "name": "test-go-windows-x64 (2)",
+              "sha256": "1658460e99fa6be7a6de7ed625cc2481d96d8606379b835ccb97ef5d2591f040"
+            },
+            {
+              "id": 162229210989,
+              "name": "test-go-windows-x64 (3)",
+              "sha256": "dc200fcc1ecc882cedaa329e9089f24c2791b87dc460ea1d5e4952ae6654eebf"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "roots without a hint take the maximum complete PASS time of this run; a hint is raised to it when that is more than twice the hint and 2 s; hints of launcher tests that no longer exist are dropped; no other field changed",
+      "linux": {
+        "added": 126,
+        "raised": 9
+      },
+      "windows": {
+        "added": 12,
+        "raised": 2
+      },
+      "dropped": [],
+      "sources": [
+        {
+          "sha": "a14a393df5557d2ad7ad67c0a4440721c1cc5e7d",
+          "run": 52451164961,
+          "attempt": 1,
+          "logs": [
+            {
+              "id": 162257898775,
+              "name": "test-go-linux (0)",
+              "sha256": "d5e4c940a32920e2b2a7524e4113e2e5e66ac6395cb1f1b1e81f8f1ce1f06286"
+            },
+            {
+              "id": 162257898803,
+              "name": "test-go-linux (1)",
+              "sha256": "2af5985c820598b75e4c2edc934352f0f947f7966782d7ed801ae6c85d00d7cc"
+            },
+            {
+              "id": 162257898764,
+              "name": "test-go-linux (2)",
+              "sha256": "afb5c2d87a5df2c801701bd2441d44ad9a9a366fffd719c316500dff1568581c"
+            },
+            {
+              "id": 162257898765,
+              "name": "test-go-linux (3)",
+              "sha256": "38c3c20ecf5ac2fe5355f599f01638f1ce61e7a190db121df59a399fd1ac271f"
+            },
+            {
+              "id": 162257898792,
+              "name": "test-go-linux (4)",
+              "sha256": "defc62bebf50c8e3001f100b6cb7e8700ad7dab3000249ecb5cbf05b5b4ca712"
+            },
+            {
+              "id": 162257901746,
+              "name": "test-go-windows-arm (0)",
+              "sha256": "feab997295aca1f8bbc1848f95315d14bcf4b726e757ef5a1c6e6d973bb66766"
+            },
+            {
+              "id": 162257901785,
+              "name": "test-go-windows-arm (1)",
+              "sha256": "e917f43ee8b7084599d1bb337f0dd05878014680781fad5ece6297a5725c4dcb"
+            },
+            {
+              "id": 162257901791,
+              "name": "test-go-windows-arm (2)",
+              "sha256": "10c5d63e61e07efa561590ee0c89d15a235f7e536fe72c9951061871f982dc4d"
+            },
+            {
+              "id": 162257901807,
+              "name": "test-go-windows-arm (3)",
+              "sha256": "5eb535daeebe6a4f0a9e3a9502b8bb6d7a3e6a30af662e36878d04acdbdfb038"
+            },
+            {
+              "id": 162257799172,
+              "name": "test-go-windows-x64 (0)",
+              "sha256": "94827fbe5be90f429da3965a8984f2bb5ce6483be6077ff8f354b8135fc99b98"
+            },
+            {
+              "id": 162257799144,
+              "name": "test-go-windows-x64 (1)",
+              "sha256": "77fc72a60ee2365fa9a0340968536215e02bae9e0a9a2508550f298ce36d6a2b"
+            },
+            {
+              "id": 162257799279,
+              "name": "test-go-windows-x64 (2)",
+              "sha256": "0a67b796eda9d17ff79012c303da65f83a944b6b172dede100cffcd389954c15"
+            },
+            {
+              "id": 162257799189,
+              "name": "test-go-windows-x64 (3)",
+              "sha256": "c406eba3d12db346e5028157eed7a2e670e957216427f4d46cbd87cd44e72295"
             }
           ]
         }

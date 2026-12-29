@@ -107,7 +107,7 @@ const (
 	localMaxLog    = 500
 )
 
-const localUsage = "vecnet local enable|disable|status|sessions|send|reply|inbox|whoami|log|mcp; see vecnet help"
+const localUsage = "vecnet local enable|disable|status|sessions|send|reply|inbox|whoami|log|launch-token|mcp; see vecnet help"
 
 // cmdLocal runs the commands for messages between the sessions of this machine.
 // They use the local hub and no profile.
@@ -143,11 +143,25 @@ func (a *app) cmdLocal(args []string) error {
 	}
 	switch cmd {
 	case "enable":
-		o, err := parse(0, "enable [--claude-config-dir DIR]... [--auto-update] [--write]", map[string]flagKind{"claude-config-dir": multiFlag, "auto-update": boolFlag, "write": boolFlag})
+		o, err := parse(0, "enable [--claude-config-dir DIR]... [--auto-update] [--web [--hub URL --token -]] [--write]", map[string]flagKind{
+			"claude-config-dir": multiFlag,
+			"auto-update":       boolFlag,
+			"web":               boolFlag,
+			"hub":               strFlag,
+			"token":             strFlag,
+			"write":             boolFlag,
+		})
 		if err != nil {
 			return err
 		}
-		return a.localEnable(o.has("write"), o.has("auto-update"), o.all("claude-config-dir"))
+		web := localWebOptions{
+			enabled:  o.has("web"),
+			hasHub:   o.has("hub"),
+			hubURL:   o.str("hub"),
+			hasToken: o.has("token"),
+			tokenArg: o.str("token"),
+		}
+		return a.localEnable(o.has("write"), o.has("auto-update"), o.all("claude-config-dir"), web)
 	case "disable":
 		o, err := parse(0, "disable [--purge]", map[string]flagKind{"purge": boolFlag})
 		if err != nil {
@@ -214,6 +228,11 @@ func (a *app) cmdLocal(args []string) error {
 			return err
 		}
 		return a.localStatus()
+	case "launch-token":
+		if _, err := parse(0, "launch-token", nil); err != nil {
+			return err
+		}
+		return a.localLaunchTokenCmd()
 	case "mcp":
 		o, err := parse(0, "mcp --client claude|agy", map[string]flagKind{"client": strFlag})
 		if err != nil {
@@ -387,6 +406,22 @@ func (a *app) localWhoami() error {
 	return err
 }
 
+func (a *app) localLaunchTokenCmd() error {
+	var raw json.RawMessage
+	if err := a.localDo(a.ctx, http.MethodPost, "/v1/local/launch-token", struct{}{}, &raw); err != nil {
+		return err
+	}
+	var tok localapi.LaunchToken
+	if err := json.Unmarshal(raw, &tok); err != nil || !localapi.ValidLaunchToken(tok.Token) {
+		return &refusedError{msg: localapi.TextHubFailed}
+	}
+	if a.json {
+		return a.localJSON(raw)
+	}
+	_, err := fmt.Fprintln(a.stdout, tok.Token)
+	return err
+}
+
 // localStatus prints what the hub says about itself, and what enable installed.
 // The second part comes without a hub too. --json has only the first.
 func (a *app) localStatus() error {
@@ -442,6 +477,7 @@ func (a *app) localStatus() error {
 		{localapi.ClientClaude, st.Formats[localapi.ClientClaude]},
 		{localapi.ClientAgy, st.Formats[localapi.ClientAgy]},
 		{"updates", localUpdates(st.Version, st.Updates)},
+		{"web", localWebStatus(st.Web)},
 		{"config error", st.ConfigError},
 		{"storage error", st.StorageError},
 	} {

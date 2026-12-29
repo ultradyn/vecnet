@@ -209,6 +209,7 @@ func (e *LocalEnv) Proc(pid, ppid int, comm string, argv ...string) {
 	e.put(e.proc(pid, "cmdline"), strings.Join(argv, "\x00")+"\x00")
 	e.link(e.proc(pid, "fd/1"), "/dev/pts/1")
 	e.Exe(pid, "/usr/bin/"+comm)
+	e.Namespace(pid, 1)
 	e.procs[pid] = localProc{ppid: ppid, comm: comm, start: strconv.FormatInt(e.tick(), 10)}
 	e.family(pid, ppid)
 }
@@ -223,6 +224,22 @@ func (e *LocalEnv) Exe(pid int, path string) {
 func (e *LocalEnv) Environ(pid int, vars ...string) {
 	e.t.Helper()
 	e.put(e.proc(pid, "environ"), strings.Join(vars, "\x00")+"\x00")
+}
+
+// Namespace writes pid's status file with depth pids in NSpid (1 for the hub's
+// own process namespace).
+func (e *LocalEnv) Namespace(pid, depth int) {
+	e.t.Helper()
+	if depth < 1 {
+		e.t.Fatalf("testhub: namespace depth %d must be at least 1", depth)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "NSpid:\t%d", pid)
+	for i := 1; i < depth; i++ {
+		fmt.Fprintf(&b, "\t%d", i+1)
+	}
+	b.WriteByte('\n')
+	e.put(e.proc(pid, "status"), b.String())
 }
 
 // Kill ends a process. Its children go to process 1.
@@ -266,13 +283,17 @@ func (e *LocalEnv) family(pids ...int) {
 
 // ClaudeRow writes the row that Claude Code keeps for process pid, in
 // <home>/.claude/sessions: directory /work/row, version 2.1.357, title row-<pid>
-// and tmux pane %<pid>.
-func (e *LocalEnv) ClaudeRow(pid int, id, status string) {
+// and tmux pane %<pid>. When updated is given and non-zero, it sets statusUpdatedAt.
+func (e *LocalEnv) ClaudeRow(pid int, id, status string, updated ...time.Time) {
 	e.t.Helper()
-	row, err := json.Marshal(map[string]any{
+	fields := map[string]any{
 		"pid": pid, "sessionId": id, "procStart": e.procs[pid].start, "status": status, "cwd": "/work/row",
 		"version": "2.1.357", "name": fmt.Sprintf("row-%d", pid), "tmux": fmt.Sprintf("s:@0.%%%d", pid),
-	})
+	}
+	if len(updated) > 0 && !updated[0].IsZero() {
+		fields["statusUpdatedAt"] = updated[0].UnixMilli()
+	}
+	row, err := json.Marshal(fields)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -288,8 +309,9 @@ func (e *LocalEnv) AgyLock(pid int, conversationID string) {
 }
 
 // AgySummary writes a conversation's row in the database of agy in the test home,
-// in place of the one it had.
-func (e *LocalEnv) AgySummary(id, title, status string) {
+// in place of the one it had. When updated is given and non-zero, it sets
+// last_modified_time.
+func (e *LocalEnv) AgySummary(id, title, status string, updated ...time.Time) {
 	e.t.Helper()
 	dir := filepath.Join(e.Paths.Home, ".gemini/antigravity-cli")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -301,10 +323,15 @@ func (e *LocalEnv) AgySummary(id, title, status string) {
 	}
 	defer db.Close()
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text, title text NOT NULL DEFAULT "",
-		status text NOT NULL DEFAULT "", PRIMARY KEY (conversation_id))`); err != nil {
+		status text NOT NULL DEFAULT "", last_modified_time text NOT NULL DEFAULT "", PRIMARY KEY (conversation_id))`); err != nil {
 		e.t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT OR REPLACE INTO conversation_summaries(conversation_id, title, status) VALUES (?, ?, ?)`, id, title, status); err != nil {
+	var modified string
+	if len(updated) > 0 && !updated[0].IsZero() {
+		modified = updated[0].UTC().Format("2006-01-02 15:04:05.999999999Z07:00")
+	}
+	if _, err := db.Exec(`INSERT OR REPLACE INTO conversation_summaries(conversation_id, title, status, last_modified_time) VALUES (?, ?, ?, ?)`,
+		id, title, status, modified); err != nil {
 		e.t.Fatal(err)
 	}
 }

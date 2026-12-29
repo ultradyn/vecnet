@@ -68,6 +68,7 @@ jobs:
             cmd
             internal
             connectors
+            docs/connectors
             docs/protocol
             scripts/ci
             scripts/npm

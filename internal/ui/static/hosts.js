@@ -150,7 +150,7 @@ export function mount(root, ctx) {
       h('h2', { id: 'host-inv-title', text: 'Add host' }),
       h('p', { class: 'inv-warn', role: 'note', text: 'Shown once. Run it on the machine you want to list.' }),
       text,
-      h('p', { class: 'inv-meta' }, 'That machine needs a vecnet version that has ', h('code', { text: 'vecnet local enable --web' }), '. No released version has it yet.'),
+      h('p', { class: 'inv-meta', text: 'That machine needs Linux and vecnet 0.4.0 or later.' }),
       h('p', { class: 'inv-meta mono' }, 'expires ', h('time', { datetime: expires_at, title: expires_at, text: when(expires_at, store.hubNow()) })),
       h('div', { class: 'inv-acts' }, h('button', { type: 'button', class: 'btn', text: 'Done', onclick: () => close() }), copy),
       failed);

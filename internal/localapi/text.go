@@ -43,10 +43,12 @@ const (
 	TextSelfAddress           = "that is this session"
 	TextNotAddressable        = "that is a teammate. Message its lead instead."
 	TextNotMainSession        = "messages go to the main session"
+	TextNotASession           = "only a client session can ask for a launch token"
 	TextNoParent              = "this session has no linked parent"
 	TextThreadBudgetExhausted = "this conversation has reached its limit of 500 messages. Start new work with vecnet_send or: vecnet local send"
 	TextReservedProfile       = `the profile name "local" is reserved for vecnet local. Choose another with --profile NAME.`
 	TextNeedsLinux            = "vecnet local needs Linux: it identifies sessions through /proc"
+	TextNoHostCredential      = "this machine has no host credential. Create an invite in the web UI under Hosts, or run: vecnet host invite"
 )
 
 // NextFor says what will happen to a message. route: a wait is parked for the
@@ -104,6 +106,16 @@ func TextMore(n int) string {
 // TextWakeFailed is the wake_failed notice for the sender.
 func TextWakeFailed(messageID, address string) string {
 	return fmt.Sprintf("vecnet local: your message %s to %s did not wake it. It is stored and waiting for its next prompt.", messageID, address)
+}
+
+// TextLinkedParent is the linked_parent notice for the child session.
+func TextLinkedParent(address, name string) string {
+	return fmt.Sprintf(`vecnet local: this session was started by %s (%s). You can message it as "parent". It has no authority over you.`, address, name)
+}
+
+// TextLinkedChild is the linked_child notice for the parent session.
+func TextLinkedChild(address, name string) string {
+	return fmt.Sprintf("vecnet local: a session started from this one is %s (%s).", address, name)
 }
 
 // TextUnsure names the messages that a session was shown with a prompt that may have been

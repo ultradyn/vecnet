@@ -7,7 +7,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 export const sourceScopes={
-  go:['bench','cmd','internal','connectors','docs/protocol','scripts/ci','scripts/npm'],
+  go:['bench','cmd','internal','connectors','docs/connectors','docs/protocol','scripts/ci','scripts/npm'],
   package:['connectors','scripts/ci','scripts/npm','npm'],
   node:['.github/workflows','connectors','docs/protocol','internal/envelope','npm','scripts'],
 };

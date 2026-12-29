@@ -7,16 +7,21 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/XertroV/vecnet/internal/localapi"
 )
 
 const testBoot = "11111111-2222-3333-4444-555555555555"
@@ -357,6 +362,63 @@ func TestStdoutIsTerminal(t *testing.T) {
 	}
 }
 
+func TestNamespaces(t *testing.T) {
+	tree := fakeProc(t, 70, 1, "claude", "/x/claude", []string{"claude"})
+	if got := tree.Namespaces(70); got != 0 {
+		t.Errorf("no status file: %d, want 0", got)
+	}
+	if got := tree.Namespaces(71); got != 0 {
+		t.Errorf("no such process: %d, want 0", got)
+	}
+	put(t, tree.Root, "0/status", "Name:\tinit\nNSpid:\t1\n")
+	put(t, tree.Root, "-1/status", "Name:\tinit\nNSpid:\t1\n")
+	if got := tree.Namespaces(0); got != 0 {
+		t.Errorf("pid 0: %d, want 0", got)
+	}
+	if got := tree.Namespaces(-1); got != 0 {
+		t.Errorf("pid -1: %d, want 0", got)
+	}
+	const limit = 64 << 10 // of read
+	// The line starts in the first 64 KiB and is cut after the second of its three pids.
+	cut := strings.Repeat("x", limit-len("\nNSpid:\t70\t2")) + "\nNSpid:\t70\t2\t3\n"
+	for _, c := range []struct {
+		name, status string
+		want         int
+	}{
+		{"host namespace", "Name:\tclaude\nPid:\t70\nNStgid:\t70\nNSpid:\t70\nNSpgid:\t70\n", 1},
+		{"one nested namespace", "Name:\tclaude\nPid:\t70\nNStgid:\t70\t2\nNSpid:\t70\t2\nNSpgid:\t70\t2\n", 2},
+		{"two nested namespaces", "Name:\tclaude\nNSpid:\t70\t2\t1\n", 3},
+		{"a kernel without process namespaces", "Name:\tclaude\nPid:\t70\n", 1},
+		{"empty NSpid line", "Name:\tclaude\nNSpid:\n", 1},
+		{"empty status", "", 0},
+		{"very long, after the line", "NSpid:\t70\t2\n" + strings.Repeat("x", limit), 2},
+		{"very long, before the line", strings.Repeat("x", limit) + "\nNSpid:\t70\t2\n", 0},
+		{"cut in the line", cut, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			put(t, tree.Root, "70/status", c.status)
+			if got := tree.Namespaces(70); got != c.want {
+				t.Errorf("Namespaces = %d, want %d", got, c.want)
+			}
+		})
+	}
+	unreadable(t, tree, "70/status")
+	if got := tree.Namespaces(70); got != 0 {
+		t.Errorf("unreadable status: %d, want 0", got)
+	}
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := regexp.MustCompile(`(?m)^NSpid:(.*)$`).FindSubmatch(raw)
+	if line == nil {
+		t.Skip("this kernel has no process namespaces")
+	}
+	if got, want := System().Namespaces(os.Getpid()), len(strings.Fields(string(line[1]))); got != want {
+		t.Errorf("this process: %d, want %d", got, want)
+	}
+}
+
 func TestHasServer(t *testing.T) {
 	server := []string{"/opt/vecnet", "local", "mcp", "--client", "agy"}
 	// children writes the list of one thread; the first thread has the process's own id.
@@ -439,7 +501,9 @@ func TestHasServer(t *testing.T) {
 // A FIFO without a writer blocks an ordinary open for ever.
 func TestReadsNeverBlock(t *testing.T) {
 	tree := fakeProc(t, 100, 1, "claude", "/x/claude", []string{"claude"})
-	for _, name := range []string{"100/stat", "100/comm", "100/cmdline"} {
+	put(t, tree.Root, "100/status", "NSpid:\t100\t2\n")
+	put(t, tree.Root, "100/environ", "HOME=/h\x00")
+	for _, name := range []string{"100/stat", "100/comm", "100/cmdline", "100/status", "100/environ"} {
 		path := filepath.Join(tree.Root, name)
 		if err := os.Remove(path); err != nil {
 			t.Fatal(err)
@@ -452,12 +516,13 @@ func TestReadsNeverBlock(t *testing.T) {
 	go func() {
 		_, ok := tree.ID(100)
 		_, err := tree.Launch(100, "claude")
-		done <- fmt.Sprint(ok, tree.Parent(100), tree.Client(100), err != nil)
+		_, envOK := tree.Env(100, "HOME")
+		done <- fmt.Sprint(ok, tree.Parent(100), tree.Client(100), err != nil, tree.Namespaces(100), envOK)
 	}()
 	select {
 	case got := <-done:
-		if want := fmt.Sprint(false, 0, "", true); got != want {
-			t.Errorf("ID, Parent, Client, Launch: %s, want %s", got, want)
+		if want := fmt.Sprint(false, 0, "", true, 0, false); got != want {
+			t.Errorf("ID, Parent, Client, Launch, Namespaces, Env: %s, want %s", got, want)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("a read blocked on a FIFO")
@@ -480,6 +545,132 @@ func TestReadsAreLimited(t *testing.T) {
 	}
 	if n := after.TotalAlloc - before.TotalAlloc; n > 16<<20 {
 		t.Errorf("allocated %d MiB for a file of 256 MiB", n>>20)
+	}
+}
+
+func TestEnvReturnsOnlyNamedVariables(t *testing.T) {
+	tree := fakeProc(t, 42, 1, "claude", "/x/claude", []string{"claude"})
+	put(t, tree.Root, "42/environ", "HOME=/h\x00VECNET_LOCAL=0\x00API_TOKEN=x\x00VECNET_LOCAL=1\x00")
+	got, ok := tree.Env(42, "HOME", "VECNET_LOCAL", "CLAUDE_CONFIG_DIR")
+	if want := map[string]string{"HOME": "/h", "VECNET_LOCAL": "0"}; !ok || !maps.Equal(got, want) {
+		t.Fatalf("got %v (%v), want %v (true)", got, ok, want)
+	}
+	if _, ok := tree.Env(43, "HOME"); ok {
+		t.Fatal("a missing process must not look like an empty environment")
+	}
+	if _, ok := tree.Env(0, "HOME"); ok {
+		t.Fatal("pid 0 must not succeed")
+	}
+	if _, ok := tree.Env(-1, "HOME"); ok {
+		t.Fatal("negative pid must not succeed")
+	}
+
+	// Empty value first wins over a later non-empty entry, and values may contain '='.
+	put(t, tree.Root, "42/environ", "CLAUDE_CONFIG_DIR=\x00CLAUDE_CONFIG_DIR=/later\x00HOME=/a=b\x00MALFORMED\x00")
+	got, ok = tree.Env(42, "HOME", "CLAUDE_CONFIG_DIR")
+	if want := map[string]string{"HOME": "/a=b", "CLAUDE_CONFIG_DIR": ""}; !ok || !maps.Equal(got, want) {
+		t.Fatalf("duplicate empty / equals: got %v (%v), want %v", got, ok, want)
+	}
+
+	// An empty environ file is readable and returns an empty map.
+	put(t, tree.Root, "42/environ", "")
+	if got, ok := tree.Env(42, "HOME"); !ok || len(got) != 0 {
+		t.Fatalf("empty environ: got %v (%v), want empty true", got, ok)
+	}
+
+	// An environ longer than the 64 KiB read limit fails closed so VECNET_LOCAL=0 behind the limit is never missed.
+	put(t, tree.Root, "42/environ", "HOME=/h\x00PAD="+strings.Repeat("a", 64<<10)+"\x00VECNET_LOCAL=0\x00")
+	if got, ok := tree.Env(42, "HOME", "VECNET_LOCAL"); ok || got != nil {
+		t.Fatalf("over-limit environ: got %v (%v), want nil false", got, ok)
+	}
+
+	unreadable(t, tree, "42/environ")
+	if got, ok := tree.Env(42, "HOME"); ok || got != nil {
+		t.Fatalf("unreadable environ: got %v (%v), want nil false", got, ok)
+	}
+}
+
+func TestEnvChecksFileOwner(t *testing.T) {
+	tree := fakeProc(t, 42, 1, "agy", "/x/agy", []string{"agy"})
+	put(t, tree.Root, "42/environ", "HOME=/h\x00")
+	var st unix.Stat_t
+	if err := unix.Stat(filepath.Join(tree.Root, "42/environ"), &st); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate another OS user's process (e.g. a hub running as root reading a
+	// non-root user's environ) without needing root in tests.
+	var checked []uint32
+	other := tree
+	other.sameOwner = func(uid uint32) bool {
+		checked = append(checked, uid)
+		return uid != st.Uid
+	}
+	if got, ok := other.Env(42, "HOME"); ok || got != nil {
+		t.Fatalf("other user's environ: got %v (%v), want nil false", got, ok)
+	}
+	if !slices.Equal(checked, []uint32{st.Uid}) {
+		t.Fatalf("owner check saw uids %v, want [%d]", checked, st.Uid)
+	}
+
+	// Ownership is checked on the open file descriptor, not by re-opening the path.
+	same := tree
+	same.sameOwner = func(uid uint32) bool {
+		remove(t, tree, "42/environ")
+		return uid == st.Uid
+	}
+	got, ok := same.Env(42, "HOME")
+	if want := map[string]string{"HOME": "/h"}; !ok || !maps.Equal(got, want) {
+		t.Fatalf("open-fd owner check: got %v (%v), want %v (true)", got, ok, want)
+	}
+}
+
+func TestCandidates(t *testing.T) {
+	const v = "/x/claude/versions/2.1.357"
+	const vDoubleSlash = "/x/claude//versions/2.1.357"
+	tree := fakeProc(t, 1, 0, "systemd", "/sbin/init", []string{"init"})
+	addProc(t, tree, 101, 1, "claude", v, []string{"claude"})
+	addProc(t, tree, 102, 1, "2.1.357", v, []string{v, "--agent-id", "a"})
+	addProc(t, tree, 103, 1, "2.1.357", v, []string{"ugrep", "x"}) // Claude's executable, not Claude
+	addProc(t, tree, 104, 1, "agy", "/x/agy", []string{"agy"})
+	addProc(t, tree, 105, 1, "main", "/x/agy", []string{"agy"})
+	addProc(t, tree, 106, 1, "codex", "/x/codex", []string{"codex"})
+	addProc(t, tree, 107, 1, "pi", "/x/node", []string{"pi"})
+	addProc(t, tree, 108, 1, "bash", "/bin/bash", []string{"claude"})
+	addProc(t, tree, 109, 1, "2.1.357", vDoubleSlash, []string{"2.1.357"})
+	addProc(t, tree, 110, 1, "2.1.357", vDoubleSlash, []string{"ugrep", "x"})
+	put(t, tree.Root, "self/comm", "claude\n")
+	put(t, tree.Root, "0/comm", "claude\n")
+
+	got, err := tree.Candidates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.SortFunc(got, func(a, b Candidate) int { return a.PID - b.PID })
+	want := []Candidate{
+		{PID: 101, Client: localapi.ClientClaude},
+		{PID: 102, Client: localapi.ClientClaude},
+		{PID: 104, Client: localapi.ClientAgy},
+		{PID: 105, Client: localapi.ClientAgy},
+		{PID: 109, Client: localapi.ClientClaude},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Candidates = %+v, want %+v", got, want)
+	}
+	// Candidates must agree with Client on every process (including non-canonical paths).
+	gotByPID := map[int]string{}
+	for _, c := range got {
+		gotByPID[c.PID] = c.Client
+	}
+	for _, pid := range []int{1, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110} {
+		wantClient := filterCandidate(tree.Client(pid))
+		if gotByPID[pid] != wantClient {
+			t.Errorf("pid %d: Candidates=%q, Client=%q", pid, gotByPID[pid], wantClient)
+		}
+	}
+
+	if _, err := (Tree{Root: filepath.Join(t.TempDir(), "missing")}).Candidates(); err == nil {
+		t.Error("missing proc root returned nil error")
 	}
 }
 

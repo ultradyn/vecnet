@@ -110,7 +110,7 @@ The update also pauses the event subscriptions that an agent's old bearer made b
 
 **Hosts** (`#hosts`) shows the AI client sessions that run on your machines: one section per machine, with each session's client, name and title, state, directory, model and last activity. A session that another one started sits indented under it. The page follows changes by itself, and nothing on it acts on a machine or a session.
 
-**Add a machine.** Choose **Add host** on the page, or run `vecnet host invite [--ttl 24h] [--copy]`, and run the command it gives you on that machine. That machine needs a vecnet version that has `vecnet local enable --web`. No released version has it yet; without it the machine refuses the command and leaves the invite unused. The command holds a single-use invite and is shown once. It expires after 24 hours, or after `--ttl` (60 seconds to 7 days).
+**Add a machine.** Choose **Add host** on the page, or run `vecnet host invite [--ttl 24h] [--copy]`, and run the command it gives you on that machine. That machine needs Linux and vecnet 0.4.0 or later; an older version refuses the command and leaves the invite unused. The command holds a single-use invite and is shown once. It expires after 24 hours, or after `--ttl` (60 seconds to 7 days).
 
 **What a machine reports.** Its hostname, its vecnet version, and for each session the client, id, name, title, directory, model, state, last activity and the session that started it. It sends no message text, prompt, transcript, command line or environment, but a title can quote the conversation. A machine lists at most 200 sessions, the most recently active ones, and the page says when it left some out.
 

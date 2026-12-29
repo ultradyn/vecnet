@@ -179,6 +179,39 @@ func TestAgyStateLocked(t *testing.T) {
 	t.Errorf("an answer took %s, want less than 200ms", took)
 }
 
+func TestAgyUpdatedFormats(t *testing.T) {
+	const tableWithTime = `CREATE TABLE conversation_summaries (conversation_id text, title text NOT NULL DEFAULT "",
+		status text NOT NULL DEFAULT "", last_modified_time text, PRIMARY KEY (conversation_id))`
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want time.Time
+	}{
+		{"utc offset", "'2026-12-24 10:00:00+00:00'", time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)},
+		{"fractional non-utc", "'2026-12-24 20:00:00.123456789+10:00'", time.Date(2026, 12, 24, 10, 0, 0, 123456789, time.UTC)},
+		{"z suffix", "'2026-12-24 10:00:00Z'", time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)},
+		{"empty", "''", time.Time{}},
+		{"null", "NULL", time.Time{}},
+		{"unparseable", "'not-a-time'", time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			insert := `INSERT INTO conversation_summaries VALUES ('` + conversation + `', 'a title', 'CASCADE_RUN_STATUS_IDLE', ` + tc.raw + `)`
+			dir, _ := summaries(t, tableWithTime, insert)
+			got, err := read(t, dir)
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			if tc.want.IsZero() {
+				if !got.Updated.IsZero() {
+					t.Errorf("Updated = %v, want zero", got.Updated)
+				}
+			} else if !got.Updated.Equal(tc.want) || got.Updated.Location() != time.UTC {
+				t.Errorf("Updated = %v, want %v UTC", got.Updated, tc.want)
+			}
+		})
+	}
+}
+
 func TestAgyStateNames(t *testing.T) {
 	for status, want := range map[string]localapi.State{
 		"CASCADE_RUN_STATUS_RUNNING": localapi.StateWorking, "CASCADE_RUN_STATUS_IDLE": localapi.StateIdle,

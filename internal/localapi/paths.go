@@ -2,6 +2,7 @@ package localapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -70,6 +71,30 @@ func (p Paths) ReadUpdate() (f UpdateFile, err error) {
 	}
 	if err != nil {
 		return UpdateFile{}, err
+	}
+	return f, nil
+}
+
+// HostFile is host.json: the main hub that lists this machine, and the credential
+// for it, which can only post this machine's own report.
+type HostFile struct {
+	HubURL string `json:"hub_url"`
+	HostID string `json:"host_id"`
+	Secret string `json:"secret"`
+}
+
+// ErrHostFile is a host.json that is not one. It quotes nothing of the file, which
+// holds a secret.
+var ErrHostFile = errors.New("host.json is damaged or incomplete")
+
+// ReadHost reads host.json. A missing file is os.ErrNotExist.
+func (p Paths) ReadHost() (f HostFile, err error) {
+	raw, err := os.ReadFile(p.Host)
+	if err != nil {
+		return HostFile{}, err
+	}
+	if json.Unmarshal(raw, &f) != nil || f.HubURL == "" || f.HostID == "" || f.Secret == "" {
+		return HostFile{}, ErrHostFile
 	}
 	return f, nil
 }
