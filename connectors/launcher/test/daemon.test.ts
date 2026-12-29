@@ -2648,6 +2648,11 @@ for (const ended of ['settled', 'deadline'] as const) for (const awayMs of [600,
     assert.deepEqual([s.result(), s.open(), s.landed()], sent === 'a cancel' ? [[['cancelled', undefined, undefined]], 0, false] : [[['succeeded', ended, true]], 0, true]);
     if (sent !== 'nothing') { await until(() => finals(h, d).length > 0, 'the receipt'); assert.deepEqual(finals(h, d), [sent === 'a cancel' ? 'processed undefined' : 'failed session_ended']); }
   });
+test('a stored end of a session that cannot come back goes on without a note that asks for a cancel when the hub was away for more than 5 minutes', async t => {
+  const s = await endStored(t, 'settled'), { h, thread } = s; await h.restart({ awayMs: 400_000 });
+  for (let ms = 0; ms < 400_000; ms += 10_000) await tick(h, 10_000, 5); assert.deepEqual([s.result(), h.replies(thread).map(r => r.content.text)], [[], []]);
+  await tick(h, 15_000); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 30_000); assert.deepEqual([s.result(), s.open(), h.replies(thread).length], [[['succeeded', 'settled', true]], 0, 0]);
+});
 test('a stored end of a session that cannot come back waits until the last call before the deadline when the hub does not come back', async t => {
   const s = await endStored(t, 'settled'), { h } = s; await h.restart({ awayMs: 30 * DAY }); const left = () => s.deadlineAt - h.clock.now();
   while (left() > 16_000) await tick(h, Math.min(left() - 16_000, left() > 3_600_000 ? 600_000 : 30_000), 3);

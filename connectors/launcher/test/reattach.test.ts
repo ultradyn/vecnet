@@ -327,6 +327,16 @@ for (const says of ['nothing', 'that it is gone'] as const) test(`an end that is
   if (says === 'nothing') { resumes = true; assert.equal(await next(),'unreachable'); resumes = false; } // One that resumes waits for its backend anyway.
   read = true; assert.equal(await next(),says === 'nothing' ? 'kept' : 'live');
 });
+for (const [what,stored,resumes,note] of [['no end is stored',false,false,/cancel it to end it now/],['an end is stored and its backend can resume',true,true,/will be reattached/],['an end is stored that goes on by itself',true,false,undefined],
+  ['an end is stored behind a failed launch',true,false,/cancel it to end it now/],['an end is stored for a job that was not started',true,false,/will be started/]] as const)
+  test(`the requester ${note ? 'gets a note' : 'gets no note'} after 5 minutes without the session when ${what}`, async t => {
+    const {deps,ledger,clock,job,backend} = setup(t), started = !what.endsWith('not started'); if (started) await startLaunch(job(),deps); else deps.unanswered = () => true;
+    backend.reattach = async () => { throw new Error('outcome unknown'); }; deps.resumes = () => resumes; deps.hubRead = () => false; if (what.endsWith('failed launch')) ledger.kv('launch-failure').set('job_one',JSON.stringify({reason:'broken'}));
+    if (stored) ledger.kv('lane:job_one').set('ending',JSON.stringify({mode:'requested',ended:'settled',extra:{}}));
+    const notes = () => ledger.pendingOutbox(100,clock.now()).filter(r => r.key.includes('.unreachable.')).map(r => (r.payload as SendRequest).content.text!);
+    await reattachAll(deps); for (let ms = 0; ms < 270000; ms += 30000) { clock.advance(30000); await retryPending(deps); } assert.deepEqual(notes(),[]);
+    for (let n = 0; n < 4; n++) { clock.advance(30000); await retryPending(deps); } assert.equal(notes().length,note ? 1 : 0); if (note) assert.match(notes()[0],note);
+  });
 test('a session that is gone ends its job at once when no end is stored, also before the launcher has read what waited at the hub', async t => {
   const {deps,job,backend} = setup(t); await startLaunch(job(),deps); backend.reattach = async () => ({found:'none'}); deps.resumes = () => false; deps.hubRead = () => false;
   assert.equal((await reattachAll(deps))[0].outcome,'lost'); assert.equal(job().terminal,'failed');
