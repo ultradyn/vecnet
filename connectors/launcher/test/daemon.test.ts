@@ -2649,8 +2649,21 @@ for (const ended of ['settled', 'deadline'] as const) for (const awayMs of [600,
     if (sent !== 'nothing') { await until(() => finals(h, d).length > 0, 'the receipt'); assert.deepEqual(finals(h, d), [sent === 'a cancel' ? 'processed undefined' : 'failed session_ended']); }
   });
 test('a stored end of a session that cannot come back waits until the last call before the deadline when the hub does not come back', async t => {
-  const s = await endStored(t, 'settled'), { h, jobId } = s; await h.restart({ awayMs: 30 * DAY }); await untilDeadline(h, jobId, () => s.result().length > 0);
-  await until(() => s.result().length > 0, 'the end of the job'); assert.ok(h.clock.now() < s.deadlineAt); assert.deepEqual([s.result(), s.open(), s.landed()], [[['failed', 'outcome_unknown', undefined]], 0, false]);
+  const s = await endStored(t, 'settled'), { h } = s; await h.restart({ awayMs: 30 * DAY }); const left = () => s.deadlineAt - h.clock.now();
+  while (left() > 16_000) await tick(h, Math.min(left() - 16_000, left() > 3_600_000 ? 600_000 : 30_000), 3);
+  await settle(); assert.deepEqual([s.result(), s.open()], [[], 1]); await tick(h, 1000); await until(() => s.result().length > 0, 'the end of the job'); assert.deepEqual([s.result(), s.open(), s.landed()], [[['failed', 'outcome_unknown', undefined]], 0, false]);
+});
+test('a job whose stored end goes on in a push that outlasts the deadline margin ends with that push, not as unknown', async t => {
+  const s = await endStored(t, 'deadline'), { h } = s, inside = join(s.bare, 'inside'), go = join(s.bare, 'go'); t.after(() => { try { writeFileSync(go, ''); } catch { /* It is removed already. */ } });
+  writeFileSync(join(s.bare, 'hooks', 'pre-receive'), `#!/bin/sh\ntouch '${inside}'\ni=0; while [ ! -e '${go}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n`, { mode: 0o755 });
+  await h.restart(); await tick(h, 15_000); await until(() => existsSync(inside), 'the push', GIT_MS);
+  for (let ms = 0; ms < 180_000; ms += 10_000) { await tick(h, 10_000, 5); assert.deepEqual([s.result(), s.open()], [[], 1]); }
+  writeFileSync(go, ''); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); assert.ok(h.clock.now() < s.deadlineAt); assert.deepEqual([s.result(), s.landed()], [[['succeeded', 'deadline', true]], true]);
+});
+for (const left of [240, 100, 60]) for (const mark of ['no mark', 'a mark from an earlier start'] as const) test(`a stored settle ends its job as settled when the next launcher starts ${left} s before the deadline with ${mark}`, async t => {
+  const s = await endStored(t, 'settled'), { h, jobId } = s, since = h.clock.now(); h.clock.advance(s.deadlineAt - since - left * 1000);
+  if (mark !== 'no mark') h.inspect(l => { l.updateJob(jobId, { reattachPending: true }); l.kv('reattach').set(jobId, JSON.stringify({ since, nextAt: 0, noted: true })); });
+  await h.restart(); await settle(); await tick(h, 15_000); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 1000); assert.deepEqual([s.result(), s.open()], [[['succeeded', 'settled', true]], 0]);
 });
 test('a job whose branch is gone is not reported as pushed because the origin has the head that the backend names', async t => {
   assert.deepEqual(await pushRefused(t, 'an older commit', 'an older commit', false, true), ['succeeded', false]);

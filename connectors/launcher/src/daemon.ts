@@ -35,7 +35,7 @@ import { redactingLog } from './redact.ts';
 import { createRestartFiles, STATUS_EVERY_MS } from './restart-files.ts';
 import { userHome } from '../../hub-client/src/platform.ts';
 import { localPlatform, readPrivateFile } from './private-files.ts';
-import { createLane, hasCancelFor } from './session.ts';
+import { createLane, hasCancelFor, storedEnd } from './session.ts';
 import type { SessionLane } from './session.ts';
 import { sweep } from './sweep.ts';
 import { createUploadGate } from './uploads.ts';
@@ -550,6 +550,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     function endUnattached(): void {
       for (const job of ledger.openJobs()) {
         if (!unattachedOver(job, launchDeps, pass)) continue;
+        // Its lane goes on with that end, and a push can have begun. The last call ends the job when nothing comes of it.
+        if (endsWithLauncher(job.backend) && lastCalls.has(job.jobId) && storedEnd(ledger, job.jobId)) continue;
         log.warn('unattached job ended at its deadline', { jobId: job.jobId, backend: job.backend });
         if (hasCancelFor(ledger, job)) ledger.tx(() => {
           if (job.state === 'accepted' && job.sessionRef === null) clearPending(job.jobId, launchDeps);
