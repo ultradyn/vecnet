@@ -445,6 +445,13 @@ each whole attempt is not possible here. Most downloads run in jobs without a
 checkout, so none of our scripts is there yet, GitHub gives the artifact token to
 actions but not to commands, and step limits are whole minutes.
 
+`actions/checkout` stalls too: its `git fetch` hung until the 60s limit in runs
+52436653129 (attempt 2) and 52438819322 (attempt 1). The action tries a failed fetch
+again after 10 to 20s, but Git waits for a silent server for good. The checkout steps
+of `release.yml` and `release-budget.yml` therefore set `GIT_HTTP_LOW_SPEED_LIMIT` and
+`GIT_HTTP_LOW_SPEED_TIME`: below 1,000 bytes a second for 10s Git gives up, and one
+retry fits in the step.
+
 `budget.mjs 53000 command [args...]` owns the complete command, not one child
 at a time. Linux uses a kernel child-subreaper: adopted descendants are killed
 and reaped on early success/failure, deadline or cancellation. Windows creates

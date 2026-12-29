@@ -652,6 +652,19 @@ test('the Go cache workflow has only the keys listed here',()=>{
  ]);
 });
 
+test('a checkout with a limit of one minute gives up on a stalled download in time for its own retry',()=>{
+ for(const name of ['release.yml','release-budget.yml']){
+  const steps=workflowText(name).split(/^ {6}- /m).filter(step=>/^(?:name: .+\n {8})?uses: actions\/checkout@/.test(step));
+  assert.ok(steps.length,name);
+  for(const step of steps){
+   assert.equal(field(step,'timeout-minutes'),'1');
+   // The action waits up to 20s before it tries again.
+   assert.equal(field(step,'GIT_HTTP_LOW_SPEED_LIMIT'),"'1000'");
+   assert.equal(field(step,'GIT_HTTP_LOW_SPEED_TIME'),"'10'");
+  }
+ }
+});
+
 test('the Go cache workflow uses only the default branch source and holds no secret',()=>{
  const {text,steps}=saver();
  assert.deepEqual([...text.matchAll(/^ *permissions:.*\n((?: +.+\n)*)/gm)].map(m=>m[0]),['permissions:\n  contents: read\n']);
