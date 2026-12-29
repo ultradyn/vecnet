@@ -769,10 +769,10 @@ test('an orderly stop leaves the messages that wait for the peers to the next la
 test('more messages than one look at the queue takes, all waiting for the peers, do not hold up another job', async t => {
   const h = await harness(t), a = await launched(h), d = launch(h.clock.now()), id = 'job_01JD3Q5H2A4C6E8G0J2M4N6P2B'; d.delivery_id = 'dly_01JD3Q5H2A4C6E8G0J2M4N6P2B'; Object.assign(d.message, { message_id: 'msg_01JD3Q5H2A4C6E8G0J2M4N6P2B', thread_id: 'thr_01JD3Q5H2A4C6E8G0J2M4N6P2B' }); d.message.metadata['vecnet.job_id'] = id;
   await h.push('delivery', d); await until(() => h.statuses(id).some(s => s.state === 'running'), 'the second job'); h.daemon.crash();
+  const extend = message(d.message.thread_id, REQUESTER, 'extend'); extend.message.metadata = { 'launch.control': 'extend' }; // A cancel would not show it: the job looks for that by itself.
   h.inspect(l => l.tx(() => { for (let n = 0; n < 1001; n++) { const x = message(a.thread, STRANGER, `m${n}`); l.admit({ cursor: `e1.${1000 + n}`, deliveryId: x.delivery_id, messageId: x.message.message_id, threadId: a.thread, sender: STRANGER, delivery: x, receivedAt: h.clock.now() }); }
-    const cancel = message(d.message.thread_id, REQUESTER, 'cancelled'); cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: id, sequence: 1, state: 'cancelled' };
-    l.admit({ cursor: 'e1.2001', deliveryId: cancel.delivery_id, messageId: cancel.message.message_id, threadId: d.message.thread_id, sender: REQUESTER, delivery: cancel, receivedAt: h.clock.now() }); }));
-  for (let n = 0; n < 200; n++) h.hub.failNext('/v1/peers', 503); await h.restart(); await until(() => h.statuses(id).some(s => s.state === 'cancelled'), 'the cancel'); assert.equal(h.inspect(l => l.queued(5000).length), 1001);
+    l.admit({ cursor: 'e1.2001', deliveryId: extend.delivery_id, messageId: extend.message.message_id, threadId: d.message.thread_id, sender: REQUESTER, delivery: extend, receivedAt: h.clock.now() }); }));
+  for (let n = 0; n < 200; n++) h.hub.failNext('/v1/peers', 503); await h.restart(); await until(() => h.receipts().some(r => r.delivery_id === extend.delivery_id && r.state === 'processed'), 'the extend, without the clock moving'); assert.equal(h.inspect(l => l.queued(5000).length), 1001);
 });
 test('a message that waits for the peers goes on as soon as they are read for another reason, without the clock moving', async t => {
   const s = await unreadDirectory(t, 1), d = s.from(OPERATOR, 'go on'); await s.send(d); assert.equal(s.reached(d), false);
