@@ -14,7 +14,7 @@ import type { ParentBridge } from './parent-bridge.ts';
 import { accountKeyFor, gateLaunch, policyKeyFor } from './policy.ts';
 import type { GateResult } from './policy.ts';
 import { cancelsJob, relayDecision } from './relay.ts';
-import { storedCancel } from './session.ts';
+import { settleStands, storedCancel } from './session.ts';
 import type { SessionLane } from './session.ts';
 
 export interface DispatchDeps {
@@ -273,6 +273,8 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
           const cancelled = cancels(row);
           // A cancel that was not stored is not kept: its sender is told, and nothing acts on it later.
           if (cancelled && (cancelled.state === 'ended' || storedCancel(ledger, cancelled.jobId))) { finish(row, 'processed'); return; }
+          const job = ledger.jobByThread(row.threadId);
+          if (job && settleStands(ledger, job.jobId, row.deliveryId)) { done(row); return; }
           receipt(row.deliveryId, 'failed', code);
           ledger.finishIngress(row.deliveryId, 'failed', code);
         });
