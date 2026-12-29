@@ -1353,9 +1353,9 @@ function failNth(nth: number, from: RegExp) {
   };
   return { hit: () => left === 0, end() { Object.assign(proto, own); } };
 }
-test('one failed ledger call anywhere in the start of a job: it is started once and its result is posted once, or it fails and says so', { timeout: 120_000 }, async t => {
-  let nth = 1, failed = 0;
-  for (; ; nth++) {
+for (const first of [1, 2, 3]) test(`one failed ledger call anywhere in the start of a job: it is started once and its result is posted once, or it fails and says so (every third call from ${first})`, { timeout: 120_000 }, async t => {
+  let nth = first, failed = 0;
+  for (; ; nth += 3) {
     const h = await harness(t), d = launch(h.clock.now()), jobId = d.message.metadata['vecnet.job_id'] as string, thread = d.message.thread_id, fault = failNth(nth, /startJob|startAgain|startLaunch/);
     t.after(() => fault.end()); await h.push('delivery', d);
     try { await until(() => { h.clock.advance(1000); return h.statuses(jobId).length > 1; }, `the start with statement ${nth} failed`); } finally { fault.end(); }
@@ -1369,7 +1369,7 @@ test('one failed ledger call anywhere in the start of a job: it is started once 
     await until(() => finals(h, d).length === 1, 'the receipt'); assert.equal(finals(h, d)[0], h.launches() ? 'processed undefined' : 'failed session_ended'); await h.daemon.stop();
     if (!fault.hit()) break;
   }
-  assert.ok(nth > 10, `${nth} places`); assert.ok(failed <= 2, `${failed} failed`); // The branch is read and written before the backend is asked.
+  assert.ok(nth > 10, `${nth} places`); assert.ok(failed <= 1, `${failed} failed`); // The branch is read and written before the backend is asked: two calls in a row.
 });
 /** A job whose turn has ended while the launcher was down, and whose backend cannot be asked for its session until `back()`. */
 async function sessionAway(t: TestContext, caps: Partial<BackendCapabilities> = {}) {
@@ -2843,12 +2843,14 @@ test('a stored end that cannot be read does not keep the launcher from starting 
   const start = h.restart({ backends: new Map([['fake', b], ['other', other]]) }); await until(() => asked, 'the check'); await settle(5); h.clock.advance(10_000); await start;
   assert.deepEqual(h.inspect(l => [l.job(jobId)!.state, l.job(jobId)!.reattachPending]), ['running', true]);
 });
+/** The next launcher starts 40 minutes before the deadline of this job, so that a test need not go through the whole day. */
+const nearDeadline = (h: Harness, jobId: string) => h.clock.advance(h.inspect(l => l.job(jobId)!.deadlineAt) - h.clock.now() - 40 * 60_000);
 for (const resumes of [true, false]) for (const late of [false, true]) for (const then of ['a cancel', 'a settle', 'its deadline'] as const)
   test(`a job whose stored end cannot be read ends by ${then} behind a restart, and the job beside it goes on: its backend ${resumes ? 'gives the session back' : 'cannot resume'}${late ? ' and answers its first check late' : ''}`, async t => {
     const h = await harness(t, { backend: createFakeBackend({ clock: fakeClock(T0), caps: { resume: resumes ? 'transcript' : 'none' } }) }), { jobId, thread } = await launched(h), other = launch(h.clock.now()), id = 'job_01JD3Q5H2A4C6E8G0J2M4N6P9Z';
     Object.assign(other.message.metadata, { 'vecnet.job_id': id }); Object.assign(other.message, { thread_id: 'thr_01JD3Q5H2A4C6E8G0J2M4N6P9Z', message_id: 'msg_01JD3Q5H2A4C6E8G0J2M4N6P9Z' }); other.delivery_id = 'dly_01JD3Q5H2A4C6E8G0J2M4N6P9Z';
     await h.push('delivery', other); await until(() => h.statuses(id).some(x => x.state === 'running'), 'the other job'); h.daemon.crash();
-    h.inspect(l => { l.updateJob(jobId, { state: 'settling' }); l.kv(`lane:${jobId}`).set('ending', '{"mode":"requ'); });
+    h.inspect(l => { l.updateJob(jobId, { state: 'settling' }); l.kv(`lane:${jobId}`).set('ending', '{"mode":"requ'); }); if (then === 'its deadline') nearDeadline(h, jobId);
     if (!resumes) h.backend.reattach = async () => { throw new Error('acp_reconnect_outcome_unknown'); };
     const health = h.backend.health.bind(h.backend); let asked = false, letGo!: () => void; const hold = new Promise<void>(r => { letGo = r; }); t.after(() => letGo());
     if (late) { h.backend.health = async () => { asked = true; await hold; return health(); }; const start = h.restart(); await until(() => asked, 'the check'); await settle(5); h.clock.advance(10_000); await start; letGo(); } else await h.restart();
@@ -2870,7 +2872,7 @@ for (const resumes of [true, false]) for (const state of ['running', 'settling',
       if (kept === 'a cancel') lane.set('cancel', REQUESTER);
     });
     if (kept === 'a settle') { admit(h, d); h.inspect(l => { l.kv(`lane:${jobId}`).set(`control:${d.delivery_id}`, JSON.stringify({ command: 'settle', state: 'claimed', turnSeq: 0 })); l.finishIngress(d.delivery_id, 'done'); }); }
-    if (!resumes) h.backend.reattach = async () => { throw new Error('acp_reconnect_outcome_unknown'); };
+    if (!resumes) h.backend.reattach = async () => { throw new Error('acp_reconnect_outcome_unknown'); }; if (kept === 'nothing') nearDeadline(h, jobId);
     await h.restart(); await tick(h, 16_000, 50); for (let n = 0; n < 20 && !ends(h, jobId).length; n++) await tick(h, 30_000, 5);
     if (kept === 'nothing') await untilDeadline(h, jobId, () => ends(h, jobId).length > 0);
     await until(() => ends(h, jobId).length > 0, 'the end of the job'); await tick(h, 30_000); assert.deepEqual([ends(h, jobId).length, h.inspect(l => l.counts().open)], [1, 0]);
