@@ -91,8 +91,9 @@ export function storedEnd(ledger: Pick<Ledger, 'kv'>, jobId: string): 'begun' | 
 export function settleStands(ledger: Pick<Ledger, 'kv'>, jobId: string, deliveryId: string): boolean {
   const saved = laneStore(ledger, jobId).get(`control:${deliveryId}`);
   if (saved === undefined) return false;
-  const { command, state } = JSON.parse(saved) as ControlDecision;
-  return command === 'settle' && state === 'claimed' && (storedCancel(ledger, jobId) || storedEnd(ledger, jobId) !== undefined);
+  const { command, state } = JSON.parse(saved) as ControlDecision, raw = laneStore(ledger, jobId).get('ending'), e = raw === undefined ? undefined : JSON.parse(raw) as Ending;
+  // An idle end can still give way to its wrap-up turn, and the session then goes on.
+  return command === 'settle' && state === 'claimed' && (storedCancel(ledger, jobId) || !!e && (e.ended !== 'idle_wrapup' || e.result !== undefined));
 }
 /** Plugins report an approval that only their own UI can answer as this progress summary. */
 export const APPROVAL_WAIT = /^waiting for (?:approval|permission) in \S/i;

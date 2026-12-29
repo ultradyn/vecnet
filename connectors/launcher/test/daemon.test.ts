@@ -2782,6 +2782,18 @@ for (const [how, times, result] of [['as asked', 1, ['succeeded', 'settled', tru
     await until(() => s.result().length > 0 && finals(h, s.settled).length > 0, 'the end of the job and the receipt', GIT_MS); for (let n = 0; n < 4; n++) await tick(h, 30_000, 5);
     assert.deepEqual([s.result(), s.open(), finals(h, s.settled), h.inspect(l => l.isQueued(id))], [[result], 0, ['processed undefined'], false]);
   });
+test('a settle that a failed read keeps from replacing a stored idle end is answered as failed at once, because that end can give way to its wrap-up turn', async t => {
+  const h = await harness(t), { backend } = h, { jobId, thread } = await launched(h, { idle: { wrapup_turn: true } }), d = control(thread, jobId, 'settle'), more = message(thread, REQUESTER, 'one more thing'); more.message.priority = 'wake_idle'; // A turn of its own.
+  backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply'); await settle(50); h.daemon.crash();
+  h.inspect(l => l.kv(`lane:${jobId}`).set('ending', JSON.stringify({ mode: 'wrapup', ended: 'idle_wrapup', extra: { quiescence: 'proven' } })));
+  const again = backend.reattach.bind(backend); let away = true, heal: (() => void) | undefined; backend.reattach = async (...a) => { if (away) throw new Error('away'); return again(...a); }; await h.restart(); await settle(100);
+  // The read right behind the write that takes the settle on.
+  t.after(gateWrites((run, sql, args) => { const r = run(); if (!heal && /INTO kv/.test(sql) && args.includes(`control:${d.delivery_id}`)) heal = failReads(/^SELECT data FROM jobs/, 1); return r; }));
+  await h.push('delivery', d); await until(() => finals(h, d).length > 0, 'the receipt'); heal!(); assert.deepEqual(finals(h, d), ['failed internal_error']);
+  away = false; for (let n = 0; n < 60 && !backend.sessions()[0].sent.length; n++) await tick(h, 1000, 10); assert.equal(backend.sessions()[0].sent.length, 1, 'the wrap-up turn');
+  await h.push('delivery', more); await settle(50); backend.finishTurn(jobId, 'wrapped up'); await until(() => backend.sessions()[0].sent.length === 2, 'the message'); backend.finishTurn(jobId, 'done'); await until(() => h.replies(thread).length === 3, 'the replies');
+  await h.restart(); for (let n = 0; n < 6; n++) await tick(h, 10_000, 20); assert.deepEqual([ends(h, jobId), h.inspect(l => l.counts().open), finals(h, d)], [[], 1, ['failed internal_error']]); // The session goes on, and nothing takes the refused settle up again.
+});
 for (const [who, answer] of [['somebody who may not send it', 'processed not_relayed'], ['the requester, and the ledger did not take it on', 'failed internal_error']] as const) test(`a settle that does nothing to a stored end is answered at once also when a write about it fails: it is from ${who}`, async t => {
   const s = await endLeft(t, WAYS[0]), { h, thread, jobId } = s, d = control(thread, jobId, 'settle'), stranger = answer.endsWith('relayed'); if (stranger) d.message.sender = STRANGER;
   const left = refuse(t, 1, stranger ? marksDone(d.delivery_id) : (sql, args) => /INTO kv/.test(sql) && args.includes(`control:${d.delivery_id}`)); await s.start(); await h.push('delivery', d);
