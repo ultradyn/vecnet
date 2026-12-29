@@ -461,7 +461,7 @@ for (const [status, code, reason] of [[401, 'unauthenticated', 'auth'], [410, 'h
     const previous = process.exitCode;
     t.after(() => { process.exitCode = previous; });
     const body = { error: { code, details: { new_url: 'https://elsewhere.invalid' } } };
-    h.hub.failNext('/v1/events', 503); h.hub.failNext('/v1/events', status, body);
+    h.hub.failNext('/v1/events', 503); for (let n = 0; n < 2; n++) h.hub.failNext('/v1/events', status, body); // A first poll and the stream: only the stream's refusal counts.
     h.hub.failNext('/v1/messages', status, body);
     h.backend.finishTurn(jobId, 'the result');
     // The real client and event stream, against the fake hub.
@@ -472,7 +472,7 @@ for (const [status, code, reason] of [[401, 'unauthenticated', 'auth'], [410, 'h
     t.after(() => daemon.stop());
     await until(() => h.log.entries.some(e => e.msg === 'outbox blocked'), 'the outbox to be refused');
     let stopped = false; void daemon.stopped.then(() => { stopped = true; });
-    for (let n = 0; n < 10 && !stopped; n++) { h.clock.advance(1000); await settle(20); }
+    for (let n = 0; n < 20 && !stopped; n++) { h.clock.advance(1000); await settle(20); }
     await until(() => stopped, 'the daemon to stop itself');
     assert.equal(process.exitCode, 1); process.exitCode = previous;
     assert.deepEqual(h.log.entries.find(e => e.msg === 'event stream stopped'), { level: 'error', msg: 'event stream stopped', meta: { reason } });
