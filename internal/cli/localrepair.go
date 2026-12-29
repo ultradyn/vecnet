@@ -1047,10 +1047,16 @@ func (a *app) claimLocalLaunchers(root string, completed map[string]localArtifac
 	})
 }
 
+// localRepairWait is how long repair --background --wait waits for another repair.
+const localRepairWait = time.Minute
+
 func (a *app) cmdLocalRepair(args []string) error {
-	o, err := parseFlags("repair", args, map[string]flagKind{"background": boolFlag, "status": boolFlag, "yes": boolFlag})
+	o, err := parseFlags("repair", args, map[string]flagKind{"background": boolFlag, "status": boolFlag, "wait": boolFlag, "yes": boolFlag})
 	if err != nil {
 		return err
+	}
+	if o.has("wait") && !o.has("background") {
+		return usageErr("repair: --wait needs --background")
 	}
 	if len(o.pos) > 0 {
 		return usageErr("repair: unexpected arguments")
@@ -1092,7 +1098,8 @@ func (a *app) cmdLocalRepair(args []string) error {
 		a.printLocalRepair(report)
 		return nil
 	}
-	// Background workers never queue behind an in-flight repair. All work has
+	// Background workers never queue behind an in-flight repair, except with
+	// --wait: the local hub has to know whether its repair was done. All work has
 	// a bounded lifetime; unresolved stages remain durable for subsequent use.
 	worker := *a
 	if o.has("background") {
@@ -1103,12 +1110,19 @@ func (a *app) cmdLocalRepair(args []string) error {
 	lockCtx := worker.ctx
 	var cancelLock context.CancelFunc
 	if o.has("background") {
-		lockCtx, cancelLock = context.WithTimeout(lockCtx, localScheduleBudget())
+		budget := localScheduleBudget()
+		if o.has("wait") {
+			budget = localRepairWait
+		}
+		lockCtx, cancelLock = context.WithTimeout(lockCtx, budget)
 		defer cancelLock()
 	}
 	unlock, err := worker.lockLocalState(lockCtx, "repair")
 	if err != nil {
 		if o.has("background") && errors.Is(err, context.DeadlineExceeded) {
+			if o.has("wait") {
+				return &refusedError{msg: "another repair is still running"}
+			}
 			return nil
 		}
 		return err

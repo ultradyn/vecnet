@@ -208,6 +208,7 @@ func authenticate(res *auth.Resolver, touch func(ctx context.Context, peerID, va
 		}
 		c, err := res.Resolve(r.Context(), bearer(r))
 		if errors.Is(err, auth.ErrPeerDisabled) && r.Method == http.MethodGet && r.URL.Path == "/v1/events" {
+			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusNoContent) // peer disabled: stop reconnecting (PROTOCOL §2.3)
 			return
 		}

@@ -323,7 +323,7 @@ func eventually(t *testing.T, done func() bool) {
 }
 
 func TestRepairAfterUpdate(t *testing.T) {
-	both := []string{"repair --background", "local refresh"}
+	both := []string{"repair --background --wait", "local refresh"}
 	const at0 = `{"last_version":"0.3.0","repaired_version":"0.3.0","failed_version":"","failed_at":"","failed_reason":""}`
 	for name, c := range map[string]struct {
 		before   string // update.json
@@ -402,7 +402,7 @@ func TestRepairEndsWithTheHub(t *testing.T) {
 	stop := updates(t, e)
 	eventually(t, func() bool { return len(logged(t, log, "ready")) > 0 })
 	stop()
-	if got := logged(t, log, "run"); !slices.Equal(got, []string{"repair --background", "ended"}) || npm.asked.Load() != 0 {
+	if got := logged(t, log, "run"); !slices.Equal(got, []string{"repair --background --wait", "ended"}) || npm.asked.Load() != 0 {
 		t.Errorf("runs %q, npm was asked %d times", got, npm.asked.Load())
 	}
 	if f := saved(t, e); f["last_version"] != "0.3.1" || f["repaired_version"] != "0.3.0" || status(t, e).Updates.Reason != "" {
@@ -429,7 +429,7 @@ func TestRepairHasALimit(t *testing.T) {
 		defer updates(t, e)()
 		time.Sleep(6*time.Minute + 3*time.Second)
 		synctest.Wait()
-		if want := []string{"repair --background after 0s", "local refresh after 3m0s"}; !slices.Equal(runs, want) || npm.asked.Load() != 1 {
+		if want := []string{"repair --background --wait after 0s", "local refresh after 3m0s"}; !slices.Equal(runs, want) || npm.asked.Load() != 1 {
 			t.Errorf("runs %q, want %q; npm was asked %d times", runs, want, npm.asked.Load())
 		}
 		if u := status(t, e).Updates; u.State != "failed" || strings.Count(u.Reason, "did not end within 3 minutes") != 2 {
@@ -438,52 +438,93 @@ func TestRepairHasALimit(t *testing.T) {
 	})
 }
 
-// What failed after an update is tried again while the hub runs, also with updates off, and
-// its message goes once it has worked. The commands of another version are not run.
+// A command that failed after an update is tried again while the hub runs, also with updates
+// off, and its message goes once it has worked. The one that had worked is not run again: a
+// person can have changed since what it does. The commands of another version are not run.
 func TestRepairIsTriedAgain(t *testing.T) {
 	for _, auto := range []bool{true, false} {
-		t.Run(fmt.Sprintf("auto %t", auto), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				version, broken := "0.3.1", true
-				var runs []string
-				begun := time.Now()
-				e := updatingHub(t, "0.3.1", selfupdatetest.New("0.3.1"), tagged("0.3.1"), func(o *localhub.Options) {
-					o.Run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-						if args[0] == "--version" {
-							return []byte("vecnet " + version + "\n"), nil
+		for _, broken := range []string{"repair", "local"} {
+			t.Run(fmt.Sprintf("auto %t, %s fails", auto, broken), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					answer, answerErr, fails := "vecnet 0.3.1\n", error(nil), true
+					var runs []string
+					begun := time.Now()
+					e := updatingHub(t, "0.3.1", selfupdatetest.New("0.3.1"), tagged("0.3.1"), func(o *localhub.Options) {
+						o.Run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+							if args[0] == "--version" {
+								return []byte(answer), answerErr
+							}
+							runs = append(runs, args[0]+" "+time.Since(begun).Truncate(time.Minute).String())
+							if fails && args[0] == broken {
+								return nil, errors.New("private")
+							}
+							return nil, nil
 						}
-						runs = append(runs, args[0]+" "+time.Since(begun).Truncate(time.Minute).String())
-						if broken && args[0] == "repair" {
-							return nil, errors.New("private")
+						put(t, o.Paths.Update, `{"last_version":"0.3.0","repaired_version":"0.3.0"}`)
+						put(t, o.Paths.Config, fmt.Sprintf("[updates]\nauto = %t\n", auto))
+					})
+					defer updates(t, e)()
+					check := func(after time.Duration, failed bool, repaired string, want ...string) {
+						t.Helper()
+						time.Sleep(after - time.Since(begun))
+						synctest.Wait()
+						if !slices.Equal(runs, want) {
+							t.Errorf("after %s: runs %q, want %q", after, runs, want)
 						}
-						return nil, nil
+						if u := status(t, e).Updates; (u.Reason != "") != failed || (u.State == "failed") != (failed && auto) || saved(t, e)["repaired_version"] != repaired {
+							t.Errorf("after %s: %+v, %v", after, u, saved(t, e))
+						}
 					}
-					put(t, o.Paths.Update, `{"last_version":"0.3.0","repaired_version":"0.3.0"}`)
-					put(t, o.Paths.Config, fmt.Sprintf("[updates]\nauto = %t\n", auto))
+					check(29*time.Minute, true, "0.3.0", "repair 0s", "local 0s")
+					all := []string{"repair 0s", "local 0s", broken + " 30m0s"}
+					check(35*time.Minute, true, "0.3.0", all...)
+					fails = false
+					for i, other := range []struct {
+						says string
+						err  error
+					}{{"vecnet 0.3.2\n", nil}, {"vecnet 0.3.10\n", nil}, {"vecnet 0.3.1\n", errors.New("private")}} {
+						answer, answerErr = other.says, other.err
+						check(time.Duration(65+30*i)*time.Minute, true, "0.3.0", all...)
+					}
+					answer, answerErr = "vecnet 0.3.1\n", nil
+					all = append(all, broken+" 2h30m0s")
+					check(155*time.Minute, false, "0.3.1", all...)
+					check(24*time.Hour, false, "0.3.1", all...)
 				})
-				defer updates(t, e)()
-				check := func(after time.Duration, failed bool, repaired string, want ...string) {
-					t.Helper()
-					time.Sleep(after - time.Since(begun))
-					synctest.Wait()
-					if !slices.Equal(runs, want) {
-						t.Errorf("after %s: runs %q, want %q", after, runs, want)
-					}
-					if u := status(t, e).Updates; (u.Reason != "") != failed || (u.State == "failed") != (failed && auto) || saved(t, e)["repaired_version"] != repaired {
-						t.Errorf("after %s: %+v, %v", after, u, saved(t, e))
-					}
-				}
-				check(29*time.Minute, true, "0.3.0", "repair 0s", "local 0s")
-				check(35*time.Minute, true, "0.3.0", "repair 0s", "local 0s", "repair 30m0s", "local 30m0s")
-				version, broken = "0.3.2", false
-				check(65*time.Minute, true, "0.3.0", "repair 0s", "local 0s", "repair 30m0s", "local 30m0s")
-				version = "0.3.1"
-				all := []string{"repair 0s", "local 0s", "repair 30m0s", "local 30m0s", "repair 1h30m0s", "local 1h30m0s"}
-				check(95*time.Minute, false, "0.3.1", all...)
-				check(24*time.Hour, false, "0.3.1", all...)
 			})
-		})
+		}
 	}
+}
+
+// Another version of vecnet that is installed while the first command is tried again gets
+// neither command of this hub.
+func TestRepairStopsForAnotherVersion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		version := "0.3.1"
+		var runs []string
+		e := updatingHub(t, "0.3.1", selfupdatetest.New("0.3.1"), tagged("0.3.1"), func(o *localhub.Options) {
+			o.Run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				if args[0] == "--version" {
+					return []byte("vecnet " + version + "\n"), nil
+				}
+				if runs = append(runs, args[0]); len(runs) < 3 {
+					return nil, errors.New("private")
+				}
+				version = "0.3.2"
+				return nil, nil
+			}
+			put(t, o.Paths.Update, `{"last_version":"0.3.0","repaired_version":"0.3.0"}`)
+		})
+		defer updates(t, e)()
+		time.Sleep(24 * time.Hour)
+		synctest.Wait()
+		if want := []string{"repair", "local", "repair"}; !slices.Equal(runs, want) {
+			t.Errorf("runs %q, want %q", runs, want)
+		}
+		if why := status(t, e).Updates.Reason; strings.Contains(why, "vecnet repair --background") || !strings.Contains(why, "vecnet local refresh") || saved(t, e)["repaired_version"] != "0.3.0" {
+			t.Errorf("%s; %v", why, saved(t, e))
+		}
+	})
 }
 
 func TestStatusSaysRolledBack(t *testing.T) {

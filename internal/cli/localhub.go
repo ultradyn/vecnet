@@ -100,6 +100,8 @@ var (
 	// localCallTime is how long a command waits for the hub. A send has half of it
 	// for each of its two attempts.
 	localCallTime = 10 * time.Second
+	// localNoteTime is that for a note of `vecnet repair`, whose work is done by then.
+	localNoteTime = 2 * time.Second
 )
 
 const (
@@ -515,7 +517,7 @@ func (a *app) repairLocalHubNote() string {
 	if in, err := readInstall(p); err != nil || in == nil || in.Disabled {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second) // the repair is done, and this is only a note
+	ctx, cancel := context.WithTimeout(a.ctx, localNoteTime)
 	defer cancel()
 	var st localapi.Status
 	if a.localDo(ctx, http.MethodGet, "/v1/local/status", nil, &st) != nil {

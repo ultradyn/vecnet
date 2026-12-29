@@ -2059,6 +2059,27 @@ func TestRepairNamesAnOlderLocalHub(t *testing.T) {
 	check("no install.json", false)
 	u.Write(path, raw)
 	check("again", true)
+	// A hub that hangs does not hold up the repair, whose work is done.
+	socket, note := u.Paths.Socket, localNoteTime
+	defer func() { localNoteTime = note }()
+	if err := os.Rename(socket, socket+".kept"); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", socket) // connects, and never answers
+	if err != nil {
+		t.Fatal(err)
+	}
+	localNoteTime = 100 * time.Millisecond
+	start := time.Now()
+	check("silent hub", false)
+	if took := time.Since(start); took > localCallTime {
+		t.Errorf("a silent hub held up two repairs for %s", took)
+	}
+	localNoteTime = note
+	if err := errors.Join(ln.Close(), os.Rename(socket+".kept", socket)); err != nil {
+		t.Fatal(err)
+	}
+	check("answers again", true)
 	buildinfo.Version = packageVersion
 	u.HubVersion(packageVersion)
 	u.Run(0, "disable")

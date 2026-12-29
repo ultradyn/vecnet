@@ -449,6 +449,9 @@ func TestCursorMismatch400AndPurged409(t *testing.T) {
 	for _, accept := range []string{"application/json", "text/event-stream"} {
 		resp, body, _ = getEvents(t, env, bSec, "?after=e9.1", map[string]string{"Accept": accept})
 		eb := mustErr(t, resp, body, http.StatusConflict, "cursor_purged")
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("Cache-Control = %q", cc)
+		}
 		oldest, _ := eb.Error.Details["oldest_cursor"].(string)
 		c, err := eventlog.ParseCursor(oldest)
 		if err != nil || c.Epoch != env.Hub.Log.Epoch() {
@@ -1052,6 +1055,9 @@ func TestDisabledPeer204(t *testing.T) {
 		resp, body, _ := getEvents(t, env, bSec, "", map[string]string{"Accept": accept})
 		if resp.StatusCode != http.StatusNoContent || len(body) != 0 {
 			t.Fatalf("%s: disabled peer GET /v1/events = %d %q, want 204", accept, resp.StatusCode, body)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: Cache-Control = %q; a cache could go on saying that the peer is disabled", accept, cc)
 		}
 	}
 	resp, body, _ := getEvents(t, env, pSec, "?peer="+c, nil)
