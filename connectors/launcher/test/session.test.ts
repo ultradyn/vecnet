@@ -2031,6 +2031,14 @@ for (const what of ['an idle end that it overtook is stored', 'the ledger cannot
   const next = createLane(s.job, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick(); if (!stored) { assert.deepEqual(s.statuses(), []); await seconds(s, 2); }
   assert.deepEqual([lastEnd(s), s.sends.length, s.calls], [[['succeeded', 'settled']], 0, ['settle:requested']]);
 });
+for (const what of ['read', 'stored'] as const) test(`a settle that is delivered again ends the job although its end could not be ${what} when the lane began`, async t => {
+  const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'), { kv } = s.ledger, d = s.message('settle'); let fails = 1; d.message.metadata = { 'launch.control': 'settle' };
+  store.set(`control:${d.delivery_id}`, JSON.stringify({ command: 'settle', state: 'claimed', turnSeq: 0 })); store.set('awaitingTurn', '1'); // The end waits for that turn, so it needs its next try.
+  s.ledger.kv = ns => { const own = kv(ns), fail = () => { if (fails-- > 0) throw new Error('disk I/O error'); };
+    return { ...own, keys: prefix => { if (what === 'read' && prefix === 'control:') fail(); return own.keys(prefix); }, set: (key, value) => { if (what === 'stored' && key === 'ending') fail(); own.set(key, value); } }; };
+  const next = createLane(s.job, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick(); void next.handleMessage(d).catch(() => {}); await tick(); assert.ok(fails <= 0);
+  await seconds(s, 15); assert.deepEqual([lastEnd(s), s.calls, s.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state)], [[['succeeded', 'settled']], ['settle:requested'], ['processed']]);
+});
 for (const [what, decision] of [['a settle of somebody else', { command: 'settle', state: 'done' }], ['an interrupt that was cut off', { command: 'interrupt', state: 'claimed' }]] as const) test(`a lane does not take ${what} for a settle whose end was not stored`, async t => {
   const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('control:dly_one', JSON.stringify({ ...decision, turnSeq: 0 }));
   const next = createLane(s.job, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick(); await seconds(s, 2); assert.deepEqual([s.statuses(), s.calls, store.get('ending')], [[], [], undefined]);

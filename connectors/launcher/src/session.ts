@@ -1375,8 +1375,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       });
       // The ledger refused the end of a settle, and the launcher died before the next try. Its delivery is done, so nobody else goes on with it.
       const e = begun(), again = (!e || e.ended === 'idle_wrapup' && !e.result) && openSettle();
-      if (again) { const settled: Ending = { mode: 'requested', ended: 'settled', extra: {} }; store.set('ending', JSON.stringify(settled)); ending = settled; }
-      if (e?.result || again && handle) void serial(endNow).catch(() => {});
+      if (again) { ending = { mode: 'requested', ended: 'settled', extra: {} }; store.set('ending', JSON.stringify(ending)); }
+      // With a handle this is a later try of all this, which had the timer that an end needs for its own next one.
+      if (e?.result || ending && handle) void serial(endNow).catch(() => {});
     }
     catch { if (!stopped) cancelRetry ??= clock.timer(backoff(cancelAttempts++), () => { cancelRetry = undefined; resume(); }); }
   };
