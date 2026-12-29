@@ -2039,6 +2039,12 @@ for (const what of ['read', 'stored'] as const) test(`a settle that is delivered
   const next = createLane(s.job, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick(); void next.handleMessage(d).catch(() => {}); await tick(); assert.ok(fails <= 0);
   await seconds(s, 15); assert.deepEqual([lastEnd(s), s.calls, s.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state)], [[['succeeded', 'settled']], ['settle:requested'], ['processed']]);
 });
+test('a lane leaves a settle whose delivery is still queued to that delivery', async t => {
+  const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'), d = s.message('settle'); d.message.metadata = { 'launch.control': 'settle' }; store.set(`control:${d.delivery_id}`, JSON.stringify({ command: 'settle', state: 'claimed', turnSeq: 0 }));
+  s.ledger.admit({ deliveryId: d.delivery_id, cursor: 'c', threadId: 'thr_one', messageId: d.message.message_id, sender: 'req', delivery: d, receivedAt: 1 });
+  const next = createLane(s.job, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick(); await seconds(s, 2); assert.deepEqual([s.statuses(), s.calls, store.get('ending')], [[], [], undefined]);
+  await next.handleMessage(d); assert.deepEqual([lastEnd(s), s.calls], [[['succeeded', 'settled']], ['settle:requested']]);
+});
 for (const [what, decision] of [['a settle of somebody else', { command: 'settle', state: 'done' }], ['an interrupt that was cut off', { command: 'interrupt', state: 'claimed' }]] as const) test(`a lane does not take ${what} for a settle whose end was not stored`, async t => {
   const s = await setup(t, { attach: false }), store = s.ledger.kv('lane:job_one'); store.set('control:dly_one', JSON.stringify({ ...decision, turnSeq: 0 }));
   const next = createLane(s.job, s.deps); t.after(() => next.stop()); next.attach(s.handle); await tick(); await seconds(s, 2); assert.deepEqual([s.statuses(), s.calls, store.get('ending')], [[], [], undefined]);

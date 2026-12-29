@@ -1357,10 +1357,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       await chain; await pump;
     },
   };
-  /** Whether a settle was taken on and has no answer. Its end has begun then: one that the backend refused has its receipt. */
+  /** Whether a settle was taken on and has no answer, and its delivery is done. Its end has begun then: one that the backend refused
+   * has its receipt. One that is still queued comes again, behind what the stream gives first. */
   const openSettle = () => store.keys('control:').some(key => {
-    const { command, state } = JSON.parse(store.get(key)!) as ControlDecision;
-    return command === 'settle' && state === 'claimed' && !ledger.enqueued(`vl.rc.${key.slice('control:'.length)}.failed`);
+    const { command, state } = JSON.parse(store.get(key)!) as ControlDecision, id = key.slice('control:'.length);
+    return command === 'settle' && state === 'claimed' && !ledger.enqueued(`vl.rc.${id}.failed`) && !ledger.isQueued(id);
   });
   // After a restart no handle comes for a session that is over.
   const resume = () => {
