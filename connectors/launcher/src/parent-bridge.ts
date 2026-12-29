@@ -521,7 +521,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       // Under its own key that is so only when the operator got it.
       return route.to==='operator' || kv.keys(`request.v2.${job.jobId}.`).some(key => {
         const row = latest(ledger.approval(kv.get(key)!));
-        return row?.backendRequestId===req.requestId && (key!==own || operators(row,job).length>0);
+        return row?.backendRequestId===req.requestId && (key!==own || row.route==='operator' || operators(row,job).length>0);
       });
     } catch {return false;} // The request itself says what is wrong with it.
   }
