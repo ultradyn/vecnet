@@ -2670,6 +2670,12 @@ for (const left of [240, 100, 60]) for (const mark of ['no mark', 'a mark from a
   if (mark !== 'no mark') h.inspect(l => { l.updateJob(jobId, { reattachPending: true }); l.kv('reattach').set(jobId, JSON.stringify({ since, nextAt: 0, noted: true })); });
   await h.restart(); await settle(); await tick(h, 15_000); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 1000); assert.deepEqual([s.result(), s.open()], [[['succeeded', 'settled', true]], 0]);
 });
+for (const ended of ['settled', 'deadline'] as const) for (const behind of [5, 10, 3600]) test(`a stored end (${ended}) ends its job as unknown at once, without a push, when the next launcher starts ${behind} s behind the deadline`, async t => {
+  const s = await endStored(t, ended), { h } = s; h.clock.advance(s.deadlineAt - h.clock.now() + behind * 1000);
+  await h.restart(); await settle(); assert.deepEqual([s.result(), s.open()], [[['failed', 'outcome_unknown', undefined]], 0]);
+  // Past the word of the hub that nothing more waits, and past the last call.
+  for (let n = 0; n < 6; n++) await tick(h, 10_000, 5); assert.deepEqual([s.result(), s.open(), s.landed()], [[['failed', 'outcome_unknown', undefined]], 0, false]);
+});
 test('a job whose branch is gone is not reported as pushed because the origin has the head that the backend names', async t => {
   assert.deepEqual(await pushRefused(t, 'an older commit', 'an older commit', false, true), ['succeeded', false]);
 });

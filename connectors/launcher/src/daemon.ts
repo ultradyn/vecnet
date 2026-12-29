@@ -551,7 +551,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       for (const job of ledger.openJobs()) {
         if (!unattachedOver(job, launchDeps, pass)) continue;
         // Its lane goes on with that end, and a push can have begun. The last call ends the job when nothing comes of it.
-        if (endsWithLauncher(job.backend) && lastCalls.has(job.jobId) && storedEnd(ledger, job.jobId)) continue;
+        // Behind the deadline the hub takes no post any more, so nobody would hear of a push.
+        if (clock.now() < job.deadlineAt && endsWithLauncher(job.backend) && lastCalls.has(job.jobId) && storedEnd(ledger, job.jobId)) continue;
         log.warn('unattached job ended at its deadline', { jobId: job.jobId, backend: job.backend });
         if (hasCancelFor(ledger, job)) ledger.tx(() => {
           if (job.state === 'accepted' && job.sessionRef === null) clearPending(job.jobId, launchDeps);
