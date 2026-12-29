@@ -2759,15 +2759,15 @@ for (const resumes of [false, true]) for (const then of ['a cancel', 'nothing'] 
   if (then === 'a cancel') await h.push('delivery', stop); else await tick(h, 14_000);
   await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 30_000); assert.deepEqual([s.result(), s.open(), s.landed()], then === 'a cancel' ? [[['cancelled', undefined, undefined]], 0, false] : [[['succeeded', 'settled', true]], 0, true]);
 });
-for (const [what, way] of [['a second settle that joins it', WAYS[0]], ['its settle, which the hub brings once more', WAYS[1]]] as const) for (const then of ['a cancel', 'nothing'] as const)
+for (const [what, way] of [['a second settle that was sent while no launcher ran', WAYS[0]], ['its settle, which the hub brings once more', WAYS[1]]] as const) for (const then of ['a cancel', 'nothing'] as const)
   test(`the push for an end from before the restart waits for the hub also behind ${what}, with ${then} behind that`, async t => {
     const s = await endLeft(t, way), { h, jobId, thread } = s; await s.start(); await tick(h, 1000, 100);
     await h.push('delivery', way === WAYS[1] ? s.settled : control(thread, jobId, 'settle')); await tick(h, 1000, 300); assert.deepEqual([s.result(), s.landed()], [[], false]);
     if (then === 'a cancel') await h.push('delivery', control(thread, jobId, 'cancel')); else await tick(h, 13_000);
     await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 30_000); assert.deepEqual([s.result(), s.open(), s.landed()], then === 'a cancel' ? [[['cancelled', undefined, undefined]], 0, false] : [[['succeeded', 'settled', true]], 0, true]);
   });
-test('a settle that is sent after the restart pushes the branch at once', async t => {
-  const s = await endLeft(t, 'its settle was still queued in the ledger'), { h, thread, jobId } = s; h.inspect(l => l.finishIngress(s.settled.delivery_id, 'done')); await s.start();
+for (const begun of [false, true]) test(`a settle that is sent after the restart pushes the branch at once${begun ? ', also for an end from before it' : ''}`, async t => {
+  const s = await endLeft(t, WAYS[begun ? 0 : 1]), { h, thread, jobId } = s; if (!begun) h.inspect(l => l.finishIngress(s.settled.delivery_id, 'done')); await s.start();
   await settle(); assert.deepEqual([s.result(), s.open()], [[], 1]); const d = control(thread, jobId, 'settle'); d.message.created_at = new Date(h.clock.now()).toISOString(); await h.push('delivery', d); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); assert.deepEqual([s.result(), s.landed()], [[['succeeded', 'settled', true]], true]);
 });
 test('a job whose branch is gone is not reported as pushed because the origin has the head that the backend names', async t => {

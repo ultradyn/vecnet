@@ -197,7 +197,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   type Upload = { ev: Finished; cursor: string; place?: UploadPlace; signal: AbortSignal; end(): void; endsIn(ms: number): void; close(): void };
   let upload: Upload | undefined, deliverStop: AbortController | undefined, cancelling = 0; // And the cancels in the chain.
   let recoveredDeliver = false;
-  let askedNow = false, heldPush: Promise<void> | undefined; // A settle that came since the start has begun the end. And: the push waits for the hub.
+  let askedNow = false, heldPush: Promise<void> | undefined; // A settle was sent since the start. And: the push waits for the hub.
   let fence: { promise: Promise<void>; release(): void } | undefined;
   // The finished turn that the stream gave last, until it is recorded. A backend does not give it again once its session is over.
   let unrecorded: { ev: Finished; cursor: string } | undefined, missed = false; // Missed: the stream has to give it again.
@@ -1053,7 +1053,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   async function deliveryControl(id: string, command: ControlDecision['command'], from: string) {
     const key = `control:${id}`, saved = store.get(key);
-    if (command === 'settle' && authorized(from) && !begun() && deps.arrived?.(id)) askedNow = true; // The hub keeps the order: a cancel that is older is here.
+    if (command === 'settle' && authorized(from) && deps.arrived?.(id)) askedNow = true; // The hub keeps the order: a cancel that is older is here.
     const runInterrupt = async (decision: ControlDecision): Promise<boolean> => {
       try { await control('interrupt', from); return true; }
       catch (error) {
