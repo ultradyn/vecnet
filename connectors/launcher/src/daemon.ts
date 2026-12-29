@@ -597,9 +597,10 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       retireTimers.get(jobId)?.cancel();
       retireTimers.set(jobId, clock.timer(Math.max(0, at - clock.now()), () => {
         retireTimers.delete(jobId);
-        const job = ledger.job(jobId);
+        const job = ledger.job(jobId), open = !!job && job.state !== 'ended';
+        if (open && !dir.loaded()) { armRetire(jobId, clock.now() + PEERS_AGAIN_MS); return; } // Nobody knows yet whether the requester is back.
         daemonKv.delete(`retire:${jobId}`);
-        if (!job || job.state === 'ended') return;
+        if (!open) return;
         if (dir.get(job.requester)) { log.info('requester returned within the grace; session kept', { jobId }); return; }
         const lane = laneFor(jobId);
         if (lane) detach(lane.settle('cancel', 'requester_retired'), 'requester_retired settle', jobId);
@@ -756,7 +757,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     // Until the peers are read the launcher does not know its operator, whose messages wait for that.
     if (!dir.loaded()) detach((async () => {
       for (let wait = PEERS_AGAIN_MS, least = 0; !dir.loaded(); wait = Math.min(2 * wait, PEERS_AGAIN_MAX_MS)) {
-        try { await clock.sleep(Math.max(wait, least), signal); } catch { return; }
+        try { await clock.sleep(Math.min(HOURLY_MS, Math.max(wait, least)), signal); } catch { return; }
         try { if (!dir.loaded()) await dir.refresh(signal); } catch (err) { least = err instanceof HubError ? err.retryAfterMs ?? 0 : 0; }
       }
     })(), 'directory read');

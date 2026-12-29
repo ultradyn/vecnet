@@ -11,7 +11,7 @@ import { createJobReporter } from '../src/jobs.ts';
 import { createOutbox } from '../src/outbox.ts';
 import { failReads, failWrites, harness, launch, launched, message, settle, testConfig, until, LAUNCHER, OPERATOR, REQUESTER, STRANGER } from './daemon-harness.ts';
 import type { Harness } from './daemon-harness.ts';
-import type { SendResponse } from '../../hub-client/src/wire.ts';
+import type { Delivery, SendResponse } from '../../hub-client/src/wire.ts';
 
 test('ingress: duplicate delivery admitted once; cursor saved then acked; receipt/presence/approval_expired dropped', async t => {
   const clock = fakeClock(1000), log = memoryLog(), ledger = openLedger(':memory:', clock);
@@ -695,17 +695,19 @@ for (const restart of [false, true]) {
 }
 
 /** A job of the requester, and a launcher that started again but could not read who its peers are, `fails` times. */
-async function unreadDirectory(t: TestContext, fails: number) {
-  const h = await harness(t), job = await launched(h); h.backend.finishTurn(job.jobId, 'the result'); await until(() => h.replies(job.thread).length === 1, 'the reply');
-  h.daemon.crash(); for (let n = 0; n < fails; n++) h.hub.failNext('/v1/peers', 503); await h.restart(); await settle(20);
+async function unreadDirectory(t: TestContext, fails: number, o: { launch?: Record<string, unknown>; retryAfter?: string } = {}) {
+  const h = await harness(t), job = await launched(h, o.launch ?? {}); h.backend.finishTurn(job.jobId, 'the result'); await until(() => h.replies(job.thread).length === 1, 'the reply');
+  h.daemon.crash(); for (let n = 0; n < fails; n++) h.hub.failNext('/v1/peers', 503, undefined, o.retryAfter ? { 'Retry-After': o.retryAfter } : undefined); await h.restart(); await settle(20);
   const from = (sender: string, text: string, metadata: Record<string, unknown> = {}) => { const d = message(job.thread, sender, text); Object.assign(d.message.metadata, metadata); return d; };
   const answer = (d: { delivery_id: string }) => h.receipts().filter(r => r.delivery_id === d.delivery_id && ['processed', 'failed'].includes(r.state)).map(r => `${r.state} ${r.note}`);
   const pass = async (ms: number, step = 1000) => { for (let gone = 0; gone < ms; gone += step) { h.clock.advance(Math.min(step, ms - gone)); await settle(5); } };
-  return { h, ...job, from, answer, pass };
+  const reached = (d: { delivery_id: string }) => h.inspect(l => l.inputs(job.jobId, ['buffered', 'sending', 'sent', 'consumed']).some(i => i.deliveryId === d.delivery_id));
+  const send = async (...ds: Delivery[]) => { for (const d of ds) await h.push('delivery', d); await settle(20); };
+  return { h, ...job, from, answer, pass, reached, send };
 }
 test('a launcher that could not read its peers at the start asks again within seconds, not after an hour, and stops asking then', async t => {
-  const s = await unreadDirectory(t, 3), before = s.h.peersCalls(); await s.pass(60_000); const reads = s.h.peersCalls() - before; assert.ok(reads >= 3 && reads <= 4, `${reads} reads`);
-  await s.pass(600_000, 10_000); assert.equal(s.h.peersCalls() - before, reads);
+  const s = await unreadDirectory(t, 7), before = s.h.peersCalls(), at: number[] = []; for (let n = 1; n <= 200; n++) { await s.pass(1000); while (at.length < s.h.peersCalls() - before) at.push(n); }
+  assert.deepEqual(at, [5, 15, 35, 65, 95, 125, 155]); await s.pass(600_000, 10_000); assert.equal(s.h.peersCalls() - before, at.length);
 });
 test('a message of the operator waits until the launcher has read who the operator is, and then reaches the agent', async t => {
   const s = await unreadDirectory(t, 2), d = s.from(OPERATOR, 'go on'); await s.h.push('delivery', d); await settle(20); assert.deepEqual(s.answer(d), []);
@@ -726,11 +728,48 @@ test('when the peers cannot be read for ten minutes, the sender is told so, and 
   await s.pass(20_000); assert.deepEqual(s.answer(d), ['failed directory_unavailable']); await s.h.restart(); await s.pass(60_000, 5000); assert.equal(s.h.statuses(s.jobId).length, 2); assert.deepEqual(s.answer(d), ['failed directory_unavailable']);
 });
 test('a cancel of the requester does not wait behind a message whose sender is not known yet', async t => {
-  const s = await unreadDirectory(t, 200), d = s.from(OPERATOR, 'go on'); await s.h.push('delivery', d); await settle(20);
+  const s = await unreadDirectory(t, 4), d = s.from(OPERATOR, 'go on'); await s.h.push('delivery', d); await settle(20);
   const cancel = s.from(REQUESTER, 'cancelled'); cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: s.jobId, sequence: 1, state: 'cancelled' }; await s.h.push('delivery', cancel);
-  await s.pass(20_000); assert.deepEqual(s.h.statuses(s.jobId).slice(2).map(x => x.state), ['cancelled']); assert.deepEqual(s.answer(d), ['failed session_ended']); assert.deepEqual(s.answer(cancel), ['processed undefined']);
+  await settle(20); assert.deepEqual(s.h.statuses(s.jobId).slice(2).map(x => x.state), ['cancelled']); assert.deepEqual(s.answer(cancel), ['processed undefined']);
+  await s.pass(30_000); assert.deepEqual(s.answer(d), []); await s.pass(40_000); assert.deepEqual(s.answer(d), ['failed session_ended']);
 });
 test('a launcher that stops while a message waits for its peers leaves the message for the next one', async t => {
   const s = await unreadDirectory(t, 2), d = s.from(OPERATOR, 'settle', { 'launch.control': 'settle' }); await s.h.push('delivery', d); await settle(20); await s.h.restart(); await settle(20); assert.deepEqual(s.answer(d), []);
   await s.pass(60_000); assert.deepEqual(s.answer(d), ['processed undefined']); assert.deepEqual(s.h.statuses(s.jobId).slice(2).map(x => x.state), ['succeeded']);
+});
+test('the hub says when the launcher may ask for its peers again, and no answer makes it wait for more than an hour', async t => {
+  const s = await unreadDirectory(t, 2, { retryAfter: '120' }), before = s.h.peersCalls(); await s.pass(124_000); assert.equal(s.h.peersCalls() - before, 1); await s.pass(2000); assert.equal(s.h.peersCalls() - before, 2);
+  const far = await unreadDirectory(t, 2, { retryAfter: '2592000' }), sleep = far.h.clock.sleep; let longest = 0; far.h.clock.sleep = (ms, signal) => { longest = Math.max(longest, ms); return sleep.call(far.h.clock, ms, signal); };
+  await far.pass(6000); assert.equal(longest, 3_600_000);
+});
+test('what the requester sends passes the messages that wait for the peers of the launcher', async t => {
+  const s = await unreadDirectory(t, 500), others = Array.from({ length: 4 }, (_, n) => s.from(OPERATOR, `note ${n}`)), text = s.from(REQUESTER, 'go on'); await s.send(...others, text); assert.equal(s.reached(text), true);
+  const extend = s.from(REQUESTER, 'extend', { 'launch.control': 'extend' }), stop = s.from(REQUESTER, 'stop', { 'launch.control': 'interrupt' }); await s.send(extend, stop); assert.deepEqual([extend, stop].map(s.answer), [['processed undefined'], ['processed undefined']]);
+  const end = s.from(REQUESTER, 'settle', { 'launch.control': 'settle' }); await s.send(end); await s.pass(20_000); assert.deepEqual(s.answer(end), ['processed undefined']); assert.deepEqual(others.map(s.answer), [[], [], [], []]);
+  await s.pass(560_000, 5000); assert.deepEqual(others.map(s.answer), [[], [], [], []]); await s.pass(30_000); assert.deepEqual(others.map(s.answer), Array.from({ length: 4 }, () => ['failed directory_unavailable'])); // The limit counts once, not for each.
+});
+test('messages of the operator that waited reach the agent in their order', async t => {
+  const s = await unreadDirectory(t, 3), all = Array.from({ length: 5 }, (_, n) => s.from(OPERATOR, `note ${n}`)); await s.send(...all); await s.pass(40_000);
+  assert.deepEqual(s.h.inspect(l => l.inputs(s.jobId, ['buffered', 'sending', 'sent', 'consumed']).map(i => i.deliveryId).filter(id => all.some(d => d.delivery_id === id))), all.map(d => d.delivery_id));
+});
+test('a relay_from peer reaches the agent before the peers are read, and its controls are refused behind that', async t => {
+  const s = await unreadDirectory(t, 3, { launch: { relay_from: [STRANGER] } }), text = s.from(STRANGER, 'go on'), other = s.from(STRANGER, 'how far?', { 'launch.control': 'status' }), end = s.from(STRANGER, 'settle', { 'launch.control': 'settle' });
+  await s.send(end, text, other); assert.deepEqual([text, other, end].map(s.reached), [true, true, false]); assert.deepEqual(s.answer(end), []); await s.pass(40_000); assert.deepEqual(s.answer(end), ['processed not_relayed']); assert.equal(s.h.statuses(s.jobId).length, 2);
+});
+test('a decision in words waits for the peers whoever sends it, also in the thread with the operator; another kind of message does not', async t => {
+  const s = await unreadDirectory(t, 3), thread = 'thr_01JD3Q5H2A4C6E8G0J2M4N6P7D'; s.h.inspect(l => l.setEscalationThread(s.jobId, thread)); const yes = { 'launch.decision': 'Allow once' };
+  const own = s.from(REQUESTER, 'yes', yes), there = message(thread, OPERATOR, 'yes'), status = s.from(STRANGER, 'done'); Object.assign(there.message.metadata, yes); status.message.kind = 'job_status'; status.message.job_status = { job_id: s.jobId, sequence: 1, state: 'cancelled' };
+  const plain = message(thread, STRANGER, 'hello'); await s.send(own, there, plain, status); assert.deepEqual([own, there, plain, status].map(s.answer), [[], [], [], ['processed not_relayed']]);
+  await s.pass(40_000); assert.deepEqual([own, there, plain].map(s.answer), [['processed not_relayed'], ['processed not_relayed'], ['processed not_relayed']]); assert.equal(s.h.statuses(s.jobId).length, 2);
+});
+test('an orderly stop leaves the messages that wait for the peers to the next launcher', async t => {
+  const s = await unreadDirectory(t, 2), text = s.from(OPERATOR, 'go on'), stop = s.from(OPERATOR, 'extend', { 'launch.control': 'extend' }); await s.send(text, stop); await s.h.daemon.stop(); await settle(20); assert.deepEqual([text, stop].map(s.answer), [[], []]);
+  assert.equal(s.h.inspect(l => l.queued(10).length), 2); await s.h.restart(); await s.pass(20_000); assert.equal(s.reached(text), true); assert.deepEqual(s.answer(stop), ['processed undefined']);
+});
+test('more messages than one look at the queue takes, all waiting for the peers, do not hold up another job', async t => {
+  const h = await harness(t), a = await launched(h), d = launch(h.clock.now()), id = 'job_01JD3Q5H2A4C6E8G0J2M4N6P2B'; d.delivery_id = 'dly_01JD3Q5H2A4C6E8G0J2M4N6P2B'; Object.assign(d.message, { message_id: 'msg_01JD3Q5H2A4C6E8G0J2M4N6P2B', thread_id: 'thr_01JD3Q5H2A4C6E8G0J2M4N6P2B' }); d.message.metadata['vecnet.job_id'] = id;
+  await h.push('delivery', d); await until(() => h.statuses(id).some(s => s.state === 'running'), 'the second job'); h.daemon.crash();
+  h.inspect(l => l.tx(() => { for (let n = 0; n < 1001; n++) { const x = message(a.thread, STRANGER, `m${n}`); l.admit({ cursor: `e1.${1000 + n}`, deliveryId: x.delivery_id, messageId: x.message.message_id, threadId: a.thread, sender: STRANGER, delivery: x, receivedAt: h.clock.now() }); } }));
+  for (let n = 0; n < 200; n++) h.hub.failNext('/v1/peers', 503); await h.restart(); await settle(20); const cancel = message(d.message.thread_id, REQUESTER, 'cancelled'); cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: id, sequence: 1, state: 'cancelled' };
+  await h.push('delivery', cancel); await until(() => h.statuses(id).some(s => s.state === 'cancelled'), 'the cancel'); assert.equal(h.inspect(l => l.queued(5000).length), 1001);
 });

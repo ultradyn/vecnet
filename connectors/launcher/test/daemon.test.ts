@@ -2908,6 +2908,13 @@ test('a settled end takes the place of a stored end that cannot be read only for
     setUnreadableEndsAside(l, h.log); assert.deepEqual([lane.get('ending'), l.job(jobId)!.state], again ? [settled, 'settling'] : [undefined, 'running'], what);
   });
 });
+for (const back of [true, false]) test(`a requester that was away when the launcher stopped, and ${back ? 'is back' : 'is still away'}: the launcher reads its peers before it cancels the job`, async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h); h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply');
+  const all = [directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' }), directoryEntry({ peer_id: OPERATOR, name: 'operator', kind: 'operator' }), directoryEntry({ peer_id: REQUESTER, name: 'requester', kind: 'session' })];
+  h.hub.setPeers(all.slice(0, 2)); await h.push('directory_updated', { change: 'removed', peer_id: REQUESTER }); await until(() => h.replies(thread).length === 2, 'the note'); h.daemon.crash(); if (back) h.hub.setPeers(all);
+  h.clock.advance(11 * 60_000); for (let n = 0; n < 4; n++) h.hub.failNext('/v1/peers', 503); await h.restart(); for (let n = 0; n < 30; n++) await tick(h, 1000, 5); assert.equal(ends(h, jobId).length, 0);
+  for (let n = 0; n < 60; n++) await tick(h, 1000, 5); assert.deepEqual(ends(h, jobId).map(x => [x.state, (x.output as Record<string, unknown>).reason]), back ? [] : [['cancelled', 'requester_retired']]); assert.equal(h.inspect(l => l.kv('daemon').get(`retire:${jobId}`)), undefined);
+});
 test('a settle of somebody who was no operator any more behind a restart is not relayed, and does not end the job behind the next restart', async t => {
   const h = await harness(t), { jobId, thread } = await launched(h); h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply'); h.daemon.crash();
   const d = control(thread, jobId, 'settle'); d.message.sender = OPERATOR; admit(h, d); h.inspect(l => l.kv(`lane:${jobId}`).set(`control:${d.delivery_id}`, JSON.stringify({ command: 'settle', state: 'claimed', turnSeq: 1 }))); // It was taken on.

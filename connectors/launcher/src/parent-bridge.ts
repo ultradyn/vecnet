@@ -307,17 +307,20 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     });
   }
   function escalate(row: ApprovalRow, live: LiveApproval) { operatorPrompt(row,live); }
+  /** The request as it is judged and shown, and who is asked. Routed on the complete request, never the published copy: shortening to
+   * the 6 KiB cap can drop a privileged command suffix or a sensitive path. */
+  function routed(job: JobRow, workspaceRoot: string, req: PermissionRequest) {
+    const context = {machineId:cfg.host,jobId:job.jobId,permissionMode:job.permissionMode,preset:job.preset,backend:job.backend,workspaceRoot,home:deps.home};
+    const canonical = canonicalPermission({...req.permission,options:req.options},context);
+    return {context,canonical,route:deps.route(canonical,job,req.permission.paths?.map(p=>p.path) ?? [])};
+  }
   function requestPermission(job: JobRow, workspaceRoot: string, req: PermissionRequest, signal: AbortSignal): Promise<PermissionDecision> {
     if (req.permission.kind==='edit' && req.permission.fidelity.paths==='enforced' && !req.permission.paths?.length) {
       note(job,'files_unknown','The agent asked to change files, but the launcher could not find out which files, so it denied the request. Ask the agent to try the change again.');
       throw new PermissionRefused('files unknown');
     }
-    const context = {machineId:cfg.host,jobId:job.jobId,permissionMode:job.permissionMode,preset:job.preset,backend:job.backend,workspaceRoot,home:deps.home};
-    const canonical = canonicalPermission({...req.permission,options:req.options},context);
+    const {context,canonical,route} = routed(job,workspaceRoot,req);
     const initial = finishPermission(canonical,context);
-    // Route on the complete request, never the published copy: shortening to
-    // the 6 KiB cap can drop a privileged command suffix or a sensitive path.
-    const route = deps.route(canonical,job,req.permission.paths?.map(p=>p.path) ?? []);
     const withEscalate = route.to !== 'operator' && route.escalateOption;
     // Normalize labels using local surrogate IDs, then restore the opaque IDs.
     // The launcher control gets a distinct ID even if a backend uses 'escalate'.
@@ -484,10 +487,15 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const why=unanswered(last) ?? (last.state==='open' ? 'The operator has been asked to answer this request.' : 'This request was already answered.');
     answerLost(row,d,row.state==='superseded' || row.state==='escalated' ? 'superseded' : row.state==='decided' ? 'answered' : 'late',`${why} Your reply was not passed on.`);
   }
+  /** Whether the peers say who is asked: the operator, or somebody whom the config names by who created the requester. */
+  function peersDecide(job: JobRow, root: () => string, req: PermissionRequest): boolean {
+    if (cfg.approvals.to_operator.requesters.length || Object.values(cfg.relays).some(relay=>relay.principals.length)) return true;
+    try {return routed(job,root(),req).route.to==='operator';} catch {return false;} // The request itself says what is wrong with it.
+  }
   /** Waits until the peers were read once: they say who the operator is and who created the requester, so who may answer. */
   async function peersRead(job: JobRow, signal: AbortSignal): Promise<boolean> {
     for (const until=clock.now()+PEERS_WAIT_MS;!dir.loaded();) {
-      if (clock.now()>=until) return false;
+      if (clock.now()>=until || ledger.job(job.jobId)?.state==='ended') return false;
       if (signal.aborted) return false;
       // A timer of the launcher, which its stop ends: nobody then waits for an answer.
       await new Promise<void>(done=>{
@@ -501,15 +509,16 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     hooksFor(job,workspaceRoot,onEvent) {
       return {onQuestion:(q,s)=>ask(job,q,s),
         onPermissionRequest(r,s) {
+          const root=() => typeof workspaceRoot === 'function' ? workspaceRoot() : workspaceRoot;
           const request=() => {
-            try {return requestPermission(job,typeof workspaceRoot === 'function' ? workspaceRoot() : workspaceRoot,r,s);}
+            try {return requestPermission(job,root(),r,s);}
             catch (error) {
               // The backend answers no without asking anyone, so leave a trace.
               deps.log.warn('permission request refused',{jobId:job.jobId,code:error instanceof PermissionRefused ? error.message : 'permission_failed'});
               throw error;
             }
           };
-          if (dir.loaded()) return request();
+          if (dir.loaded() || !peersDecide(job,root,r)) return request();
           return peersRead(job,s).then(read => {
             if (read) return request();
             if (!s.aborted) deps.log.warn('permission request refused',{jobId:job.jobId,code:'peers not read'});

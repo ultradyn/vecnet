@@ -1252,3 +1252,16 @@ for (const how of ['are read after 7 s', 'cannot be read for ten minutes', 'are 
 test('a permission request is asked at once when the peers were read', t => {
   const s = setup(t, { approvals: { to_operator: { categories: ['edit'] } } }); void s.hooks.onPermissionRequest(permission(), signal()); assert.equal(s.prompts().length, 1);
 });
+test('a permission request that goes to the requester whatever the peers say does not wait for them', async t => {
+  const s = setup(t); s.dir.loaded = () => false; s.dir.operatorPeerId = () => undefined; void s.hooks.onPermissionRequest(permission(), signal()); assert.deepEqual(s.prompts().map(p => p.thread_id), ['thr_job']);
+});
+for (const [what, config] of [['a relay for a principal', { relays: { all: { principals: ['prn_someone'], peers: [], parent_expires_ms: 60_000, escalate_option: false, escalate_to_operator: false } } }], ['a requester whose requests go to the operator', { approvals: { to_operator: { requesters: ['prn_someone'] } } }]] as Array<[string, Record<string, unknown>]>)
+  test(`a permission request waits for the peers when the config names ${what}, because they say who created the requester`, async t => {
+    const s = setup(t, config); let known = false; s.dir.loaded = () => known; void s.hooks.onPermissionRequest(permission(), signal()); for (let n = 0; n < 3; n++) { s.clock.advance(1000); await new Promise(setImmediate); } assert.equal(s.prompts().length, 0);
+    known = true; for (let n = 0; n < 3; n++) { s.clock.advance(1000); await new Promise(setImmediate); } assert.equal(s.prompts().length, 1);
+  });
+test('a permission request that waits for the peers is denied when its job ends, although its turn is not over for the backend', async t => {
+  const s = setup(t, { approvals: { to_operator: { categories: ['edit'] } } }); let known = false; s.dir.loaded = () => known; let answer: unknown; void s.hooks.onPermissionRequest(permission(), signal()).then(a => { answer = a; });
+  s.ledger.updateJob(s.job.jobId, { state: 'ended' }); for (let n = 0; n < 3; n++) { s.clock.advance(1000); await new Promise(setImmediate); } assert.deepEqual(answer, { optionId: 'deny', decidedBy: 'expired' });
+  known = true; for (let n = 0; n < 3; n++) { s.clock.advance(1000); await new Promise(setImmediate); } assert.equal(s.prompts().length, 0);
+});
