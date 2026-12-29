@@ -2794,6 +2794,14 @@ test('a settle that a failed read keeps from replacing a stored idle end is answ
   await h.push('delivery', more); await settle(50); backend.finishTurn(jobId, 'wrapped up'); await until(() => backend.sessions()[0].sent.length === 2, 'the message'); backend.finishTurn(jobId, 'done'); await until(() => h.replies(thread).length === 3, 'the replies');
   await h.restart(); for (let n = 0; n < 6; n++) await tick(h, 10_000, 20); assert.deepEqual([ends(h, jobId), h.inspect(l => l.counts().open), finals(h, d)], [[], 1, ['failed internal_error']]); // The session goes on, and nothing takes the refused settle up again.
 });
+for (const over of [true, false]) test(`a job from before the restart whose session ${over ? 'is over holds no place for a session' : 'was open at the kill keeps its place'} while its push waits for the hub`, async t => {
+  const s = await endStored(t, 'settled'), { h, jobId } = s, next = launch(h.clock.now()), id = 'job_01JD3Q5H2A4C6E8G0J2M4N6P9Z', file = () => (JSON.parse(readFileSync(join(h.dir, 'status.json'), 'utf8')) as { sessions: number }).sessions;
+  if (over) h.inspect(l => l.kv(`lane:${jobId}`).set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {}, result: { branch: `launch/${jobId}`, workspaceKept: true } })));
+  h.cfg.limits.max_sessions = 1; Object.assign(next.message.metadata, { 'vecnet.job_id': id }); await h.restart({ awayMs: 60_000, waiting: [next] });
+  await tick(h, 31_000, 100); assert.deepEqual([s.result(), h.inspect(l => l.counts()).open, h.inspect(l => l.counts()).unparked, file()], [[], 1, over ? 0 : 1, 0]); // The file is written every 30 s.
+  await tick(h, 29_000, 100); await until(() => h.statuses(id).length > 1 || h.statuses(id).some(x => x.state === 'failed'), 'what became of the launch'); assert.deepEqual([h.statuses(id).at(-1)!.state, s.result()], [over ? 'running' : 'failed', []]);
+  if (!over) assert.equal((h.statuses(id).at(-1)!.output as Record<string, unknown>).error, 'cap_reached');
+});
 test('a launcher that started while its clock was 11 hours ahead pushes the branch of a job that is launched after the clock was set right', async t => {
   const s = await endStored(t, 'settled'), { h, jobId } = s, { now } = h.clock, repo = h.inspect(l => l.job(jobId)!.workspace!), d = launch(now(), { deliver: { push_branch: true } }), id = 'job_01JD3Q5H2A4C6E8G0J2M4N6P9Z';
   h.inspect(l => { l.kv(`lane:${jobId}`).delete('ending'); l.updateJob(jobId, { state: 'ended', terminal: 'cancelled' }); }); h.clock.now = () => now() + 11 * 3_600_000; await h.restart(); h.clock.now = now;
