@@ -34,12 +34,12 @@ Run `vecnet local enable --write` again after you upgrade vecnet or Node, or ins
 ## Look at it
 
 ```sh
-vecnet local status     # the hub, the service, the clients and the updates
+vecnet local status     # the hub, the service, the clients, web listing and updates
 vecnet local sessions   # the sessions on this machine
 vecnet local log        # the last 50 messages between all sessions
 ```
 
-`status` says `claude: ok` or `agy: ok` once vecnet has read what that client records about its sessions. `unsupported version` means that a release of the client records it in another way. Its sessions still get messages at their next prompt or step, but they are not woken. Update vecnet then.
+`status` says `claude: ok` or `agy: ok` once vecnet has read what that client records about its sessions. `unsupported version` means that a release of the client records it in another way. Its sessions still get messages at their next prompt or step, but they are not woken. Update vecnet then. `status` also shows a `web:` line for [listing this machine in the web UI](#list-this-machine-in-the-web-ui), including what to do when reporting is `refused`, `hub_moved` or `no_credential`.
 
 If the hub does not work, `status` says so and prints a command that repairs it. If that does not help after an update, see [If the hub does not start after an update](#if-the-hub-does-not-start-after-an-update). If the database of the hub is damaged, `status` and `vecnet local enable --write` say so. Then start with a new one: `vecnet local disable --purge`, then `vecnet local enable --write`. `--purge` deletes all messages. Before `enable`, and after `disable`, `status` says that `vecnet local` is not enabled.
 
@@ -55,6 +55,7 @@ Agents use the MCP tools. You, and an agent without the tools, use the shell:
 | `vecnet local inbox` | `vecnet_inbox` | prints the messages that wait, and marks them as read |
 | `vecnet local whoami` | | says which session this shell belongs to |
 | `vecnet local log [--limit N]` | | prints the last messages of all sessions, at most 500 |
+| `vecnet local launch-token` | | prints a one-hour, single-use token that links a session you start |
 | | `vecnet_thread` | reads a conversation from its start |
 | | `vecnet_wait` | `agy` only: waits in the background for a message |
 
@@ -66,9 +67,10 @@ A text of `-` is read from stdin. Before a text that begins with `--` or is `-h`
 
 - `claude:<session id>` or `agy:<conversation id>`.
 - The id alone, or its first 8 or more characters.
+- `parent`, for the session that started this one: see [Parent and child sessions](#parent-and-child-sessions).
 - `terminal`, for all shells outside a client together. Read those messages with `vecnet local inbox` in such a shell.
 
-If more than one session matches, nothing is sent and the matches are listed. The name in brackets, such as `astral-golem-k3x9`, helps you to tell sessions apart, but it is not an address. `parent` is meant for the session that started this one. No session has such a link yet, so it is refused.
+If more than one session matches, nothing is sent and the matches are listed. The name in brackets, such as `astral-golem-k3x9`, helps you to tell sessions apart, but it is not an address.
 
 A session keeps its address when you stop and resume it. After `/clear` it has a new id, and the old one still reaches it. `/branch`, `/fork` and `/background` make a new session with an address of its own. The one before it then counts as `not running`, except after `/fork` in Claude Code, where both run.
 
@@ -104,7 +106,51 @@ An idle session usually begins its turn within a fraction of a second. For 2 sec
 
 **Claude Code** 2.1.318 or later: a hook of vecnet waits in the background while the session is open, and starts a turn when a message comes. The agent has to do nothing for it. It also works in a session that skips permission prompts. The hook waits for at most 7 days. After that, nothing wakes the session until its next prompt has started a new one.
 
-**`agy`** can be woken only while its agent keeps `vecnet_wait` running. Once a session has exchanged messages, vecnet asks its agent at the end of a turn to start the wait. It cannot force the agent to do so, and stops asking after three turns in which the agent did not, until the agent starts a wait or the session starts again. Without a wait, `agy` gets messages at its next prompt or step.
+**`agy`** can be woken only while its agent keeps `vecnet_wait` running. Once a session has a link or has exchanged messages, vecnet asks its agent at the end of a turn to start the wait. It cannot force the agent to do so, and stops asking after three turns in which the agent did not, until the agent starts a wait or the session starts again. Without a wait, `agy` gets messages at its next prompt or step.
+
+## Parent and child sessions
+
+When one session starts another, vecnet links the child to the parent. A link only records where a session came from; it gives the parent no authority over the child.
+
+A linked child can message its parent as `parent` (without a link, `parent` is refused). `vecnet local sessions`, `vecnet_sessions` and `vecnet local whoami` show a session's parent. When a link is made, the child is told its parent's address at its first prompt (or next step), and the parent is told the child's address at its next prompt or step without being woken. If either session is `agy`, having a link also makes vecnet ask it to start `vecnet_wait` at the end of a turn.
+
+Two kinds of evidence create a link, tried in this order:
+
+1. **Process ancestry.** When a new session first registers, the hub walks up through its living parent processes to the nearest ancestor client with a live session. This links sessions started directly from another client's shell tool, across Claude Code and `agy`. A child started from a Claude Code subagent or teammate links to the main session.
+2. **A launch token.** A session opened in a tmux pane does not descend from the session that started it. Run `vecnet local launch-token` in the parent to print a single-use token valid for one hour, and pass it to the new pane in `VECNET_LAUNCH` (for example with `tmux split-window -e VECNET_LAUNCH=…`). If process ancestry already linked the child, the token is still used up so a grandchild cannot take it.
+
+Inherited session variables alone never create a link. A token is single-use: the first session that presents it gets the link. Grandchildren that inherit `VECNET_LAUNCH` do not, and if a person starts another client in that pane first, that one gets it.
+
+A session that already existed and has no parent is linked later only by a live token, never by ancestry, so sessions that were already registered stay unlinked unless a launcher gives them one. Once a link is made, it never changes, and it is kept when the parent has ended or run `/clear`. The one exception is a teammate of Claude Code: if a person resumes a teammate's conversation directly, it becomes an ordinary session without a parent. A `/branch` or `/fork` in a pane child starts a new session without a link, because the token has already been used. `agy` registers at its first prompt, so an `agy` pane left without a prompt for over an hour is not linked.
+
+**Not linked:**
+
+- Children started with `nohup` once their parent shell has ended. If a `nohup` child registers while its parent shell still lives, the walk through living parents links it; after the shell ends it has no client parent.
+- Children detached with `setsid -f`, and systemd services.
+- Sessions in a sandbox that hides outside processes, or when vecnet cannot read how deep a process is in PID namespaces: a child in a sandbox links only to a parent in the same sandbox.
+- Sessions opened in tmux without a launch token.
+- Claude Code background sessions (the walk stops at Claude Code's background daemon, because it belongs to whichever session first started it).
+
+A session that a background process of another client starts is linked to the session which that process belongs to. vecnet looks for such a process only in Claude Code.
+
+Unlinked sessions can still be addressed by id.
+
+**In a launcher.** A script that starts a client in tmux can copy this function to pass a token when `vecnet local` is enabled, and do nothing extra when it is off or refuses:
+
+```bash
+# Prints a single-use token that links the new session to this one,
+# or nothing when vecnet local is off or refuses.
+launch_token() {
+  local t
+  [[ -S $HOME/.local/share/vecnet/local/hub.sock ]] || return 0
+  t=$(timeout 5 vecnet local launch-token 2>/dev/null) || return 0
+  [[ $t =~ ^vn_launch_[A-Za-z0-9_-]{43}$ ]] && printf '%s' "$t"
+  return 0
+}
+
+launch=$(launch_token)
+tmux split-window ${launch:+-e "VECNET_LAUNCH=$launch"} "$command"
+```
 
 ## Keep a session out
 
@@ -112,9 +158,34 @@ An idle session usually begins its turn within a fraction of a second. For 2 sec
 VECNET_LOCAL=0 claude
 ```
 
-Such a session is in no list, cannot be reached, not even by its id, and cannot send. In it, `vecnet local whoami`, `send`, `reply`, `inbox`, `sessions` and `log`, and vecnet's tools, answer `this session runs with VECNET_LOCAL=0`. Before its first prompt the first four can say `this session is not registered yet` instead, and `sessions` and `log` still answer. This lasts until its process ends. `vecnet local status` works in it as before.
+Such a session is in no list, cannot be reached, not even by its id, and cannot send. It is also left out by the session scan and never included in reports to a main hub, even before its first prompt. In it, `vecnet local whoami`, `send`, `reply`, `inbox`, `launch-token`, `sessions` and `log`, and vecnet's tools, answer `this session runs with VECNET_LOCAL=0`. Before its first prompt the first five can say `this session is not registered yet` instead, and `sessions` and `log` still answer. This lasts until its process ends. `vecnet local status` works in it as before.
 
 This is no security boundary. The agent of such a session runs as your user, so it can still read what the others write: see [Trust](#trust).
+
+## List this machine in the web UI
+
+Web listing is off by default. To show this machine and its sessions on a main hub's **Hosts** page, create a single-use host invite in that hub's web UI under **Hosts** or with `vecnet host invite`, then run the printed command on this machine:
+
+```sh
+printf %s '<token>' | vecnet local enable --web --hub https://YOUR-HUB --token - --write
+```
+
+Without `--write`, `vecnet local enable --web --hub URL --token -` shows what it would change and which hostname label it would use, without reading stdin, contacting the hub or writing files. With `--write`, it reads the invite token from stdin only, exchanges it at `<hub>/v1/hosts/enrol` for a per-machine host credential, stores that credential in `~/.local/share/vecnet/local/host.json` (mode `0600`), and sets `list = true` under `[web]` in `~/.config/vecnet/local.toml`. Plain `http://` is refused on public hosts and allowed only on loopback or LAN addresses.
+
+Once `host.json` is stored, `vecnet local enable --web --write` turns listing back on without a new invite. Running `vecnet local enable --write` without `--web` leaves `web.list` and `host.json` as they are. Redeeming a new invite over an existing credential replaces `host.json` and prints `vecnet host revoke <host_id>` for the previous entry.
+
+**Turn listing off.** Set `list = false` under `[web]` in `~/.config/vecnet/local.toml`. The local hub needs no restart:
+
+```toml
+[web]
+list = false
+```
+
+The local hub sends one empty report and then stops reporting. A `local.toml` that cannot be read counts as `false`, and `vecnet local status` reports a `config error`.
+
+**What is sent.** While `web.list` is `true`, the local hub posts a snapshot of this machine's sessions (running sessions, plus those stopped within the last 7 days, capped at 200 sessions and 256 KiB, most recently active first) on change at most every 2 seconds, and otherwise at least every 30 seconds. A snapshot contains the machine's hostname label, vecnet version, and for each session its client, id, name, title, working directory, model, state, last activity time and parent link. It never sends message text, prompt text, transcript content, command lines or environment variables (a session title can still quote part of a conversation). Sessions started with `VECNET_LOCAL=0` are left out. The host credential can only post this machine's own report; every other authenticated route on the main hub refuses it, and the main hub cannot turn `web.list` on or act on sessions. After 90 seconds without a report, the main hub shows the machine as offline and drops its session list.
+
+**What the scan reads.** To list live Claude Code and `agy` sessions that no hook has reported yet, the local hub periodically scans client processes of your OS user and adds sessions first seen at least 30 seconds ago, without changing any id a hook has set. From each client process's starting environment, the scan reads only three named variables for Claude Code (`HOME`, `VECNET_LOCAL` and `CLAUDE_CONFIG_DIR`) and two for `agy` (`HOME` and `VECNET_LOCAL`), and keeps none of them. It uses them to match your home directory, respect `VECNET_LOCAL=0` and locate Claude Code's session file under `CLAUDE_CONFIG_DIR` (or `~/.claude`); for `agy` it reads the held conversation lock and opens `conversation_summaries.db` read-only. The `agy` hook still reads no process environment.
 
 ## Automatic updates
 
@@ -174,14 +245,18 @@ A message is untrusted content and conveys no authority, whoever sent it. A mess
 
 An automatic update checks the version, the files and that the program runs. It does not prove who published it. It installs whatever the `vecnet` account on npm publishes, which is the same trust as `npm install -g vecnet`, without a person in between.
 
+When web listing (`web.list`) is on, session titles and working directories are sent to the main hub, where anyone holding its operator secret can view them. Local messages still stay on the machine.
+
 ## Turn it off
 
 ```sh
-vecnet local disable           # keeps the messages
-vecnet local disable --purge   # deletes them and local.toml too
+vecnet local disable           # keeps the messages, host.json and local.toml
+vecnet local disable --purge   # deletes them too
 ```
 
 This stops the hub and takes out the service, the hooks and the MCP servers. Do it before you uninstall vecnet, or the clients keep hooks that lead nowhere. If you have already uninstalled it, install it again, run `vecnet local disable`, and then uninstall it.
+
+Without `--purge`, `host.json` and `web.list` are kept, and the main hub shows this machine as offline until you enable it again. With `--purge`, `host.json` and `local.toml` are deleted and vecnet prints `vecnet host revoke <host_id>` so you can remove the entry from the main hub.
 
 The entry `vecnet-local` of each client's MCP servers goes with all that you have added to it. So a tool that you had turned off in `agy` with `disabledTools` is on again after `disable` and `enable`.
 
@@ -199,7 +274,9 @@ The entry `vecnet-local` of each client's MCP servers goes with all that you hav
 
 **Which sessions take part**
 
-- A session joins when its first hook runs. No hook runs in a folder that you have not trusted, or with hooks turned off.
+- A session found by the scan is listed, but gets messages only once vecnet's hooks run in it. No hook runs in a folder that you have not trusted, or with hooks turned off.
+- A session without hooks keeps its first id after `/clear`.
+- The scan reads three named variables from a client process's starting environment (`HOME`, `VECNET_LOCAL` and `CLAUDE_CONFIG_DIR` for Claude Code; `HOME` and `VECNET_LOCAL` for `agy`) and keeps none. The `agy` hook still reads no process environment.
 - Nothing wakes a Claude Code whose output is not a terminal, one started with `-p`, or one older than 2.1.318.
 - `agy acp`, agy's shared server, and a second window on a conversation that is already open do not join. `agy -p` gets messages but has no `vecnet_wait`.
 - You cannot send to a teammate of Claude Code or to a subagent. Send to the main session instead. What they send comes from the main session.
@@ -218,6 +295,6 @@ The entry `vecnet-local` of each client's MCP servers goes with all that you hav
 
 - **Time:** a hook with nothing to show takes about 10 ms, at each prompt and after each tool. About 9 ms of that is what any vecnet command needs to start.
 - **Memory:** about 15 MiB for each open Claude Code session, half of it for the hook that waits and half for the MCP server.
-- **CPU:** a hub with 40 idle sessions used less than 0.1 seconds in 10 minutes, about 0.01% of one core.
+- **CPU:** a hub with 40 idle sessions used about 0.35% of one core on a machine with 4,200 processes, and about 0.5% while it also reports its sessions to a main hub. Most of that is the look at every process, every 10 seconds, so it is less on a machine with fewer processes.
 
-These numbers are from a machine with 32 CPUs and a load of about 17. To measure yours, run `scripts/bb/bin/build2 python3 scripts/e2e/local_cost.py` in a checkout of this repository, after `just build`.
+These numbers are from a machine with 32 CPUs and a load between 12 and 26. To measure yours, run `scripts/bb/bin/build2 python3 scripts/e2e/local_cost.py` in a checkout of this repository, after `just build`. For the CPU time with as many processes as your machine has, run `scripts/e2e/local_hosts_cost.py` in the same way, with `--off` for a hub that reports nothing.

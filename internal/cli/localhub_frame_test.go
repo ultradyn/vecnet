@@ -255,3 +255,34 @@ func TestLocalHookHostileText(t *testing.T) {
 		t.Errorf("at agy's prompt: %s", step)
 	}
 }
+
+func TestFrameGivesMessagesRoomFirst(t *testing.T) {
+	const idX = "eeeeeeee-0000-4000-8000-000000000005"
+	msg := func(n int) localapi.HookResponse {
+		return localapi.HookResponse{Peer: "peer_1", Lease: "l", Messages: []localapi.Message{{
+			MessageID: "msg_1", DeliveryID: "dly_1", From: "agy:" + idX, FromName: "quiet-lantern-m2d7", Text: strings.Repeat("a", n)}}}
+	}
+	n := 4096
+	for ; ; n-- { // the longest text that is shown whole on its own
+		if _, s := localFrame("claude", "prompt", msg(n)); len(s.Items) == 1 && s.Items[0].Full {
+			break
+		}
+	}
+	r := msg(n)
+	for i := 1; i <= 5; i++ {
+		r.Notices = append(r.Notices, localapi.Notice{ID: int64(i), Text: localapi.TextLinkedChild("agy:"+idX, "quiet-lantern-m2d7")})
+	}
+	out, s := localFrame("claude", "prompt", r)
+	if len(out) > 4096 || len(s.Items) != 1 || !s.Items[0].Full {
+		t.Fatalf("%d bytes, items %+v", len(out), s.Items)
+	}
+	if len(s.Notices) != 0 {
+		t.Fatalf("notices reported as shown: %v", s.Notices)
+	}
+	r = msg(100)
+	r.Notices = []localapi.Notice{{ID: 1, Text: localapi.TextLinkedChild("agy:"+idX, "quiet-lantern-m2d7")}}
+	out, s = localFrame("claude", "prompt", r)
+	if len(s.Notices) != 1 || bytes.Index(out, []byte("a session started")) > bytes.Index(out, []byte("vecnet-inbox")) {
+		t.Fatalf("a notice that fits comes before the frame: %s", out)
+	}
+}

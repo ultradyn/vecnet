@@ -51,53 +51,61 @@ type process struct {
 
 // state is what r's session is doing now.
 func (s *Service) state(r record) localapi.State {
-	state, _ := s.look(r)
+	state, _, _ := s.look(r)
 	return state
 }
 
-// look is state with the format of what r's client records: ok, TextUnsupportedVersion,
-// or blank when there was nothing to tell it from.
-func (s *Service) look(r record) (state localapi.State, format string) {
-	state, format = s.recorded(r)
+// look is state with the format of what r's client records (ok, TextUnsupportedVersion,
+// or blank when there was nothing to tell it from) and when the client last updated it.
+func (s *Service) look(r record) (state localapi.State, format string, updated time.Time) {
+	state, format, updated = s.recordedDetail(r)
 	if r.client == localapi.ClientClaude && state == localapi.StateWorking && s.turnOver(r.proc) {
 		state = localapi.StateIdle
 	}
-	return state, format
+	return state, format, updated
 }
 
 // recorded reads what r's client itself records about the session, because no hook
 // runs after Esc.
 func (s *Service) recorded(r record) (state localapi.State, format string) {
+	state, format, _ = s.recordedDetail(r)
+	return state, format
+}
+
+func (s *Service) recordedDetail(r record) (state localapi.State, format string, updated time.Time) {
 	switch {
 	case r.client == localapi.ClientTerminal:
-		return localapi.StateIdle, ""
+		return localapi.StateIdle, "", time.Time{}
 	case !s.running(r):
-		return localapi.StateNotRunning, ""
+		return localapi.StateNotRunning, "", time.Time{}
 	case r.client == localapi.ClientAgy:
 		return s.lookAgy(r)
 	case r.client != localapi.ClientClaude:
-		return localapi.StateUnknown, ""
+		return localapi.StateUnknown, "", time.Time{}
 	}
 	row, err := s.claudeRow(r.clientDir, r.proc)
 	if errors.Is(err, clientproc.ErrFormat) {
-		return localapi.StateUnknown, localapi.TextUnsupportedVersion
+		return localapi.StateUnknown, localapi.TextUnsupportedVersion, time.Time{}
 	}
 	if err != nil {
-		return localapi.StateUnknown, ""
+		return localapi.StateUnknown, "", time.Time{}
+	}
+	if row.SessionID == r.sessionID {
+		updated = row.Updated
 	}
 	// Claude writes the row before it has a status, and a headless session may
 	// never get one. In any other the status has moved.
 	if row.Status == "" && (r.headless || s.activity(r) >= envelope.FormatTime(s.o.Hub.Now().Add(-statusBy))) {
-		return localapi.StateUnknown, ""
+		return localapi.StateUnknown, "", updated
 	}
 	state = clientproc.ClaudeState(row.Status)
 	if state == localapi.StateUnknown {
-		return state, localapi.TextUnsupportedVersion
+		return state, localapi.TextUnsupportedVersion, updated
 	}
 	if row.SessionID != r.sessionID { // the row lags behind a change of id
 		state = localapi.StateUnknown
 	}
-	return state, formatOK
+	return state, formatOK, updated
 }
 
 // claudeRow reads the row of proc. When it says idle and no teammate runs any more, it is
@@ -171,19 +179,23 @@ func (s *Service) doubt(ctx context.Context, q querier, where string, args ...an
 	return nil
 }
 
-func (s *Service) lookAgy(r record) (state localapi.State, format string) {
+func (s *Service) lookAgy(r record) (state localapi.State, format string, updated time.Time) {
 	row, err := agystate.Read(context.Background(), r.clientDir, r.sessionID)
 	if errors.Is(err, agystate.ErrFormat) {
-		return localapi.StateUnknown, localapi.TextUnsupportedVersion
+		return localapi.StateUnknown, localapi.TextUnsupportedVersion, time.Time{}
 	}
-	if err != nil || row.Status == "" { // agy writes the row about a second after the first turn began
-		return localapi.StateUnknown, ""
+	if err != nil {
+		return localapi.StateUnknown, "", time.Time{}
+	}
+	updated = row.Updated
+	if row.Status == "" { // agy writes the row about a second after the first turn began
+		return localapi.StateUnknown, "", updated
 	}
 	if state = agystate.State(row.Status); state == localapi.StateUnknown {
-		return state, localapi.TextUnsupportedVersion
+		return state, localapi.TextUnsupportedVersion, updated
 	}
 	if open, _, _ := s.o.Tree.AgyConversation(r.proc.PID); open != r.sessionID { // no hook has told of the change yet
 		state = localapi.StateUnknown
 	}
-	return state, formatOK
+	return state, formatOK, updated
 }

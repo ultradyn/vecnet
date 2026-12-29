@@ -32,6 +32,21 @@ func TestLocalTree(t *testing.T) {
 	if raw, err := os.ReadFile(e.proc(100, "environ")); err != nil || string(raw) != "HOME=/h\x00A=b\x00" {
 		t.Errorf("environ %q, %v", raw, err)
 	}
+	if got := e.Tree.Namespaces(100); got != 1 {
+		t.Errorf("default Namespaces = %d, want 1", got)
+	}
+	e.Namespace(100, 2)
+	if got := e.Tree.Namespaces(100); got != 2 {
+		t.Errorf("Namespaces after Namespace(100, 2) = %d, want 2", got)
+	}
+	e.Namespace(100, 3)
+	if got := e.Tree.Namespaces(100); got != 3 {
+		t.Errorf("Namespaces after Namespace(100, 3) = %d, want 3", got)
+	}
+	e.Namespace(100, 1)
+	if got := e.Tree.Namespaces(100); got != 1 {
+		t.Errorf("Namespaces after Namespace(100, 1) = %d, want 1", got)
+	}
 	e.Kill(101)
 	if _, ok := e.Tree.ID(101); ok {
 		t.Error("101 is there after Kill")

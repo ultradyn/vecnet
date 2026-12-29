@@ -954,7 +954,7 @@ func (t Tree) StdoutIsTerminal(pid int) bool
 // file can be read.
 func (t Tree) HasServer(pid int) bool
 // Namespaces counts the pids in the NSpid line of status: 1 for a process in
-// the hub's own process namespace, and when it cannot be read. (S2)
+// the hub's own process namespace, 0 when that cannot be told. (S2)
 func (t Tree) Namespaces(pid int) int
 // Env returns only the named variables a process started with. (S3)
 func (t Tree) Env(pid int, names ...string) (vars map[string]string, ok bool)
@@ -1451,7 +1451,7 @@ Only when a record is created: first the nearest client ancestor of the client's
 
 - A teammate is linked to its lead (`parent_via` = `teammate`, S1) when its record is created, or at its first hook after that at which the hub knows the lead. When a person resumes its conversation without `--agent-id`, it is an ordinary session, and the link is deleted. What `local_session_ids` holds of the teammate's process stays, so the resume does not end the doubt about the lead's row, and a restart of the hub finds the lead again (10.3). The next `stop` of the lead says `background`, because Claude goes on listing a teammate that has ended [recorded with 2.1.318 and 2.1.357].
 - A live token also links, and is used up by, a record that already exists: a resumed session, or one the scan found first. `parent_via IS NULL` is the condition, so a child whose parent was deleted is not linked again. Ancestry is tried only when a record is created.
-- The walk stops, with no parent, at the first ancestor with fewer `Namespaces` than the child. A parent and child inside the same sandbox are linked.
+- The walk stops, with no parent, at the first ancestor with fewer `Namespaces` than the child. A parent and child inside the same sandbox are linked. `Namespaces` 0, for the child or an ancestor, means that nobody can tell, and there is no parent by ancestry either. The child's is read first, and at the end the child has to be the same process still.
 
 ### 10.5 Scan (S3)
 

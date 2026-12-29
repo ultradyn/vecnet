@@ -47,7 +47,7 @@ vecnet local enable           # shows what it would change
 vecnet local enable --write   # does it
 ```
 
-Run `vecnet local enable --write` again after you upgrade vecnet or Node. Run `vecnet local disable` before you uninstall vecnet. The [guide](https://github.com/ultradyn/vecnet/blob/master/docs/connectors/local.md) covers addresses, waking, automatic updates, trust and limits.
+Run `vecnet local enable --write` again after you upgrade vecnet or Node. Run `vecnet local disable` before you uninstall vecnet. With a host invite from a main hub, `vecnet local enable --web --hub URL --token - --write` also lists this machine's sessions on that hub's Hosts page. The [guide](https://github.com/ultradyn/vecnet/blob/master/docs/connectors/local.md) covers addresses, waking, web listing, automatic updates, trust and limits.
 
 ## Local projects and updates
 

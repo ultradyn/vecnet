@@ -69,7 +69,7 @@ func claudeConfigDir(getenv func(string) string) (dir string, ok bool) {
 		}
 		dir = filepath.Join(cwd, dir)
 	}
-	return dir, true
+	return filepath.Clean(dir), true
 }
 
 // hookSettingsAbove is the directory a session starts in to read settings, by

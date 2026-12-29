@@ -54,7 +54,7 @@ type record struct {
 	proc              clientproc.ID
 	headless          bool
 	details
-	parent            string // the peer it is linked to
+	parent, parentVia string // the peer it is linked to, and how
 	lead              string // a teammate's: the peer that link found for it
 	lastActive, ended string // as stored
 }
@@ -102,7 +102,8 @@ func records(ctx context.Context, q querier, where string, args ...any) ([]recor
 	rows, err := q.QueryContext(ctx, `SELECT s.peer_id, p.name, s.client, s.session_id, s.role,
 			s.pid, s.proc_start, s.boot_id, s.headless,
 			s.client_dir, s.cwd, s.version, s.tmux_pane, s.title, s.model,
-			coalesce(s.parent_peer_id, ''), iif(s.parent_via = 'teammate', coalesce(s.parent_peer_id, ''), ''),
+			coalesce(s.parent_peer_id, ''), coalesce(s.parent_via, ''),
+			iif(s.parent_via = 'teammate', coalesce(s.parent_peer_id, ''), ''),
 			s.last_active_at, coalesce(s.ended_at, '')
 		FROM local_sessions s JOIN peers p ON p.peer_id = s.peer_id WHERE `+where, args...)
 	if err != nil {
@@ -115,7 +116,7 @@ func records(ctx context.Context, q querier, where string, args ...any) ([]recor
 		if err := rows.Scan(&r.peer, &r.name, &r.client, &r.sessionID, &r.role,
 			&r.proc.PID, &r.proc.Start, &r.proc.Boot, &r.headless,
 			&r.clientDir, &r.cwd, &r.version, &r.tmuxPane, &r.title, &r.model,
-			&r.parent, &r.lead, &r.lastActive, &r.ended); err != nil {
+			&r.parent, &r.parentVia, &r.lead, &r.lastActive, &r.ended); err != nil {
 			return nil, fmt.Errorf("localhub: read sessions: %w", err)
 		}
 		all = append(all, r)
@@ -273,13 +274,18 @@ func (s *Service) hookRecord(ctx context.Context, proc clientproc.ID, r localapi
 		return record{}, nil
 	}
 	var before, rec record
+	var live bool
 	if err := s.o.Hub.DB.ReadSnapshot(ctx, func(q *sql.Conn) (err error) {
 		before, rec, err = s.decide(ctx, q, reg, foundByHook)
+		if err != nil || rec != before || !reg.eligible || rec.peer == "" {
+			return err
+		}
+		live, err = s.tokenLive(ctx, q, reg.token)
 		return err
 	}); err != nil {
 		return record{}, err
 	}
-	wrote := rec != before
+	wrote := rec != before || live
 	if wrote {
 		if err := s.write(ctx, func(tx *sql.Tx) (err error) {
 			rec, err = s.register(ctx, tx, reg, foundByHook)
@@ -293,18 +299,30 @@ func (s *Service) hookRecord(ctx context.Context, proc clientproc.ID, r localapi
 	}
 	belongs(rec.peer, reg.at)
 	if !wrote && rec.role == roleTeammate {
-		if rec.parent == "" {
-			// A teammate without a link whose lead may have registered since.
-			lead, err := s.lead(context.WithoutCancel(ctx), s.o.Hub.DB, "", reg.launch.ParentSessionID)
-			if err != nil {
+		if rec.parentVia == "" {
+			// Its lead may have registered since. Check for a cycle in the read path so a
+			// refused link never opens a write tx.
+			var lead record
+			var refused bool
+			if err := s.o.Hub.DB.ReadSnapshot(context.WithoutCancel(ctx), func(q *sql.Conn) (err error) {
+				lead, err = s.lead(context.WithoutCancel(ctx), q, "", reg.launch.ParentSessionID)
+				if err != nil || lead.peer == "" {
+					return err
+				}
+				refused, err = wouldCycle(context.WithoutCancel(ctx), q, rec.peer, lead.peer)
+				return err
+			}); err != nil {
 				return record{}, err
 			}
-			if lead.peer != "" {
+			if lead.peer != "" && !refused {
 				if err := s.write(ctx, func(tx *sql.Tx) (err error) {
 					lead, err = s.link(ctx, tx, rec, reg.launch, "")
 					return err
 				}); err != nil {
 					return record{}, err
+				}
+				if lead.peer != "" {
+					rec.parent, rec.parentVia, rec.lead = lead.peer, parentViaTeammate, lead.peer
 				}
 			}
 		}
@@ -466,41 +484,73 @@ func (s *Service) recordFor(ctx context.Context, q querier, r registration, now 
 // and does nothing for a process that has one.
 func (s *Service) register(ctx context.Context, tx *sql.Tx, r registration, foundBy string) (record, error) {
 	now, next, err := s.decide(ctx, tx, r, foundBy)
-	if err != nil || next == now {
-		return next, err
+	if err != nil {
+		return record{}, err
 	}
+	created := next.peer == ""
+	if next != now {
+		if err := s.store(ctx, tx, r, now, &next, foundBy); err != nil {
+			return record{}, err
+		}
+	} else if created || !r.eligible || !localapi.ValidLaunchToken(r.token) {
+		return next, nil
+	}
+	switch {
+	case created || next.role == roleTeammate && next.parentVia == "":
+		tok := ""
+		if r.eligible {
+			tok = r.token
+		}
+		lead, err := s.link(ctx, tx, next, r.launch, tok)
+		if err != nil {
+			return record{}, err
+		}
+		if lead.peer != "" {
+			next.parent, next.parentVia, next.lead = lead.peer, parentViaTeammate, lead.peer
+		} else if created && next.role == roleSession {
+			if next.parent, next.parentVia, err = parentLink(ctx, tx, next.peer); err != nil {
+				return record{}, err
+			}
+		}
+	case r.eligible && localapi.ValidLaunchToken(r.token):
+		if err := s.linkToken(ctx, tx, next, r.token); err != nil {
+			return record{}, err
+		}
+		if next.parent, next.parentVia, err = parentLink(ctx, tx, next.peer); err != nil {
+			return record{}, err
+		}
+	}
+	return next, nil
+}
+
+// store writes next, which differs from now, the record of the process. It creates the
+// peer of a new record.
+func (s *Service) store(ctx context.Context, tx *sql.Tx, r registration, now record, next *record, foundBy string) error {
 	at := envelope.FormatTime(s.o.Hub.Now())
 	if now.peer != "" && now.peer != next.peer {
 		if err := s.end(ctx, tx, now, r.now, at); err != nil {
-			return record{}, err
+			return err
 		}
 	}
 	created := next.peer == ""
 	if created {
 		next.name = newName()
+		var err error
 		if next.peer, err = s.o.Hub.InsertLocalPeer(ctx, tx, s.o.Machine, next.name); err != nil {
-			return record{}, err
+			return err
 		}
 	}
 	if created || !r.retry {
 		next.lastActive = max(next.lastActive, envelope.FormatTime(r.at))
 	}
-	if err := save(ctx, tx, next, foundBy, at); err != nil {
-		return record{}, err
+	if err := save(ctx, tx, *next, foundBy, at); err != nil {
+		return err
 	}
-	if err := s.stay(ctx, tx, next, r, at); err != nil {
-		return record{}, err
+	if next.role == roleSession && next.parentVia == parentViaTeammate {
+		// save() cleared the teammate link when a person resumed the conversation.
+		next.parent, next.parentVia, next.lead = "", "", ""
 	}
-	if created || next.role == roleTeammate && next.parent == "" {
-		lead, err := s.link(ctx, tx, next, r.launch, r.token)
-		if err != nil {
-			return record{}, err
-		}
-		if lead.peer != "" {
-			next.parent, next.lead = lead.peer, lead.peer
-		}
-	}
-	return next, nil
+	return s.stay(ctx, tx, *next, r, at)
 }
 
 // save writes r, which runs now. foundBy and at are for a new record only. A teammate's

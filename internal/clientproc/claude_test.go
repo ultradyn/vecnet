@@ -4,6 +4,7 @@ package clientproc
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -132,6 +133,39 @@ func TestClaudeRow(t *testing.T) {
 				t.Fatal("blocked")
 			}
 		})
+	}
+}
+
+func TestClaudeRowUpdated(t *testing.T) {
+	tree := fakeProc(t, 100, 1, "claude", "/x/claude", []string{"claude"})
+	id, _ := tree.ID(100)
+	readRow := func(t *testing.T, extra string) ClaudeRow {
+		t.Helper()
+		dir := t.TempDir()
+		body := `{"pid":100,"sessionId":"0b6cf2a4-5a0f-4a53-9c1e-3f6f3a1d2b11","procStart":"5100","status":"idle"` + extra + `}`
+		put(t, dir, "sessions/100.json", body)
+		got, err := tree.ClaudeRow(dir, id)
+		if err != nil {
+			t.Fatalf("ClaudeRow(%s): %v", extra, err)
+		}
+		return got
+	}
+	t1 := time.Date(2026, 12, 24, 10, 0, 0, 123*int(time.Millisecond), time.UTC)
+	t2 := time.Date(2026, 12, 24, 9, 0, 0, 456*int(time.Millisecond), time.UTC)
+	if got := readRow(t, fmt.Sprintf(`,"statusUpdatedAt":%d,"updatedAt":%d`, t1.UnixMilli(), t2.UnixMilli())); !got.Updated.Equal(t1) || got.Updated.Location() != time.UTC {
+		t.Errorf("both present: %v, want %v UTC", got.Updated, t1)
+	}
+	if got := readRow(t, fmt.Sprintf(`,"updatedAt":%d`, t2.UnixMilli())); !got.Updated.Equal(t2) || got.Updated.Location() != time.UTC {
+		t.Errorf("updatedAt only: %v, want %v UTC", got.Updated, t2)
+	}
+	if got := readRow(t, fmt.Sprintf(`,"statusUpdatedAt":0,"updatedAt":%d`, t2.UnixMilli())); !got.Updated.Equal(t2) {
+		t.Errorf("zero statusUpdatedAt fallback: %v, want %v", got.Updated, t2)
+	}
+	if got := readRow(t, ""); !got.Updated.IsZero() {
+		t.Errorf("absent: %v, want zero", got.Updated)
+	}
+	if got := readRow(t, `,"statusUpdatedAt":"bad","updatedAt":null`); !got.Updated.IsZero() {
+		t.Errorf("unexpected types: %v, want zero", got.Updated)
 	}
 }
 

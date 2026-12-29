@@ -386,5 +386,51 @@
     "caller": "",
     "body": {"client": "claude", "session_id": "bbbbbbbb-0000-4000-8000-000000000002"},
     "status": 204
+  },
+  {
+    "name": "launch_token",
+    "method": "POST",
+    "path": "/v1/local/launch-token",
+    "pid": 100,
+    "caller": "shell",
+    "body": {},
+    "status": 200,
+    "answer": {
+      "api": 1,
+      "token": "<string>",
+      "expires_at": "<string>"
+    }
+  },
+  {
+    "name": "hook_launch_token",
+    "method": "POST",
+    "path": "/v1/local/hook",
+    "pid": 100,
+    "caller": "",
+    "body": {
+      "client": "claude",
+      "event": "session-start",
+      "session_id": "dddddddd-0000-4000-8000-000000000004",
+      "source": "startup",
+      "client_dir": "/home/u/.claude",
+      "cwd": "/work/app",
+      "title": "",
+      "model": "",
+      "tmux_pane": "",
+      "continuation": false,
+      "termination": "",
+      "launch_token": "vn_launch_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    "status": 200,
+    "answer": {
+      "api": 1,
+      "registered": true,
+      "peer": "<string>",
+      "address": "claude:dddddddd-0000-4000-8000-000000000004",
+      "name": "<string>",
+      "messages": [],
+      "notices": [],
+      "ask_wait": false
+    }
   }
 ]

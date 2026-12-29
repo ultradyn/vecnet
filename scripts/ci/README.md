@@ -658,7 +658,7 @@ retain `.github/workflows`, `cmd`, `internal`, `connectors`, `docs/protocol`,
 the `node` source archive beside `dist/targets` without remote fetches, while
 `build` downloads `native-*` into `dist`, assembles only `dist/targets` and
 never ships `dist/node-source`. Test producers retain `bench`, `cmd`, `internal`,
-`connectors`, `docs/protocol`, `scripts/ci` and `scripts/npm`. Every Go package
+`connectors`, `docs/connectors`, `docs/protocol`, `scripts/ci` and `scripts/npm`. Every Go package
 and embedded asset remains present, and the source archive still selects from
 the complete committed Git tree. Root files and cone ancestors are retained.
 At R26 these producer checkouts contain 20–27 MB of the 155 MB tree; full

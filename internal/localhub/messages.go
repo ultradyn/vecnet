@@ -293,7 +293,7 @@ func (s *Service) show(ctx context.Context, r record, resp *localapi.HookRespons
 		if told, err = aboutUnsure(ctx, q, unsure); err != nil {
 			return err
 		}
-		saved, err := notices(ctx, q, resp.Peer)
+		saved, err := s.notices(ctx, q, resp.Peer)
 		told = slices.DeleteFunc(append(told, saved...), func(n localapi.Notice) bool { return s.leftOut(noticeKey(resp.Peer, n.ID)) })
 		told = told[:min(len(told), maxNotices)]
 		return err

@@ -16,7 +16,7 @@ import (
 type Launch struct {
 	Headless                 bool
 	Unattended               bool   // Claude with --init-only or --sdk-url: nobody sits in front of it either
-	Daemon                   bool   // Claude's background daemon; nothing sets it yet
+	Daemon                   bool   // Claude's background daemon or its terminal host
 	AgentID, ParentSessionID string // Claude teammate
 }
 
@@ -97,6 +97,9 @@ func (t Tree) Launch(pid int, client string) (Launch, error) {
 		return Launch{Headless: AgyHeadlessArgs(args)}, err
 	}
 	var l Launch
+	if client == localapi.ClientClaude && len(args) > 1 && (args[1] == "daemon" || args[1] == "--bg-pty-host") {
+		l.Daemon = true
+	}
 	for i, arg := range args {
 		if i == 0 {
 			continue

@@ -3,9 +3,9 @@
 
 Each scenario runs in a lab of its own (local_lab.py) and has `vecnet local enable --write` run in it.
 The sender is a second session, whose model calls vecnet_send, or a terminal. Run them by hand; all of
-them take about 25 minutes, and 20 more for each further version of Claude Code. An ok line names the
-versions it is about. A failure about a request to the model leaves that request in
-/tmp/vecnet-lab-failed.*.
+them take about 30 minutes, and 25 more for each further version of Claude Code. An ok line names the
+versions it is about. Those called scan-* are about the list of sessions that a main hub gets. A failure
+about a request to the model leaves that request in /tmp/vecnet-lab-failed.*.
 
 These run only when they are named: claude-hook-time measures the prompt hook, both-wake-time how soon
 a message starts a turn; in both-talk an agy and a Claude answer each other, in both-at-once they send
@@ -15,17 +15,20 @@ Usage: python3 scripts/e2e/local_messaging.py [NAME ...] [--bin-dir DIR] [--clau
 """
 
 import html
+import http.server
 import itertools
 import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import sqlite3
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -33,7 +36,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from local_lab import Fail, Unavailable, call, main, processes, scenario, text, wait_until
+from local_lab import API_KEY, Fail, Unavailable, call, main, processes, remove, scenario, send_signal, text, wait_until
 from local_probes import seconds_to_end
 
 WAKE_SECONDS = 15  # for a turn that a message starts; the hub looks every 2 s
@@ -1894,6 +1897,690 @@ def both_at_once(lab):
         expect_in(lab, body, "texts that a session was shown", framed(body), [f"AT_ONCE_{client}_{n}_END" for n in range(ROUNDS)])
     all_once(lab, agy, claude)
     return f"{ROUNDS} times, each text read once; sent {spread(apart)} apart"
+
+
+# ----------------------------------------------------------------------- links
+
+
+def parent_via(lab, session: dict):
+    """What the lab's database, opened read-only, says made the link of session."""
+    path = lab.home / ".local/share/vecnet/local/hub.db"
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+    try:
+        rows = db.execute(
+            "SELECT parent_via FROM local_sessions WHERE client = ? AND session_id = ? AND pid = ?",
+            (session["client"], session["id"], session["pid"]),
+        ).fetchall()
+    finally:
+        db.close()
+    expect(f"database rows for {session['address']} ({session['pid']})", len(rows), 1)
+    return rows[0][0]
+
+
+def expect_link(lab, session: dict, parent, via) -> None:
+    expect(f"parent of {session['address']}", (session["parent"], parent_via(lab, session)), (parent, via))
+
+
+def pane_session(lab, pid: int, state: str = "idle") -> dict:
+    def ready():
+        s = running(lab, pid)
+        return s if s and s["state"] == state else None
+    return wait_until(ready, f"pane process {pid} to reach state {state}")
+
+
+def split_cmd(tmux_argv, target: str, cwd: Path, child_argv: list, *, token_expr: str = "",
+              horizontal: bool = False, pid_file: Path = None) -> str:
+    """A shell command that opens a pane on tmux_argv, passing VECNET_LAUNCH only through split-window -e."""
+    parts = [shlex.join(tmux_argv), "split-window", "-d", "-h" if horizontal else "-v",
+             "-P", "-F", "'#{pane_pid}'", "-t", shlex.quote(target), "-c", shlex.quote(str(cwd))]
+    if token_expr:
+        parts += ["-e", f'VECNET_LAUNCH="{token_expr}"']
+    parts += ["--", shlex.join(child_argv)]
+    cmd = " ".join(parts)
+    if pid_file:
+        cmd += f" >{shlex.quote(str(pid_file))}"
+    return cmd
+
+
+@scenario(clients=BOTH)
+def link_claude_agy(lab):
+    enable_agy(lab)
+    parent, p = open_session(lab, bypass=True)
+    parent.reply_with(text("CHILD_DONE"), to="LINK_CLAUDE_AGY")
+    turn(parent, bash(f"agy {UNASKED} -p LINK_CLAUDE_AGY"), prompt="start agy")
+    child = wait_until(
+        lambda: next((r for r in sessions(lab) if r["client"] == "agy" and r["headless"] and r["state"] == "not_running"), None),
+        "the headless agy session",
+    )
+    expect_link(lab, child, p["address"], "ancestry")
+
+
+@scenario(clients=BOTH)
+def link_agy_claude(lab):
+    enable_agy(lab)
+    parent, p = open_agy(lab)
+    before = len(turns(parent))
+    parent.reply_with(text("CHILD_DONE"), to="LINK_AGY_CLAUDE")
+    done = f"DONE_{next(DONE)}"
+    parent.reply_with(shell("agy", f"claude {UNASKED} -p LINK_AGY_CLAUDE"), text(done))
+    parent.prompt("start claude")
+    wait_until(lambda: any("CHILD_DONE" in t for t in turns(parent)[before:]), "the headless claude to finish")
+    ended(parent, done)
+    child = wait_until(
+        lambda: next((r for r in sessions(lab) if r["client"] == "claude" and r["headless"] and r["state"] == "not_running"), None),
+        "the headless claude session",
+    )
+    expect_link(lab, child, p["address"], "ancestry")
+    in_state(lab, parent, "idle")
+
+
+@scenario(clients=BOTH)
+def link_claude_subagent(lab):
+    enable_agy(lab)
+    parent, p = open_session(lab, bypass=True)
+    parent.reply_with(text("CHILD_DONE"), to="LINK_SUBAGENT_AGY")
+    parent.reply_with(bash(f"agy {UNASKED} -p LINK_SUBAGENT_AGY"), text("AGENT_DONE"), to="PROMPT_OF_THE_AGENT")
+    turn(parent, call("Agent", description="Start agy", prompt="PROMPT_OF_THE_AGENT", subagent_type="general-purpose"),
+         prompt="start a subagent")
+    child = wait_until(
+        lambda: next((r for r in sessions(lab) if r["client"] == "agy" and r["headless"] and r["state"] == "not_running"), None),
+        "the subagent's headless agy session",
+    )
+    expect_link(lab, child, p["address"], "ancestry")
+    expect("listed sessions", {r["address"] for r in sessions(lab)}, {p["address"], child["address"]})
+    parked(lab, parent)
+
+
+@scenario(seconds=300, clients=BOTH)
+def link_claude_agy_pane(lab):
+    enable_agy(lab)
+    parent, p = open_session(lab, bypass=True)
+    pid_file = lab.root / "pane.pid"
+    parent.reply_with(text("PANE_AGY_DONE"), to="LINK_CLAUDE_AGY_PANE")
+    cmd = split_cmd(lab._tmux, parent.pane, lab.work, ["agy", "--mode", "auto", UNASKED, "-i", "LINK_CLAUDE_AGY_PANE"],
+                    token_expr="$(vecnet local launch-token)", pid_file=pid_file)
+    turn(parent, bash(cmd), prompt="open agy pane")
+    child_pid = int(wait_until(lambda: pid_file.exists() and pid_file.read_text().strip(), "the pane pid"))
+    child = pane_session(lab, child_pid)
+    expect("pane child is interactive", child["headless"], False)
+    expect_link(lab, child, p["address"], "token")
+
+
+@scenario(seconds=300, clients=BOTH)
+def link_agy_claude_pane(lab):
+    enable_agy(lab)
+    parent, p = open_agy(lab)
+    pid_file = lab.root / "pane.pid"
+    parent.reply_with(text("PANE_CLAUDE_DONE"), to="LINK_AGY_CLAUDE_PANE")
+    cmd = split_cmd(lab._tmux, parent.pane, lab.work, ["claude", UNASKED, "LINK_AGY_CLAUDE_PANE"],
+                    token_expr="$(vecnet local launch-token)", pid_file=pid_file)
+    turn(parent, shell("agy", cmd), prompt="open claude pane")
+    child_pid = int(wait_until(lambda: pid_file.exists() and pid_file.read_text().strip(), "the pane pid"))
+    child = pane_session(lab, child_pid)
+    expect("pane child is interactive", child["headless"], False)
+    expect_link(lab, child, p["address"], "token")
+
+
+@scenario(seconds=300, clients=BOTH)
+def link_stale_server(lab):
+    enable_agy(lab)
+    s1_tui, s1 = open_session(lab, bypass=True)
+    s2_tui, s2 = open_session(lab, bypass=True)
+    sock2_dir = Path(tempfile.mkdtemp(prefix="tmux-test.", dir="/tmp"))
+    sock2 = sock2_dir / "sock"
+    tmux2 = ("tmux", "-f", "/dev/null", "-S", str(sock2))
+    server2_pid = 0
+
+    def run_tmux2(*args) -> subprocess.CompletedProcess:
+        return subprocess.run([*tmux2, *args], env=lab.env(), cwd=lab.work,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+
+    passed = False
+    try:
+        stale_pane_file = lab.root / "stale.pane"
+        start_cmd = (f'{shlex.join(tmux2)} new-session -d -P -F "#{{pane_id}}" -s stale -x 160 -y 45 '
+                     f'-c {shlex.quote(str(lab.work))} -- sleep 600 >{shlex.quote(str(stale_pane_file))}')
+        turn(s1_tui, bash(start_cmd), prompt="start the second tmux server")
+        stale_pane = wait_until(lambda: stale_pane_file.exists() and stale_pane_file.read_text().strip(),
+                                "the second tmux server's pane")
+        server2_pid = int(run_tmux2("display-message", "-p", "#{pid}").stdout.strip())
+
+        # Panes on the second server inherit session 1's environment, including its stub URL and session id.
+        s1_tui.reply_with(shell("agy", 'printf "STALE_SESSION=%s\\n" "$CLAUDE_CODE_SESSION_ID"'),
+                          text("STALE_FIRST_DONE"), to="STALE_NO_TOKEN")
+        s1_tui.reply_with(text("STALE_SECOND_DONE"), to="STALE_WITH_TOKEN")
+
+        pid1_file, pid2_file = lab.root / "stale1.pid", lab.root / "stale2.pid"
+        split1 = split_cmd(tmux2, stale_pane, lab.work, ["agy", "--mode", "auto", UNASKED, "-i", "STALE_NO_TOKEN"],
+                           horizontal=True, pid_file=pid1_file)
+        split2 = split_cmd(tmux2, stale_pane, lab.work, ["agy", "--mode", "auto", UNASKED, "-i", "STALE_WITH_TOKEN"],
+                           token_expr="$(vecnet local launch-token)", pid_file=pid2_file)
+        turn(s2_tui, bash(f"{split1} && {split2}"), prompt="open two panes on the second server")
+
+        pid1 = int(wait_until(lambda: pid1_file.exists() and pid1_file.read_text().strip(), "the first pane pid"))
+        pid2 = int(wait_until(lambda: pid2_file.exists() and pid2_file.read_text().strip(), "the second pane pid"))
+        child1 = pane_session(lab, pid1)
+        child2 = pane_session(lab, pid2)
+        wait_until(lambda: any(f"STALE_SESSION={s1['id']}" in t for t in turns(s1_tui)),
+                   "the first child's tool to print session 1's id")
+        expect_link(lab, child1, None, None)
+        expect_link(lab, child2, s2["address"], "token")
+        passed = True
+    finally:
+        problems = []
+        try:
+            if not server2_pid:
+                out = run_tmux2("display-message", "-p", "#{pid}").stdout.strip()
+                if out.isdigit():
+                    server2_pid = int(out)
+            live = processes()
+            for pid in (int(p) for p in run_tmux2("list-panes", "-a", "-F", "#{pane_pid}").stdout.split() if p.isdigit()):
+                if pid != server2_pid and not live.get(pid, "").startswith("tmux"):
+                    send_signal(pid, signal.SIGHUP)
+            run_tmux2("set-option", "-g", "exit-empty", "on")
+            if server2_pid:
+                try:
+                    wait_until(lambda: server2_pid not in processes(), "the second tmux server to end", 20)
+                except Fail:
+                    problems.append("the second tmux server did not end after SIGHUP; killed its panes")
+                    stuck = set(below(server2_pid))
+                    try:
+                        stuck.update(int(p) for p in run_tmux2("list-panes", "-a", "-F", "#{pane_pid}").stdout.split() if p.isdigit())
+                    except Exception:
+                        pass
+                    live = processes()
+                    for pid in stuck:
+                        if pid != server2_pid and not live.get(pid, "").startswith("tmux"):
+                            send_signal(pid, signal.SIGKILL)
+                    wait_until(lambda: server2_pid not in processes(), "the second tmux server to end after SIGKILL", 10)
+        except Exception as e:
+            problems.append(str(e))
+        finally:
+            try:
+                if sock2_dir.exists():
+                    remove(sock2_dir)
+            except Exception as e:
+                problems.append(str(e))
+        if problems:
+            if passed:
+                raise Fail("; ".join(problems))
+            print("\n".join(problems), file=sys.stderr)
+
+
+@scenario(seconds=300, clients=BOTH)
+def link_reused_token(lab):
+    enable_agy(lab)
+    asker, a = open_session(lab, bypass=True)
+    first_ready = lab.root / "first-ready"
+    pid1_file, pid2_file = lab.root / "reused1.pid", lab.root / "reused2.pid"
+
+    def first_reply(_):
+        first_ready.touch()
+        return bash(f"agy {UNASKED} -p REUSED_NESTED")
+
+    asker.reply_with(text("NESTED_DONE"), to="REUSED_NESTED")
+    asker.reply_with(first_reply, text("FIRST_DONE"), to="REUSED_FIRST")
+    asker.reply_with(text("SECOND_DONE"), to="REUSED_SECOND")
+
+    split1 = split_cmd(lab._tmux, asker.pane, lab.work, ["claude", UNASKED, "REUSED_FIRST"],
+                       token_expr="$t", horizontal=True, pid_file=pid1_file)
+    split2 = split_cmd(lab._tmux, asker.pane, lab.work, ["claude", UNASKED, "REUSED_SECOND"],
+                       token_expr="$t", pid_file=pid2_file)
+    wait_first = (f'{{ i=0; until [ -e {shlex.quote(str(first_ready))} ]; do '
+                  f'i=$((i + 1)); [ "$i" -ge 300 ] && exit 1; sleep 0.2; done; }}')
+    cmd = f't=$(vecnet local launch-token) && {split1} && {wait_first} && {split2}'
+    turn(asker, bash(cmd), prompt="open two panes with one token")
+
+    pid1 = int(wait_until(lambda: pid1_file.exists() and pid1_file.read_text().strip(), "the first pane pid", 5))
+    pid2 = int(wait_until(lambda: pid2_file.exists() and pid2_file.read_text().strip(), "the second pane pid", 5))
+    child1 = pane_session(lab, pid1)
+    child2 = pane_session(lab, pid2)
+    nested_child = wait_until(
+        lambda: next((r for r in sessions(lab) if r["client"] == "agy" and r["headless"] and r["state"] == "not_running"), None),
+        "the nested headless agy session",
+    )
+    expect_link(lab, child1, a["address"], "token")
+    expect_link(lab, child2, None, None)
+    expect_link(lab, nested_child, child1["address"], "ancestry")
+
+
+def script_running(pid: int, script: Path) -> bool:
+    """True if pid is alive and still running script (not exited, exec'd, or reused)."""
+    try:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
+        state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return state not in "ZX" and len(args) >= 2 and args[1] == str(script)
+
+
+def signal_script(pid: int, script: Path, sig: int) -> bool:
+    """Sends sig to pid only while pid still belongs to script."""
+    if pid <= 1:
+        return False
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return False
+    try:
+        if not script_running(pid, script):
+            return False
+        signal.pidfd_send_signal(fd, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    finally:
+        os.close(fd)
+
+
+@scenario(seconds=300)
+def link_detached(lab):
+    enable(lab)
+    parent, p = open_session(lab, bypass=True)
+    parent.reply_with(text("DETACHED_DONE"), to="LINK_DETACHED_CHILD")
+    pid_file, abort_file = lab.root / "detached.pid", lab.root / "detached.abort"
+    script = lab.root / "detached.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        f"echo $$ >{shlex.quote(str(pid_file))}\n"
+        'parent="$1"\n'
+        f"abort={shlex.quote(str(abort_file))}\n"
+        'i=0\n'
+        'while [ ! -e "$abort" ] && kill -0 "$parent" 2>/dev/null; do\n'
+        '    i=$((i + 1))\n'
+        '    [ "$i" -ge 300 ] && exit 1\n'
+        '    sleep 0.2\n'
+        'done\n'
+        '[ -e "$abort" ] && exit 0\n'
+        f'exec claude {UNASKED} -p LINK_DETACHED_CHILD\n'
+    )
+    script.chmod(0o755)
+    out_file = lab.root / "detached.out"
+    try:
+        turn(parent, bash(f'setsid -f {shlex.quote(str(script))} {p["pid"]} </dev/null >{shlex.quote(str(out_file))} 2>&1'),
+             prompt="start detached child")
+        leave(parent)
+        child = wait_until(
+            lambda: next((r for r in sessions(lab) if r["address"] != p["address"] and r["state"] == "not_running"), None),
+            "the detached claude session to finish",
+        )
+    except BaseException:
+        abort_file.touch()
+        raw = ""
+        for _ in range(10):
+            if pid_file.exists():
+                raw = pid_file.read_text().strip()
+                if raw:
+                    break
+            time.sleep(0.05)
+        if raw.isdigit():
+            pid = int(raw)
+            if signal_script(pid, script, signal.SIGTERM):
+                try:
+                    wait_until(lambda: not script_running(pid, script), "the detached script to end", 5, interval=0.05)
+                except Fail:
+                    if signal_script(pid, script, signal.SIGKILL):
+                        try:
+                            wait_until(lambda: not script_running(pid, script), "the detached script to end", 5, interval=0.05)
+                        except Fail:
+                            pass
+        raise
+    expect_link(lab, child, None, None)
+    said = lab.vecnet("local", "send", child["address"], "DETACHED_MESSAGE_END")
+    expect("vecnet local send answers stored", said.startswith("stored "), True)
+    expect("stored message recipient", logged(lab, "DETACHED_MESSAGE_END")["to"], child["address"])
+
+
+@scenario(seconds=300)
+def link_claude_background(lab):
+    enable(lab)
+    parent, p = open_session(lab, bypass=True)
+    out_file, code_file = lab.root / "bg.out", lab.root / "bg.code"
+    parent.reply_with(text("BG_CHILD_DONE"), to="LINK_CLAUDE_BG")
+    cmd = (f'claude --bg {UNASKED} "LINK_CLAUDE_BG" '
+           f'</dev/null >{shlex.quote(str(out_file))} 2>&1; echo $? >{shlex.quote(str(code_file))}')
+    try:
+        turn(parent, bash(cmd), prompt="start background claude")
+        exited_at = None
+
+        def bg_session():
+            nonlocal exited_at
+            found = [r for r in sessions(lab) if r["address"] != p["address"]]
+            if found:
+                return found[0]
+            if code_file.exists():
+                code = code_file.read_text().strip()
+                if code and code != "0":
+                    if exited_at is None:
+                        exited_at = time.monotonic()
+                    elif time.monotonic() - exited_at >= 2:
+                        msg = out_file.read_text(errors="replace").strip() if out_file.exists() else ""
+                        raise Unavailable(msg or f"claude --bg exited with code {code}")
+            return None
+
+        child = wait_until(bg_session, "the background claude session to register")
+        expect_link(lab, child, None, None)
+    finally:
+        lab.run("claude", "daemon", "stop", "--any")
+
+
+@scenario(seconds=300, clients=BOTH)
+def link_told(lab):
+    enable_agy(lab)
+    parent, p = open_session(lab, bypass=True)
+    turn(parent, bash("vecnet local launch-token"), prompt="get a launch token")
+    match = re.search(r"vn_launch_[A-Za-z0-9_-]{43}", results(bodies(parent)[-1])[-1])
+    if not match:
+        raise Fail(f"no launch token in tool output; {lab.excerpt(bodies(parent)[-1])}")
+    token = match.group(0)
+    parked(lab, parent)
+    before = len(turns(parent))
+
+    lab.stub.reply_with(text("LINK_TOLD_DONE"), to="LINK_TOLD_CHILD")
+    child_pid = int(lab.tmux(
+        "split-window", "-d", "-P", "-F", "#{pane_pid}", "-t", parent.pane, "-c", str(lab.work),
+        "-e", f"GOOGLE_GEMINI_BASE_URL={lab.stub.url}", "-e", f"VECNET_LAUNCH={token}",
+        "--", "agy", "--mode", "auto", UNASKED, "-i", "LINK_TOLD_CHILD",
+    ).strip())
+
+    def linked_in_db():
+        s = running(lab, child_pid)
+        return s if s and s["parent"] == p["address"] and parent_via(lab, s) == "token" else None
+
+    child = wait_until(linked_in_db, "the agy child link in the database")
+    linked_at = time.monotonic()
+
+    child_reqs = wait_until(
+        lambda: [r["body"] for r in lab.stub.requests() if r["body"].get("tools")],
+        "the child's first model request",
+    )
+    want_parent = f"this session was started by {p['address']} ({p['name']})."
+    expect_in(lab, child_reqs[0], "the child's first request names its parent",
+              want_parent in json.dumps(child_reqs[0]), True)
+
+    time.sleep(max(0.0, linked_at + 10 - time.monotonic()))
+    expect("parent model requests for 10 s after the link", len(turns(parent)), before)
+    now = running(lab, parent.pid())
+    expect("parent idle with waiter armed", (now and now["state"], now and now["wake"]), ("idle", True))
+
+    turn(parent, prompt="anything new?")
+    next_req = bodies(parent)[before]
+    want_child = f"a session started from this one is {child['address']} ({child['name']})."
+    expect_in(lab, next_req, "the parent's next request names its child",
+              want_child in json.dumps(next_req), True)
+    pane_session(lab, child_pid)
+
+
+# ----------------------------------------------------------------------- hosts
+
+LISTED_SECONDS = 45  # the scan looks every 10 s, and lists what it has known for 30 s
+WATCHED_SECONDS = 60  # for a session that must not be listed; by then the scan has had time to
+REPORT_SECONDS = 10  # for a change to reach the main hub; the local hub looks every 2 s
+SWITCH_SECONDS = 5  # for the main hub's list to be empty after listing was turned off
+
+
+class FakeMain:
+    """A main hub on loopback that takes a host's invite and its reports. It keeps each request whole."""
+
+    def __init__(self):
+        self.lock, self.seen = threading.Lock(), []
+        self.invite, self.credential = (prefix + (2 * uuid.uuid4().hex)[:43] for prefix in ("vn_hostinvite_", "vn_host_"))
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def answer(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+                with fake.lock:
+                    fake.seen.append({"line": self.requestline, "headers": self.headers.items(), "body": body})
+                if self.path == "/v1/hosts/report":
+                    self.send_response(204)
+                    return self.end_headers()
+                known = self.path == "/v1/hosts/enrol"
+                data = json.dumps({"host_id": "host_01J00000000000000000000000", "secret": fake.credential} if known else {}).encode()
+                self.send_response(200 if known else 404)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = answer
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def requests(self) -> list:
+        with self.lock:
+            return list(self.seen)
+
+    def reports(self) -> list:
+        """The sessions of each report, by id."""
+        return [{s["id"]: s for s in json.loads(r["body"])["sessions"]} for r in self.requests() if " /v1/hosts/report " in r["line"]]
+
+    def report_with(self, ids) -> dict:
+        """Waits for a report that has all these sessions. Returns them by id."""
+        return wait_until(lambda: next((r for r in self.reports() if ids <= r.keys()), None), "a report with the sessions", REPORT_SECONDS)
+
+    def report_after_hooks(self, lab, tuis) -> dict:
+        """Waits until a hook of each client has run, and then for a report that says of their sessions what the local hub
+        says. Only a hook tells the hub of Claude's waiter and of agy's directory; not every Claude names its model."""
+        def told():
+            said = [running(lab, tui.pid()) for tui in tuis]
+            if not all(s and s["wake" if s["client"] == "claude" else "cwd"] for s in said):
+                return None
+            last = self.reports()[-1]
+            same = all(s["id"] in last and all(last[s["id"]][k] == s[k] for k in ("title", "cwd", "model", "state")) for s in said)
+            return last if same else None
+        return wait_until(told, "a report with what the hooks told", REPORT_SECONDS)
+
+    def got_nothing_private(self, lab, *hidden) -> None:
+        """Neither the requests nor the local hub's log have what was said, the environment, the arguments, the invite or
+        the credential, which belongs in one header, nor a text in hidden."""
+        requests = self.requests()
+        expect("requests", {r["line"] for r in requests[1:]}, {"POST /v1/hosts/report HTTP/1.1"})
+        expect("the first request", requests[0]["line"], "POST /v1/hosts/enrol HTTP/1.1")
+        texts = {}
+        for n, r in enumerate(requests):
+            said = [value for name, value in r["headers"] if name.lower() == "authorization"]
+            expect(f"request {n} has the credential", said == [f"Bearer {self.credential}"], n > 0)
+            others = [header for header in r["headers"] if header[0].lower() != "authorization"]
+            texts[f"request {n}"] = json.dumps([r["line"], others]) + r["body"]
+        for path in (lab.root / "run/units").glob("*.log"):
+            texts[path.name] = path.read_text(errors="replace")
+        expect("the hub's log says that it reports", "local hub: host report" in texts.get("vecnet-local.service.log", ""), True)
+        secrets = {self.credential.removeprefix("vn_host_"): "the credential", self.invite.removeprefix("vn_hostinvite_"): "the invite"}
+        for mark in ("SAID_", "DONE_", API_KEY, ALLOWED, UNASKED, *secrets, *hidden):
+            want = ["request 0"] if mark in self.invite else []  # that is where it belongs
+            expect(f"where {secrets.get(mark, mark)} is", [where for where, text in texts.items() if mark in text], want)
+
+
+class HostsHub(MainHub):
+    """A real main hub without peers. Its process starts with start()."""
+
+    def __init__(self, lab):
+        self.lab = lab
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            self.address = free.getsockname()
+        self.url = "http://%s:%d" % self.address
+        said = lab.run("vecnet-hub", "init", "--data-dir", str(lab.root / "main"), "--operator-name", "op", check=True).stdout
+        self.secret = re.search(r"operator secret:\s+(\S+)", said)[1]
+
+    def host(self) -> dict:
+        """The one host in the list that the web UI reads."""
+        req = urllib.request.Request(self.url + "/v1/admin/hosts", headers={"Authorization": f"Bearer {self.secret}"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            hosts = json.loads(r.read())["hosts"]
+        expect("hosts", len(hosts), 1)
+        return hosts[0]
+
+
+def enable_web(lab, url, invite) -> None:
+    """Runs the command that comes with an invite."""
+    r = lab.run("vecnet", "local", "enable", "--web", "--hub", url, "--token", "-", "--write", input=invite + "\n", stdin=None)
+    if r.returncode:
+        raise Fail(f"vecnet local enable --web: exit code {r.returncode}: {r.stderr.strip()}")
+
+
+def load_new_hooks(lab) -> None:
+    """Call it before a Claude starts: with autoUpdates there 2.1.318 misses the hooks, see claude_open_before_enable."""
+    state = lab.home / ".claude.json"
+    state.write_text(json.dumps({k: v for k, v in json.loads(state.read_text()).items() if k != "autoUpdates"}))
+
+
+def say(tui) -> None:
+    turn(tui, prompt=f"SAID_{next(DONE)}")
+
+
+def titled(tui, home) -> tuple:
+    """The id of a new session after a turn, and a title that it alone has. Both are in the client's own files then."""
+    say(tui)
+    title = f"TITLE_{next(DONE)}_END"
+    command(tui, f"/rename {title}")
+
+    def recorded():
+        if tui.program == "claude":
+            try:
+                row = json.loads((home / f".claude/sessions/{tui.pid()}.json").read_text())
+            except ValueError:  # it is being written
+                return None
+            return row["sessionId"] if row.get("name") == title else None
+        db = sqlite3.connect(f"file:{home}/.gemini/antigravity-cli/conversation_summaries.db?mode=ro", uri=True, timeout=30)
+        try:
+            row = db.execute("SELECT conversation_id FROM conversation_summaries WHERE title = ?", (title,)).fetchone()
+        finally:
+            db.close()
+        return row and row[0]
+    return wait_until(recorded, f"the title of the {tui.program}"), title
+
+
+def found_by(lab, session_id) -> list:
+    """What registered the session, by the hub's database: a hook or the scan."""
+    db = sqlite3.connect(f"file:{lab.home}/.local/share/vecnet/local/hub.db?mode=ro", uri=True, timeout=30)
+    try:
+        return [by for by, in db.execute("SELECT found_by FROM local_sessions WHERE session_id = ?", (session_id,))]
+    finally:
+        db.close()
+
+
+@scenario(seconds=300, clients=BOTH)
+def scan_before_enable(lab):
+    """Sessions that are open, and have run no hook, when the machine gets its local hub."""
+    load_new_hooks(lab)
+    tuis = lab.claude(ALLOWED), lab.agy(UNASKED)
+    titles = dict(titled(tui, lab.home) for tui in tuis)
+    with FakeMain() as main_hub:
+        enable_web(lab, main_hub.url, main_hub.invite)
+        start = time.monotonic()
+        wait_until(lambda: titles.keys() <= {s["id"] for s in sessions(lab)}, "both sessions in the list", LISTED_SECONDS)
+        took = time.monotonic() - start
+        expect("what found them", [found_by(lab, i) for i in titles], [["scan"]] * 2)
+        before = main_hub.report_with(titles.keys())
+        expect("titles in the report", {i: s["title"] for i, s in before.items()}, titles)
+
+        listed = [running(lab, tui.pid()) for tui in tuis]
+        lab.vecnet("local", "send", listed[0]["address"], "SAID_IN_A_MESSAGE", "--hold")
+        for tui, s in zip(tuis, listed):
+            turn(tui, quick(tui), prompt=f"SAID_{next(DONE)}")  # the prompt brings the message, or on a busy machine the step after it
+            # Only a hook tells the hub of a waiter, and of agy's directory.
+            now = wait_until(lambda: (r := running(lab, tui.pid())) and r["wake" if tui.program == "claude" else "cwd"] and r, "a hook")
+            expect("name and address after a prompt", (now["name"], now["address"]), (s["name"], s["address"]))
+        expect("the message was shown", logged(lab, "SAID_IN_A_MESSAGE")["status"], "shown")
+        expect("sessions", len(sessions(lab)), 2)
+        after = main_hub.report_after_hooks(lab, tuis)
+        expect("peers in the report after a prompt", {i: s["key"] for i, s in after.items()}, {i: s["key"] for i, s in before.items()})
+        main_hub.got_nothing_private(lab)
+    return f"listed after {took:.0f} s"
+
+
+def never_listed(lab, hidden, home) -> str:
+    """Watches the clients in hidden, whose home is this. Beside them the scan finds and reports an ordinary session of
+    each client, so it had the time for them too."""
+    tuis = lab.claude(ALLOWED), lab.agy(UNASKED)
+    ordinary = {titled(tui, lab.home)[0] for tui in tuis}
+    secret = dict(titled(tui, home) for tui in hidden)
+    pids = {tui.pid() for tui in hidden}
+
+    def listed() -> set:
+        found = sessions(lab)
+        expect("hidden sessions in the list", [s["address"] for s in found if s["id"] in secret or s["pid"] in pids], [])
+        return {s["id"] for s in found}
+    with FakeMain() as main_hub:
+        enable_web(lab, main_hub.url, main_hub.invite)
+        start, took = time.monotonic(), None
+        while (now := time.monotonic() - start) < WATCHED_SECONDS:
+            if ordinary <= listed() and took is None:
+                took = now
+            time.sleep(0.5)
+        expect(f"the ordinary sessions were listed within {LISTED_SECONDS} s", took is not None and took <= LISTED_SECONDS, True)
+        main_hub.report_with(ordinary)
+        for tui in hidden:  # a hook of an opted-out one has run after this
+            say(tui)
+        for tui in tuis:
+            say(tui)
+        main_hub.report_after_hooks(lab, tuis)
+        listed()
+        main_hub.got_nothing_private(lab, *secret, *secret.values())
+    return f"the others were listed after {took:.0f} s"
+
+
+@scenario(seconds=400, clients=BOTH)
+def scan_opted_out(lab):
+    """Sessions with VECNET_LOCAL=0 that have run no hook, so that nothing but their environment says so."""
+    load_new_hooks(lab)
+    return never_listed(lab, (lab.claude(ALLOWED, VECNET_LOCAL="0"), lab.agy(UNASKED, VECNET_LOCAL="0")), lab.home)
+
+
+@scenario(seconds=400, clients=BOTH)
+def scan_other_home(lab):
+    """The clients of a second home. The scan could read their files: Claude's name their directory."""
+    load_new_hooks(lab)
+    home = lab.root / "other"
+    shutil.copytree(lab.home / ".gemini", home / ".gemini")
+    claude = lab.claude(ALLOWED, config_dir=str(home / ".claude"), HOME=str(home))
+    return never_listed(lab, (claude, lab.agy(UNASKED, HOME=str(home))), home)
+
+
+@scenario(seconds=300)
+def scan_main_hub(lab):
+    """What a person does, with a real main hub: list the machine, turn listing off and on, and remove the local hub.
+    That a silent machine is offline after 90 s is in TestDisableLeavesTheHostOffline."""
+    tui = lab.claude(ALLOWED)
+    session_id, title = titled(tui, lab.home)
+    main_hub = HostsHub(lab)
+    try:
+        main_hub.start()
+        enable_web(lab, main_hub.url, main_hub.post("/v1/admin/hosts/invites", main_hub.secret)["token"])
+
+        def rows() -> list:
+            host = main_hub.host()
+            return [(host["online"], s["id"], s["title"]) for s in host["sessions"]]
+        wait_until(rows, "the session on the main hub", LISTED_SECONDS + REPORT_SECONDS)
+        expect("the list", rows(), [(True, session_id, title)])
+
+        config = lab.home / ".config/vecnet/local.toml"
+        expect("list = true in local.toml", config.read_text().count("list = true"), 1)
+        start = time.monotonic()
+        config.write_text(config.read_text().replace("list = true", "list = false"))
+        wait_until(lambda: not rows(), "the list to be empty after listing was turned off", SWITCH_SECONDS)
+        took = time.monotonic() - start
+
+        lab.vecnet("local", "enable", "--web", "--write")
+        wait_until(rows, "the session on the main hub again", REPORT_SECONDS)
+        lab.vecnet("local", "disable")
+        expect("hubs that run", [pid for pid, name in processes().items() if name == "vecnet-hub"], [main_hub.process.pid])
+    finally:
+        main_hub.stop()
+    return f"the list was empty {took:.1f} s after listing was turned off"
 
 
 if __name__ == "__main__":

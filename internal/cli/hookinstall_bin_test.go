@@ -1108,8 +1108,7 @@ func TestWindowsBackupOfTheUserOutlivesOneProgramByTwoNames(t *testing.T) {
 }
 
 // Hooks that a person copies from the guide run in the shell of the client, and
-// the installer knows them as its own. CI's Go jobs have the files directly in
-// docs, not docs/connectors.
+// the installer knows them as its own.
 func TestDocumentedWindowsHooksAreTheInstalledForm(t *testing.T) {
 	const bin = `C:\path\to\vecnet.exe`
 	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "WINDOWS.md"))

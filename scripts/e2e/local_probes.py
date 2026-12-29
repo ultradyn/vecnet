@@ -11,7 +11,10 @@ Usage: python3 scripts/e2e/local_probes.py [--only NAME] [--claude PATH ...] [--
 
 import argparse
 import json
+import os
+import re
 import shlex
+import signal
 import sqlite3
 import statistics
 import subprocess
@@ -19,7 +22,7 @@ import sys
 import time
 from pathlib import Path
 
-from local_lab import Fail, Lab, Unavailable, call, isolate, isolated, processes, program, text, wait_until
+from local_lab import Fail, Lab, Unavailable, call, isolate, isolated, processes, program, send_signal, text, wait_until
 
 QUESTIONS = {}
 HOLD = 25  # seconds a waiter stays when nothing wakes it
@@ -322,6 +325,131 @@ def claude_wake_vecnet(lab):
     return {"next": sent["next"], "requests": len(turns),
             "times_shown_in_the_last": json.dumps(turns[-1]["body"]).count("MESSAGE_FOR_THE_MODEL"),
             "armed_again": any(s["wake"] for s in sessions(lab))}
+
+
+DAEMON_HOOK = r'''#!/usr/bin/python3 -I
+import json, os, re, sys
+from pathlib import Path
+
+out = Path(__file__).with_name("ancestors.json")
+_ = sys.stdin.read()
+
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+HEX_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
+PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])/\S+")
+
+
+def sanitize(s: str) -> str:
+    if s.startswith("/"):
+        return "<path>"
+    s = UUID_RE.sub("<id>", s)
+    s = PATH_RE.sub("<path>", s)
+    s = HEX_RE.sub("<id>", s)
+    return s
+
+
+ancestors = []
+seen = set()
+pid = os.getppid()
+while pid > 1 and pid not in seen:
+    seen.add(pid)
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        ppid = int(stat.rpartition(")")[2].split()[1])
+        comm = Path(f"/proc/{pid}/comm").read_text().strip()
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        break
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        exe = ""
+    args = raw.removesuffix(b"\x00").decode(errors="replace").split("\x00") if raw else []
+    argv0 = os.path.basename(args[0]) if args else ""
+    argv1 = args[1] if len(args) > 1 else ""
+    overwrote = len(args) > 2 and "".join(args[1:]) == ""
+    ancestors.append({
+        "comm": sanitize(comm),
+        "under_claude_versions": str(Path(exe).parent).endswith("/claude/versions") if exe else False,
+        "argv0_base": sanitize(argv0),
+        "argv1": sanitize(argv1),
+        "overwrote_args": overwrote,
+    })
+    pid = ppid
+
+tmp = out.with_name(f"ancestors.{os.getpid()}.tmp")  # two hooks can run at once
+tmp.write_text(json.dumps(ancestors))
+tmp.replace(out)
+'''
+
+
+def sanitize_reason(s: str) -> str:
+    s = re.sub(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", "<id>", s)
+    s = re.sub(r"(?<![A-Za-z0-9_.-])/\S+", "<path>", s)
+    s = re.sub(r"\b[0-9a-fA-F]{16,}\b", "<id>", s)
+    return " ".join(s.split())[:300]
+
+
+def stop_lab_daemons(lab) -> None:
+    """Stop any background processes spawned during the probe so none outlive it."""
+    def extras():
+        return {pid: name for pid, name in processes().items()
+                if pid not in lab.before and not name.startswith("tmux")}
+
+    for sig, wait_s in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+        found = extras()
+        if not found:
+            return
+        for pid in found:
+            send_signal(pid, sig)
+        try:
+            wait_until(lambda: not extras(), "background daemon processes to end", wait_s, 0.1)
+            return
+        except Fail:
+            pass
+    left = extras()
+    if left:
+        raise Fail(f"daemon processes left behind: {', '.join(sorted(left.values()))}")
+
+
+@question("What are the ancestors of a Claude background session (`claude --bg`)?")
+def claude_daemon(lab):
+    hook_path = lab.root / "daemon_hook"
+    hook_path.write_text(DAEMON_HOOK)
+    hook_path.chmod(0o755)
+    out = lab.root / "ancestors.json"
+    out.unlink(missing_ok=True)
+    set_hooks(lab, {"SessionStart": [{"hooks": [
+        {"type": "command", "command": f"{shlex.quote(str(hook_path))} || exit 0", "timeout": 5}]}]})
+    lab.stub.reply_with(text("BG_DONE"))
+
+    code_file = lab.root / "bg.code"
+    log_file = lab.root / "bg.out"
+    script = f'claude --bg "hello" >{shlex.quote(str(log_file))} 2>&1; echo $? >{shlex.quote(str(code_file))}'
+    try:
+        lab.tmux("new-session", "-d", "-s", "bg", "-c", str(lab.work), "sh", "-c", script)
+        deadline = time.monotonic() + 60
+        exited_at = None
+        while time.monotonic() < deadline:
+            if out.exists():
+                return {"ancestors": json.loads(out.read_text())}
+            if code_file.exists() and code_file.read_text().strip():
+                code = int(code_file.read_text().strip())
+                if code != 0:
+                    if exited_at is None:
+                        exited_at = time.monotonic()
+                    elif time.monotonic() - exited_at >= 2:
+                        msg = log_file.read_text(errors="replace").strip() if log_file.exists() else ""
+                        reason = sanitize_reason(msg) or f"claude --bg exited with code {code}"
+                        raise Unavailable(reason)
+            time.sleep(0.2)
+        msg = log_file.read_text(errors="replace").strip() if log_file.exists() else ""
+        code = code_file.read_text().strip() if code_file.exists() else "still running"
+        reason = sanitize_reason(msg) or f"SessionStart hook did not run within 60 s (exit: {code})"
+        raise Unavailable(reason)
+    finally:
+        lab.run(*lab._tmux, "kill-session", "-t", "bg")
+        stop_lab_daemons(lab)
 
 
 # ------------------------------------------------------------------------ agy

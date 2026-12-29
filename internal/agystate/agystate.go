@@ -11,17 +11,23 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
 
 	"github.com/XertroV/vecnet/internal/localapi"
 )
 
+const updatedLayout = "2006-01-02 15:04:05.999999999Z07:00"
+
 // ErrFormat means the database exists but is not in a known format.
 var ErrFormat = errors.New(localapi.TextUnsupportedVersion)
 
 // Row is what agy records about one conversation.
-type Row struct{ Title, Status string }
+type Row struct {
+	Title, Status string
+	Updated       time.Time // last_modified_time; zero if absent
+}
 
 // Read reads the row of a conversation from the database in agy's data directory.
 // It waits at most 100 ms for a lock. It leaves no file behind there, unless agy
@@ -41,16 +47,31 @@ func Read(ctx context.Context, dataDir, conversationID string) (Row, error) {
 	}
 	defer db.Close()
 	var r Row
-	err = db.QueryRowContext(ctx, `SELECT title, status FROM conversation_summaries WHERE conversation_id = ?`,
-		conversationID).Scan(&r.Title, &r.Status)
-	var coded interface{ Code() int }
-	if errors.As(err, &coded) && (coded.Code()&255 == 1 || coded.Code()&255 == 26) { // no such table or column; not a database
+	var updated sql.NullString
+	err = db.QueryRowContext(ctx, `SELECT title, status, CAST(last_modified_time AS TEXT) FROM conversation_summaries WHERE conversation_id = ?`,
+		conversationID).Scan(&r.Title, &r.Status, &updated)
+	if isSQLiteCode(err, 1) {
+		// Older databases or fixtures without last_modified_time still keep title and status.
+		err = db.QueryRowContext(ctx, `SELECT title, status FROM conversation_summaries WHERE conversation_id = ?`,
+			conversationID).Scan(&r.Title, &r.Status)
+	}
+	if isSQLiteCode(err, 1) || isSQLiteCode(err, 26) { // no such table or column; not a database
 		return Row{}, ErrFormat
 	}
 	if err != nil {
 		return Row{}, fmt.Errorf("agystate: %w", err)
 	}
+	if updated.Valid && updated.String != "" {
+		if t, err := time.Parse(updatedLayout, updated.String); err == nil {
+			r.Updated = t.UTC()
+		}
+	}
 	return r, nil
+}
+
+func isSQLiteCode(err error, code int) bool {
+	var coded interface{ Code() int }
+	return errors.As(err, &coded) && coded.Code()&255 == code
 }
 
 // dsn escapes what would end the path of a file: URI.
