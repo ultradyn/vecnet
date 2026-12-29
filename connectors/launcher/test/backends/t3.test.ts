@@ -1001,6 +1001,33 @@ test('a T3 launch that the batch file refuses fails its job at once, with the re
   assert.deepEqual([h.statuses(jobId)[1].state,h.statuses(jobId)[1].output],['failed',{error:'backend_error',reason:REFUSAL}]);
   assert.equal(h.inspect(l => l.job(jobId)!.reattachPending),false); assert.equal(h.inspect(l => l.kv('launch-failure').get(jobId)),undefined); assert.equal(lists,0);
 });
+test('a T3 launch whose earlier step the batch file refuses fails its job at once, with the reason, and nobody searches for a thread', async t => {
+  const steps: string[]=[];
+  for (let nth=1; ; nth++) { // Refuses the nth look at the models or projects behind the acceptance of the job, once.
+    const f=await fixture(t); await f.update(s => { s.threads=[]; }); f.config.projects=undefined;
+    const h=await daemonHarness(t,{cfg:{backends:[{id:'t3',module:'unused',config:{}}],projects:{repo:{repo_root:'/repo',base_ref:'master'}},
+      policies:{default:{backends:['t3'],permission_modes:['ask'],projects:['repo'],max_sessions:3,max_open_sessions:5,launches_per_hour:30}}}});
+    const exec=f.ctx.exec; let looks=-Infinity, lists=0, refused: string | undefined; f.ctx.now=() => new Date(h.clock.now()); f.ctx.sleep=(ms,signal) => h.clock.sleep(ms,signal);
+    f.ctx.exec=async (argv,opts) => {
+      if (argv.includes('t3_thread_list')) lists++;
+      const step=argv.find(x => x==='models' || x==='projects'); if (step && ++looks===nth) { refused=step; throw new CommandRefusedError('too_long',REFUSAL); }
+      return exec(argv,opts);
+    };
+    await h.restart({backends:new Map([['t3',await f.backend()]])}); looks=0;
+    const d=launchDelivery(h.clock.now(),{backend:'t3',preset:'good'}), jobId=d.message.metadata['vecnet.job_id'] as string; await h.push('delivery',d);
+    await until(() => h.statuses(jobId).length===2,'the start or the end of the job'); const last=h.statuses(jobId)[1]; if (!refused) { assert.equal(last.state,'running'); break; }
+    if (last.state==='running') continue; // The launcher goes on without that look.
+    steps.push(refused); assert.deepEqual([last.state,last.output],['failed',{error:'backend_error',reason:REFUSAL}]);
+    assert.equal(h.inspect(l => l.job(jobId)!.reattachPending),false); assert.equal(h.inspect(l => l.kv('launch-failure').get(jobId)),undefined); assert.equal(lists,0);
+    assert.ok(!(await f.calls()).some(x => x[3]==='t3_thread_launch'));
+  }
+  assert.deepEqual(steps,['models','models','projects']); // The launcher asks for the capabilities, then the launch itself looks.
+});
+test('a T3 launch that is aborted while the batch file refuses an earlier step counts as aborted', async t => {
+  const f=await fixture(t), exec=f.ctx.exec, stop=new AbortController();
+  f.ctx.exec=async (argv,opts) => { if (argv.includes('models')) { stop.abort(); throw new CommandRefusedError('too_long',REFUSAL); } return exec(argv,opts); };
+  await assert.rejects((await f.backend()).launch(spec(),f.hooks,stop.signal),LaunchAborted);
+});
 test('a refusal behind t3_thread_launch does not say that nothing was started: the thread exists', async t => {
   const f=await fixture(t), exec=f.ctx.exec; f.ctx.exec=async (argv,opts) => { if (argv.includes('t3_thread_read')) throw new CommandRefusedError('too_long',REFUSAL); return exec(argv,opts); };
   await assert.rejects((await f.backend()).launch(spec(),f.hooks),CommandRefusedError); assert.ok((await f.calls()).some(x => x[3]==='t3_thread_launch'));

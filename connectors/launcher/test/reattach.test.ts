@@ -493,6 +493,15 @@ test('reattachAll re-reads each job before reattach so an accepted job ended dur
   assert.equal(launchedSecond,0);
   assert.equal(outcomes.length,1,'ended accepted job with no pending mark skipped by reattachAll');
 });
+test('reattachAll does not ask for the session of a job that ended while an earlier job was reattached', async t => {
+  const {deps,ledger,job,backend,reports} = setup(t), id = 'job_two', asked: string[] = []; await startLaunch(job(),deps);
+  ledger.createJob({...job(),jobId:id,threadId:'thr_two',tag:'vl-job_two',state:'accepted',sessionRef:null,sessionKind:null,deadlineAt:job().deadlineAt+1000}); await startLaunch(ledger.job(id)!,deps);
+  assert.equal(ledger.openJobs().length,2); const reattach = backend.reattach.bind(backend), second = ledger.job(id)!.sessionRef!.id;
+  // Asked for all the same, the ended job would get a new mark from a backend that is away.
+  backend.reattach = async (ref,h) => { asked.push(ref.id); if (ref.id === second) throw new Error('away'); deps.jobs.report(id,'cancelled'); return reattach(ref,h); };
+  assert.deepEqual((await reattachAll(deps)).map(r => [r.job.jobId,r.outcome]),[['job_one','live']]); assert.deepEqual(asked,[job().sessionRef!.id]);
+  assert.deepEqual([ledger.job(id)!.terminal,ledger.job(id)!.reattachPending],['cancelled',false]); assert.deepEqual(reports().filter(r => r.job_id === id).map(r => r.state),['running','cancelled']);
+});
 
 for (const waiting of ['nothing', 'a settle', 'a cancel'] as const) {
   test(`a launch that failed, and whose launcher died in the search: one empty look ends the job (${waiting} waits) and keeps the mark, and a session that appears later is ended`, async t => {

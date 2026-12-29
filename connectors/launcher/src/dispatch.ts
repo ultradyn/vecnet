@@ -247,6 +247,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
         }
         done(row); return;
       }
+      if (receipted(row)) { done(row); return; } // The end of the job has answered it meanwhile.
       const relay = relayDecision(m.sender, job, deps.self, id => dir.isOperator(id));
       if (relay.relay) finish(row, 'failed', 'session_ended');
       else finish(row, 'processed', 'not_relayed');

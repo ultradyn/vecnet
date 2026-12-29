@@ -4,7 +4,11 @@ import { directoryEntry, event, fakeClock, memoryLog } from '../../hub-client/te
 import { HubError } from '../../hub-client/src/errors.ts';
 import { openLedger } from '../src/ledger.ts';
 import { createIngress } from '../src/ingress.ts';
-import { failReads, failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, STRANGER } from './daemon-harness.ts';
+import { createDispatcher } from '../src/dispatch.ts';
+import type { DispatchDeps } from '../src/dispatch.ts';
+import { createJobReporter } from '../src/jobs.ts';
+import { createOutbox } from '../src/outbox.ts';
+import { failReads, failWrites, harness, launch, launched, message, settle, testConfig, until, LAUNCHER, OPERATOR, REQUESTER, STRANGER } from './daemon-harness.ts';
 import type { Harness } from './daemon-harness.ts';
 import type { SendResponse } from '../../hub-client/src/wire.ts';
 
@@ -365,6 +369,21 @@ for (const [what, sender, control, note] of [['a settle', REQUESTER, 'settle', u
   });
 }
 
+for (const answered of [true, false]) test(`a settle that the dispatcher has in its hands while the job ends keeps one receipt: ${answered ? 'that of the end' : 'failed, when the end did not answer it'}`, async t => {
+  const clock = fakeClock(1000), log = memoryLog(), ledger = openLedger(':memory:', clock), outbox = createOutbox({ ledger, clock, log, hub: { async send() { throw new Error('not posted'); }, async receipt() {} } }), stop = new AbortController();
+  t.after(() => { stop.abort(); ledger.close(); }); const jobs = createJobReporter({ ledger, outbox }), d = message('thr_one', REQUESTER, 'settle'); d.message.metadata = { 'launch.control': 'settle' };
+  ledger.createJob({ jobId: 'job_one', threadId: 'thr_one', launchMessageId: 'msg_launch', requester: REQUESTER, policyKey: 'default', backend: 'fake', preset: 'test', permissionMode: 'ask', project: 'repo', title: 'job', input: {} as never, tag: 'vl-job_one',
+    state: 'running', sessionRef: null, sessionKind: 'idle', turnCursor: null, branch: null, workspace: null, lastActivityAt: 0, parkedAt: null, deadlineAt: 3_600_000, createdAt: 0 });
+  ledger.admit({ deliveryId: d.delivery_id, cursor: 'e1.1', threadId: 'thr_one', messageId: d.message.message_id, sender: REQUESTER, delivery: d, receivedAt: 1000 });
+  const bridge = { async handleApprovalResponse() { return 'ignored'; }, cancelQueued() {}, async handleThreadReply() {
+    // An end that was stored before a restart is recorded now, in one commit with the receipt of the settle that asked for it.
+    ledger.tx(() => { if (answered) outbox.enqueue('receipt', `vl.rc.${d.delivery_id}.processed`, { delivery_id: d.delivery_id, state: 'processed' }, 'job_one'); jobs.report('job_one', 'succeeded', { ended: 'settled' }); });
+    return 'ignored';
+  } };
+  void createDispatcher({ ledger, outbox, jobs, clock, log, bridge, cfg: testConfig(), host: 'test-host', self: LAUNCHER, dir: { name: () => 'requester', isOperator: () => false }, backends: () => new Map(), lane: () => undefined, accepted() {} } as unknown as DispatchDeps).run(stop.signal);
+  await until(() => ledger.queued(9).length === 0, 'the end of the row');
+  assert.deepEqual(ledger.pendingOutbox(9, 1e15).filter(r => r.kind === 'receipt').map(r => r.payload), [{ delivery_id: d.delivery_id, ...(answered ? { state: 'processed' } : { state: 'failed', note: 'session_ended' }) }]);
+});
 test('a launch or a follow-up that the ledger does not take is logged with its job', async t => {
   const h = await harness(t);
   const { jobId, thread } = await launched(h);

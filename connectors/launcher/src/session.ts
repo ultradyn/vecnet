@@ -95,6 +95,8 @@ const UPLOAD_LIFE_MS = 86_400_000;
 const UNREAD_MS = 10_000;
 /** A settle waits this long at most for an open launch call once the launch prompt has gone out. */
 const LAUNCH_SETTLE_WAIT_MS = 20_000;
+/** A launcher that stops gives the last try of an end this long. ACP needs up to 7 s to stop its agent, and a service manager does not wait for a launcher for good. */
+const LAST_TRY_MS = 10_000;
 /** A turn text over this size waits for its place among the uploads. */
 const LONG_TEXT_BYTES = 1024 * 1024;
 type Finished = Extract<TurnEvent, { type: 'turn_finished' }>;
@@ -203,6 +205,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   const job = () => ledger.job(jobId)!;
   /** For timers: a job that cannot be read counts as open, and what follows is tried again. */
   const known = () => { try { return ledger.job(jobId); } catch { return undefined; } };
+  /** Also a job that ended outside the lane, as behind a launch that started nothing. An end looks behind each wait: it must not open the job again. */
+  const isOver = () => jobOver || job().state === 'ended';
   /** The turn stream logs its own failures, until its signal ends it. */
   function serial<T>(fn: () => Promise<T> | T, stream?: AbortSignal): Promise<T> {
     const before = chain, failed = () => new Error('session lane operation failed'); let next!: () => void;
@@ -623,8 +627,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); if (!wrapupSure) scheduleRecovery(); };
     if (w?.state === 'sent' && handle) { running(); return; } // the wrap-up turn is still running
     const cut = await endWait(again);
-    const asked = !jobOver && asks && !w && !hasCancel() && await startWrapup(extra);
-    if (jobOver) return; // Its deadline came meanwhile, and nothing opens it again.
+    const asked = !jobOver && asks && !w && !hasCancel() && !(stopped && deps.caps.resume === 'none') && await startWrapup(extra);
+    if (isOver()) return; // Its deadline came meanwhile, and nothing opens it again.
     if (asked) { running(); return; }
     if (!e.result) {
       ledger.tx(() => {
@@ -632,6 +636,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         if (!handle && job().state === 'accepted') e.accepted = true;
         ledger.updateJob(jobId, { state: 'settling' });
         store.set('ending', JSON.stringify(e));
+        // A turn that is still held, as it would be posted: the backend does not give it again once the session is over. It is not
+        // recorded yet, because the backend can refuse this end, and then the turn waits for its message again.
+        if (unrecorded) store.set('held', JSON.stringify({ ev: { ...unrecorded.ev, finalText: turnReply(job(), 0, unrecorded.ev, [], redactText, false).req.content.text }, cursor: unrecorded.cursor }));
         if (e.ended === 'cancel' && store.get('cancel') === undefined) store.set('cancel', job().requester);
       });
       ending = e;
@@ -640,7 +647,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         // The session can be over all the same: a backend notes that in the ledger too, and its answer can be lost.
         const state = handle!.state();
         let goesOn = !again && !(error instanceof SettleUnfinished) && !(state.kind === 'ended' && (state.reason === 'settled' || !state.resumable));
-        if (goesOn) try { store.delete('ending'); } catch { goesOn = false; }
+        // Not a job that ended at its deadline meanwhile.
+        if (goesOn) try { ledger.tx(() => { store.delete('ending'); store.delete('held'); if (job().state === 'settling') ledger.updateJob(jobId, { state: 'running' }); }); } catch { goesOn = false; }
         if (goesOn) {
           ending = undefined;
           startPump(); // It may have the launch prompt to send.
@@ -683,7 +691,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         final.pushed = false;
       }
     }
-    if (!jobOver) recordEnd(final, result);
+    if (!isOver()) recordEnd(final, result);
   }
   /** The end of the job, its result and its receipts, in one commit. */
   function recordEnd(e: Ending, result: SettleResult) {
@@ -824,6 +832,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         if (w) store.set('wrapup', JSON.stringify({ ...w, state: 'done', summary: w.state === 'sent' && !pending().length ? prefix(reply.req.content.text, 4096) : undefined }));
       }
       ledger.updateJob(jobId, { turnCursor: cursor });
+      if (store.get('held') !== undefined) store.delete('held');
     });
     unrecorded = unreadUntil = undefined; missed = false;
     if (unattached) log.warn('turn text attachment upload failed', { jobId });
@@ -841,6 +850,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
    * is not uploaded yet goes out without its file. A turn that is held for an unsure input stays held
    * unless `last` says that nothing is sent any more. */
   async function endWait(last: boolean): Promise<boolean> {
+    if (last && !unrecorded) { // One that a launcher stored before it died, and that the stream did not give again.
+      const saved = store.get('held');
+      if (saved !== undefined) unrecorded = JSON.parse(saved) as { ev: Finished; cursor: string };
+    }
     if (!unrecorded || held && !last) return false;
     const { ev, cursor } = unrecorded;
     if (!upload) checkUploaded(ev);
@@ -1087,7 +1100,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       const over = begun()?.result !== undefined;
       const cancelled = hasCancel();
       if (!over && await unread(cancelled ? 'cancel' : begun()!.ended)) waitUnread();
-      else if (jobOver) return;
+      else if (isOver()) return;
       else if (!over && cancelled) {
         if (store.get('cancel') === undefined) store.set('cancel', job().requester); // Nothing is done for one that can still be refused.
         await endWait(true); // The reply does not wait for a backend that cannot be reached.
@@ -1095,6 +1108,31 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         await end('cancel', 'cancel');
       } else await finishEnd(true);
     } catch { endLater(); }
+  }
+  /** Whether an end waits for its next try that no later launcher can make: nobody gets this session back. */
+  const endsHere = () => !!ending && !ending.result && !!handle && !jobOver && deps.caps.resume === 'none';
+  /** The last tries of such an end. The first can still meet a turn that the stream is about to give, the second waits for none. */
+  async function endHere(): Promise<void> {
+    let late = false, limit: ReturnType<Clock['timer']> | undefined;
+    const over = new Promise<void>(resolve => { limit = clock.timer(LAST_TRY_MS, () => { if (endsHere()) { late = true; resolve(); } }); }); // A push has its own limit.
+    const tries = (async () => {
+      for (const waits of [true, false]) {
+        await serial(async () => {
+          if (late || !endsHere()) return;
+          if (!waits) unreadUntil = clock.now();
+          await end(ending!.mode, ending!.ended);
+        });
+        // The end of that turn can stand behind other events, which the stream gives one by one, each behind what is in the lane. ACP has them all
+        // in memory by now, so none is left when none is in hand behind a turn of the event loop. The count is for a stream without end.
+        for (let i = 0; waits && i < 100; i++) {
+          await new Promise<void>(resolve => { setImmediate(resolve); });
+          if (!inHand) break;
+          await serial(() => {}); // Behind the one in hand.
+        }
+      }
+    })().catch(() => {});
+    await Promise.race([tries, over]); limit?.cancel();
+    if (late) letGo?.(); // The backend gives no answer. The end stays in the ledger.
   }
   function saveEnding() {
     if (!ending) return;
@@ -1308,7 +1346,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     activity: () => serial(async () => ({ ...(await handle?.activity().catch(error => { if (error instanceof SessionKept) return { ...noActivity(), kept: true as const }; throw error; }) ?? noActivity()), ...(upload ? { turnRunning: true } : {}), launcherBuffered: ledger.inputs(jobId, ['buffered', 'sending']).length, lastRelayAt: Number(store.get('lastRelayAt') ?? initial.lastActivityAt) })),
     notice: ev => serial(() => { ledger.tx(() => approvalWait(ev)); }),
     async stop() {
-      stopped = true; cancelRetries(); controller?.abort();
+      const first = !stopped; stopped = true; cancelRetries();
+      if (first && endsHere()) await endHere(); // Before the stream ends: it can have the text of the last turn.
+      controller?.abort();
       if (upload || ending?.result) await serial(async () => {
         if (ending?.result) await end(ending.mode, ending.ended);
         else if (upload) await endWait(false);
@@ -1318,7 +1358,17 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   };
   // After a restart no handle comes for a session that is over.
   const resume = () => {
-    try { if (begun()?.result) void serial(endNow).catch(() => {}); }
+    try {
+      // The launcher died while it ended the session. Nothing waits before this write: a job whose session is gone can end outside the lane.
+      if (store.get('held') !== undefined) ledger.tx(() => {
+        // The message for which it was held can have a turn of its own, which a session that is still there gives. The end waits for that one.
+        const awaiting = store.get('awaitingTurn') === '1';
+        void endWait(true).catch(() => {}); // Its text is short enough, so all of this happens at once.
+        unrecorded = undefined; // If the ledger refused it, the stream gives it again, or the end takes it from the store.
+        if (awaiting) store.set('awaitingTurn', '1');
+      });
+      if (begun()?.result) void serial(endNow).catch(() => {});
+    }
     catch { if (!stopped) cancelRetry ??= clock.timer(backoff(cancelAttempts++), () => { cancelRetry = undefined; resume(); }); }
   };
   resume();

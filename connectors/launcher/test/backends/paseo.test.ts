@@ -20,7 +20,7 @@ import { validateSchema } from '../../src/contract/metadata.ts';
 import type { Schema } from '../../src/contract/metadata.ts';
 import { LaunchAborted, LaunchNotStarted } from '../../src/backend.ts';
 import type { PluginContext, SessionHooks, LaunchSpec, TurnEvent, SessionHandle, TurnCursor } from '../../src/backend.ts';
-import { abortedAt, assertFirstTurnKept, endBehindFirstTurn, harness as daemonHarness, launch as launchDelivery, message, oneByOne, until, REQUESTER } from '../daemon-harness.ts';
+import { abortedAt, assertFirstTurnKept, endBehindFirstTurn, failWrites, harness as daemonHarness, launch as launchDelivery, message, oneByOne, until, REQUESTER } from '../daemon-harness.ts';
 const fixture = fileURLToPath(new URL('../fixtures/fake-paseo-bridge.mjs', import.meta.url));
 async function run(argv: string[], env?: Record<string, string>, signal?: AbortSignal, timeout = 10_000, cwd?: string) {
   return new Promise<{code:number; stdout:string; stderr:string}>((resolve, reject) => {
@@ -111,6 +111,11 @@ test('launch with agent_id null fails; a returned preset different from the requ
     await access(join(h.ws,h.spec.jobId)); const calls=await h.entries(); const launch=calls.find(x=>x.args[1]==='launch')!; await assert.rejects(access(launch.messageFile!));
     if(result.agent_id) assert.equal(calls.filter(x=>x.args[1]==='settle').length,1,'preset mismatch settles exactly once');
   }
+});
+test('a returned preset different from the request settles the agent also when the ledger refuses its ID', async t => {
+  const h=await harness(t), set=h.ctx.store.set; h.state.launch={agent_id:'a1',preset:'cursor-auto-fallback',mode:'auto_accept'};
+  h.ctx.store.set=(key,value)=>{ if(JSON.parse(value).id) throw Error('disk full'); set(key,value); };
+  const b=await h.create(); await assert.rejects(b.launch(h.spec,h.hooks),/preset_changed/); assert.equal((await h.agents())[0].archived,true);
 });
 test('ambiguous launch discovers and settles only the newly created tagged agent and preserves work', async t => {
   for (const mode of ['null','malformed','nonzero'] as const) {
@@ -518,31 +523,67 @@ test('a second failure with the same text after fresh input is its own failed tu
   assert.equal((await iterator.next()).done,true);
 });
 
-test('launch persistence failure after receiving the agent ID stops, waits and settles without losing work', async t => {
-  const h=await harness(t), b=await h.create(), original=h.ctx.store.set;
-  let faults=0;
-  h.ctx.store.set=(key,value)=>{
-    if(key===`ref:${h.spec.tag}` && JSON.parse(value).id) { faults++; throw Error('disk full'); }
-    original(key,value);
-  };
-  await assert.rejects(b.launch(h.spec,h.hooks),/disk full/); assert.equal(faults,1);
-  const calls=await h.entries(), commands=calls.map(x=>x.args[1]);
-  assert.equal(commands.filter(x=>x==='settle').length,1,'known agent must be settled after persistence fails');
-  assert.ok(commands.indexOf('launch')<commands.indexOf('stop'));
-  assert.ok(commands.indexOf('stop')<commands.indexOf('wait'));
-  assert.ok(commands.indexOf('wait')<commands.indexOf('settle'));
-  for (const command of ['stop','wait','settle']) {
-    const matching=calls.filter(x=>x.args[1]===command);
-    assert.equal(matching.length,1); assert.equal(matching[0].args[2],'a1');
+test('a launch whose agent ID the ledger refuses goes on: the agent is found by its tag, also after a restart, and settles without losing work', async t => {
+  for (const refusedKey of ['ref:vl-job_test','id:a1']) {
+    const h=await harness(t), b=await h.create(), original=h.ctx.store.set;
+    let faults=0;
+    h.ctx.store.set=(key,value)=>{
+      if(key===refusedKey && JSON.parse(value).id) { faults++; throw Error('disk full'); }
+      original(key,value);
+    };
+    const s=await b.launch(h.spec,h.hooks); assert.equal(faults,1); assert.equal(s.ref.id,'a1');
+    assert.ok(!(await h.entries()).some(x=>['stop','settle'].includes(x.args[1])),'the agent goes on with its work');
+    // Another launcher knows only the tag of the job.
+    h.ctx.store.set=original;
+    const restarted=await plugin.create(h.config,h.ctx), found=await restarted.findByTag(h.spec.tag);
+    assert.deepEqual([found?.id,found?.extra?.workspace,found?.extra?.base],['a1',s.ref.extra?.workspace,h.base]);
+    const attached=await restarted.reattach(found!,h.hooks); assert.equal(attached.found,'live'); if(attached.found!=='live') throw Error();
+    await attached.handle.settle('lost');
+    const calls=await h.entries(), commands=calls.map(x=>x.args[1]);
+    assert.ok(commands.indexOf('launch')<commands.indexOf('stop'));
+    assert.ok(commands.indexOf('stop')<commands.indexOf('wait'));
+    assert.ok(commands.indexOf('wait')<commands.indexOf('settle'));
+    assert.ok(!calls.some(x=>x.args.includes('--force'))); assert.equal((await h.agents())[0].archived,true);
+    const ws=join(h.ws,h.spec.jobId); await access(ws);
+    assert.equal(await h.git('-C',ws,'rev-parse','HEAD'),h.base);
+    assert.equal(await h.git('-C',ws,'branch','--show-current'),'launch/job_test');
+    await assert.rejects(access(calls.find(x=>x.args[1]==='launch')!.messageFile!));
   }
-  assert.ok(!calls.some(x=>x.args.includes('--force')));
-  const state=JSON.parse(await readFile(join(h.root,'state.json'),'utf8'));
-  assert.equal(state.agents.find((a:{id:string})=>a.id==='a1').archived,true);
-  const ws=join(h.ws,h.spec.jobId); await access(ws);
-  assert.equal(await h.git('-C',ws,'rev-parse','HEAD'),h.base);
-  assert.equal(await h.git('-C',ws,'branch','--show-current'),'launch/job_test');
-  await assert.rejects(access(calls.find(x=>x.args[1]==='launch')!.messageFile!));
 });
+for (const fault of ['only this note','the record of the session too','this note, and the launcher dies'] as const) for (const early of [true,false]) {
+  // The launcher looks for a session that it could not record after 30 s, and a settle during the launch waits 20 s: the agent is ended behind the job.
+  const behind=early && fault==='the record of the session too';
+  test(`Paseo: the first turn has ended when the ledger refuses ${fault}: ${behind?'':'its text is posted once, and '}a settle ${early?'during':'after'} the launch ends the agent`, async t => {
+    const p=await harness(t); await p.save();
+    const h=await daemonHarness(t,{cfg:{backends:[{id:'paseo',module:'unused',config:{}}],projects:{repo:{repo_root:p.repo,base_ref:'main'}},
+      policies:{default:{backends:['paseo'],permission_modes:['full-access'],projects:['repo'],max_sessions:3,max_open_sessions:5,launches_per_hour:30}}}});
+    p.ctx.now=()=>new Date(h.clock.now()); p.ctx.sleep=(ms,signal)=>h.clock.sleep(ms,signal);
+    const exec=p.ctx.exec, set=p.ctx.store.set; let refused=0, enter!:()=>void, go!:()=>void, heal=()=>{};
+    const entered=new Promise<void>(r=>{ enter=r; }), released=new Promise<void>(r=>{ go=r; }); t.after(()=>go());
+    p.ctx.store.set=(key,value)=>{ if(key.startsWith('id:') && !refused++) throw Error('disk full'); set(key,value); };
+    p.ctx.exec=async(argv,opts)=>{
+      const result=await exec(argv,opts);
+      if(argv[0]==='fake-paseo-bridge' && argv[2]==='launch') { await p.change(s=>{ s.agents[0].status='idle'; s.reads=[['first result']]; }); enter(); await released; }
+      return result;
+    };
+    const make=async(dies:boolean)=>{ const b=await plugin.create(p.config,p.ctx), start=b.launch.bind(b); if(dies) b.launch=async(...args)=>{ await start(...args); return new Promise(()=>{}); }; return new Map([['paseo',b]]); };
+    await h.restart({backends:await make(fault==='this note, and the launcher dies')});
+    const d=launchDelivery(h.clock.now(),{backend:'paseo',preset:'sol',permission_mode:'full-access'}), jobId=d.message.metadata['vecnet.job_id'] as string, thread=d.message.thread_id;
+    const stop=message(thread,REQUESTER,'settle'); stop.message.metadata={'launch.control':'settle'};
+    await h.push('delivery',d); await entered; if(early) await h.push('delivery',stop);
+    if(fault==='the record of the session too') heal=failWrites(h,'UPDATE ON jobs',"json_extract(NEW.data, '$.sessionRef') IS NOT NULL");
+    go(); await until(()=>refused>0,'the refused note');
+    if(fault==='this note, and the launcher dies') { await p.quiet(20); await h.restart({backends:await make(false)}); }
+    if(fault==='the record of the session too') { await until(()=>h.log.entries.some(e=>e.msg==='launch failed'),'the failed record'); await p.quiet(20); heal(); }
+    const steps=async(done:()=>boolean|Promise<boolean>)=>{ for(const end=Date.now()+20_000; !await done() && Date.now()<end;) { h.clock.advance(250); await p.quiet(5); } };
+    const over=()=>h.statuses(jobId).filter(s=>['succeeded','failed','cancelled'].includes(s.state));
+    if(!early) { await steps(()=>h.replies(thread).length>0 || over().length>0); assert.equal((await p.agents())[0].archived,false,'the agent goes on'); await h.push('delivery',stop); }
+    await steps(()=>over().length>0); await until(()=>h.inspect(l=>l.pendingOutbox(1,Number.MAX_SAFE_INTEGER)).length===0,'the posts');
+    assert.deepEqual(over().map(s=>[s.state,(s.output as Record<string,unknown>).ended]),[['succeeded','settled']]); if(!behind) assert.deepEqual(h.replies(thread).map(r=>r.content.text),['first result']);
+    await steps(async()=>(await p.agents())[0].archived && !h.inspect(l=>l.job(jobId)!.reattachPending));
+    assert.deepEqual((await p.agents()).map(a=>a.archived),[true]); assert.equal(h.inspect(l=>l.job(jobId)!.reattachPending),false);
+  });
+}
 
 test('activity treats an error-status agent as inactive after a failed turn and on reattach', async t => {
   const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks);
@@ -1274,6 +1315,34 @@ test('a Paseo launch that the batch file refuses fails its job at once, with the
   assert.deepEqual([h.statuses(jobId)[1].state,h.statuses(jobId)[1].output],['failed',{error:'backend_error',reason:refusal}]);
   assert.equal(h.inspect(l=>l.job(jobId)!.reattachPending),false); assert.equal(h.inspect(l=>l.kv('launch-failure').get(jobId)),undefined);
   assert.equal(p.calls.filter(c=>c.argv.includes('ls')).length,0);
+});
+test('a Paseo launch whose earlier step the batch file refuses fails its job at once, with the reason, and nobody searches for an agent', async t => {
+  const refusal='paseo-bridge.cmd is a batch file, which cannot take an argument with a line break. Use a native .exe, or node.exe with the path of the script.', steps:string[]=[];
+  for(let nth=1;;nth++) { // Refuses the nth look at the presets, or call of git, behind the acceptance of the job, once.
+    const p=await harness(t); let looks=-Infinity, refused:string|undefined;
+    const h=await daemonHarness(t,{cfg:{backends:[{id:'paseo',module:'unused',config:{}}],projects:{repo:{repo_root:p.repo,base_ref:'main'}},
+      policies:{default:{backends:['paseo'],permission_modes:['full-access'],projects:['repo'],max_sessions:3,max_open_sessions:5,launches_per_hour:30}}}});
+    const exec=p.ctx.exec; p.ctx.now=()=>new Date(h.clock.now()); p.ctx.sleep=(ms,signal)=>h.clock.sleep(ms,signal);
+    p.ctx.exec=async(argv,opts)=>{
+      const step=['preset','rev-parse','worktree'].find(x=>argv.includes(x)); if(step && ++looks===nth) { refused=step; throw new CommandRefusedError('line_break',refusal); }
+      return exec(argv,opts);
+    };
+    await h.restart({backends:new Map([['paseo',await p.create()]])}); looks=0;
+    const d=launchDelivery(h.clock.now(),{backend:'paseo',preset:'sol',permission_mode:'full-access'}), jobId=d.message.metadata['vecnet.job_id'] as string; await h.push('delivery',d);
+    await until(()=>h.statuses(jobId).length===2,'the start or the end of the job'); const last=h.statuses(jobId)[1]; if(!refused) { assert.equal(last.state,'running'); break; }
+    if(last.state==='running') continue; // The launcher goes on without that look.
+    steps.push(refused); assert.deepEqual([last.state,last.output],['failed',{error:'backend_error',reason:refusal}]);
+    assert.equal(h.inspect(l=>l.job(jobId)!.reattachPending),false); assert.equal(h.inspect(l=>l.kv('launch-failure').get(jobId)),undefined);
+    assert.equal(p.calls.filter(c=>c.argv.includes('ls') || c.argv[2]==='launch').length,0);
+  }
+  assert.deepEqual(steps,['preset','preset','rev-parse','worktree']); // The launcher asks for the capabilities, then the launch itself looks.
+});
+test('a Paseo launch that is aborted while the batch file refuses an earlier step counts as aborted', async t => {
+  for(const step of ['preset','rev-parse']) {
+    const h=await harness(t), b=await h.create(), exec=h.ctx.exec, stop=new AbortController();
+    h.ctx.exec=async(argv,opts)=>{ if(argv.includes(step)) { stop.abort(); throw new CommandRefusedError('line_break','a batch file'); } return exec(argv,opts); };
+    await assert.rejects(b.launch(h.spec,h.hooks,stop.signal),LaunchAborted);
+  }
 });
 test('a Paseo launch that is aborted while the batch file refuses it counts as aborted', async t => {
   const h=await harness(t), b=await h.create(), exec=h.ctx.exec, stop=new AbortController();
