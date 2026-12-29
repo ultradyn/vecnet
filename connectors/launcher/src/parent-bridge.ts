@@ -280,7 +280,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   }
   function expire(id: string) {
     const row = ledger.approval(id), live = approvals.get(id);
-    if (!row || row.state !== 'open') return;
+    if (!row || row.state !== 'open' || handedOn.has(id)) return;
     if (row.route !== 'operator' && live?.route.onParentExpiry === 'escalate') escalate(row,live);
     else finishApproval(row,row.defaultOnExpiry,'expired','expired');
   }
@@ -290,7 +290,21 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     });
   }
   const alarms = new Map<string, Alarm>();
+  /** The approvals that go on to the operator as soon as the peers say who that is. They stay open meanwhile, and their addressee can still answer. */
+  const handedOn = new Set<string>();
   function operatorPrompt(parent: ApprovalRow, live: LiveApproval) {
+    if (dir.loaded()) { operatorAsked(parent,live);return; }
+    const id = parent.approvalId, open = () => { const row=ledger.approval(id);return row?.state==='open' ? row : undefined; };
+    if (handedOn.has(id)) return;
+    handedOn.add(id);alarms.get(id)?.cancel();
+    void peersRead(live.job,()=>!open()).then(() => { const row=open();if (row) operatorAsked(row,live); })
+      .catch(() => {
+        deps.log.warn('permission request refused',{jobId:parent.jobId,code:'not handed on'});
+        try {finishApproval(parent,parent.defaultOnExpiry,'expired','expired');} catch {approvals.delete(id);live.finish({optionId:parent.defaultOnExpiry,decidedBy:'expired'});}
+      })
+      .finally(() => handedOn.delete(id));
+  }
+  function operatorAsked(parent: ApprovalRow, live: LiveApproval) {
     const id = newApprovalId(clock.now()), operator = dir.operatorPeerId();
     if (!operator) {
       deps.log.warn('permission request refused',{jobId:parent.jobId,code:'no operator peer'});
@@ -314,8 +328,13 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const canonical = canonicalPermission({...req.permission,options:req.options},context);
     return {context,canonical,route:deps.route(canonical,job,req.permission.paths?.map(p=>p.path) ?? [])};
   }
+  /** Binds the complete, unredacted operation and actual routing authority. Legacy request-id-only cache entries carry no such proof and are ignored. */
+  const keyOf = (job: JobRow, permission: LaunchPermission, route: ApprovalRoute, req: PermissionRequest, operator?: string) =>
+    `request.v2.${job.jobId}.${createHash('sha256').update(JSON.stringify({ requestId:req.requestId,permission,route,
+      authority:{addressee:route.to === 'operator' ? operator : job.requester,operator,relayFrom:job.input.relay_from ?? []},options:req.options,defaultOnExpiry:req.defaultOnExpiry })).digest('hex')}`;
+  const filesUnknown = (req: PermissionRequest) => req.permission.kind==='edit' && req.permission.fidelity.paths==='enforced' && !req.permission.paths?.length;
   function requestPermission(job: JobRow, workspaceRoot: string, req: PermissionRequest, signal: AbortSignal): Promise<PermissionDecision> {
-    if (req.permission.kind==='edit' && req.permission.fidelity.paths==='enforced' && !req.permission.paths?.length) {
+    if (filesUnknown(req)) {
       note(job,'files_unknown','The agent asked to change files, but the launcher could not find out which files, so it denied the request. Ask the agent to try the change again.');
       throw new PermissionRefused('files unknown');
     }
@@ -345,12 +364,9 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
       deps.log.warn('permission request refused',{jobId:job.jobId,code:'no operator peer'});
       return Promise.resolve({optionId:req.defaultOnExpiry,decidedBy:'expired'});
     }
-    // Bind the complete, unredacted operation and actual routing authority.
-    // Legacy request-id-only cache entries carry no such proof and are ignored.
-    const identity = createHash('sha256').update(JSON.stringify({ requestId:req.requestId,permission:canonical,route,
-      authority:{addressee,operator,relayFrom:job.input.relay_from ?? []},options:req.options,defaultOnExpiry:req.defaultOnExpiry })).digest('hex');
-    const requestKey = `request.v2.${job.jobId}.${identity}`;
-    const priorId = kv.get(requestKey), prior = priorId ? ledger.approval(priorId) : undefined;
+    const requestKey = keyOf(job,canonical,route,req,operator);
+    // The second: the same request, asked of the requester before the peers were read.
+    const priorId = kv.get(requestKey) ?? kv.get(keyOf(job,canonical,route,req)), prior = priorId ? ledger.approval(priorId) : undefined;
     let abandoned: ApprovalRow | undefined;
     if (prior) {
       let row = prior;
@@ -489,21 +505,26 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
   }
   /** Whether the peers say who is asked: the operator, or somebody whom the config names by who created the requester. */
   function peersDecide(job: JobRow, root: () => string, req: PermissionRequest): boolean {
+    if (filesUnknown(req)) return false; // Nobody is asked.
     if (cfg.approvals.to_operator.requesters.length || Object.values(cfg.relays).some(relay=>relay.principals.length)) return true;
-    try {return routed(job,root(),req).route.to==='operator';} catch {return false;} // The request itself says what is wrong with it.
+    try {
+      const {canonical,route} = routed(job,root(),req), own = keyOf(job,canonical,route,req);
+      // Or it was asked when the peers were read, before a restart. Its answer counts, or the same person is asked again: only its key can say so.
+      return route.to==='operator' || kv.keys(`request.v2.${job.jobId}.`).some(key => key!==own && ledger.approval(kv.get(key)!)?.backendRequestId===req.requestId);
+    } catch {return false;} // The request itself says what is wrong with it.
   }
   /** Waits until the peers were read once: they say who the operator is and who created the requester, so who may answer. */
-  async function peersRead(job: JobRow, signal: AbortSignal): Promise<boolean> {
+  async function peersRead(job: JobRow, over: () => boolean, signal?: AbortSignal): Promise<boolean> {
+    const ended=()=>over() || ledger.job(job.jobId)?.state==='ended';
     for (const until=clock.now()+PEERS_WAIT_MS;!dir.loaded();) {
-      if (clock.now()>=until || ledger.job(job.jobId)?.state==='ended') return false;
-      if (signal.aborted) return false;
+      if (clock.now()>=until || ended()) return false;
       // A timer of the launcher, which its stop ends: nobody then waits for an answer.
       await new Promise<void>(done=>{
-        const end=()=>{alarm.cancel();signal.removeEventListener('abort',end);done();}, alarm=clock.timer(1000,end);
-        signal.addEventListener('abort',end,{once:true});
+        const end=()=>{alarm.cancel();signal?.removeEventListener('abort',end);done();}, alarm=clock.timer(1000,end);
+        signal?.addEventListener('abort',end,{once:true});
       });
     }
-    return !signal.aborted && ledger.job(job.jobId)?.state!=='ended';
+    return !ended();
   }
   const bridge: ParentBridge = {
     hooksFor(job,workspaceRoot,onEvent) {
@@ -519,7 +540,7 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
             }
           };
           if (dir.loaded() || !peersDecide(job,root,r)) return request();
-          return peersRead(job,s).then(read => {
+          return peersRead(job,()=>s.aborted,s).then(read => {
             if (read) return request();
             if (!s.aborted) deps.log.warn('permission request refused',{jobId:job.jobId,code:'peers not read'});
             return {optionId:r.defaultOnExpiry,decidedBy:'expired'};

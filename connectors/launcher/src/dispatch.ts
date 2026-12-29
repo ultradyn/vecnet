@@ -229,10 +229,25 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
   /** The rows that wait for the peers, and since when. They stay queued, and the others of their thread pass them. */
   const waiting = new Map<string, number>();
   function waitsForPeers(row: IngressRow): boolean {
+    if (waiting.has(row.deliveryId)) return true;
     try { if (!senderUnknown(row)) return false; } catch { return false; } // Its turn says what is wrong with it.
-    const since = waiting.get(row.deliveryId) ?? clock.now();
-    waiting.set(row.deliveryId, since);
-    return clock.now() - since < DIRECTORY_WAIT_MS;
+    waiting.set(row.deliveryId, clock.now());
+    try {
+      const job = row.delivery.message.metadata['launch.control'] === 'interrupt' ? ledger.jobByThread(row.threadId) : undefined;
+      if (job && job.state !== 'ended') deps.lane(job.jobId)?.interruptWaits(row.deliveryId);
+    } catch { log.warn('turn of a waiting interrupt not noted', named(row)); }
+    return true;
+  }
+  /** Refuses the rows that have waited long enough. All in one commit: a turn for each would look at the whole queue again behind every one. */
+  function refuseLate(rows: IngressRow[]) {
+    const late = rows.filter(row => clock.now() - (waiting.get(row.deliveryId) ?? Infinity) >= DIRECTORY_WAIT_MS);
+    if (!late.length) return;
+    let refused = 0;
+    try {
+      ledger.tx(() => { for (const row of late) try { ledger.tx(() => failed(row, 'directory_unavailable')); refused++; } catch { /* One that cannot be judged does not keep the others. */ } });
+    } catch { refused = 0; }
+    log.warn('messages refused: peer directory unavailable', { messages: refused, ...(refused < late.length ? { not_recorded: late.length - refused } : {}) }); // Those come again with the next look.
+    try { deps.changed?.(); } catch { /* presence is best effort */ }
   }
   async function route(row: IngressRow, signal: AbortSignal): Promise<void> {
     const d = row.delivery, m = d.message;
@@ -254,7 +269,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       return;
     }
     if (m.kind === 'approval_response' && await deps.bridge.handleApprovalResponse(d) === 'consumed') { done(row); return; }
-    if (senderUnknown(row)) throw new HubError(0, 'directory_unavailable'); // It has waited long enough.
+    if (senderUnknown(row)) return; // The look could not read that. It stays queued, and the next look lets it wait.
     const job = ledger.jobByThread(m.thread_id);
     if (job) {
       const reply = await deps.bridge.handleThreadReply(d, signal);
@@ -287,6 +302,17 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     finish(row, 'processed', 'not_a_job_thread');
   }
 
+  /** For a transaction: a row that could not be handled gets its receipt, unless something else answers it. */
+  function failed(row: IngressRow, code: string) {
+    if (laneHolds(row) || receipted(row)) { done(row); return; }
+    const cancelled = cancels(row);
+    // A cancel that was not stored is not kept: its sender is told, and nothing acts on it later.
+    if (cancelled && (cancelled.state === 'ended' || storedCancel(ledger, cancelled.jobId))) { finish(row, 'processed'); return; }
+    const job = ledger.jobByThread(row.threadId);
+    if (job && settleStands(ledger, job.jobId, row.deliveryId)) { done(row); return; }
+    receipt(row.deliveryId, 'failed', code);
+    ledger.finishIngress(row.deliveryId, 'failed', code);
+  }
   async function processRow(row: IngressRow, signal: AbortSignal): Promise<void> {
     try { await route(row, signal); }
     catch (err) {
@@ -294,16 +320,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       // Never log the error or the body: either can quote message text.
       log.warn('ingress row failed', { ...named(row), code });
       try {
-        ledger.tx(() => {
-          if (laneHolds(row) || receipted(row)) { done(row); return; }
-          const cancelled = cancels(row);
-          // A cancel that was not stored is not kept: its sender is told, and nothing acts on it later.
-          if (cancelled && (cancelled.state === 'ended' || storedCancel(ledger, cancelled.jobId))) { finish(row, 'processed'); return; }
-          const job = ledger.jobByThread(row.threadId);
-          if (job && settleStands(ledger, job.jobId, row.deliveryId)) { done(row); return; }
-          receipt(row.deliveryId, 'failed', code);
-          ledger.finishIngress(row.deliveryId, 'failed', code);
-        });
+        ledger.tx(() => failed(row, code));
       } catch {
         // The row stays queued. Without a pause it would be tried again at once, for as long as the ledger fails.
         log.warn('ingress row failure not recorded', named(row));
@@ -337,6 +354,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
         unread = first = false;
         const queued = new Set(rows.map(row => row.deliveryId));
         for (const id of waiting.keys()) if (dir.loaded() || !queued.has(id)) waiting.delete(id);
+        refuseLate(rows);
         const blocked = new Set<string>(), waited = waiting.size;
         for (const row of rows) {
           if (waitsForPeers(row)) continue;

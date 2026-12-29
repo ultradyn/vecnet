@@ -1,6 +1,7 @@
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { directoryEntry, event, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { HubError } from '../../hub-client/src/errors.ts';
 import { openLedger } from '../src/ledger.ts';
@@ -786,4 +787,23 @@ test('a message that waits for the peers goes on as soon as they are read for an
 test('a second launch in the thread of a job is refused at once, also before the peers are read', async t => {
   const s = await unreadDirectory(t, 200), d = launch(s.h.clock.now()), id = 'job_01JD3Q5H2A4C6E8G0J2M4N6P3C'; d.delivery_id = 'dly_01JD3Q5H2A4C6E8G0J2M4N6P3C'; Object.assign(d.message, { message_id: 'msg_01JD3Q5H2A4C6E8G0J2M4N6P3C', thread_id: s.thread, sender: STRANGER });
   d.message.metadata['vecnet.job_id'] = id; await s.h.push('delivery', d); await until(() => s.h.statuses(id).length > 0, 'the refusal'); assert.deepEqual(s.h.statuses(id).map(x => [x.state, (x.output as { reason: string }).reason]), [['failed', 'one job per thread']]);
+});
+for (const when of ['at its first look', 'while it waits'] as const) test(`a read of the ledger that fails once ${when} does not refuse a settle that waits for the peers`, async t => {
+  const s = await unreadDirectory(t, 4), d = s.from(OPERATOR, 'settle', { 'launch.control': 'settle' }), fail = () => failReads(/FROM jobs WHERE json_extract\(data, '\$\.threadId'\)/, 1); let heal = when === 'at its first look' ? fail() : () => {}; t.after(() => heal());
+  await s.send(d); if (when === 'while it waits') { heal = fail(); await s.pass(10_000); } heal(); assert.deepEqual(s.answer(d), []); await s.read(); await s.pass(20_000); assert.deepEqual(s.answer(d), ['processed undefined']); assert.deepEqual(s.h.statuses(s.jobId).slice(2).map(x => x.state), ['succeeded']);
+});
+for (const what of ['still runs', 'is over, and another one runs', 'is over, and another one runs behind a second restart', 'had not begun'] as const) test(`an interrupt of the operator that waited for the peers stops only the turn it was meant for: that one ${what}`, async t => {
+  const s = await unreadDirectory(t, what.endsWith('restart') ? 5 : 3), d = s.from(OPERATOR, 'stop', { 'launch.control': 'interrupt' }), session = () => s.h.backend.sessions()[0], turn = async (n: number) => { const go = s.from(REQUESTER, `part ${n}`); await s.send(go); await until(() => session().state.kind === 'turn_running', `turn ${n}`); return go; };
+  if (what !== 'had not begun') await turn(2); await s.send(d); assert.deepEqual(s.answer(d), []);
+  if (what.startsWith('is over')) { s.h.backend.finishTurn(s.jobId, 'two'); await until(() => s.h.replies(s.thread).length === 2, 'the second reply'); }
+  if (what !== 'still runs') await turn(3); if (what.endsWith('restart')) { await s.h.restart(); await settle(20); assert.deepEqual(s.answer(d), []); }
+  await s.read(); assert.deepEqual(s.answer(d), ['processed undefined']); assert.equal(session().interrupts, what === 'still runs' ? 1 : 0);
+});
+test('many messages whose wait for the peers ends together are refused in a few looks at the queue, and one that cannot be answered does not keep the others', async t => {
+  const h = await harness(t), a = await launched(h); h.backend.finishTurn(a.jobId, 'the result'); await until(() => h.replies(a.thread).length === 1, 'the reply'); h.daemon.crash(); const all = Array.from({ length: 300 }, (_, n) => message(a.thread, STRANGER, `m${n}`));
+  h.inspect(l => l.tx(() => all.forEach((x, n) => l.admit({ cursor: `e1.${1000 + n}`, deliveryId: x.delivery_id, messageId: x.message.message_id, threadId: a.thread, sender: STRANGER, delivery: x, receivedAt: h.clock.now() }))));
+  for (let n = 0; n < 200; n++) h.hub.failNext('/v1/peers', 503); await h.restart(); await settle(20); for (let n = 0; n < 10; n++) { h.clock.advance(59_000); await settle(5); } assert.equal(h.inspect(l => l.queued(5000).length), 300);
+  const heal = failWrites(h, 'INSERT ON outbox', `NEW.key = 'vl.rc.${all[7].delivery_id}.failed'`), prepare = DatabaseSync.prototype.prepare; let looks = 0; DatabaseSync.prototype.prepare = function (sql, ...rest) { if (/FROM ingress WHERE json_extract\(data, '\$\.state'\) = 'queued' ORDER/.test(sql)) looks++; return prepare.call(this, sql, ...rest); }; t.after(() => { DatabaseSync.prototype.prepare = prepare; });
+  h.clock.advance(15_000); await settle(20); assert.ok(looks > 0 && looks <= 6, `${looks} looks`); DatabaseSync.prototype.prepare = prepare; assert.deepEqual(h.inspect(l => l.queued(5000).map(r => r.deliveryId)), [all[7].delivery_id]);
+  heal(); h.clock.advance(5000); await settle(20); assert.equal(h.inspect(l => l.queued(5000).length), 0); assert.equal(h.inspect(l => all.filter(d => l.enqueued(`vl.rc.${d.delivery_id}.failed`)).length), 300);
 });

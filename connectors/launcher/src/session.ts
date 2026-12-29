@@ -43,6 +43,8 @@ export interface SessionLane {
   /** The backend gave no answer for the session. A stored cancel does not wait for one, as a new cancel would not. */
   unanswered(): Promise<void>;
   handleMessage(d: Delivery): Promise<'relayed' | 'buffered' | 'not_relayed' | 'refused'>;
+  /** An interrupt waits until its sender is known. Notes the turn that it is meant for, because another one can begin before that. */
+  interruptWaits(deliveryId: string): void;
   control(c: 'interrupt' | 'settle' | 'extend', from: string): Promise<void>;
   cancel(by: string): Promise<void>;
   /** Ends the upload of a turn text or its wait for a place, for a cancel that waits behind other deliveries. */
@@ -1080,6 +1082,13 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (job().state !== 'ended') throw new Error('settle not begun');
     return false;
   }
+  /** Whether the turn that a waiting interrupt was meant for still runs. An interrupt that did not wait is meant for any. */
+  function meantTurnRuns(id: string): boolean {
+    const saved = store.get(`meant:${id}`), state = handle?.state();
+    if (saved === undefined) return true;
+    const meant = JSON.parse(saved) as { turnSeq: number; running: boolean; turnId?: string };
+    return meant.running && meant.turnSeq === job().turns && !(meant.turnId && state?.kind === 'turn_running' && state.turnId !== meant.turnId);
+  }
   async function deliveryControl(id: string, command: ControlDecision['command'], from: string) {
     const key = `control:${id}`, saved = store.get(key);
     const runInterrupt = async (decision: ControlDecision): Promise<boolean> => {
@@ -1114,6 +1123,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       ...(state?.kind === 'turn_running' ? { turnId: state.turnId } : {}) };
     if (!authorized(from)) {
       ledger.tx(() => { store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed', 'not_relayed'); });
+      return;
+    }
+    if (command === 'interrupt' && !meantTurnRuns(id)) {
+      ledger.tx(() => { store.set(key, JSON.stringify({ ...decision, state: 'done' })); receipt(id, 'processed'); });
       return;
     }
     if (command === 'extend') {
@@ -1288,6 +1301,11 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       if (closing()) await endNow(); // An end that was stored has nothing to wait for.
     }),
     unanswered: () => serial(async () => { if (!handle && hasCancel()) await endNow(); }),
+    interruptWaits(id) {
+      if (store.get(`meant:${id}`) !== undefined) return; // A launcher before this one has noted it.
+      const state = handle?.state(), busy = ['turn_running', 'waiting_approval', 'starting'];
+      store.set(`meant:${id}`, JSON.stringify({ turnSeq: job().turns, running: busy.includes(state?.kind ?? '') || busy.includes(job().sessionKind ?? ''), ...(state?.kind === 'turn_running' ? { turnId: state.turnId } : {}) }));
+    },
     handleMessage(d) {
       return serial(async () => {
         const m = d.message;
