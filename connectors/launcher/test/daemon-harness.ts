@@ -109,8 +109,11 @@ export function oneByOne(): { <T>(run: () => Promise<T> | T): Promise<T>; quiet(
   };
   return Object.assign(inTurn, { quiet });
 }
-/** Let pending I/O and microtasks settle without waiting on a condition. */
-export async function settle(ms = 60): Promise<void> { await new Promise(resolve => setTimeout(resolve, ms)); }
+/** Let pending I/O and microtasks settle without waiting on a condition. A short wait counts turns of the event loop and not a timer, which on Windows ends only every 15.6 ms. */
+export async function settle(ms = 60): Promise<void> {
+  if (ms > 20) { await new Promise(resolve => setTimeout(resolve, ms)); return; }
+  const end = performance.now() + ms; do await new Promise(resolve => setImmediate(resolve)); while (performance.now() < end);
+}
 
 export interface Harness {
   hub: FakeHub; clock: FakeClock; log: ReturnType<typeof memoryLog>; backend: FakeBackend; cfg: LauncherConfig; dir: string;

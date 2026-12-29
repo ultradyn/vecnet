@@ -35,7 +35,7 @@ import { redactingLog } from './redact.ts';
 import { createRestartFiles, STATUS_EVERY_MS } from './restart-files.ts';
 import { userHome } from '../../hub-client/src/platform.ts';
 import { localPlatform, readPrivateFile } from './private-files.ts';
-import { createLane, hasCancelFor, storedEnd } from './session.ts';
+import { createLane, hasCancelFor, sessionOver, storedEnd } from './session.ts';
 import type { SessionLane } from './session.ts';
 import { sweep } from './sweep.ts';
 import { createUploadGate } from './uploads.ts';
@@ -246,8 +246,9 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     // The checks that outlast the start. When one ends, the pending jobs of its backend are due at once.
     let first: ReadonlyMap<string, unknown> = new Map(), look = () => {};
     const due = new Set<string>();
-    let hubRead = false; // What waited at the hub at the start is in the ledger.
-    const startedAt = clock.now();
+    let hubRead = false, tellRead!: () => void; // What waited at the hub at the start is in the ledger.
+    const untilRead = new Promise<void>(resolve => { tellRead = resolve; });
+    const startedAt = clock.now(), before = new Set(ledger.openJobs().map(j => j.jobId)); // And: the jobs from before the start.
     function check(id: string, backend: Backend): void {
       const entry = { began: clock.now(), done: Promise.resolve() };
       checks.set(id, entry);
@@ -307,8 +308,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const started = new Set<string>(); // The jobs that this process launched. Until its session is recorded, such a job can be marked as pending.
     let up = false; // The jobs from before the start are sorted out, so the number is right.
     const restartFiles = createRestartFiles({ dir: cfg.state_dir, clock, log, ends: endsWithLauncher,
-      // Any other pending job has lost its session already, or was not started yet.
-      sessions: () => ledger.openJobs().filter(j => endsWithLauncher(j.backend) && (!j.reattachPending || started.has(j.jobId))).map(j => j.jobId) });
+      // Any other pending job has lost its session already, or was not started yet. One whose session is over has none that a restart could end.
+      sessions: () => ledger.openJobs().filter(j => endsWithLauncher(j.backend) && (!j.reattachPending || started.has(j.jobId)) && !sessionOver(ledger, j.jobId)).map(j => j.jobId) });
     /** The number goes out before the look at the drain file, as in accept. A job that is not pending is counted since it was accepted. */
     function mayLaunch(job: JobRow): boolean {
       started.add(job.jobId);
@@ -467,7 +468,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
         ledger, outbox, jobs, dir, hub, uploads, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms, stopping: signal,
-        launchPrompted: () => launchPrompted.has(jobId),
+        launchPrompted: () => launchPrompted.has(jobId), hubUnread: () => hubRead || !before.has(jobId) ? undefined : untilRead, ...(before.has(jobId) ? { startedAt } : {}),
         onActivity: id => idle.touch(id),
         onEnded(id) {
           ended(id);
@@ -631,7 +632,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       else {
         laneFor(job.jobId); armLastCall(job.jobId);
         // Left to retryPending, unless the backend is ready before its turn below.
-        if (checks.has(job.backend)) { markPending(job.jobId, launchDeps); noAnswer(job.jobId); }
+        // Not a job whose session is over: its lane needs no backend, and nobody is to be told that it waits for one.
+        if (checks.has(job.backend) && !sessionOver(ledger, job.jobId)) { markPending(job.jobId, launchDeps); noAnswer(job.jobId); }
       }
     }
     pass.began = clock.now();
@@ -709,7 +711,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const stopped = new Promise<void>(resolve => { markStopped = resolve; });
     const read = () => {
       if (hubRead) return;
-      hubRead = true;
+      hubRead = true; tellRead();
       for (const id of backends.keys()) if (endsWithLauncher(id)) due.add(id); // Their stored ends go on.
       if (due.size) look();
     };
