@@ -5,6 +5,8 @@ import type { VecnetEvent } from './wire.ts';
 
 /** The most events in one poll answer (PROTOCOL 2.3): eventsReadLimit of the hub, the same in every release since 0.1.1. */
 const FULL_PAGE = 500;
+/** So many first polls in a row may bring no page before a stream is tried: a stream can pass where a poll does not. */
+const ASK_TRIES = 3;
 
 export function createEventStream(opts: {
   baseUrl: string; credential: string; cursors: CursorStore; clock: Clock; log: Log;
@@ -27,8 +29,8 @@ export function createEventStream(opts: {
       let retryMs = 3000, failures = 0, frameless = 0, pollUntil = 0;
       let refusalLogged = false; // One line for each outage; a connection ends it.
       // A caller with onIdle waits until what lies at the hub is read. A plain poll says at once when that is all; a stream says it at its
-      // first heartbeat, if it lasts so long. streamNext: the last such poll was answered with no page, or not at all in 45 s. A stream can pass where it does not.
-      let read = false, streamNext = false;
+      // first heartbeat, if it lasts so long. lost: the polls in a row without a page.
+      let read = false, lost = 0;
       const idle = () => {read = true;onIdle?.();};
       // PROTOCOL 21.3: a restart that the hub announced is no failure. Wait about
       // its hint once, then retry without growth until restartUntil.
@@ -66,8 +68,8 @@ export function createEventStream(opts: {
         opts.log.warn('Event stream refused',{status,code:errorCode(body)});
       }
       while (!signal.aborted) {
-        const asking: boolean = !!onIdle && !!cursor && !read && !streamNext, polling = asking || opts.clock.now() < pollUntil;
-        streamNext = false;
+        const asking: boolean = !!onIdle && !!cursor && !read && lost < ASK_TRIES, polling = asking || opts.clock.now() < pollUntil;
+        lost = asking ? lost + 1 : 0;
         const controller = new AbortController();
         const connectionSignal = AbortSignal.any([signal,controller.signal]);
         let watchdog: {cancel():void} | undefined;
@@ -88,7 +90,7 @@ export function createEventStream(opts: {
           }
           if (polling) url.searchParams.set('wait',asking ? '0' : '25');
           const response = await abortable(fetcher(url,{headers,signal:connectionSignal,redirect:'error'}),connectionSignal);
-          streamNext = asking; // Until its page is here. When the connection fails, a stream would fail too, and the poll is asked again.
+          if (asking && response.status < 500) lost = ASK_TRIES; // Until its page is here. Behind a 5xx, or no connection, the hub is probably away for a stream too.
           streamed = !!response.headers.get('Content-Type')?.toLowerCase().startsWith('text/event-stream');
           if (response.status === 401 || response.status === 403) {
             await response.body?.cancel();
@@ -114,7 +116,7 @@ export function createEventStream(opts: {
               if (signal.aborted) break;
               recoveryAfter = oldest;
               resync = true;
-              streamNext = false;
+              lost = 0;
             } else refused(409,body);
           } else if (response.ok) {
             refusalLogged = false;
@@ -133,7 +135,7 @@ export function createEventStream(opts: {
               if ('hub_restarting' in body) restartHint(body.hub_restarting);
               if (!signal.aborted && body.events.length < FULL_PAGE) idle(); // The hub answers a poll at once with what waits.
               pollSucceeded = true;
-              streamNext = false;
+              lost = 0;
               failures = 0;
             } else {
               if (!streamed || !response.body) {
@@ -173,7 +175,7 @@ export function createEventStream(opts: {
         } catch (err) {
           if (!signal.aborted && err === reconciliationFailed) throw new HubError(409,'cursor_purged');
           if (!signal.aborted && !restarting()) opts.log.warn('Event stream interrupted');
-          if (asking && connectionSignal.aborted) streamNext = true; // No answer in 45 s.
+          if (asking && connectionSignal.aborted) lost = ASK_TRIES; // No answer in 45 s.
         } finally {
           watchdog?.cancel();
           controller.abort();
