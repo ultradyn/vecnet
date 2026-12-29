@@ -14,6 +14,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         timeout-minutes: 1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '10'
         with:
           persist-credentials: false
       # Audit policy comes from the trusted default branch, not PR code.
