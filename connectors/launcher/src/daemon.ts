@@ -599,7 +599,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         retireTimers.delete(jobId);
         const job = ledger.job(jobId), open = !!job && job.state !== 'ended';
         // Nobody knows yet whether the requester is back. When the peers stay unread, it counts as gone.
-        if (open && !dir.loaded() && clock.now() < until) { armRetire(jobId, Math.min(until, clock.now() + PEERS_AGAIN_MS), until); return; }
+        if (open && !dir.loaded() && clock.now() < until) { armRetire(jobId, clock.now() + PEERS_AGAIN_MS, until); return; }
         daemonKv.delete(`retire:${jobId}`);
         if (!open) return;
         if (dir.get(job.requester)) { log.info('requester returned within the grace; session kept', { jobId }); return; }

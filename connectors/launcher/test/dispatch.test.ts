@@ -813,6 +813,12 @@ for (const late of [false, true]) test(`an interrupt that waited for the peers s
   for (let n = 0; n < 3; n++) h.hub.failNext('/v1/peers', 503); await h.restart({ waiting: [stop] }); await settle(20); for (let n = 0; n < 7; n++) { h.clock.advance(1000); await settle(5); } assert.equal(h.replies(thread).length, late ? 0 : 1); give(); await until(() => h.replies(thread).length === 1, 'the reply of the first turn'); assert.equal(session().interrupts, 0);
   for (let n = 0; n < 60 && !session().interrupts; n++) { h.clock.advance(1000); await settle(5); } assert.equal(session().interrupts, 1); await until(() => h.receipts().some(r => r.delivery_id === stop.delivery_id && r.state === 'processed'), 'the receipt');
 });
+test('when the commit that refuses the messages which waited too long fails, the log counts none of them, and each is answered once with the next look', async t => {
+  const s = await unreadDirectory(t, 200), all = [1, 2, 3].map(n => s.from(STRANGER, `m${n}`)), said = () => s.h.log.entries.filter(e => e.msg === 'messages refused: peer directory unavailable').map(e => e.meta); await s.send(...all);
+  const exec = DatabaseSync.prototype.exec; let left = 1; t.after(() => { DatabaseSync.prototype.exec = exec; });
+  DatabaseSync.prototype.exec = function (sql) { if (left > 0 && sql === 'COMMIT' && /refuseLate/.test(new Error().stack!)) { left--; throw new Error('injected'); } return exec.call(this, sql); };
+  await s.pass(660_000); assert.equal(left, 0); assert.deepEqual(said(), [{ messages: 0, not_recorded: 3 }, { messages: 3 }]); assert.deepEqual(all.map(s.answer), all.map(() => ['failed directory_unavailable']));
+});
 test('many messages whose wait for the peers ends together are refused in a few looks at the queue, and one that cannot be answered does not keep the others', async t => {
   const h = await harness(t), a = await launched(h); h.backend.finishTurn(a.jobId, 'the result'); await until(() => h.replies(a.thread).length === 1, 'the reply'); h.daemon.crash(); const all = Array.from({ length: 300 }, (_, n) => message(a.thread, STRANGER, `m${n}`));
   h.inspect(l => l.tx(() => all.forEach((x, n) => l.admit({ cursor: `e1.${1000 + n}`, deliveryId: x.delivery_id, messageId: x.message.message_id, threadId: a.thread, sender: STRANGER, delivery: x, receivedAt: h.clock.now() }))));

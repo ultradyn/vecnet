@@ -243,7 +243,6 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       ledger.tx(() => { for (const row of late) try { failed(row, 'directory_unavailable'); refused++; } catch { /* One that cannot be judged does not keep the others. */ } });
     } catch { refused = 0; }
     log.warn('messages refused: peer directory unavailable', { messages: refused, ...(refused < late.length ? { not_recorded: late.length - refused } : {}) }); // Those come again with the next look.
-    try { deps.changed?.(); } catch { /* presence is best effort */ }
   }
   async function route(row: IngressRow, signal: AbortSignal): Promise<void> {
     const d = row.delivery, m = d.message;
