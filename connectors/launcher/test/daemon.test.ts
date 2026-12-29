@@ -2725,16 +2725,17 @@ for (const [way, resumes] of [...WAYS.map(way => [way, false] as const), [WAYS[0
     if (way.startsWith('its settle')) assert.deepEqual(finals(h, s.settled), ['processed undefined']);
     assert.equal(h.replies(thread).filter(r => /cancel it to end it now/.test(r.content.text ?? '')).length, 0);
   });
+const notPushed = (h: Harness) => h.log.entries.filter(e => e.msg === 'launch branch not pushed').map(e => (e.meta as { reason: string }).reason);
 /** What the killed launcher did right before it died. */
 const pushedBefore = (s: Awaited<ReturnType<typeof endLeft>>) => execFileSync('git', ['-C', s.h.inspect(l => l.job(s.jobId)!.workspace!), 'push', '-q', s.bare, `launch/${s.jobId}:refs/heads/launch/${s.jobId}`], { stdio: 'ignore' });
 for (const behind of [5, 3600]) for (const pushed of [false, true]) test(`a job whose session was already over ends without a push when the next launcher starts ${behind} s behind the deadline${pushed ? ', and says so when the killed one had pushed' : ''}`, async t => {
   const s = await endLeft(t, 'its session was already over'), { h } = s; if (pushed) pushedBefore(s); h.clock.advance(s.deadlineAt - h.clock.now() + behind * 1000); await s.start();
-  await until(() => s.result().length > 0, 'the end of the job', GIT_MS); for (let n = 0; n < 6; n++) await tick(h, 10_000, 5); assert.deepEqual([s.result(), s.open(), s.landed()], [[['succeeded', 'settled', pushed]], 0, pushed]);
+  await until(() => s.result().length > 0, 'the end of the job', GIT_MS); for (let n = 0; n < 6; n++) await tick(h, 10_000, 5); assert.deepEqual([s.result(), s.open(), s.landed()], [[['succeeded', 'settled', pushed]], 0, pushed]); assert.deepEqual(notPushed(h), pushed ? [] : ['the launcher started after the deadline']);
 });
 test('a job whose session was already over ends at its last call without a push when the hub does not come back', async t => {
   const s = await endLeft(t, 'its session was already over'), { h } = s, left = () => s.deadlineAt - h.clock.now(); await s.start({ awayMs: 30 * DAY });
   while (left() > 16_000) await tick(h, Math.min(left() - 16_000, left() > 3_600_000 ? 600_000 : 30_000), 3);
-  await settle(); assert.deepEqual([s.result(), s.open()], [[], 1]); await tick(h, 1000); await until(() => s.result().length > 0, 'the end of the job'); assert.deepEqual([s.result(), s.open(), s.landed()], [[['succeeded', 'settled', false]], 0, false]);
+  await settle(); assert.deepEqual([s.result(), s.open()], [[], 1]); await tick(h, 1000); await until(() => s.result().length > 0, 'the end of the job'); assert.deepEqual([s.result(), s.open(), s.landed(), notPushed(h)], [[['succeeded', 'settled', false]], 0, false, ['the hub could not be read before the deadline']]);
 });
 for (const what of ['whose branch is not to be pushed', 'whose branch the killed launcher has pushed'] as const) test(`a job ${what} and whose session was already over does not wait for the hub`, async t => {
   const s = await endLeft(t, 'its session was already over'), { h, jobId } = s, pushed = what.endsWith('has pushed');

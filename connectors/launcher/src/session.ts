@@ -696,6 +696,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           if (deliverStop === ac) deliverStop = undefined;
         }
         if (jobOver) return;
+        if (late && !res.pushed && !hasCancel()) log.warn('launch branch not pushed', { jobId, reason: 'the launcher started after the deadline' });
         // The end is stored, and the lane is free for that cancel meanwhile.
         if (hold && !res.pushed && !hasCancel()) { heldPush ??= hold.then(() => serial(endNow)).catch(() => {}); return; }
         recoveredDeliver = false;
@@ -749,6 +750,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     try { await endWait(true); } catch (error) { if (expiries++ < 3) throw error; }
     if (jobOver) return;
     const e = begun();
+    if (heldPush && deps.hubUnread?.() && !hasCancel()) log.warn('launch branch not pushed', { jobId, reason: 'the hub could not be read before the deadline' });
     if (e?.result) recordEnd(hasCancel() && !e.pushed ? { ...e, mode: 'cancel', ended: 'cancel', extra: {} } : e, e.result); // The session is over, so its end is known.
     else {
       ledger.tx(() => {
