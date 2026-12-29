@@ -85,6 +85,8 @@ export function storedEnd(ledger: Pick<Ledger, 'kv'>, jobId: string): 'begun' | 
   const saved = laneStore(ledger, jobId).get('ending');
   return saved === undefined ? undefined : (JSON.parse(saved) as Ending).result ? 'over' : 'begun';
 }
+/** Whether the session of an open job is over, for those who count sessions. An end that cannot be read says no: one such job must not stop the count. */
+export const sessionOver = (ledger: Pick<Ledger, 'kv'>, jobId: string) => { try { return storedEnd(ledger, jobId) === 'over'; } catch { return false; } };
 /** Whether the end of the job answers this settle: the lane has taken it on, and that end, or a cancel, is stored, so it goes on also after a restart. */
 export function settleStands(ledger: Pick<Ledger, 'kv'>, jobId: string, deliveryId: string): boolean {
   const saved = laneStore(ledger, jobId).get(`control:${deliveryId}`);

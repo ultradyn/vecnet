@@ -2803,6 +2803,13 @@ for (const over of [true, false]) test(`a job from before the restart whose sess
   await tick(h, 29_000, 100); await until(() => h.statuses(id).length > 1 || h.statuses(id).some(x => x.state === 'failed'), 'what became of the launch'); assert.deepEqual([h.statuses(id).at(-1)!.state, s.result()], [over ? 'running' : 'failed', []]);
   if (!over) assert.equal((h.statuses(id).at(-1)!.output as Record<string, unknown>).error, 'cap_reached');
 });
+test('a stored end that cannot be read refuses no launch of another job, and its job counts as a session in the status file', async t => {
+  const h = await harness(t, { backend: createFakeBackend({ clock: fakeClock(T0), caps: { resume: 'none' } }) }), { jobId } = await launched(h), file = () => (JSON.parse(readFileSync(join(h.dir, 'status.json'), 'utf8')) as { sessions: number }).sessions;
+  assert.equal(file(), 1); h.inspect(l => l.kv(`lane:${jobId}`).set('ending', '{"mode":"requ'));
+  const next = launch(h.clock.now()), id = 'job_01JD3Q5H2A4C6E8G0J2M4N6P9Z'; Object.assign(next.message.metadata, { 'vecnet.job_id': id }); await h.push('delivery', next);
+  await until(() => h.statuses(id).some(x => x.state === 'running') || finals(h, next).length > 0, 'what became of the launch'); assert.deepEqual([h.statuses(id).map(x => x.state), finals(h, next)], [['accepted', 'running'], []]);
+  await tick(h, 31_000, 50); assert.deepEqual([h.inspect(l => l.counts()).unparked, file()], [2, 2]);
+});
 test('a launcher that started while its clock was 11 hours ahead pushes the branch of a job that is launched after the clock was set right', async t => {
   const s = await endStored(t, 'settled'), { h, jobId } = s, { now } = h.clock, repo = h.inspect(l => l.job(jobId)!.workspace!), d = launch(now(), { deliver: { push_branch: true } }), id = 'job_01JD3Q5H2A4C6E8G0J2M4N6P9Z';
   h.inspect(l => { l.kv(`lane:${jobId}`).delete('ending'); l.updateJob(jobId, { state: 'ended', terminal: 'cancelled' }); }); h.clock.now = () => now() + 11 * 3_600_000; await h.restart(); h.clock.now = now;

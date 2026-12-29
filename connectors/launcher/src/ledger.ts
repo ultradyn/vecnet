@@ -4,7 +4,7 @@ import type { Clock, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, Priority, SendRequest, ReceiptBody } from '../../hub-client/src/wire.ts';
 import type { PermissionMode, SessionRef, SessionState, SendMode, Grant, LaunchPermission, AgentQuestion, QuestionAnswer, KeyValue } from './backend.ts';
 import type { LaunchInput } from './contract/launch-input.ts';
-import { storedEnd } from './session.ts';
+import { sessionOver } from './session.ts';
 
 export type JobState = "accepted" | "launching" | "running" | "settling" | "ended";
 export type Terminal = "succeeded" | "failed" | "cancelled";
@@ -260,7 +260,7 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
       for (const r of ledger.openJobs()) {
         if (!Object.hasOwn(byKey, r.policyKey)) Object.defineProperty(byKey, r.policyKey, { value: { unparked: 0, open: 0 }, enumerable: true });
         open++; byKey[r.policyKey].open++;
-        if (r.sessionKind !== 'parked' && storedEnd(ledger, r.jobId) !== 'over') { unparked++; byKey[r.policyKey].unparked++; }
+        if (r.sessionKind !== 'parked' && !sessionOver(ledger, r.jobId)) { unparked++; byKey[r.policyKey].unparked++; }
       }
       return { open, unparked, byKey };
     },

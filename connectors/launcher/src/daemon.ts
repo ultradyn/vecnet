@@ -35,7 +35,7 @@ import { redactingLog } from './redact.ts';
 import { createRestartFiles, STATUS_EVERY_MS } from './restart-files.ts';
 import { userHome } from '../../hub-client/src/platform.ts';
 import { localPlatform, readPrivateFile } from './private-files.ts';
-import { createLane, hasCancelFor, storedEnd } from './session.ts';
+import { createLane, hasCancelFor, sessionOver, storedEnd } from './session.ts';
 import type { SessionLane } from './session.ts';
 import { sweep } from './sweep.ts';
 import { createUploadGate } from './uploads.ts';
@@ -309,7 +309,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     let up = false; // The jobs from before the start are sorted out, so the number is right.
     const restartFiles = createRestartFiles({ dir: cfg.state_dir, clock, log, ends: endsWithLauncher,
       // Any other pending job has lost its session already, or was not started yet. One whose session is over has none that a restart could end.
-      sessions: () => ledger.openJobs().filter(j => endsWithLauncher(j.backend) && (!j.reattachPending || started.has(j.jobId)) && storedEnd(ledger, j.jobId) !== 'over').map(j => j.jobId) });
+      sessions: () => ledger.openJobs().filter(j => endsWithLauncher(j.backend) && (!j.reattachPending || started.has(j.jobId)) && !sessionOver(ledger, j.jobId)).map(j => j.jobId) });
     /** The number goes out before the look at the drain file, as in accept. A job that is not pending is counted since it was accepted. */
     function mayLaunch(job: JobRow): boolean {
       started.add(job.jobId);
