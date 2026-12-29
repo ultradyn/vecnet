@@ -25,7 +25,7 @@ func TestHostCommands(t *testing.T) {
 	code, out, errs := u.run("host", "invite", "--ttl", "1h")
 	if code != 0 || !strings.HasPrefix(out, "printf %s 'vn_hostinvite_") || !strings.HasSuffix(out, " --token - --write\n") ||
 		strings.Contains(errs, "vn_hostinvite_") || !strings.Contains(errs, "Shown once.") ||
-		!strings.Contains(errs, "needs a vecnet version that has `vecnet local enable --web`; no released version has it yet") {
+		!strings.Contains(errs, "that machine needs Linux and vecnet 0.4.0 or later") {
 		t.Fatal(code, errs)
 	}
 	if want := envelope.FormatTime(env.Now.Now().Add(time.Hour)); !strings.Contains(errs, want) {

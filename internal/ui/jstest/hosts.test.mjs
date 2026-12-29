@@ -188,7 +188,7 @@ test('the invite dialog copies the command, keeps the token to its text, and lea
   const dialog = w.body.querySelector('dialog');
   assert.match(dialog.textContent, /Shown once\. Run it on the machine you want to list\./);
   assert.match(dialog.textContent, /expires \d+ Dec/);
-  assert.match(dialog.textContent, /That machine needs a vecnet version that has vecnet local enable --web\. No released version has it yet\./);
+  assert.match(dialog.textContent, /That machine needs Linux and vecnet 0\.4\.0 or later\./);
   const every = el => [el, ...el.children.flatMap(every)], marks = every(w.body).map(el => JSON.stringify(el.attributes));
   assert.ok(marks.some(m => m.includes('host-inv-title')));
   for (const m of marks) assert.doesNotMatch(m, /hostinvite/);
