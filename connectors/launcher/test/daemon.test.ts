@@ -2653,6 +2653,14 @@ test('a stored end of a session that cannot come back goes on without a note tha
   for (let ms = 0; ms < 400_000; ms += 10_000) await tick(h, 10_000, 5); assert.deepEqual([s.result(), h.replies(thread).map(r => r.content.text)], [[], []]);
   await tick(h, 15_000); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 30_000); assert.deepEqual([s.result(), s.open(), h.replies(thread).length], [[['succeeded', 'settled', true]], 0, 0]);
 });
+for (const answers of [false, true]) test(`a stored end of a session that cannot come back ${answers ? 'goes on without a note when the first check of its backend answers late' : 'gets a note that asks for a cancel after 5 minutes while the first check of its backend does not answer'}`, async t => {
+  const s = await endStored(t, 'settled'), { h, thread } = s, health = h.backend.health.bind(h.backend); let asked = false, letGo!: () => void; const hold = new Promise<void>(r => { letGo = r; }); t.after(() => letGo());
+  h.backend.health = async () => { asked = true; await hold; return health(); }; const notes = () => h.replies(thread).filter(r => /cancel it to end it now/.test(r.content.text ?? '')).length;
+  const start = h.restart(); await until(() => asked, 'the check'); await settle(5); h.clock.advance(10_000); await start;
+  for (let ms = 0; ms < 270_000; ms += 30_000) await tick(h, 30_000, 5); assert.deepEqual([s.result(), s.open(), notes()], [[], 1, 0]);
+  if (answers) { letGo(); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); }
+  for (let n = 0; n < 4; n++) await tick(h, 30_000); assert.deepEqual([s.result(), s.open(), notes()], answers ? [[['succeeded', 'settled', true]], 0, 0] : [[], 1, 1]);
+});
 test('a stored end of a session that cannot come back waits until the last call before the deadline when the hub does not come back', async t => {
   const s = await endStored(t, 'settled'), { h } = s; await h.restart({ awayMs: 30 * DAY }); const left = () => s.deadlineAt - h.clock.now();
   while (left() > 16_000) await tick(h, Math.min(left() - 16_000, left() > 3_600_000 ? 600_000 : 30_000), 3);

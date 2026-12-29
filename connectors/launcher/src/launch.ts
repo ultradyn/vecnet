@@ -83,9 +83,10 @@ export function pendingDue(job: JobRow, deps: LaunchDeps): boolean {
   const store = deps.ledger.kv('reattach'), raw = store.get(job.jobId);
   if (!raw) return true;
   const pending: Pending = JSON.parse(raw);
-  // The stored end of a session that never comes back goes on by itself once the hub has been read: no cancel is needed. Behind a failed launch it does not.
+  // The stored end of a session that never comes back goes on by itself once the hub has been read: no cancel is needed.
+  // Behind a failed launch it does not, nor while the first check of its backend has not answered.
   const goesOn = deps.resumes?.(job.backend) === false && job.state !== 'accepted' && deps.ledger.kv(`lane:${job.jobId}`).get('ending') !== undefined &&
-    deps.ledger.kv('launch-failure').get(job.jobId) === undefined;
+    deps.ledger.kv('launch-failure').get(job.jobId) === undefined && !deps.unanswered?.(job.backend);
   if (job.state !== 'ended' && job.terminal === null && !pending.noted && !goesOn && deps.clock.now()-pending.since >= 300000) {
     deps.ledger.tx(() => {
       const n = deps.ledger.nextCounter(job.jobId,'unreachable');
