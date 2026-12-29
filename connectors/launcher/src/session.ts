@@ -44,7 +44,7 @@ export interface SessionLane {
   unanswered(): Promise<void>;
   handleMessage(d: Delivery): Promise<'relayed' | 'buffered' | 'not_relayed' | 'refused'>;
   /** An interrupt waits until its sender is known. Notes what it can be meant for, because another turn can begin before that.
-   * ahead: the thread has messages before it that are not handled yet. */
+   * ahead: the thread has messages before it that are not handled yet. Without a note, as while the session is not there, it stops what runs. */
   interruptWaits(deliveryId: string, ahead: boolean): void;
   control(c: 'interrupt' | 'settle' | 'extend', from: string): Promise<void>;
   cancel(by: string): Promise<void>;
@@ -1083,10 +1083,14 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (job().state !== 'ended') throw new Error('settle not begun');
     return false;
   }
-  /** Whether what a waiting interrupt was meant for is over: a turn has ended since, or none ran and none was to come. The turn's id
-   * would not do: a turn can be about to begin when the interrupt comes, and a backend can name the same one in another way behind a restart. */
+  /** The turn that ran when this launcher noted a waiting interrupt. Not stored: a backend can name the same one in another way behind a restart. */
+  const meantTurn = new Map<string, string>();
+  /** Whether what a waiting interrupt was meant for is over: a turn has ended since, or none ran and none was to come. The turn's name
+   * alone would not do, because a turn can be about to begin when the interrupt comes. But one that still runs is not over, although an
+   * earlier one, which ended while no launcher ran, was counted only since. */
   function meantIsOver(id: string): boolean {
-    const meant = store.get(`meant:${id}`);
+    const meant = store.get(`meant:${id}`), state = handle?.state();
+    if (state?.kind === 'turn_running' && state.turnId && state.turnId === meantTurn.get(id)) return false;
     return meant !== undefined && meant !== String(job().turns);
   }
   async function deliveryControl(id: string, command: ControlDecision['command'], from: string) {
@@ -1302,8 +1306,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     }),
     unanswered: () => serial(async () => { if (!handle && hasCancel()) await endNow(); }),
     interruptWaits(id, ahead) {
-      if (store.get(`meant:${id}`) !== undefined) return; // A launcher before this one has noted it.
-      const rests = ['idle', 'parked'].includes(handle?.state().kind ?? '') && !ahead && !pending().length; // In doubt it stops what runs.
+      if (!handle || !adopted || store.get(`meant:${id}`) !== undefined) return;
+      const state = handle.state();
+      if (state.kind === 'turn_running') meantTurn.set(id, state.turnId);
+      const rests = (state.kind === 'idle' || state.kind === 'parked') && !ahead && !pending().length;
       store.set(`meant:${id}`, rests ? 'nothing' : String(job().turns));
     },
     handleMessage(d) {

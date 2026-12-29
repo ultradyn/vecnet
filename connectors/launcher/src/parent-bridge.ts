@@ -46,7 +46,7 @@ interface LiveQuestion { promise: Promise<QuestionAnswer>; finish(answer: Questi
 interface LiveApproval {
   promise: Promise<PermissionDecision>; finish(answer: PermissionDecision): void;
   job: JobRow; card: { question: string; text: string }; route: ApprovalRoute; activeId: string;
-  /** It goes on to the operator as soon as the peers say who that is. It stays open meanwhile, and its addressee can still answer. */
+  /** It goes on to the operator as soon as the peers say who that is, and stays open meanwhile. */
   handedOn?: boolean;
 }
 
@@ -310,12 +310,15 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const row: ApprovalRow = {...parent,approvalId:id,route:'operator',requestMessageId:null,threadId:null,addressee:operator,
       options:parent.options.slice(0,parent.permission.options.length),state:'open',escalatedTo:null,createdAt:clock.now(),expiresAt:clock.now()+cfg.approvals.operator_expires_ms,
       decidedAt:null,decidedBy:null,decidedVia:null,decision:null};
-    ledger.tx(() => {
-      ledger.updateApproval(parent.approvalId,{state:'escalated',escalatedTo:id,decidedAt:clock.now()});
-      ledger.putApproval(row);kv.set(`parent.${id}`,parent.approvalId);
-      approvals.delete(parent.approvalId);alarms.get(parent.approvalId)?.cancel();alarms.delete(parent.approvalId);
-      live.activeId=id;live.handedOn=false;approvals.set(id,live);alarms.set(id,trackTimer(row,live));dispatchOperator(id);
-    });
+    approvals.set(id,live); // dispatchOperator() looks for it.
+    try {
+      ledger.tx(() => {
+        ledger.updateApproval(parent.approvalId,{state:'escalated',escalatedTo:id,decidedAt:clock.now()});
+        ledger.putApproval(row);kv.set(`parent.${id}`,parent.approvalId);dispatchOperator(id);
+      });
+    } catch (error) {approvals.delete(id);throw error;}
+    approvals.delete(parent.approvalId);alarms.get(parent.approvalId)?.cancel();alarms.delete(parent.approvalId);
+    live.activeId=id;live.handedOn=false;alarms.set(id,trackTimer(row,live));
   }
   function escalate(row: ApprovalRow, live: LiveApproval) { operatorPrompt(row,live); }
   /** The request as it is judged and shown, and who is asked. Routed on the complete request, never the published copy: shortening to
@@ -334,6 +337,8 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     while (row?.escalatedTo) {const next=ledger.approval(row.escalatedTo);if (!next) break;row=next;}
     return row;
   }
+  /** Who was asked or has answered besides the requester: the operator of that time. */
+  const operators = (row: ApprovalRow, job: JobRow) => [row.addressee,row.decidedBy].filter(id => id && id!=='expired' && id!==job.requester);
   const filesUnknown = (req: PermissionRequest) => req.permission.kind==='edit' && req.permission.fidelity.paths==='enforced' && !req.permission.paths?.length;
   function requestPermission(job: JobRow, workspaceRoot: string, req: PermissionRequest, signal: AbortSignal): Promise<PermissionDecision> {
     if (filesUnknown(req)) {
@@ -368,7 +373,9 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     }
     const requestKey = keyOf(job,canonical,route,req,operator);
     // The second: the same request, asked of the requester before the peers were read.
-    const priorId = kv.get(requestKey) ?? kv.get(keyOf(job,canonical,route,req)), prior = priorId ? ledger.approval(priorId) : undefined;
+    // It counts only while the operator is still the one who got it.
+    const unread = ledger.approval(kv.get(keyOf(job,canonical,route,req)) ?? ''), asked = kv.get(requestKey);
+    const prior = asked ? ledger.approval(asked) : unread && operators(latest(unread)!,job).every(id=>id===operator) ? unread : undefined;
     let abandoned: ApprovalRow | undefined;
     if (prior) {
       const row = latest(prior)!;
@@ -511,10 +518,10 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     try {
       const {canonical,route} = routed(job,root(),req), own = keyOf(job,canonical,route,req);
       // Or it was asked when the peers were read, before a restart. Its answer counts, or the same person is asked again: only its key can say so.
-      // Under its own key only an operator whom an earlier launcher had asked has to be asked again.
+      // Under its own key that is so only when the operator got it.
       return route.to==='operator' || kv.keys(`request.v2.${job.jobId}.`).some(key => {
         const row = latest(ledger.approval(kv.get(key)!));
-        return row?.backendRequestId===req.requestId && (key!==own || row.route==='operator' && row.state==='abandoned');
+        return row?.backendRequestId===req.requestId && (key!==own || operators(row,job).length>0);
       });
     } catch {return false;} // The request itself says what is wrong with it.
   }

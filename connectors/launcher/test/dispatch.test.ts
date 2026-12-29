@@ -804,6 +804,13 @@ for (const what of ['still runs', 'still runs behind a second restart', 'was sti
   if (what.endsWith('another one runs') || what.startsWith('is over')) await turn(3); if (what.endsWith('restart')) { await s.h.restart(); await settle(20); assert.deepEqual(s.answer(d), []); }
   await s.read(); assert.deepEqual(s.answer(d), ['processed undefined']); assert.equal(session().interrupts, /^(is|was) over/.test(what) ? 0 : 1);
 });
+for (const late of [false, true]) test(`an interrupt that waited for the peers stops its turn, although the one before that ended while no launcher ran${late ? ' and is given late' : ''}`, async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h), stop = message(thread, OPERATOR, 'stop'), session = () => h.backend.sessions()[0]; stop.message.metadata = { 'launch.control': 'interrupt' }; h.daemon.crash(); h.backend.finishTurn(jobId, 'one'); h.backend.startTurn(jobId);
+  let give!: () => void; const gate = new Promise<void>(done => { give = done; }), reattach = h.backend.reattach.bind(h.backend); t.after(() => give()); if (!late) give();
+  h.backend.reattach = async (...a) => { const r = await reattach(...a); if (r.found !== 'none') { const turns = r.handle.turns.bind(r.handle); r.handle.turns = async function* (...x) { await gate; yield* turns(...x); }; } return r; };
+  for (let n = 0; n < 3; n++) h.hub.failNext('/v1/peers', 503); await h.restart({ waiting: [stop] }); await settle(20); for (let n = 0; n < 7; n++) { h.clock.advance(1000); await settle(5); } assert.equal(h.replies(thread).length, late ? 0 : 1); give(); await until(() => h.replies(thread).length === 1, 'the reply of the first turn'); assert.equal(session().interrupts, 0);
+  for (let n = 0; n < 60 && !session().interrupts; n++) { h.clock.advance(1000); await settle(5); } assert.equal(session().interrupts, 1); await until(() => h.receipts().some(r => r.delivery_id === stop.delivery_id && r.state === 'processed'), 'the receipt');
+});
 test('many messages whose wait for the peers ends together are refused in a few looks at the queue, and one that cannot be answered does not keep the others', async t => {
   const h = await harness(t), a = await launched(h); h.backend.finishTurn(a.jobId, 'the result'); await until(() => h.replies(a.thread).length === 1, 'the reply'); h.daemon.crash(); const all = Array.from({ length: 300 }, (_, n) => message(a.thread, STRANGER, `m${n}`));
   h.inspect(l => l.tx(() => all.forEach((x, n) => l.admit({ cursor: `e1.${1000 + n}`, deliveryId: x.delivery_id, messageId: x.message.message_id, threadId: a.thread, sender: STRANGER, delivery: x, receivedAt: h.clock.now() }))));
