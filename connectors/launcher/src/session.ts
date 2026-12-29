@@ -87,6 +87,13 @@ export function storedEnd(ledger: Pick<Ledger, 'kv'>, jobId: string): 'begun' | 
   const saved = laneStore(ledger, jobId).get('ending');
   return saved === undefined ? undefined : (JSON.parse(saved) as Ending).result ? 'over' : 'begun';
 }
+/** Whether the end of the job answers this settle: the lane has taken it on, and that end, or a cancel, is stored, so it goes on also after a restart. */
+export function settleStands(ledger: Pick<Ledger, 'kv'>, jobId: string, deliveryId: string): boolean {
+  const saved = laneStore(ledger, jobId).get(`control:${deliveryId}`);
+  if (saved === undefined) return false;
+  const { command, state } = JSON.parse(saved) as ControlDecision;
+  return command === 'settle' && state === 'claimed' && (storedCancel(ledger, jobId) || storedEnd(ledger, jobId) !== undefined);
+}
 /** Plugins report an approval that only their own UI can answer as this progress summary. */
 export const APPROVAL_WAIT = /^waiting for (?:approval|permission) in \S/i;
 /** An upload of a long turn text that fails after this time is not tried again. */

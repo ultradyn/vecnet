@@ -20,7 +20,7 @@ import t3 from '../src/backends/t3/index.ts';
 import { openLedger } from '../src/ledger.ts';
 import { pluginContext } from '../src/plugins.ts';
 import { createFakeBackend } from './fake-backend.ts';
-import { failReads, failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, T0 } from './daemon-harness.ts';
+import { failReads, failWrites, harness, launch, launched, message, settle, until, LAUNCHER, OPERATOR, REQUESTER, T0, gateWrites, STRANGER } from './daemon-harness.ts';
 import type { Harness } from './daemon-harness.ts';
 import type { Delivery } from '../../hub-client/src/wire.ts';
 import { directoryEntry, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
@@ -2766,6 +2766,41 @@ for (const [what, way] of [['a second settle that was sent while no launcher ran
     if (then === 'a cancel') await h.push('delivery', control(thread, jobId, 'cancel')); else await tick(h, 13_000);
     await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 30_000); assert.deepEqual([s.result(), s.open(), s.landed()], then === 'a cancel' ? [[['cancelled', undefined, undefined]], 0, false] : [[['succeeded', 'settled', true]], 0, true]);
   });
+/** Refuses the first `times` writes of this launcher for which `which` is true. */
+function refuse(t: TestContext, times: number, which: (sql: string, args: string[]) => boolean): () => number {
+  let left = times; t.after(gateWrites((run, sql, args) => { if (left && which(sql, args.map(String))) { left--; throw new Error('injected'); } return run(); })); return () => left;
+}
+const marksDone = (id: string) => (sql: string, args: string[]) => /INTO ingress/.test(sql) && args[0] === id && !args[1].includes('"state":"queued"');
+for (const [how, times, result] of [['as asked', 1, ['succeeded', 'settled', true]], ['as cancelled, by a cancel that comes meanwhile', 1, ['cancelled', undefined, undefined]], ['at its last call', 1, ['failed', 'outcome_unknown', undefined]],
+  ['as asked, by one more launcher', 1, ['succeeded', 'settled', true]], ['as asked, and the ledger refuses that twice', 2, ['succeeded', 'settled', true]]] as const)
+  test(`a settle whose end is stored is answered by the end of the job alone when the ledger does not mark its delivery as done: it ends ${how}`, async t => {
+    const s = await endLeft(t, WAYS[1]), { h, jobId, thread } = s, id = s.settled.delivery_id, left = refuse(t, times, marksDone(id)), last = how === 'at its last call', until15 = () => s.deadlineAt - h.clock.now() - 15_000;
+    await s.start({ awayMs: last ? 30 * DAY : 10_000 }); await until(() => left() === 0, 'the refused writes'); await tick(h, 1, 200); assert.deepEqual([s.result(), s.open(), finals(h, s.settled)], [[], 1, []]);
+    if (how.endsWith('one more launcher')) { await s.start(); await settle(100); assert.deepEqual([s.result(), finals(h, s.settled)], [[], []]); }
+    if (last) while (until15() > 0) await tick(h, Math.min(until15(), until15() > 3_600_000 ? 600_000 : 30_000), 3); else await tick(h, 10_000, 100);
+    if (result[0] === 'cancelled') await h.push('delivery', control(thread, jobId, 'cancel')); else if (!last) await tick(h, 15_000);
+    await until(() => s.result().length > 0 && finals(h, s.settled).length > 0, 'the end of the job and the receipt', GIT_MS); for (let n = 0; n < 4; n++) await tick(h, 30_000, 5);
+    assert.deepEqual([s.result(), s.open(), finals(h, s.settled), h.inspect(l => l.isQueued(id))], [[result], 0, ['processed undefined'], false]);
+  });
+for (const [who, answer] of [['somebody who may not send it', 'processed not_relayed'], ['the requester, and the ledger did not take it on', 'failed internal_error']] as const) test(`a settle that does nothing to a stored end is answered at once also when a write about it fails: it is from ${who}`, async t => {
+  const s = await endLeft(t, WAYS[0]), { h, thread, jobId } = s, d = control(thread, jobId, 'settle'), stranger = answer.endsWith('relayed'); if (stranger) d.message.sender = STRANGER;
+  const left = refuse(t, 1, stranger ? marksDone(d.delivery_id) : (sql, args) => /INTO kv/.test(sql) && args.includes(`control:${d.delivery_id}`)); await s.start(); await h.push('delivery', d);
+  await until(() => left() === 0 && finals(h, d).length > 0, 'the receipt'); await tick(h, 1000, 50); assert.deepEqual([finals(h, d), s.result(), h.inspect(l => l.isQueued(d.delivery_id))], [[answer], [], false]);
+});
+test('a settle behind a stored cancel that its backend still refuses is answered by the end of the job alone when the ledger does not mark its delivery as done', async t => {
+  const backend = createFakeBackend({ clock: fakeClock(T0) }), launchIt = backend.launch.bind(backend); let busy = true;
+  backend.launch = async (...args) => { const x = await launchIt(...args), end = x.settle.bind(x); x.settle = async mode => { if (busy) throw new Error('busy'); return end(mode); }; return x; };
+  const h = await harness(t, { backend }), { jobId, thread } = await launched(h), stop = control(thread, jobId, 'cancel'), d = control(thread, jobId, 'settle'), lane = (key: string) => h.inspect(l => l.kv(`lane:${jobId}`).get(key));
+  await h.push('delivery', stop); await until(() => finals(h, stop).length > 0, 'the stored cancel'); const left = refuse(t, 1, marksDone(d.delivery_id)); await h.push('delivery', d); await until(() => left() === 0, 'the refused write'); await settle(100);
+  assert.deepEqual([lane('cancel') !== undefined, lane('ending'), finals(h, d)], [true, undefined, []]); busy = false; for (let n = 0; n < 60 && !ends(h, jobId).length; n++) await tick(h, 1000, 10);
+  await until(() => finals(h, d).length > 0, 'the receipt'); await tick(h, 30_000); assert.deepEqual([ends(h, jobId).map(e => e.state), finals(h, d), finals(h, stop)], [['cancelled'], ['processed undefined'], ['processed undefined']]);
+});
+test('an interrupt from before the restart whose answer the ledger refuses still gets its failed receipt beside a stored end, and no second one', async t => {
+  const s = await endLeft(t, WAYS[0]), { h, thread, jobId } = s, d = message(thread, REQUESTER, 'stop'); d.message.metadata = { 'launch.control': 'interrupt' };
+  h.inspect(l => l.kv(`lane:${jobId}`).set(`control:${d.delivery_id}`, JSON.stringify({ command: 'interrupt', state: 'claimed', turnSeq: 0 }))); admit(h, d);
+  const left = refuse(t, 1, (sql, args) => /INTO kv/.test(sql) && args.includes(`control:${d.delivery_id}`)); await s.start(); await until(() => left() === 0 && finals(h, d).length > 0, 'the receipt');
+  await tick(h, 15_000); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 30_000); assert.deepEqual([s.result(), finals(h, d)], [[['succeeded', 'settled', true]], ['failed internal_error']]);
+});
 for (const begun of [false, true]) test(`a settle that is sent after the restart pushes the branch at once${begun ? ', also for an end from before it' : ''}`, async t => {
   const s = await endLeft(t, WAYS[begun ? 0 : 1]), { h, thread, jobId } = s; if (!begun) h.inspect(l => l.finishIngress(s.settled.delivery_id, 'done')); await s.start();
   await settle(); assert.deepEqual([s.result(), s.open()], [[], 1]); const d = control(thread, jobId, 'settle'); d.message.created_at = new Date(h.clock.now()).toISOString(); await h.push('delivery', d); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); assert.deepEqual([s.result(), s.landed()], [[['succeeded', 'settled', true]], true]);
