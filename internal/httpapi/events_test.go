@@ -463,6 +463,9 @@ func TestCursorMismatch400AndPurged409(t *testing.T) {
 	mustErr(t, resp, body, http.StatusUnprocessableEntity, "invalid_value")
 	resp, body, _ = getEvents(t, env, bSec, "?wait=soon", nil)
 	mustErr(t, resp, body, http.StatusUnprocessableEntity, "invalid_value")
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("a refused request: Cache-Control = %q", cc)
+	}
 }
 
 func TestPrincipalStreamAndNarrow(t *testing.T) {
@@ -1063,6 +1066,9 @@ func TestDisabledPeer204(t *testing.T) {
 	resp, body, _ := getEvents(t, env, pSec, "?peer="+c, nil)
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("principal ?peer=<disabled> = %d %s, want 204", resp.StatusCode, body)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("principal ?peer=<disabled>: Cache-Control = %q", cc)
 	}
 	// Other endpoints still treat the disabled peer's credential as 401.
 	resp, body = env.Do(bSec, "POST", "/v1/ack", map[string]string{"cursor": zeroCursor(env)})
