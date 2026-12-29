@@ -13,7 +13,7 @@ import type { Outbox } from './outbox.ts';
 import type { ParentBridge } from './parent-bridge.ts';
 import { accountKeyFor, gateLaunch, policyKeyFor } from './policy.ts';
 import type { GateResult } from './policy.ts';
-import { cancelsJob, relayDecision } from './relay.ts';
+import { cancelsJob, queuedCancelFor, relayDecision } from './relay.ts';
 import { settleStands, storedCancel } from './session.ts';
 import type { SessionLane } from './session.ts';
 
@@ -209,6 +209,21 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     return true;
   }
 
+  /**
+   * Waits until the peers were read once, when only they say whether the sender of
+   * this message is the operator. The daemon asks for them. False: the launcher is
+   * stopping, and the row stays queued. A cancel of the job ends the wait.
+   */
+  async function senderResolved(m: Delivery['message'], job: JobRow, signal: AbortSignal): Promise<boolean> {
+    // A relay_from peer reaches the agent in any case, but only the operator can control the session.
+    if (m.kind !== 'message' || m.sender === deps.self || m.sender === job.requester || job.input.relay_from?.includes(m.sender) && m.metadata['launch.control'] === undefined) return true;
+    for (const giveUpAt = clock.now() + DIRECTORY_WAIT_MS; !dir.loaded();) {
+      if (queuedCancelFor(ledger, job)) throw new HubError(0, 'session_ended');
+      if (clock.now() >= giveUpAt) throw new HubError(0, 'directory_unavailable');
+      try { await clock.sleep(1000, signal); } catch { return false; }
+    }
+    return true;
+  }
   async function route(row: IngressRow, signal: AbortSignal): Promise<void> {
     const d = row.delivery, m = d.message;
     if (m.job_request) {
@@ -229,7 +244,8 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       return;
     }
     if (m.kind === 'approval_response' && await deps.bridge.handleApprovalResponse(d) === 'consumed') { done(row); return; }
-    const job = ledger.jobByThread(m.thread_id);
+    const job = ledger.jobByThread(m.thread_id), asked = job ?? ledger.jobByEscalationThread(m.thread_id);
+    if (asked && !await senderResolved(m, asked, signal)) return;
     if (job) {
       const reply = await deps.bridge.handleThreadReply(d, signal);
       if (reply === 'stopped') return; // It stays queued for the next start.

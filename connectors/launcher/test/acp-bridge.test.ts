@@ -29,7 +29,7 @@ for (const scenario of ['reuse-privileged', 'reuse-scope']) test(`C1 real parent
   const cfg = parseConfig({ host: 'test-host', hub: { url: 'http://127.0.0.1:9', credential_file: '/synthetic' }, state_dir: dir,
     backends: [], projects: {}, approvals: { to_operator: { presets: ['privileged', 'outside-workspace'] } } });
   const directory: Directory = { operatorPeerId: () => 'peer_operator', isOperator: id => id === 'peer_operator', name: id => id,
-    createdBy: () => undefined, get: () => undefined, kindOf: () => undefined, async refresh() {}, async ensureKnown() { return false; }, async onDirectoryUpdated() {}, onRemoved() {} };
+    createdBy: () => undefined, get: () => undefined, kindOf: () => undefined, loaded: () => true, async refresh() {}, async ensureKnown() { return false; }, async onDirectoryUpdated() {}, onRemoved() {} };
   const jobId = 'job_00000000000000000000000000';
   ledger.createJob({ jobId, threadId: 'thr_synthetic', launchMessageId: 'msg_launch', requester: 'peer_parent', policyKey: 'default',
     backend: 'acp', preset: 'fake', permissionMode: 'ask', project: 'scratch', title: 'C1 test', instructions: 'synthetic',

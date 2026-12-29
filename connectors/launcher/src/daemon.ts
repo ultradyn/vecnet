@@ -71,6 +71,8 @@ export function cursorPurgedHook(kv: { set(k: string, v: string): void }, log: L
 }
 
 const HOURLY_MS = 3_600_000;
+/** The peers are asked for again so long after the first read failed, then after twice that each time, up to the second value. */
+const PEERS_AGAIN_MS = 5_000, PEERS_AGAIN_MAX_MS = 30_000;
 const RETIRE_GRACE_MS = 600_000;
 const SWEEP_GRACE_MS = 86_400_000;
 const PUSH_TIMEOUT_MS = 300_000;
@@ -283,8 +285,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
 
     // 4. Directory, outbox, reports, parent bridge.
     const dir = createDirectory({ hub, log, clock });
-    let directoryLoaded = false;
-    try { await dir.refresh(); directoryLoaded = true; } catch { log.warn('directory unavailable at startup; refreshing on demand'); }
+    try { await dir.refresh(); } catch { log.warn('directory unavailable at startup; asking again'); }
     const outbox = createOutbox({ ledger, hub, clock, log });
     const jobs = createJobReporter({ ledger, outbox });
     const home = (userHome(o.env ?? process.env) ?? homedir());
@@ -650,7 +651,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       retiredChecked = true;
       for (const peer of new Set(ledger.openJobs().map(j => j.requester))) if (!dir.get(peer)) retire(peer);
     };
-    if (directoryLoaded) checkRetired();
+    if (dir.loaded()) checkRetired();
     dir.onRefreshed?.(checkRetired);
 
     // 10. Outbox, idle clock (tracked on attach), presence, stream, dispatcher.
@@ -752,6 +753,13 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     if (due.size) look();
     // A reattach that hangs must not hold up a deadline.
     every(RETRY_EVERY_MS, () => { if (pass.running) endUnattached(); });
+    // Until the peers are read the launcher does not know its operator, whose messages wait for that.
+    if (!dir.loaded()) detach((async () => {
+      for (let wait = PEERS_AGAIN_MS, least = 0; !dir.loaded(); wait = Math.min(2 * wait, PEERS_AGAIN_MAX_MS)) {
+        try { await clock.sleep(Math.max(wait, least), signal); } catch { return; }
+        try { if (!dir.loaded()) await dir.refresh(signal); } catch (err) { least = err instanceof HubError ? err.retryAfterMs ?? 0 : 0; }
+      }
+    })(), 'directory read');
     every(HOURLY_MS, async () => {
       try { await dir.refresh(); } catch { /* logged by the directory */ }
       const report = await sweep({ ...launchDeps, graceMs: SWEEP_GRACE_MS, retentionMs: cfg.limits.workspace_retention_ms, firstSeen: ledger.kv('sweep:first-seen') });

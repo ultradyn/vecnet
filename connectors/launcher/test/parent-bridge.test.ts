@@ -38,7 +38,7 @@ function setup(t: TestContext, config: Record<string, unknown> = {}) {
   const outbox: Outbox = { enqueue:(...args) => { ledger.enqueue(...args); },kick(){},async run(){},onSent(fn){sent.push(fn);},onRejected(fn){rejected.push(fn);} };
   const cfg = parseConfig({host:'test-machine',hub:{url:'http://localhost',credential_file:'/fake'},state_dir:'/fake',backends:[],projects:{},...config});
   const dir: Directory = {operatorPeerId:()=> 'peer_operator',isOperator:(id:string)=>id==='peer_operator',name:(id:string)=>id,createdBy:()=>undefined,
-    get:()=>undefined,kindOf:()=>undefined,async refresh(){},async ensureKnown(){return false;},async onDirectoryUpdated(){},onRemoved(){}};
+    get:()=>undefined,kindOf:()=>undefined, loaded: () => true,async refresh(){},async ensureKnown(){return false;},async onDirectoryUpdated(){},onRemoved(){}};
   ledger.createJob({jobId:'job_00000000000000000000000000',threadId:'thr_job',launchMessageId:'msg_launch',requester:'peer_parent',policyKey:'default',backend:'fake',preset:'test',permissionMode:'ask',project:'repo',title:'A job',input:{backend:'fake',project:'repo',preset:'test',permission_mode:'ask',relay_from:['peer_relay']},tag:'vl-test',state:'running',sessionRef:null,sessionKind:'idle',turnCursor:null,branch:null,workspace:'/workspace',lastActivityAt:clock.now(),parkedAt:null,deadlineAt:999999999,createdAt:clock.now()});
   const job = ledger.openJobs()[0];
   const bridge = createParentBridge({ledger,outbox,clock,log,cfg,self:'peer_launcher',home:'/home/test',dir,route:(p,j)=>routeApproval(p,j,dir,cfg,'/home/test')});
@@ -1235,4 +1235,20 @@ test('the posts of the outbox are looked through only while a question waits for
 });
 test('a stop ends the wait of an answer without a decision', async t => {
   const s = earlyAnswer(t), stop = new AbortController(); s.go(stop.signal); await s.tick(); stop.abort(); await s.tick(); assert.equal(s.result(), 'stopped'); assert.equal(s.receipt(s.d), undefined);
+});
+
+for (const how of ['are read after 7 s', 'cannot be read for ten minutes', 'are not read before the turn ends'] as const) test(`a permission request waits for the peers of the launcher, which ${how}`, async t => {
+  const s = setup(t, { approvals: { to_operator: { categories: ['edit'] } } }); let known = false; s.dir.loaded = () => known; const operator = s.dir.operatorPeerId; s.dir.operatorPeerId = () => known ? operator() : undefined;
+  const turn = new AbortController(), settle = async () => { for (let n = 0; n < 5; n++) await new Promise(setImmediate); }, pass = async (seconds: number) => { for (let n = 0; n < seconds; n++) { s.clock.advance(1000); await settle(); } };
+  let answer: unknown; void s.hooks.onPermissionRequest(permission(), turn.signal).then(a => { answer = a; }); await settle(); assert.deepEqual([s.prompts().length, answer], [0, undefined]);
+  if (how === 'are read after 7 s') {
+    await pass(7); known = true; await pass(1); assert.deepEqual(s.prompts().map(p => p.recipients), [['peer_operator']]); assert.equal(answer, undefined);
+    const prompt = s.prompts()[0]; s.deliverSend(prompt); assert.equal(await s.bridge.handleApprovalResponse(s.response(prompt, 'Allow once', 'peer_operator')), 'consumed'); await settle(); assert.deepEqual(answer, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+  } else {
+    if (how === 'cannot be read for ten minutes') { await pass(595); assert.equal(answer, undefined); await pass(10); } else { await pass(3); turn.abort(); await settle(); }
+    assert.deepEqual(answer, { optionId: 'deny', decidedBy: 'expired' }); known = true; await pass(5); assert.equal(s.prompts().length, 0);
+  }
+});
+test('a permission request is asked at once when the peers were read', t => {
+  const s = setup(t, { approvals: { to_operator: { categories: ['edit'] } } }); void s.hooks.onPermissionRequest(permission(), signal()); assert.equal(s.prompts().length, 1);
 });

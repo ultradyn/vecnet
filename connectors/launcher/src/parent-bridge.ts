@@ -16,7 +16,7 @@ import { redactShownText, redactText } from './redact.ts';
 
 export interface ParentBridgeDeps {
   ledger: Ledger; outbox: Outbox; clock: Clock; log: Log; cfg: LauncherConfig; self: string; home: string;
-  dir: Pick<Directory, 'operatorPeerId' | 'isOperator' | 'name'>;
+  dir: Pick<Directory, 'operatorPeerId' | 'isOperator' | 'name' | 'loaded'>;
   /** requested: the paths before links were followed, which p does not keep. */
   route(p: LaunchPermission, job: JobRow, requested: string[]): ApprovalRoute;
 }
@@ -35,6 +35,8 @@ const TIMEOUT = 'no answer from requester; use your best judgement and say what 
 const SECRET = 'secrets cannot be provided through vecnet';
 /** As long as the hub client waits for the answer to one request, counted from the post of the question. */
 const HUB_ANSWER_MS = 30_000;
+/** A permission request waits so long for the first read of the peers, and is denied then. */
+const PEERS_WAIT_MS = 600_000;
 const hash = (id: string) => createHash('sha256').update(id).digest('hex').slice(0,24);
 const ASKED_AGAIN = 'The agent asked again in a newer message, after the launcher had lost its connection to the agent.';
 type Alarm = { cancel(): void };
@@ -482,16 +484,37 @@ export function createParentBridge(deps: ParentBridgeDeps): ParentBridge {
     const why=unanswered(last) ?? (last.state==='open' ? 'The operator has been asked to answer this request.' : 'This request was already answered.');
     answerLost(row,d,row.state==='superseded' || row.state==='escalated' ? 'superseded' : row.state==='decided' ? 'answered' : 'late',`${why} Your reply was not passed on.`);
   }
+  /** Waits until the peers were read once: they say who the operator is and who created the requester, so who may answer. */
+  async function peersRead(job: JobRow, signal: AbortSignal): Promise<boolean> {
+    for (const until=clock.now()+PEERS_WAIT_MS;!dir.loaded();) {
+      if (clock.now()>=until) return false;
+      if (signal.aborted) return false;
+      // A timer of the launcher, which its stop ends: nobody then waits for an answer.
+      await new Promise<void>(done=>{
+        const end=()=>{alarm.cancel();signal.removeEventListener('abort',end);done();}, alarm=clock.timer(1000,end);
+        signal.addEventListener('abort',end,{once:true});
+      });
+    }
+    return !signal.aborted && ledger.job(job.jobId)?.state!=='ended';
+  }
   const bridge: ParentBridge = {
     hooksFor(job,workspaceRoot,onEvent) {
       return {onQuestion:(q,s)=>ask(job,q,s),
         onPermissionRequest(r,s) {
-          try {return requestPermission(job,typeof workspaceRoot === 'function' ? workspaceRoot() : workspaceRoot,r,s);}
-          catch (error) {
-            // The backend answers no without asking anyone, so leave a trace.
-            deps.log.warn('permission request refused',{jobId:job.jobId,code:error instanceof PermissionRefused ? error.message : 'permission_failed'});
-            throw error;
-          }
+          const request=() => {
+            try {return requestPermission(job,typeof workspaceRoot === 'function' ? workspaceRoot() : workspaceRoot,r,s);}
+            catch (error) {
+              // The backend answers no without asking anyone, so leave a trace.
+              deps.log.warn('permission request refused',{jobId:job.jobId,code:error instanceof PermissionRefused ? error.message : 'permission_failed'});
+              throw error;
+            }
+          };
+          if (dir.loaded()) return request();
+          return peersRead(job,s).then(read => {
+            if (read) return request();
+            if (!s.aborted) deps.log.warn('permission request refused',{jobId:job.jobId,code:'peers not read'});
+            return {optionId:r.defaultOnExpiry,decidedBy:'expired'};
+          });
         },
         onEvent(ev) {try {onEvent(ev);} catch {deps.log.warn('parent bridge event handler failed');}}};
     },

@@ -2900,12 +2900,20 @@ test('only a stored end that cannot be read is taken out of the way, and only a 
 });
 test('a settled end takes the place of a stored end that cannot be read only for a settle that was taken on and has no answer', async t => {
   const h = await harness(t), { jobId } = await launched(h); h.daemon.crash(); const settled = JSON.stringify({ mode: 'requested', ended: 'settled', extra: {} }), row = (command: string, state: string) => JSON.stringify({ command, state, turnSeq: 0 });
-  for (const [what, rows, again] of [['a settle', [row('settle', 'claimed')], true], ['a settle that is done', [row('settle', 'done')], false], ['an interrupt', [row('interrupt', 'claimed')], false], ['a settle that was refused', [row('settle', 'claimed')], false],
+  for (const [what, rows, again] of [['a settle', [row('settle', 'claimed')], true], ['a settle that is done', [row('settle', 'done')], false], ['an interrupt', [row('interrupt', 'claimed')], false], ['a settle that was refused', [row('settle', 'claimed')], false], ['a settle that was not relayed', [row('settle', 'claimed')], false],
     ['a row that cannot be read', ['{"comm'], false], ['a settle behind a row that cannot be read', ['{"comm', row('settle', 'claimed')], true]] as Array<[string, string[], boolean]>) h.inspect(l => {
     const lane = l.kv(`lane:${jobId}`); for (const key of lane.keys('control:')) lane.delete(key); lane.set('ending', '{"mode":"requ'); l.updateJob(jobId, { state: 'settling' });
-    rows.forEach((r, n) => lane.set(`control:dly_${n}${what.endsWith('refused') ? 'refused' : ''}`, r)); if (what.endsWith('refused')) l.enqueue('receipt', 'vl.rc.dly_0refused.failed', { delivery_id: 'dly_0refused', state: 'failed', note: 'injected' }, 'ingress');
+    const answer = what.endsWith('refused') ? 'failed' : what.endsWith('relayed') ? 'processed' : '', id = `dly_${what.replaceAll(' ', '_')}`;
+    rows.forEach((r, n) => lane.set(`control:${id}${n}`, r)); if (answer) l.enqueue('receipt', `vl.rc.${id}0.${answer}`, { delivery_id: `${id}0`, state: answer, note: 'injected' }, 'ingress');
     setUnreadableEndsAside(l, h.log); assert.deepEqual([lane.get('ending'), l.job(jobId)!.state], again ? [settled, 'settling'] : [undefined, 'running'], what);
   });
+});
+test('a settle of somebody who was no operator any more behind a restart is not relayed, and does not end the job behind the next restart', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h); h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply'); h.daemon.crash();
+  const d = control(thread, jobId, 'settle'); d.message.sender = OPERATOR; admit(h, d); h.inspect(l => l.kv(`lane:${jobId}`).set(`control:${d.delivery_id}`, JSON.stringify({ command: 'settle', state: 'claimed', turnSeq: 1 }))); // It was taken on.
+  h.hub.setPeers([directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' }), directoryEntry({ peer_id: REQUESTER, name: 'requester', kind: 'session' })]);
+  for (let n = 0; n < 2; n++) { await h.restart(); await until(() => finals(h, d).length > 0, 'the receipt'); for (let k = 0; k < 12; k++) await tick(h, 5000, 5); assert.deepEqual([finals(h, d), ends(h, jobId).length], [['processed not_relayed'], 0]); }
+  const own = control(thread, jobId, 'settle'); await h.push('delivery', own); for (let n = 0; n < 60 && !ends(h, jobId).length; n++) await tick(h, 1000, 5); assert.deepEqual(ends(h, jobId).map(x => x.state), ['succeeded']);
 });
 test('a launcher that started while its clock was 11 hours ahead pushes the branch of a job that is launched after the clock was set right', async t => {
   const s = await endStored(t, 'settled'), { h, jobId } = s, { now } = h.clock, repo = h.inspect(l => l.job(jobId)!.workspace!), d = launch(now(), { deliver: { push_branch: true } }), id = 'job_01JD3Q5H2A4C6E8G0J2M4N6P9Z';

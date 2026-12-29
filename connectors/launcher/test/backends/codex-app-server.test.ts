@@ -2229,7 +2229,7 @@ async function nativeRoutingHarness(t: TestContext, config: { presets?: Array<'o
   const outbox: Outbox = { enqueue: (...args) => { h.deps.ledger.enqueue(...args); }, kick() {}, async run() {},
     onSent(fn) { callbacks.push(fn); }, onRejected() {} };
   const dir: Directory = { operatorPeerId: () => 'peer_operator', isOperator: id => id === 'peer_operator', name: id => id,
-    createdBy: () => undefined, get: () => undefined, kindOf: () => undefined, async refresh() {}, async ensureKnown() { return false; },
+    createdBy: () => undefined, get: () => undefined, kindOf: () => undefined, loaded: () => true, async refresh() {}, async ensureKnown() { return false; },
     async onDirectoryUpdated() {}, onRemoved() {} };
   const canonical: LaunchPermission[] = [];
   const bridge = createParentBridge({ ledger: h.deps.ledger, cfg: h.deps.cfg, outbox, clock: f.clock, log: f.log,

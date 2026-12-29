@@ -1,4 +1,5 @@
 import test from 'node:test';
+import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { directoryEntry, event, fakeClock, memoryLog } from '../../hub-client/testing/fixtures.ts';
 import { HubError } from '../../hub-client/src/errors.ts';
@@ -692,3 +693,44 @@ for (const restart of [false, true]) {
     else assert.equal(h.replies(thread).filter(r => /Your answer was not applied/.test(r.content.text)).length, 1);
   });
 }
+
+/** A job of the requester, and a launcher that started again but could not read who its peers are, `fails` times. */
+async function unreadDirectory(t: TestContext, fails: number) {
+  const h = await harness(t), job = await launched(h); h.backend.finishTurn(job.jobId, 'the result'); await until(() => h.replies(job.thread).length === 1, 'the reply');
+  h.daemon.crash(); for (let n = 0; n < fails; n++) h.hub.failNext('/v1/peers', 503); await h.restart(); await settle(20);
+  const from = (sender: string, text: string, metadata: Record<string, unknown> = {}) => { const d = message(job.thread, sender, text); Object.assign(d.message.metadata, metadata); return d; };
+  const answer = (d: { delivery_id: string }) => h.receipts().filter(r => r.delivery_id === d.delivery_id && ['processed', 'failed'].includes(r.state)).map(r => `${r.state} ${r.note}`);
+  const pass = async (ms: number, step = 1000) => { for (let gone = 0; gone < ms; gone += step) { h.clock.advance(Math.min(step, ms - gone)); await settle(5); } };
+  return { h, ...job, from, answer, pass };
+}
+test('a launcher that could not read its peers at the start asks again within seconds, not after an hour, and stops asking then', async t => {
+  const s = await unreadDirectory(t, 3), before = s.h.peersCalls(); await s.pass(60_000); const reads = s.h.peersCalls() - before; assert.ok(reads >= 3 && reads <= 4, `${reads} reads`);
+  await s.pass(600_000, 10_000); assert.equal(s.h.peersCalls() - before, reads);
+});
+test('a message of the operator waits until the launcher has read who the operator is, and then reaches the agent', async t => {
+  const s = await unreadDirectory(t, 2), d = s.from(OPERATOR, 'go on'); await s.h.push('delivery', d); await settle(20); assert.deepEqual(s.answer(d), []);
+  await s.pass(30_000); assert.equal(s.h.inspect(l => l.inputs(s.jobId, ['buffered', 'sending', 'sent', 'consumed']).filter(i => i.deliveryId === d.delivery_id).length), 1); assert.equal(s.answer(d).includes('processed not_relayed'), false);
+});
+test('a settle of the operator waits until the launcher has read who the operator is, and then ends the job', async t => {
+  const s = await unreadDirectory(t, 2), d = s.from(OPERATOR, 'settle', { 'launch.control': 'settle' }); await s.h.push('delivery', d); await settle(20); assert.deepEqual(s.answer(d), []);
+  await s.pass(40_000); assert.deepEqual(s.answer(d), ['processed undefined']); assert.deepEqual(s.h.statuses(s.jobId).slice(2).map(x => [x.state, (x.output as { ended?: string }).ended]), [['succeeded', 'settled']]);
+});
+test('a stranger is still refused once the peers are known, and the requester does not wait for that', async t => {
+  const s = await unreadDirectory(t, 2), own = s.from(REQUESTER, 'go on'); await s.h.push('delivery', own); await settle(20);
+  assert.equal(s.h.inspect(l => l.inputs(s.jobId, ['buffered', 'sending', 'sent', 'consumed']).filter(i => i.deliveryId === own.delivery_id).length), 1);
+  const d = s.from(STRANGER, 'settle', { 'launch.control': 'settle' }); await s.h.push('delivery', d); await settle(20); assert.deepEqual(s.answer(d), []);
+  await s.pass(30_000); assert.deepEqual(s.answer(d), ['processed not_relayed']); assert.equal(s.h.statuses(s.jobId).length, 2);
+});
+test('when the peers cannot be read for ten minutes, the sender is told so, and a later restart does nothing about it', async t => {
+  const s = await unreadDirectory(t, 200), d = s.from(OPERATOR, 'settle', { 'launch.control': 'settle' }); await s.h.push('delivery', d); await s.pass(590_000, 5000); assert.deepEqual(s.answer(d), []);
+  await s.pass(20_000); assert.deepEqual(s.answer(d), ['failed directory_unavailable']); await s.h.restart(); await s.pass(60_000, 5000); assert.equal(s.h.statuses(s.jobId).length, 2); assert.deepEqual(s.answer(d), ['failed directory_unavailable']);
+});
+test('a cancel of the requester does not wait behind a message whose sender is not known yet', async t => {
+  const s = await unreadDirectory(t, 200), d = s.from(OPERATOR, 'go on'); await s.h.push('delivery', d); await settle(20);
+  const cancel = s.from(REQUESTER, 'cancelled'); cancel.message.kind = 'job_status'; cancel.message.job_status = { job_id: s.jobId, sequence: 1, state: 'cancelled' }; await s.h.push('delivery', cancel);
+  await s.pass(20_000); assert.deepEqual(s.h.statuses(s.jobId).slice(2).map(x => x.state), ['cancelled']); assert.deepEqual(s.answer(d), ['failed session_ended']); assert.deepEqual(s.answer(cancel), ['processed undefined']);
+});
+test('a launcher that stops while a message waits for its peers leaves the message for the next one', async t => {
+  const s = await unreadDirectory(t, 2), d = s.from(OPERATOR, 'settle', { 'launch.control': 'settle' }); await s.h.push('delivery', d); await settle(20); await s.h.restart(); await settle(20); assert.deepEqual(s.answer(d), []);
+  await s.pass(60_000); assert.deepEqual(s.answer(d), ['processed undefined']); assert.deepEqual(s.h.statuses(s.jobId).slice(2).map(x => x.state), ['succeeded']);
+});

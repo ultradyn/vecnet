@@ -85,6 +85,8 @@ export function storedEnd(ledger: Pick<Ledger, 'kv'>, jobId: string): 'begun' | 
   const saved = laneStore(ledger, jobId).get('ending');
   return saved === undefined ? undefined : (JSON.parse(saved) as Ending).result ? 'over' : 'begun';
 }
+/** Whether a delivery has its receipt, sent or waiting. A settle that has one, also `not_relayed`, ends no job later. */
+const hasReceipt = (ledger: Pick<Ledger, 'enqueued'>, id: string) => ['processed', 'failed'].some(state => ledger.enqueued(`vl.rc.${id}.${state}`));
 /** At the start: takes each stored end that cannot be read out of the way, because every look at such a job would throw. A settle
  * that the lane has taken on and not answered is stored beside it: that end begins again. Without one the job goes on as if no end had begun. */
 export function setUnreadableEndsAside(ledger: Ledger, log: Pick<Log, 'warn'>): void {
@@ -95,7 +97,7 @@ export function setUnreadableEndsAside(ledger: Ledger, log: Pick<Log, 'warn'>): 
     ledger.tx(() => {
       ledger.kv('ending:unreadable').set(job.jobId, saved); store.delete('ending');
       // A settle that was taken on and has no answer: its end is known, also when the session is over already.
-      if (store.keys('control:').some(key => { try { const c = JSON.parse(store.get(key)!) as ControlDecision; return c.command === 'settle' && c.state === 'claimed' && !ledger.enqueued(`vl.rc.${key.slice('control:'.length)}.failed`); } catch { return false; } }))
+      if (store.keys('control:').some(key => { try { const c = JSON.parse(store.get(key)!) as ControlDecision; return c.command === 'settle' && c.state === 'claimed' && !hasReceipt(ledger, key.slice('control:'.length)); } catch { return false; } }))
         store.set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {} } satisfies Ending));
       else if (job.state === 'settling' && job.sessionRef) ledger.updateJob(job.jobId, { state: 'running' });
     });
@@ -1400,7 +1402,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
    * has its receipt. One that is still queued comes again, behind what the stream gives first. */
   const openSettle = () => store.keys('control:').some(key => {
     const { command, state } = JSON.parse(store.get(key)!) as ControlDecision, id = key.slice('control:'.length);
-    return command === 'settle' && state === 'claimed' && !ledger.enqueued(`vl.rc.${id}.failed`) && !ledger.isQueued(id);
+    return command === 'settle' && state === 'claimed' && !hasReceipt(ledger, id) && !ledger.isQueued(id);
   });
   // After a restart no handle comes for a session that is over.
   const resume = () => {
