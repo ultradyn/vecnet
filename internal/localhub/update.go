@@ -241,12 +241,8 @@ func siblingEnv(home string) []string {
 	return env
 }
 
-// updateStatus describes the updates, and what is wrong with local.toml.
-func (s *Service) updateStatus() (u localapi.StatusUpdates, configError string) {
-	c, err := localconfig.Load(s.o.Paths.Config)
-	if err != nil {
-		configError = err.Error()
-	}
+// updateStatus describes the updates from local.toml's parsed config.
+func (s *Service) updateStatus(c localconfig.Config) (u localapi.StatusUpdates) {
 	s.updates.mu.Lock()
 	f, repair := s.updates.file, s.updates.repair
 	s.updates.mu.Unlock()
@@ -294,7 +290,7 @@ func (s *Service) updateStatus() (u localapi.StatusUpdates, configError string) 
 		u.State, why = "unavailable", slices.Insert(why, 0, cannot)
 	}
 	u.Reason = strings.Join(why, "; ")
-	return u, configError
+	return u
 }
 
 // updateProblem is something that keeps the hub from updating itself for now. again

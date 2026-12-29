@@ -26,6 +26,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/auth"
+	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/httpapi"
 	"github.com/XertroV/vecnet/internal/localapi"
 	"github.com/XertroV/vecnet/internal/localsock"
@@ -48,6 +50,7 @@ var callerRoutes = []struct {
 	{"/v1/local/reply", localapi.ReplyRequest{MessageID: "msg_x", Text: "x", Key: "k"}},
 	{"/v1/local/inbox", nil},
 	{"/v1/local/thread?id=msg_x", nil},
+	{"/v1/local/launch-token", struct{}{}},
 	{"/v1/local/wait", struct{}{}},
 }
 
@@ -759,7 +762,7 @@ func TestPreviousClientsStillWork(t *testing.T) {
 		path, _, _ := strings.Cut(r.Path, "?")
 		paths = append(paths, path)
 	}
-	for _, name := range []string{"hook", "shown", "exclude", "waiter", "wait", "whoami", "send", "reply", "inbox", "thread", "sessions", "status", "log"} {
+	for _, name := range []string{"hook", "shown", "exclude", "waiter", "wait", "whoami", "send", "reply", "inbox", "thread", "launch-token", "sessions", "status", "log"} {
 		if !slices.Contains(paths, "/v1/local/"+name) {
 			t.Errorf("no request to /v1/local/%s", name)
 		}
@@ -960,5 +963,143 @@ func TestLocalThreadQuery(t *testing.T) {
 		if code := e.Post(200, localapi.CallerShell, path, nil, nil); code != want {
 			t.Errorf("%s: %d, want %d", path, code, want)
 		}
+	}
+}
+
+func TestLaunchTokenEndpoint(t *testing.T) {
+	e := testhub.StartLocal(t)
+	e.Proc(100, 1, "claude", "claude")
+	e.Proc(101, 100, "vecnet", "vecnet")
+	lead := e.Hook(101, localapi.HookRequest{Client: "claude", Event: "session-start", SessionID: localA})
+
+	auditBefore := e.Count(`SELECT count(*) FROM audit`)
+	var got localapi.LaunchToken
+	if code := e.Post(101, localapi.CallerShell, "/v1/local/launch-token", struct{}{}, &got); code != 200 {
+		t.Fatalf("status %d", code)
+	}
+	if got.API != 1 || !localapi.ValidLaunchToken(got.Token) {
+		t.Fatalf("got %+v", got)
+	}
+	wantExpires := envelope.FormatTime(e.Clock.Now().Add(time.Hour))
+	if got.ExpiresAt != wantExpires {
+		t.Fatalf("expires_at %s, want %s", got.ExpiresAt, wantExpires)
+	}
+	wantCreated := envelope.FormatTime(e.Clock.Now())
+	if n := e.Count(`SELECT count(*) FROM local_launch_tokens
+		WHERE token_hash = ? AND parent_peer_id = ? AND created_at = ? AND expires_at = ? AND used_at IS NULL`,
+		auth.HashSecret(got.Token), lead.Peer, wantCreated, wantExpires); n != 1 {
+		t.Fatalf("%d rows hold the hash", n)
+	}
+	if n := e.Count(`SELECT count(*) FROM local_launch_tokens WHERE token_hash = ?`, got.Token); n != 0 {
+		t.Fatalf("clear token was stored")
+	}
+	if after := e.Count(`SELECT count(*) FROM audit`); after != auditBefore {
+		t.Fatalf("%d audit rows written, want 0", after-auditBefore)
+	}
+	var noGet localapi.Error
+	if code := e.Post(101, localapi.CallerShell, "/v1/local/launch-token", nil, &noGet); code != 404 || noGet.Code != "not_found" {
+		t.Fatalf("GET: %d %+v", code, noGet)
+	}
+
+	// A Claude teammate resolves to its lead and gets a token belonging to its lead.
+	e.Proc(150, 1, "claude", "claude", "--agent-id", "mate-1", "--parent-session-id", localA)
+	e.Proc(151, 150, "vecnet", "vecnet")
+	var mateTok localapi.LaunchToken
+	if code := e.Post(151, localapi.CallerShell, "/v1/local/launch-token", struct{}{}, &mateTok); code != 200 {
+		t.Fatalf("teammate status %d", code)
+	}
+	if mateTok.API != 1 || !localapi.ValidLaunchToken(mateTok.Token) || mateTok.Token == got.Token {
+		t.Fatalf("teammate got %+v", mateTok)
+	}
+	if n := e.Count(`SELECT count(*) FROM local_launch_tokens WHERE token_hash = ? AND parent_peer_id = ? AND used_at IS NULL`,
+		auth.HashSecret(mateTok.Token), lead.Peer); n != 1 {
+		t.Fatalf("%d rows hold teammate's lead token", n)
+	}
+
+	// An agy session on screen also gets a token for its peer.
+	e.Proc(300, 1, "agy", "agy")
+	e.Proc(301, 300, "vecnet", "vecnet")
+	e.AgyLock(300, localC)
+	agySession := e.Hook(301, localapi.HookRequest{Client: "agy", Event: "prompt", SessionID: localC})
+	var agyTok localapi.LaunchToken
+	if code := e.Post(301, localapi.CallerShell, "/v1/local/launch-token", struct{}{}, &agyTok); code != 200 {
+		t.Fatalf("agy status %d", code)
+	}
+	if agyTok.API != 1 || !localapi.ValidLaunchToken(agyTok.Token) {
+		t.Fatalf("agy got %+v", agyTok)
+	}
+	if n := e.Count(`SELECT count(*) FROM local_launch_tokens WHERE token_hash = ? AND parent_peer_id = ? AND used_at IS NULL`,
+		auth.HashSecret(agyTok.Token), agySession.Peer); n != 1 {
+		t.Fatalf("%d rows hold agy token", n)
+	}
+
+	// Refused callers must return the matching error and store nothing.
+	tokensBefore := e.Count(`SELECT count(*) FROM local_launch_tokens`)
+
+	// Plain terminal -> 403 not_a_session.
+	e.Proc(900, 1, "bash", "bash")
+	e.Proc(901, 900, "vecnet", "vecnet")
+	var refused localapi.Error
+	if code := e.Post(901, localapi.CallerShell, "/v1/local/launch-token", struct{}{}, &refused); code != 403 ||
+		refused.Code != "not_a_session" || refused.Message != localapi.TextNotASession {
+		t.Fatalf("terminal: %d %+v", code, refused)
+	}
+
+	// Hidden agy conversation -> 409 hidden_conversation.
+	refused = localapi.Error{}
+	if code := e.Post(301, localapi.CallerAgyMCP(localB, localB), "/v1/local/launch-token", struct{}{}, &refused); code != 409 ||
+		refused.Code != localapi.CodeHiddenConversation || refused.Message != localapi.TextHiddenConversation {
+		t.Fatalf("hidden conversation: %d %+v", code, refused)
+	}
+
+	// Opted-out session -> 403 opted_out.
+	e.Proc(400, 1, "claude", "claude")
+	e.Proc(401, 400, "vecnet", "vecnet")
+	if err := e.Service.Exclude(t.Context(), 401, localapi.ExcludeRequest{Client: "claude", SessionID: localB}); err != nil {
+		t.Fatal(err)
+	}
+	refused = localapi.Error{}
+	if code := e.Post(401, localapi.CallerShell, "/v1/local/launch-token", struct{}{}, &refused); code != 403 ||
+		refused.Code != localapi.CodeOptedOut || refused.Message != localapi.TextOptedOut {
+		t.Fatalf("opted out: %d %+v", code, refused)
+	}
+
+	// Unregistered session -> 409 session_not_registered.
+	e.Proc(500, 1, "claude", "claude")
+	e.Proc(501, 500, "vecnet", "vecnet")
+	refused = localapi.Error{}
+	if code := e.Post(501, localapi.CallerShell, "/v1/local/launch-token", struct{}{}, &refused); code != 409 ||
+		refused.Code != localapi.CodeSessionNotRegistered || refused.Message != localapi.TextSessionNotRegistered {
+		t.Fatalf("unregistered: %d %+v", code, refused)
+	}
+
+	// Unknown caller -> 403 caller_unknown.
+	refused = localapi.Error{}
+	if code := e.Post(101, localapi.CallerNone, "/v1/local/launch-token", struct{}{}, &refused); code != 403 ||
+		refused.Code != localapi.CodeCallerUnknown || refused.Message != localapi.TextCallerUnknown {
+		t.Fatalf("unknown caller: %d %+v", code, refused)
+	}
+
+	// Malformed JSON body -> 400 invalid_body.
+	refused = localapi.Error{}
+	if code := e.Post(101, localapi.CallerShell, "/v1/local/launch-token", []int{}, &refused); code != 400 ||
+		refused.Code != localapi.CodeInvalidBody {
+		t.Fatalf("bad body: %d %+v", code, refused)
+	}
+
+	if after := e.Count(`SELECT count(*) FROM local_launch_tokens`); after != tokensBefore {
+		t.Fatalf("refused calls stored %d tokens, want 0", after-tokensBefore)
+	}
+
+	// A hook with a well-formed unknown launch_token still registers.
+	e.Proc(600, 1, "claude", "claude")
+	e.Proc(601, 600, "vecnet", "vecnet")
+	unknownToken := "vn_launch_" + strings.Repeat("A", 43)
+	var hookResp localapi.HookResponse
+	if code := e.Post(601, localapi.CallerNone, "/v1/local/hook", localapi.HookRequest{
+		Client: "claude", Event: "session-start", Source: "startup",
+		SessionID: "dddddddd-0000-4000-8000-000000000004", LaunchToken: unknownToken,
+	}, &hookResp); code != 200 || !hookResp.Registered {
+		t.Fatalf("hook with unknown launch_token: %d %+v", code, hookResp)
 	}
 }

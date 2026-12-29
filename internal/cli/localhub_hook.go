@@ -211,7 +211,17 @@ func localHookRequest(client, event string, raw []byte, getenv func(string) stri
 	if event != "stop" {
 		req.Background, req.Teammate = false, false
 	}
+	req.LaunchToken = localLaunchToken(getenv)
 	return req, true
+}
+
+// localLaunchToken returns VECNET_LAUNCH when it is a valid launch token, and
+// "" otherwise.
+func localLaunchToken(getenv func(string) string) string {
+	if tok := getenv(localapi.EnvLaunch); localapi.ValidLaunchToken(tok) {
+		return tok
+	}
+	return ""
 }
 
 // claudeWorksOn reports whether an agent or a teammate is among the background tasks of

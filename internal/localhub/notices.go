@@ -4,13 +4,18 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/localapi"
 )
 
-const noticeWakeFailed = "wake_failed"
+const (
+	noticeWakeFailed   = "wake_failed"
+	noticeLinkedParent = "linked_parent"
+	noticeLinkedChild  = "linked_child"
+)
 
 const (
 	// maxNotices is how many notices one hook run gets.
@@ -40,8 +45,10 @@ type unsure struct {
 // the notices of peer that are no longer true, because nothing reports those as
 // shown.
 func (s *Service) notice(ctx context.Context, tx *sql.Tx, peer, kind, ref string) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM local_notices WHERE peer_id = ? AND kind = ? AND NOT EXISTS (
-		SELECT 1 FROM deliveries d WHERE d.msg_id = ref AND d.state IN ('queued', 'pushed'))`, peer, noticeWakeFailed); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM local_notices WHERE peer_id = ?1 AND (
+		(kind = ?2 AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id = ref AND d.state IN ('queued', 'pushed')))
+		OR (kind IN (?3, ?4) AND NOT EXISTS (SELECT 1 FROM local_sessions o WHERE o.peer_id = ref))
+	)`, peer, noticeWakeFailed, noticeLinkedParent, noticeLinkedChild); err != nil {
 		return fmt.Errorf("localhub: delete old notices: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO local_notices(peer_id, kind, ref, created_at) VALUES (?, ?, ?, ?)`,
@@ -52,12 +59,33 @@ func (s *Service) notice(ctx context.Context, tx *sql.Tx, peer, kind, ref string
 }
 
 // notices returns the oldest notices for peer's session that are still true: a
-// message that did not wake its recipient can have been shown or deleted since.
-func notices(ctx context.Context, q querier, peer string) ([]localapi.Notice, error) {
-	rows, err := q.QueryContext(ctx, `SELECT n.id, n.ref, r.client, r.session_id
-		FROM local_notices n JOIN deliveries d ON d.msg_id = n.ref JOIN local_sessions r ON r.peer_id = d.recipient
-		WHERE n.peer_id = ? AND n.kind = ? AND d.state IN ('queued', 'pushed') ORDER BY n.id LIMIT ?`,
-		peer, noticeWakeFailed, maxNotices)
+// message that did not wake its recipient can have been shown or deleted since,
+// and the other session of a link notice can have been deleted or opted out.
+func (s *Service) notices(ctx context.Context, q querier, peer string) ([]localapi.Notice, error) {
+	out, err := s.optedOut(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	excluded := "[]"
+	if len(out) > 0 {
+		excluded = jsonOf(slices.AppendSeq([]string{}, maps.Keys(out)))
+	}
+	rows, err := q.QueryContext(ctx, `SELECT n.id, n.kind, n.ref,
+			CASE WHEN n.kind = ?2 THEN wr.client ELSE o.client END,
+			CASE WHEN n.kind = ?2 THEN wr.session_id ELSE o.session_id END,
+			coalesce(op.name, '')
+		FROM local_notices n
+		LEFT JOIN deliveries d ON n.kind = ?2 AND d.msg_id = n.ref AND d.state IN ('queued', 'pushed')
+		LEFT JOIN local_sessions wr ON wr.peer_id = d.recipient
+		LEFT JOIN local_sessions o ON n.kind IN (?3, ?4) AND o.peer_id = n.ref
+			AND o.client || ':' || o.session_id NOT IN (SELECT value FROM json_each(?6))
+		LEFT JOIN peers op ON op.peer_id = o.peer_id
+		WHERE n.peer_id = ?1
+			AND ((n.kind = ?2 AND wr.peer_id IS NOT NULL)
+				OR (n.kind IN (?3, ?4) AND o.peer_id IS NOT NULL))
+		ORDER BY n.id
+		LIMIT ?5`,
+		peer, noticeWakeFailed, noticeLinkedParent, noticeLinkedChild, maxNotices, excluded)
 	if err != nil {
 		return nil, fmt.Errorf("localhub: read notices: %w", err)
 	}
@@ -65,11 +93,19 @@ func notices(ctx context.Context, q querier, peer string) ([]localapi.Notice, er
 	var all []localapi.Notice
 	for rows.Next() {
 		var n localapi.Notice
-		var message, client, id string
-		if err := rows.Scan(&n.ID, &message, &client, &id); err != nil {
+		var kind, ref, client, id, name string
+		if err := rows.Scan(&n.ID, &kind, &ref, &client, &id, &name); err != nil {
 			return nil, fmt.Errorf("localhub: read notices: %w", err)
 		}
-		n.Text = localapi.TextWakeFailed(message, localapi.Address(client, id))
+		addr := localapi.Address(client, id)
+		switch kind {
+		case noticeWakeFailed:
+			n.Text = localapi.TextWakeFailed(ref, addr)
+		case noticeLinkedParent:
+			n.Text = localapi.TextLinkedParent(addr, name)
+		case noticeLinkedChild:
+			n.Text = localapi.TextLinkedChild(addr, name)
+		}
 		all = append(all, n)
 	}
 	return all, rows.Err()

@@ -410,6 +410,21 @@ func TestDoubtAboutARow(t *testing.T) {
 			p.e.Kill(210)
 			must(t, p.e.Service.EndGone(ctx))
 			p.restart()
+			must(t, p.e.Service.Recall(ctx)) // it can be asked twice
+			if n := p.e.Service.Mates(200); n != 1 {
+				t.Errorf("%d teammates, want 1", n)
+			}
+			p.over("after a turn", 200, idB, doubted)
+		},
+		"a restart after another process got the pid of its teammate": func(t *testing.T, p env) {
+			p.e.Kill(210)
+			p.e.Proc(210, 1, "claude")
+			p.restart()
+			p.over("after a turn", 200, idB, doubted)
+		},
+		"a restart, and the arguments of its teammate cannot be read": func(t *testing.T, p env) {
+			must(t, os.WriteFile(filepath.Join(p.e.Tree.Root, "210/cmdline"), nil, 0o600))
+			p.restart()
 			p.over("after a turn", 200, idB, doubted)
 		},
 		"a restart, and then resumed in another process": func(t *testing.T, p env) {

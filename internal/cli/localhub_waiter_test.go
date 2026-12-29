@@ -489,18 +489,20 @@ func TestWaiterRetryNeverRegisters(t *testing.T) {
 	installed(t, p, "{}")
 	ctx, cancel := context.WithCancel(t.Context())
 	ended := make(chan bool, 1)
+	env := localEnv(p.Home)
+	env[localapi.EnvLaunch] = "vn_launch_" + strings.Repeat("A", 43)
 	go func() {
-		ended <- localWaiterRun(t, ctx, localEnv(p.Home), strings.NewReader(claudeStart), waiterArgs...)
+		ended <- localWaiterRun(t, ctx, env, strings.NewReader(claudeStart), waiterArgs...)
 	}()
 	for i, want := range []struct {
-		event, source string
-		retry         bool
-	}{{"session-start", "startup", false}, {"stop", "", true}, {"stop", "", true}} {
+		event, source, token string
+		retry                bool
+	}{{"session-start", "startup", env[localapi.EnvLaunch], false}, {"stop", "", "", true}, {"stop", "", "", true}} {
 		var got localapi.HookRequest
 		if err := json.Unmarshal([]byte(<-bodies), &got); err != nil {
 			t.Fatal(err)
 		}
-		if got.Event != want.event || got.Source != want.source || got.Retry != want.retry || got.SessionID != idB || got.ClientDir != filepath.Join(p.Home, ".claude") {
+		if got.Event != want.event || got.Source != want.source || got.LaunchToken != want.token || got.Retry != want.retry || got.SessionID != idB || got.ClientDir != filepath.Join(p.Home, ".claude") {
 			t.Errorf("request %d: %+v, want %+v", i+1, got, want)
 		}
 	}

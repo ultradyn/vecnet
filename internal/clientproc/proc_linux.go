@@ -39,6 +39,9 @@ func (id ID) Key() string { return fmt.Sprintf("%s/%d/%s", id.Boot, id.PID, id.S
 type Tree struct {
 	Root  string
 	Clock func() int64 // for Now; nil is the clock of the system
+	// sameOwner reports whether a file owned by uid belongs to the reader.
+	// Nil checks uid against os.Geteuid(). Only tests set it.
+	sameOwner func(uid uint32) bool
 }
 
 // System is the tree of this machine.
@@ -132,6 +135,222 @@ func (t Tree) stat(pid int) ([]string, error) {
 func (t Tree) Client(pid int) string {
 	name, _ := t.client(pid)
 	return name
+}
+
+// Candidate is a running Claude Code or agy process found in the process tree.
+type Candidate struct {
+	PID    int
+	Client string // localapi.ClientClaude or localapi.ClientAgy
+}
+
+// Candidates lists every process for which Client(pid) is claude or agy.
+func (t Tree) Candidates() ([]Candidate, error) {
+	f, err := os.Open(t.Root)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	dirfd := int(f.Fd())
+	euid := os.Geteuid()
+	var (
+		commBuf [64]byte
+		linkBuf [512]byte
+		out     []Candidate
+	)
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		pid, ok := parsePID(name)
+		if !ok {
+			continue
+		}
+		if client := t.candidateAt(dirfd, euid, name, pid, commBuf[:], linkBuf[:]); client != "" {
+			out = append(out, Candidate{PID: pid, Client: client})
+		}
+	}
+	return out, nil
+}
+
+// candidateAt checks whether pid is a claude or agy process using dirfd-relative
+// syscalls and caller-owned buffers so non-matching processes allocate nothing.
+// It matches Client(pid) for claude and agy.
+func (t Tree) candidateAt(dirfd, euid int, name string, pid int, commBuf, linkBuf []byte) string {
+	commRaw, uid, full, err := readSmallAt(dirfd, name+"/comm", commBuf)
+	if err != nil {
+		return ""
+	}
+	if full {
+		return filterCandidate(t.Client(pid))
+	}
+	comm := bytes.TrimSpace(commRaw)
+	if bytes.Equal(comm, []byte(localapi.ClientClaude)) {
+		return localapi.ClientClaude
+	}
+	isAgyComm := bytes.Equal(comm, []byte(localapi.ClientAgy))
+	// Another user's exe link is always EACCES for an unprivileged reader, so
+	// only comm can identify it.
+	if euid != 0 && int(uid) != euid {
+		if isAgyComm {
+			return localapi.ClientAgy
+		}
+		return ""
+	}
+	n, err := readlinkAt(dirfd, name+"/exe", linkBuf)
+	if err != nil {
+		if isAgyComm {
+			return localapi.ClientAgy
+		}
+		return ""
+	}
+	if n == len(linkBuf) {
+		return filterCandidate(t.Client(pid))
+	}
+	exe := bytes.TrimSuffix(linkBuf[:n], []byte(" (deleted)"))
+	if bytes.Contains(exe, []byte("claude")) && bytes.Contains(exe, []byte("versions")) {
+		exeStr := string(exe)
+		if strings.HasSuffix(filepath.Dir(exeStr), "/claude/versions") {
+			args, _ := t.argv(pid)
+			if len(args) == 0 {
+				return ""
+			}
+			if base := filepath.Base(args[0]); base == filepath.Base(exeStr) || strings.HasPrefix(base, "claude") {
+				return localapi.ClientClaude
+			}
+		}
+	}
+	if isAgyComm {
+		return localapi.ClientAgy
+	}
+	base := exe
+	if i := bytes.LastIndexByte(exe, '/'); i >= 0 {
+		base = exe[i+1:]
+	}
+	if bytes.Equal(base, []byte(localapi.ClientAgy)) {
+		return localapi.ClientAgy
+	}
+	return ""
+}
+
+func filterCandidate(client string) string {
+	if client == localapi.ClientClaude || client == localapi.ClientAgy {
+		return client
+	}
+	return ""
+}
+
+// readSmallAt reads a regular file relative to dirfd into buf without heap
+// allocations. full is true when the file filled buf and may have more bytes.
+func readSmallAt(dirfd int, rel string, buf []byte) (data []byte, uid uint32, full bool, err error) {
+	var fd int
+	for {
+		fd, err = unix.Openat(dirfd, rel, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	for {
+		err = unix.Fstat(fd, &st)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, 0, false, fmt.Errorf("%s is not a regular file", rel)
+	}
+	var n int
+	for {
+		n, err = unix.Read(fd, buf)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return nil, 0, false, err
+	}
+	return buf[:n], st.Uid, n == len(buf), nil
+}
+
+func readlinkAt(dirfd int, rel string, buf []byte) (n int, err error) {
+	for {
+		n, err = unix.Readlinkat(dirfd, rel, buf)
+		if err != unix.EINTR {
+			return n, err
+		}
+	}
+}
+
+func parsePID(name string) (int, bool) {
+	if len(name) == 0 || name[0] < '1' || name[0] > '9' {
+		return 0, false
+	}
+	for i := 1; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return 0, false
+		}
+	}
+	pid, err := strconv.Atoi(name)
+	return pid, err == nil && pid > 0
+}
+
+// Env returns only the named variables a process started with; ok is false when
+// they cannot be read, the file belongs to another user, or the environment
+// file exceeds maxRead (failing closed so a VECNET_LOCAL=0 entry past the limit
+// is never missed). It keeps and logs nothing else. When a name appears more
+// than once, the first wins, as getenv does.
+func (t Tree) Env(pid int, names ...string) (vars map[string]string, ok bool) {
+	if pid <= 0 {
+		return nil, false
+	}
+	raw, err := t.readOwned(t.path(pid, "environ"))
+	if err != nil {
+		clear(raw)
+		return nil, false
+	}
+	defer clear(raw)
+	vars = map[string]string{}
+	if len(names) == 0 {
+		return vars, true
+	}
+	want := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		want[name] = struct{}{}
+	}
+	for rest := raw; len(rest) > 0; {
+		entry := rest
+		if i := bytes.IndexByte(rest, 0); i >= 0 {
+			entry, rest = rest[:i], rest[i+1:]
+		} else {
+			rest = nil
+		}
+		k, v, hasEq := bytes.Cut(entry, []byte{'='})
+		if !hasEq {
+			continue
+		}
+		if _, wanted := want[string(k)]; !wanted {
+			continue
+		}
+		if _, seen := vars[string(k)]; !seen {
+			vars[string(k)] = string(v)
+			if len(vars) == len(want) {
+				break
+			}
+		}
+	}
+	return vars, true
 }
 
 func (t Tree) client(pid int) (string, error) {
@@ -295,6 +514,32 @@ func (t Tree) StdoutIsTerminal(pid int) bool {
 	return strings.HasPrefix(target, "/dev/tty")
 }
 
+// Namespaces counts the pids in the NSpid line of /proc/<pid>/status: 1 for a
+// process in the hub's own process namespace, one more for each sandbox around
+// it. It is 0 when that cannot be told, for example because the process has
+// exited: a caller must not take such a process for one outside a sandbox.
+func (t Tree) Namespaces(pid int) int {
+	if pid <= 0 {
+		return 0
+	}
+	raw, err := read(t.path(pid, "status"))
+	cut := errors.Is(err, errTooLong)
+	if cut {
+		raw = raw[:bytes.LastIndexByte(raw, '\n')+1] // the last line may be cut
+	} else if err != nil || len(raw) == 0 {
+		return 0
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if rest, ok := strings.CutPrefix(line, "NSpid:"); ok {
+			return max(len(strings.Fields(rest)), 1)
+		}
+	}
+	if cut {
+		return 0
+	}
+	return 1 // a kernel without process namespaces
+}
+
 // HasServer reports a `vecnet local mcp` below pid, at most three levels down
 // and not below another client. It is true when no children file can be read,
 // as on a kernel built without them.
@@ -374,6 +619,52 @@ func read(path string) ([]byte, error) {
 	}
 	if !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return readStart(f)
+}
+
+func (t Tree) owns(uid uint32) bool {
+	if t.sameOwner != nil {
+		return t.sameOwner(uid)
+	}
+	euid := os.Geteuid()
+	return euid >= 0 && uid == uint32(euid)
+}
+
+// readOwned returns the first 64 KiB of a regular file owned by this user, and
+// errTooLong if there is more. It checks ownership on the open descriptor and
+// never waits for a FIFO.
+func (t Tree) readOwned(path string) ([]byte, error) {
+	var (
+		fd  int
+		err error
+	)
+	for {
+		fd, err = unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	var st unix.Stat_t
+	for {
+		err = unix.Fstat(fd, &st)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if !t.owns(st.Uid) {
+		return nil, fs.ErrPermission
 	}
 	return readStart(f)
 }

@@ -448,7 +448,7 @@ func TestLocalCommandsOptedOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.Self(300)
-	for _, args := range [][]string{{"whoami"}, {"send", idA, "t"}, {"reply", id, "t"}, {"inbox"}, {"sessions"}, {"log"}} {
+	for _, args := range [][]string{{"whoami"}, {"send", idA, "t"}, {"reply", id, "t"}, {"inbox"}, {"sessions"}, {"log"}, {"launch-token"}} {
 		if out := local(t, 2, args...); out != "vecnet: "+localapi.TextOptedOut+"\n" {
 			t.Errorf("%s: %s", args[0], out)
 		}
@@ -769,7 +769,7 @@ func TestLocalCommandsSessions(t *testing.T) {
 
 func TestLocalCommandsStatus(t *testing.T) {
 	_, local := localPair(t)
-	if out := local(t, 0, "status"); !regexp.MustCompile(`^local hub 0\.0\.0-test, running since \S+Z\nsessions: 2 running, 2 listed\nclaude: ok\nupdates: off\n$`).MatchString(out) {
+	if out := local(t, 0, "status"); !regexp.MustCompile(`^local hub 0\.0\.0-test, running since \S+Z\nsessions: 2 running, 2 listed\nclaude: ok\nupdates: off\nweb: off \(listing is off\)\n$`).MatchString(out) {
 		t.Error(out)
 	}
 	var st localapi.Status
@@ -923,17 +923,18 @@ func TestLocalCommandsJSONIsSafeToPrint(t *testing.T) {
 	const hostile = "a\x7f\u0080\u009b2J\u009f\u061c\u200e\u202e\u2066\u2069\x1b\n\u2028\\u009b é 界 👩\u200d💻<&>"
 	message := localapi.Message{MessageID: "msg_1", DeliveryID: "dly_1", FromName: hostile, Text: hostile}
 	answers := map[string]any{
-		"/v1/local/send":     localapi.SendResponse{API: 1, MessageID: "msg_1", ToName: hostile, Stored: true},
-		"/v1/local/sessions": localapi.SessionList{API: 1, Sessions: []localapi.Session{{Address: "claude:a", Title: hostile, Cwd: hostile}}},
-		"/v1/local/whoami":   localapi.Whoami{API: 1, Address: "claude:a", Name: hostile},
-		"/v1/local/status":   localapi.Status{API: 1, ConfigError: hostile},
-		"/v1/local/log":      localapi.Log{API: 1, Messages: []localapi.Message{message}},
-		"/v1/local/inbox":    localapi.Inbox{API: 1, Peer: "peer_1", Lease: "b1", Messages: []localapi.Message{message}},
-		"/v1/local/shown":    http.StatusNoContent,
+		"/v1/local/send":         localapi.SendResponse{API: 1, MessageID: "msg_1", ToName: hostile, Stored: true},
+		"/v1/local/sessions":     localapi.SessionList{API: 1, Sessions: []localapi.Session{{Address: "claude:a", Title: hostile, Cwd: hostile}}},
+		"/v1/local/whoami":       localapi.Whoami{API: 1, Address: "claude:a", Name: hostile},
+		"/v1/local/status":       localapi.Status{API: 1, ConfigError: hostile},
+		"/v1/local/log":          localapi.Log{API: 1, Messages: []localapi.Message{message}},
+		"/v1/local/inbox":        localapi.Inbox{API: 1, Peer: "peer_1", Lease: "b1", Messages: []localapi.Message{message}},
+		"/v1/local/launch-token": localapi.LaunchToken{API: 1, Token: "vn_launch_" + strings.Repeat("A", 43), ExpiresAt: hostile},
+		"/v1/local/shown":        http.StatusNoContent,
 	}
 	answers["/v1/local/reply"] = answers["/v1/local/send"]
 	p := standIn(t, &localRequests{answers: answers})
-	for _, args := range [][]string{{"send", "claude:a", "t"}, {"reply", "msg_1", "t"}, {"sessions"}, {"whoami"}, {"status"}, {"log"}, {"inbox"}} {
+	for _, args := range [][]string{{"send", "claude:a", "t"}, {"reply", "msg_1", "t"}, {"sessions"}, {"whoami"}, {"status"}, {"log"}, {"inbox"}, {"launch-token"}} {
 		out := localRun(t, p, "", 0, append(args, "--json")...)
 		line, ended := strings.CutSuffix(out, "\n")
 		if i := strings.IndexFunc(line, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) }); i >= 0 || !ended {
@@ -968,18 +969,27 @@ func TestLocalHelp(t *testing.T) {
 	help := strings.Join(strings.Fields(out.String()), " ") // wherever its lines break
 	for _, want := range []string{
 		"--json prints the hub's whole answer at once, for scripts; agents use the text form",
-		"an address is claude:<id>, agy:<id>, an id alone, its first 8 or more characters, terminal, or parent (always refused today: no session has a linked parent yet);",
+		"an address is claude:<id>, agy:<id>, an id alone, its first 8 or more characters, terminal, or parent (the session that started this one);",
 		"put -- before a text that begins with -- or is -h, after all flags",
 		`local reply <message_id> "text" [--hold] answers a message in its thread; text "-" reads stdin`,
-		"local enable [--claude-config-dir DIR]… [--auto-update] [--write] ",
+		"local enable [--claude-config-dir DIR]… [--auto-update] [--web [--hub URL --token -]] [--write] ",
 		"local disable [--purge] ",
+		"local launch-token print a one-hour, single-use token that links a session you start",
 	} {
 		if !strings.Contains(help, want) {
 			t.Errorf("the help lacks %q", want)
 		}
 	}
+	if strings.Contains(help, "always refused today") {
+		t.Error("the help still says parent is refused today")
+	}
 	if strings.Contains(help, "local refresh") { // only the hub runs it
 		t.Error("the help names refresh")
+	}
+	errs.Reset()
+	if code := RunContext(context.Background(), []string{"local"}, strings.NewReader(""), &out, &errs, func(string) string { return "" }); code != 1 ||
+		!strings.Contains(errs.String(), "|launch-token|") {
+		t.Errorf("vecnet local alone: exit %d, %s", code, errs.String())
 	}
 }
 
@@ -1050,5 +1060,114 @@ func TestCleanText(t *testing.T) {
 func TestTrustText(t *testing.T) {
 	if localapi.TextTrust != hookTrust {
 		t.Errorf("%q\n%q", localapi.TextTrust, hookTrust)
+	}
+}
+
+func TestLaunchTokenCommand(t *testing.T) {
+	validToken := "vn_launch_" + strings.Repeat("A", 43)
+	resp := localapi.LaunchToken{API: 1, Token: validToken, ExpiresAt: "2026-12-24T11:00:00.000Z"}
+
+	// 200 with valid token T: stdout is exactly T + "\n", stderr empty.
+	// Also verify the request uses POST, CallerShell, and body {}.
+	var gotMethod, gotPath, gotCaller, gotBody string
+	p := standIn(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotMethod, gotPath, gotCaller, gotBody = r.Method, r.URL.Path, r.Header.Get(localapi.HeaderCaller), string(body)
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	if out := localRun(t, p, "", 0, "launch-token"); out != validToken+"\n" {
+		t.Errorf("plain stdout: %q, want %q", out, validToken+"\n")
+	}
+	if gotMethod != http.MethodPost || gotPath != "/v1/local/launch-token" || gotCaller != string(localapi.CallerShell) || gotBody != "{}" {
+		t.Errorf("request: %s %s caller=%q body=%q", gotMethod, gotPath, gotCaller, gotBody)
+	}
+
+	// 200 with --json: stdout is the response body (+ newline), stderr empty.
+	out := localRun(t, p, "", 0, "launch-token", "--json")
+	if want, _ := json.Marshal(resp); out != string(want)+"\n" {
+		t.Errorf("--json stdout: %q, want %q", out, string(want)+"\n")
+	}
+
+	// 200 with malformed tokens: exit 2, stdout empty, stderr non-empty, both plain and --json.
+	for _, bad := range []string{
+		"",
+		"not-a-token",
+		"vn_launch_short",
+		"vn_launch_" + strings.Repeat("A", 44),
+		"vn_launch_" + strings.Repeat("A", 42) + "!",
+		validToken + "\n",
+	} {
+		badHub := standIn(t, &localRequests{answers: map[string]any{
+			"/v1/local/launch-token": localapi.LaunchToken{API: 1, Token: bad, ExpiresAt: "2026-12-24T11:00:00.000Z"},
+		}})
+		for _, args := range [][]string{{"launch-token"}, {"launch-token", "--json"}} {
+			stderr := localRun(t, badHub, "", 2, args...)
+			if stderr != "vecnet: "+localapi.TextHubFailed+"\n" {
+				t.Errorf("%q with bad token %q: stderr %q", args, bad, stderr)
+			}
+		}
+	}
+
+	// 200 with non-JSON or empty body: exit 2, stdout empty, stderr non-empty.
+	for _, rawBody := range []string{"", "not json", "{}"} {
+		badRaw := standIn(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, rawBody)
+		}))
+		for _, args := range [][]string{{"launch-token"}, {"launch-token", "--json"}} {
+			if stderr := localRun(t, badRaw, "", 2, args...); stderr == "" {
+				t.Errorf("%q with body %q: empty stderr", args, rawBody)
+			}
+		}
+	}
+
+	// 403 not_a_session: exit 2, stdout empty, stderr contains TextNotASession.
+	notASession := standIn(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"error":{"code":"not_a_session","message":"`+localapi.TextNotASession+`","details":{}}}`)
+	}))
+	if stderr := localRun(t, notASession, "", 2, "launch-token"); !strings.Contains(stderr, localapi.TextNotASession) {
+		t.Errorf("403 not_a_session stderr: %q", stderr)
+	}
+
+	// 404 not_found (a Stage 1 hub): exit 2, stdout empty, stderr non-empty.
+	stage1 := standIn(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"no such endpoint","details":{}}}`)
+	}))
+	if stderr := localRun(t, stage1, "", 2, "launch-token"); stderr == "" {
+		t.Errorf("404 not_found: empty stderr")
+	}
+
+	// No socket: exit 2, stdout empty, stderr contains "the local hub is not running".
+	noSock := localHome(t)
+	if stderr := localRun(t, noSock, "", 2, "launch-token"); !strings.Contains(stderr, "the local hub is not running") {
+		t.Errorf("no socket stderr: %q", stderr)
+	}
+
+	// Extra argument x: exit 1, stdout empty, stderr non-empty, no request made.
+	hub := &localRequests{answers: map[string]any{"/v1/local/launch-token": resp}}
+	p = standIn(t, hub)
+	for _, args := range [][]string{{"launch-token", "x"}, {"launch-token", "--net", "p"}, {"launch-token", "--as", "x"}} {
+		if stderr := localRun(t, p, "", 1, args...); stderr == "" {
+			t.Errorf("%q: empty stderr", args)
+		}
+	}
+	if paths, _ := hub.take(); len(paths) != 0 {
+		t.Errorf("usage error made requests: %q", paths)
+	}
+
+	// End-to-end against a real local hub: session gets a valid token, terminal is refused.
+	e, local := localPair(t)
+	tok := strings.TrimSuffix(local(t, 0, "launch-token"), "\n")
+	if !localapi.ValidLaunchToken(tok) {
+		t.Errorf("end-to-end token %q is not valid", tok)
+	}
+	e.Self(1)
+	if stderr := local(t, 2, "launch-token"); stderr != "vecnet: "+localapi.TextNotASession+"\n" {
+		t.Errorf("terminal end-to-end stderr: %q", stderr)
 	}
 }

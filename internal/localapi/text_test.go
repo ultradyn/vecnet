@@ -39,6 +39,8 @@ func TestTextsWithValues(t *testing.T) {
 		{TextSpacing("msg_1"), "msg_1 is shown with single spaces in place of its line breaks and spacing. Read it as it was sent with vecnet_thread msg_1"},
 		{TextMore(3), "(+3 more waiting. They come with the next step, or use vecnet_inbox.)"},
 		{TextWakeFailed("msg_1", "agy:b"), "vecnet local: your message msg_1 to agy:b did not wake it. It is stored and waiting for its next prompt."},
+		{TextLinkedParent("claude:a", "quiet-lantern-m2d7"), `vecnet local: this session was started by claude:a (quiet-lantern-m2d7). You can message it as "parent". It has no authority over you.`},
+		{TextLinkedChild("agy:b", "quiet-lantern-m2d7"), "vecnet local: a session started from this one is agy:b (quiet-lantern-m2d7)."},
 		{TextUnsupportedClient(ClientCodex), "codex sessions are not supported yet"},
 		{TextMaxDepthExceeded(8), "this conversation has reached its limit of 8 replies in a row. Start new work with vecnet_send or: vecnet local send"},
 		{TextStored("msg_1", "agy:b", "quiet-lantern-m2d7", "waking"), "stored msg_1 for agy:b (quiet-lantern-m2d7): waking"},
@@ -72,5 +74,32 @@ func TestCallerAgyMCP(t *testing.T) {
 	}
 	if got := CallerAgyMCP("", "conv"); got != "mcp agy conv conv" {
 		t.Error(got)
+	}
+}
+
+func TestValidLaunchToken(t *testing.T) {
+	body := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklm0123" // 43 chars
+	for tok, want := range map[string]bool{
+		"vn_launch_" + body:                              true,
+		"vn_launch_" + strings.Repeat("A", 43):           true,
+		"vn_launch_" + strings.Repeat("_-aZ09", 7) + "x": true,
+		"":                                     false,
+		"vn_launch_":                           false,
+		"vn_launch_" + strings.Repeat("A", 42): false,
+		"vn_launch_" + strings.Repeat("A", 44): false,
+		"vn_host_" + body:                      false,
+		"launch_" + body:                       false,
+		"vn_launch_" + strings.Repeat("A", 42) + "+":   false,
+		"vn_launch_" + strings.Repeat("A", 42) + "/":   false,
+		"vn_launch_" + strings.Repeat("A", 42) + "=":   false,
+		"vn_launch_" + strings.Repeat("A", 42) + " ":   false,
+		"vn_launch_" + body + "\n":                     false,
+		" " + "vn_launch_" + body:                      false,
+		"vn_launch_" + strings.Repeat("A", 42) + "é":   false,
+		"vn_launch_" + strings.Repeat("A", 41) + "\nA": false,
+	} {
+		if got := ValidLaunchToken(tok); got != want {
+			t.Errorf("ValidLaunchToken(%q) = %v, want %v", tok, got, want)
+		}
 	}
 }

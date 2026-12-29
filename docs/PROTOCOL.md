@@ -2259,6 +2259,7 @@ Errors have the envelope of the main hub: `{"error": {"code", "message", "detail
 | 403 `opted_out` | with a caller, also `/sessions` and `/log` | the session runs with `VECNET_LOCAL=0` |
 | 403 `unsupported_client` | caller `shell` | the nearest client is Codex or pi |
 | 403 `not_main_session` | `/inbox`, `/wait` | a teammate, or a subagent of `agy` |
+| 403 `not_a_session` | `/launch-token` | a plain terminal; only a client session may ask |
 | 403 `not_your_peer` | `/shown` | a delivery belongs to another session; nothing is recorded |
 | 404 `not_found` | `/reply`, `/thread`; any other path | the session has no such message or thread |
 | 404 `unknown_address`, `no_parent` | `/send`; the first also `/reply` | no session has that id; there is no linked parent |
@@ -2288,20 +2289,20 @@ Errors have the envelope of the main hub: `{"error": {"code", "message", "detail
 | `client_dir` | Claude Code's configuration directory; blank means `~/.claude` |
 | `cwd`, `title`, `model`, `tmux_pane` | what the hook knows about the session, else blank |
 | `continuation`, `termination` | `agy` at `stop`: whether a hook continued this turn, and why it ended |
-| `launch_token` | reserved; blank |
+| `launch_token` | `$VECNET_LAUNCH` when it matches `^vn_launch_[A-Za-z0-9_-]{43}$`, else blank; single-use, valid for one hour (§22.8) |
 | `background` | Claude Code at `stop`: whether an agent or a teammate of the session still works |
 | `teammate` | Claude Code at `stop`: whether a teammate is among them |
 | `retry` | `/waiter` only, see §22.5 |
 
-A client sends nothing for a hook run of a subagent. Claude Code's sessions register at `session-start` and `prompt`, `agy`'s at any event of the conversation that is open.
+A client sends nothing for a hook run of a subagent. Claude Code's sessions register at `session-start` and `prompt`, `agy`'s at any event of the conversation that is open. Eligible events also try to link the session (§22.8).
 
 The answer is `{api, registered, peer, address, name, lease, messages, more, notices, ask_wait}`. `registered: false` means: show nothing.
 
 - `messages` has at most 8 waiting messages, oldest first, and `more` counts the rest. It is empty at `session-start`, and at `stop` except when a turn of `agy` ends normally (`termination` is `NO_TOOL_CALL`). A message that one `stop` got does not come at another one before the next `prompt`.
 - A message is `{message_id, thread_id, delivery_id, in_reply_to, from, from_name, to, hold, sent_at, text, truncated, status}`. `status` is about its recipient: `waiting`, `cut` (only its start was shown) or `shown`. Here `text` can be the start of a longer one, and `truncated` is then true.
-- `notices` has at most 5 lines from the hub itself, each `{id, text}`: which messages of this session did not wake their recipient, and which ones came with a prompt of Claude Code that may have been cancelled, so that the session may not have seen them although they are `shown`.
+- `notices` has at most 5 lines from the hub itself, each `{id, text}`. It is empty at `session-start`, and at `stop` unless there are messages too, so a notice never continues a turn by itself. The kinds are `wake_failed` (a message of this session did not wake its recipient), `linked_parent` (to a newly linked child, naming its parent's current address and name, that it can message it as `parent`, and that the parent has no authority over it), `linked_child` (to the parent, naming the child's current address and name, without waking the parent), and an unstored notice (`id` 0) naming messages that came with a Claude Code prompt that may have been cancelled so the session may not have seen them although they are `shown`. Stored notices are returned oldest first across all kinds (after an unstored cancelled-prompt notice, if any). In a hook run's output budget, messages get their room first, then up to 5 notices. A `wake_failed` notice whose message is no longer waiting, and a link notice about a session that has been deleted or opted out, are not shown.
 - `lease` is blank when there is nothing to show. For 2 s, or until `/shown`, no other hook run of the session gets anything, so nothing is shown twice.
-- `ask_wait` is true at the normal end of a turn of an interactive `agy` when no hook has continued this turn (`continuation`), the session has exchanged messages, no wait is parked for it and its MCP server runs: the hook then asks the agent to call `vecnet_wait`. It is false in the first 60 s of the hub, and after three requests in a row that no wait has followed, until one is parked or the session starts again.
+- `ask_wait` is true at the normal end of a turn of an interactive `agy` when no hook has continued this turn (`continuation`), the session has a link in either direction or has exchanged messages, no wait is parked for it and its MCP server runs: the hook then asks the agent to call `vecnet_wait`. It is false in the first 60 s of the hub, and after three requests in a row that no wait has followed, until one is parked or the session starts again.
 
 The hook MUST show message text only as untrusted data (§14).
 
@@ -2311,7 +2312,7 @@ The hook MUST show message text only as untrusted data (§14).
 
 ### 22.5 Waits
 
-**`POST /v1/local/waiter`** has the body of `/hook`, from Claude Code only. It registers the session like `/hook` and then holds the request until a message is to wake it. **`POST /v1/local/wait`** `{}` does the same for the `agy` conversation of its caller, `mcp agy …`; any other caller gets 422 `invalid_value`. The answer is `{api, result, retry_ms}`:
+**`POST /v1/local/waiter`** has the body of `/hook`, from Claude Code only (including `launch_token` on its first attempt). It registers the session like `/hook` and then holds the request until a message is to wake it. **`POST /v1/local/wait`** `{}` does the same for the `agy` conversation of its caller, `mcp agy …`; any other caller gets 422 `invalid_value`. The answer is `{api, result, retry_ms}`:
 
 | `result` | Meaning |
 |---|---|
@@ -2321,7 +2322,7 @@ The hook MUST show message text only as untrusted data (§14).
 
 The hub answers `wake` when a message with priority `wake` waits, the client's own files say that the session is idle, and its last prompt is at least 2 s old. Each message causes at most one wake, and none if it has been shown before. If the client's process makes no request within 10 s of a wake and is not working, the hub leaves a notice for the senders (60 s when a teammate or an agent in the background puts its state in doubt).
 
-When the connection breaks, a client asks again, with pauses from 1 to 30 s. A waiter that asks again MUST send `event: "stop"`, a blank `source` and `retry: true`: its first event is old by then, and must not take the session back to an earlier id or count as activity.
+When the connection breaks, a client asks again, with pauses from 1 to 30 s. A waiter that asks again MUST send `event: "stop"`, a blank `source`, a blank `launch_token` and `retry: true`: its first event is old by then, and must not take the session back to an earlier id, spend a token, or count as activity.
 
 ### 22.6 Messages
 
@@ -2337,13 +2338,13 @@ The answer to both is `{api, message_id, thread_id, to, to_name, stored, next}`.
 
 ### 22.7 Sessions and status
 
-**`GET /v1/local/whoami`** answers `{api, address, name, client, parent, wake}`. `parent` is the address of the linked session or null. It is always null so far: only a teammate has a link, and here it is answered as its lead. `wake` is true while a wait is parked for the session.
+**`GET /v1/local/whoami`** answers `{api, address, name, client, parent, wake}`. `parent` is the current address of the linked parent session, or null when the session has none or its parent is deleted or opted out. A teammate is answered as its lead. `wake` is true while a wait is parked for the session.
 
 **`GET /v1/local/sessions?all=1`** answers `{api, you, sessions}`. `you` is the caller's address, null when it has none. Running sessions come first, then the last active. Without `all=1`, those that stopped over 7 days ago are left out. `terminal` is never listed. Each session is `{address, client, id, name, unnamed, title, state, wake, headless, addressable, ambiguous, cwd, model, version, pid, tmux_pane, parent, last_active_at, ended_at}`:
 
 - `state` is `working`, `idle`, `waiting` (for its user), `not_running`, or blank when the hub cannot tell.
 - `unnamed` is true for a `name` that the hub made up, which is every name so far.
-- `addressable` is false for a teammate, and `parent` is then its lead; for all others it is null so far. `ambiguous` is true when another session has the same address, such as a second window on one conversation.
+- `addressable` is false for a teammate, whose `parent` is its lead. For any other session, `parent` is the current address of its linked parent, or null when unlinked, deleted or opted out. `ambiguous` is true when another session has the same address, such as a second window on one conversation.
 - `ended_at` is null while the session runs. `last_active_at` can be about 11 minutes too old after a restart of the hub.
 
 **`GET /v1/local/status`** answers `{api, version, started_at, sessions, formats, updates, web, config_error, storage_error}`.
@@ -2353,3 +2354,23 @@ The answer to both is `{api, message_id, thread_id, to, to_name, stored, next}`.
 - `updates` is `{auto, state, latest, checked_at, reason, failed_version, failed_reason}`, with the `state` `off`, `current`, `installing`, `failed` or `unavailable`.
 - `web` is `{list, state, hub_url, host_id, last_report_at}` and reserved: `state` is always `off`.
 - `config_error` is why `local.toml` cannot be read, and `storage_error` the last write to the database that failed, until one succeeds.
+
+### 22.8 Session links
+
+**`POST /v1/local/launch-token`** `{}` issues a single-use launch token valid for one hour on the hub's clock. Any registered, non-hidden client session may call it (a Claude Code teammate or an `agy` subagent gets a token for its lead or root). The answer is `{api, token, expires_at}`, where `token` matches `^vn_launch_[A-Za-z0-9_-]{43}$`.
+
+Errors specific to the caller:
+
+- 403 `not_a_session` for a plain terminal (`terminal`).
+- 409 `hidden_conversation` for an `agy` conversation that is not open.
+- 409 `session_not_registered` for a client session that has not registered yet.
+- The other caller and body errors of §22.3 (`caller_unknown`, `opted_out`, `unsupported_client`, `invalid_body`) also apply.
+
+The hub stores only the token's hash (hex-encoded SHA-256, never the clear token), writes no audit row and never logs the token. Used or expired tokens are removed during periodic local pruning.
+
+A link records where a session came from and gives the parent no authority over the child. Two kinds of evidence create a link, tried in order:
+
+1. **Process ancestry**, tried only when a new ordinary session record is created: the hub walks up from the client's parent process through living parents to the nearest ancestor client with a live session (mapping a teammate ancestor to its lead). The walk stops at Claude Code's background daemon, at a Claude Code process whose arguments cannot be read, at a process with fewer PID namespaces than the child, or when either process's PID namespace depth cannot be read. The arguments of other clients are not read.
+2. **A launch token**, sent in `launch_token` of `/hook` or the first attempt of `/waiter`. A live token is spent by the first eligible event that presents it — even if ancestry already made the link, the session already has a link, or the caller is a teammate — so grandchildren or a second client cannot reuse it. On an existing unlinked ordinary session, a live token still creates the link. Invalid, expired or used tokens are ignored and do not prevent registration.
+
+Self-links and cycles are never created. Once a link is made, it never changes and stays when the parent ends or clears (and is not replaced if the parent is later deleted). The one exception is a teammate: resuming a teammate's conversation directly (without `--agent-id`) clears its teammate link and makes it an ordinary session.

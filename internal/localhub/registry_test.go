@@ -1611,15 +1611,15 @@ func TestRun(t *testing.T) {
 		}
 		old()
 		e.Kill(100)
-		time.Sleep(59 * time.Second)
+		time.Sleep(9 * time.Second)
 		synctest.Wait()
 		if ended() != 0 {
-			t.Error("the check ran before its minute was over")
+			t.Error("the scan ran before its 10 seconds were over")
 		}
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		if ended() != 1 || olds() != 1 {
-			t.Errorf("after a minute: %d ended and %d old rows, want 1 and 1", ended(), olds())
+			t.Errorf("after 10 seconds: %d ended and %d old rows, want 1 and 1", ended(), olds())
 		}
 		time.Sleep(time.Hour)
 		synctest.Wait()

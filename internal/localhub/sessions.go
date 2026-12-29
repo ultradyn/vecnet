@@ -9,6 +9,7 @@ import (
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/localapi"
+	"github.com/XertroV/vecnet/internal/localconfig"
 )
 
 // listedFor is how long a stopped session stays in the default list.
@@ -51,9 +52,13 @@ func (s *Service) Status(ctx context.Context) (localapi.Status, error) {
 		API: localapi.API, Version: s.o.Version, StartedAt: envelope.FormatTime(s.started),
 		Sessions: localapi.StatusSessions{Listed: len(list)},
 		Formats:  formats,
-		Web:      localapi.StatusWeb{State: "off"},
 	}
-	st.Updates, st.ConfigError = s.updateStatus()
+	c, cfgErr := localconfig.Load(s.o.Paths.Config)
+	if cfgErr != nil {
+		st.ConfigError = cfgErr.Error()
+	}
+	st.Updates = s.updateStatus(c)
+	st.Web = s.webStatus(c.WebList)
 	s.mu.Lock()
 	st.StorageError = s.failed
 	s.mu.Unlock()
@@ -95,13 +100,14 @@ func (s *Service) list(ctx context.Context, all bool) ([]localapi.Session, map[s
 	}
 	formats := map[string]string{localapi.ClientClaude: "", localapi.ClientAgy: ""}
 	states := make([]localapi.State, len(found))
+	updated := make([]time.Time, len(found))
 	addressOf := map[string]string{} // by peer
 	// By address, also for what the list leaves out: a session that stopped long
 	// ago can still be reached, so it still makes an address ambiguous.
 	running, known := map[string]int{}, map[string]int{}
 	for i, r := range found {
 		var format string
-		states[i], format = s.look(r)
+		states[i], format, updated[i] = s.look(r)
 		if format != "" && formats[r.client] != localapi.TextUnsupportedVersion {
 			formats[r.client] = format
 		}
@@ -114,18 +120,27 @@ func (s *Service) list(ctx context.Context, all bool) ([]localapi.Session, map[s
 	}
 
 	var list []localapi.Session
-	oldest := envelope.FormatTime(s.o.Hub.Now().Add(-listedFor))
+	now := s.o.Hub.Now()
+	oldest := envelope.FormatTime(now.Add(-listedFor))
 	for i, r := range found {
 		address := r.address()
 		if out[address] || !all && r.ended != "" && r.ended < oldest {
 			continue
+		}
+		lastActive := s.activity(r)
+		if !updated[i].IsZero() {
+			u := updated[i]
+			if u.After(now) {
+				u = now
+			}
+			lastActive = max(lastActive, envelope.FormatTime(u))
 		}
 		l := localapi.Session{
 			Address: address, Client: r.client, ID: r.sessionID, Name: r.name, Unnamed: true, // all names are generated
 			Title: r.title, State: states[i], Wake: s.hasRoute(r), Headless: r.headless, Addressable: r.role == roleSession,
 			Ambiguous: running[address] > 1 || running[address] == 0 && known[address] > 1,
 			Cwd:       r.cwd, Model: r.model, Version: r.version, PID: r.proc.PID, TmuxPane: r.tmuxPane,
-			LastActiveAt: s.activity(r), Peer: r.peer,
+			LastActiveAt: lastActive, Peer: r.peer,
 		}
 		if parent := addressOf[r.parent]; r.parent != "" && !out[parent] {
 			l.Parent, l.ParentPeer = &parent, r.parent

@@ -58,6 +58,7 @@ func NewLocal(d LocalDeps) http.Handler {
 	mux.HandleFunc("POST /v1/local/reply", l.caller(l.reply))
 	mux.HandleFunc("GET /v1/local/inbox", l.caller(l.inbox))
 	mux.HandleFunc("GET /v1/local/thread", l.caller(l.thread))
+	mux.HandleFunc("POST /v1/local/launch-token", l.caller(l.launchToken))
 	mux.HandleFunc("GET /v1/local/sessions", l.sessions)
 	mux.HandleFunc("GET /v1/local/status", l.status)
 	mux.HandleFunc("GET /v1/local/log", l.log)
@@ -323,6 +324,15 @@ func (l *local) thread(w http.ResponseWriter, r *http.Request, c localhub.Caller
 	q := r.URL.Query()
 	page, err := l.Local.Thread(r.Context(), c, q.Get("id"), q.Get("after"))
 	localAnswer(w, r, page, err)
+}
+
+func (l *local) launchToken(w http.ResponseWriter, r *http.Request, c localhub.Caller) {
+	if err := readLocal(w, r, new(struct{})); err != nil {
+		localFailed(w, r, err)
+		return
+	}
+	tok, err := l.Local.LaunchToken(r.Context(), c)
+	localAnswer(w, r, tok, err)
 }
 
 // optedOut reports whether err, that of resolve, says that the caller takes no part.

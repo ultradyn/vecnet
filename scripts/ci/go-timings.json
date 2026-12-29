@@ -1736,11 +1736,11 @@
         "TestIsolateGitEnvKeepsTheCheckoutHidden": 0.01,
         "TestLateFirstUsePinKeepsMove": 0.01,
         "TestLauncherAutomaticRepairDoesNotAddUpSilence": 1.64,
-        "TestLauncherAutomaticRepairDoesNotWaitForever": 4.54,
+        "TestLauncherAutomaticRepairDoesNotWaitForever": 12.72,
         "TestLauncherAutomaticRepairIgnoresTimesToCome": 3.22,
         "TestLauncherAutomaticRepairKeepsANewerUnfinishedUpgrade": 0.34,
         "TestLauncherAutomaticRepairKeepsANewerUnrecordedGeneration": 0.79,
-        "TestLauncherAutomaticRepairLetsALauncherSpeak": 5.13,
+        "TestLauncherAutomaticRepairLetsALauncherSpeak": 13.58,
         "TestLauncherAutomaticRepairOfAStoppedLauncherAsksNothing": 1.39,
         "TestLauncherAutomaticRepairWaitsForALateSession": 0.88,
         "TestLauncherAutomaticRepairWaitsForSessions": 6.79,
@@ -2116,7 +2116,9 @@
         "TestUnknownKindErrorsNameAllowedValues": 0.37,
         "TestWaiterOfAnotherVersion": 0.29,
         "TestInstallAdviceOfAPrerelease": 0.01,
-        "TestLocalProjectIdentityIsWhatGitSays": 0.2
+        "TestLocalProjectIdentityIsWhatGitSays": 0.2,
+        "TestLauncherFixtureRemovalWaitsForABusyFile": 2.62,
+        "TestSlowGitDiscoveryAsksForAnotherTry": 0.01
       },
       "github.com/XertroV/vecnet/internal/httpapi": {
         "TestDrainInterruptsBackpressuredSend": 1,
@@ -4579,7 +4581,7 @@
         "TestWaitsOfOnePeer": 0.17,
         "TestSubagentWait": 0.06,
         "TestDeadWait": 0.07,
-        "TestAutoSwitchIsReadLive": 1.56,
+        "TestAutoSwitchIsReadLive": 6.19,
         "TestRepairAfterUpdate": 0.67,
         "TestRepairEndsWithTheHub": 0.16,
         "TestStatusSaysRolledBack": 6.02,
@@ -4692,7 +4694,20 @@
         "TestUnsureNoticeThatCameWithATool": 0.04,
         "TestUnsureNoticeWaitsForRoom": 0.06,
         "TestWaiterOfAPromptThatIsTakenBack": 0.05,
-        "TestWakeBesideABackgroundAgent": 0.21
+        "TestWakeBesideABackgroundAgent": 0.21,
+        "TestDoubtHasLimits": 0.02,
+        "TestLateStopChangesNothingOfTheNextSession": 0.14,
+        "TestLeadThatLeavesWhileItsTeammateStarts": 0.25,
+        "TestPromptsBelongToTheirSession": 0.44,
+        "TestSessionWithTheArgumentOfATeammate": 0.18,
+        "TestStayEndsWhenItsSessionOptsOut": 0.04,
+        "TestStayEndsWhenTheHookCame": 0.06,
+        "TestStayGoesOnWhenItsProcessIsBack": 0.09,
+        "TestStays": 0.03,
+        "TestTeammateOfAnotherBoot": 0.01,
+        "TestTeammateThatHasEndedIsForgotten": 0.18,
+        "TestTeammateWhoseArgumentsCannotBeRead": 0.28,
+        "TestWhoIsInDoubtBecauseOfATeammate": 4.42
       },
       "github.com/XertroV/vecnet/internal/localconfig": {
         "TestLocalConfig": 0.01,
@@ -4718,7 +4733,8 @@
         "TestReadsAreLimited": 0.01,
         "TestReadsNeverBlock": 0.01,
         "TestStdoutIsTerminal": 0.01,
-        "TestWaitExit": 0.21
+        "TestWaitExit": 0.21,
+        "TestNow": 0.01
       },
       "github.com/XertroV/vecnet/internal/agystate": {
         "TestAgyStateRead": 1.08,
@@ -7079,7 +7095,7 @@
         "TestWindowsUpgradeRemovesTheStartOfTheOldRelease": 0.87,
         "TestWindowsUpgradesKeepTwoReleases": 0.51,
         "TestWindowsDeliveryStartWhileItsFileIsOpen": 2.93,
-        "TestWindowsHostEndsWithDeliveryThatDoesNotStart": 2.07,
+        "TestWindowsHostEndsWithDeliveryThatDoesNotStart": 9.23,
         "TestWindowsHostStartsEndedDeliveryAgain": 9.97,
         "TestWindowsNodeEnded": 0.16,
         "TestWindowsRepairLeavesAStartingTaskAlone": 0.97,
@@ -11298,6 +11314,92 @@
               "id": 161820445129,
               "name": "test-go-windows-x64 (3)",
               "sha256": "9a47ae276a076c3cf0cb29d24f8d4d0044a1f024051f75af23be6271fb1894db"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rule": "roots without a hint take the maximum complete PASS time of this run; a hint is raised to it when that is more than twice the hint and 2 s; hints of launcher tests that no longer exist are dropped; no other field changed",
+      "linux": {
+        "added": 16,
+        "raised": 3
+      },
+      "windows": {
+        "added": 0,
+        "raised": 1
+      },
+      "dropped": [],
+      "sources": [
+        {
+          "sha": "c1f06b8a5af9f39facd46f21c818f30add203fb2",
+          "run": 52442554903,
+          "attempt": 1,
+          "logs": [
+            {
+              "id": 162229257131,
+              "name": "test-go-linux (0)",
+              "sha256": "e26847b7a55aac81dbcc37826a67b828d31fbb364d6d305b85fd26fd8482de14"
+            },
+            {
+              "id": 162229257178,
+              "name": "test-go-linux (1)",
+              "sha256": "5d39f82ddc7b8d2fb3d85fd36977e694300b9a6983a7ee7530e4c2ecaeae4659"
+            },
+            {
+              "id": 162229257204,
+              "name": "test-go-linux (2)",
+              "sha256": "86de66de763785e92591e5a93579d9cda927d2d6013d2c69db4cb5a59b1ae507"
+            },
+            {
+              "id": 162229257207,
+              "name": "test-go-linux (3)",
+              "sha256": "721d2429338b0b98531e690135a72c3cd8f21ee7cc650e068e28fce433552842"
+            },
+            {
+              "id": 162229257156,
+              "name": "test-go-linux (4)",
+              "sha256": "810e6a68e094a8c67e628adc02c896b35bd6b90169e2b8adab529779f3811758"
+            },
+            {
+              "id": 162229227457,
+              "name": "test-go-windows-arm (0)",
+              "sha256": "4af8440d6c9c6061732e10948fe88d40d2a028aa8f36d1b5ee6d17f3a72bfc52"
+            },
+            {
+              "id": 162229227455,
+              "name": "test-go-windows-arm (1)",
+              "sha256": "11c09dce2b179c7d174994f05d8e17fc75b430ead7ddeed21dbece1d9bc997cd"
+            },
+            {
+              "id": 162229227477,
+              "name": "test-go-windows-arm (2)",
+              "sha256": "af2ca7f6333a2679e023203ccfe35af6ff959c787eb86ce012e4e490a101ce18"
+            },
+            {
+              "id": 162229227421,
+              "name": "test-go-windows-arm (3)",
+              "sha256": "9b7d73e5b9249b6478403cf28c7c278b46fd6ffbe4f28899f30014858532ea1a"
+            },
+            {
+              "id": 162229211016,
+              "name": "test-go-windows-x64 (0)",
+              "sha256": "3f0b398ece42f67143dad52e3120cf36e08c55870b1cf6892a85065037db8905"
+            },
+            {
+              "id": 162229210971,
+              "name": "test-go-windows-x64 (1)",
+              "sha256": "785429cf6c9e4515e031a5d2904d66e5d0af9c1e24766acc8904fa5a0d9af203"
+            },
+            {
+              "id": 162229211017,
+              "name": "test-go-windows-x64 (2)",
+              "sha256": "1658460e99fa6be7a6de7ed625cc2481d96d8606379b835ccb97ef5d2591f040"
+            },
+            {
+              "id": 162229210989,
+              "name": "test-go-windows-x64 (3)",
+              "sha256": "dc200fcc1ecc882cedaa329e9089f24c2791b87dc460ea1d5e4952ae6654eebf"
             }
           ]
         }

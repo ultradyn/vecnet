@@ -149,18 +149,20 @@ messaging:
   guide [--net P]                                    the agent manual, filled in for profile P; needs no config
 
 between the AI sessions of this machine (Linux; through vecnet-hub --local, without --net and --as):
-  local enable [--claude-config-dir DIR]… [--auto-update] [--write]
+  local enable [--claude-config-dir DIR]… [--auto-update] [--web [--hub URL --token -]] [--write]
        installs the local hub as a systemd user service, and the hooks and the MCP server
        in Claude Code and agy; a preview without --write; run it again after an upgrade.
        --claude-config-dir names a directory that some sessions have in CLAUDE_CONFIG_DIR;
-       --auto-update lets the hub install new releases from npm by itself
+       --auto-update lets the hub install new releases from npm by itself;
+       --web lists this machine's sessions in a main hub's web UI (with --hub URL --token -
+       to redeem a host invite from stdin)
   local disable [--purge]             removes all that again and keeps the messages; --purge
        deletes them too
   local sessions [--all]              address, state and directory of each; --all adds those
        that stopped over 7 days ago
   local send <address> "text" [--hold]          starts a thread; text "-" reads stdin
        an address is claude:<id>, agy:<id>, an id alone, its first 8 or more characters,
-       terminal, or parent (always refused today: no session has a linked parent yet);
+       terminal, or parent (the session that started this one);
        wakes an idle session if it can, unless --hold is given; put -- before a text
        that begins with -- or is -h, after all flags
   local reply <message_id> "text" [--hold]      answers a message in its thread; text "-" reads stdin
@@ -169,6 +171,7 @@ between the AI sessions of this machine (Linux; through vecnet-hub --local, with
   local whoami                        the session that this shell belongs to, or terminal
   local log [--limit N]               the last messages of all sessions (50, at most 500)
   local status                        the local hub itself
+  local launch-token                  print a one-hour, single-use token that links a session you start
   local mcp --client claude|agy       stdio MCP server for these messages, started by the client
 
 admin (operator credential):

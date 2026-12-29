@@ -111,3 +111,44 @@ func TestLaunchUnknown(t *testing.T) {
 		t.Error("no error for a process without arguments")
 	}
 }
+
+func TestClaudeProcessNames(t *testing.T) {
+	const exe = "/x/claude/versions/2.1.357"
+	for _, c := range []struct {
+		name, comm, exe string
+		argv            []string
+		client          string
+		daemon          bool
+	}{
+		{"installed name", "claude", exe, []string{"claude"}, "claude", false},
+		{"teammate pane", "2.1.357", exe, []string{exe, "--agent-id", "a@t"}, "claude", false},
+		{"updated while running", "2.1.357", exe + " (deleted)", []string{exe}, "claude", false},
+		{"bundled ugrep", "2.1.357", exe, []string{"ugrep", "-G", "x"}, "", false},
+		{"other program", "2.1.357", "/opt/tool/2.1.357", []string{"2.1.357"}, "", false},
+		{"daemon on demand", "2.1.357", exe, []string{exe, "daemon", "run"}, "claude", true},
+		{"daemon as a service", "claude", exe, []string{"claude", "daemon", "--json-path", "/d.json"}, "claude", true},
+		{"terminal host", "2.1.357", exe, []string{"claude bg-pty-host", "--bg-pty-host", "/s", "80", "24", "--", exe}, "claude", true},
+		{"background session", "2.1.357", exe, []string{"claude bg-spare", "--bg-spare", "/s"}, "claude", false},
+		{"background session with id", "2.1.318", "/x/claude/versions/2.1.318", []string{"/x/claude/versions/2.1.318", "--session-id", "s", "hello"}, "claude", false},
+		{"prompt that says daemon", "claude", exe, []string{"claude", "-p", "daemon"}, "claude", false},
+		{"flag before daemon", "claude", exe, []string{"claude", "--model", "m", "daemon"}, "claude", false},
+		{"double dash before daemon", "claude", exe, []string{"claude", "--", "daemon"}, "claude", false},
+		{"prompt that says bg-pty-host", "claude", exe, []string{"claude", "-p", "--bg-pty-host"}, "claude", false},
+		{"agy daemon", "agy", "/x/agy", []string{"agy", "daemon", "run"}, "agy", false},
+		{"codex daemon", "codex", "/x/codex", []string{"codex", "daemon", "run"}, "codex", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tree := fakeProc(t, 100, 1, c.comm, c.exe, c.argv)
+			if got := tree.Client(100); got != c.client {
+				t.Fatalf("Client = %q, want %q", got, c.client)
+			}
+			if c.client == "" {
+				return
+			}
+			l, err := tree.Launch(100, c.client)
+			if err != nil || l.Daemon != c.daemon {
+				t.Fatalf("Daemon = %v, %v, want %v", l.Daemon, err, c.daemon)
+			}
+		})
+	}
+}

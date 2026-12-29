@@ -15,6 +15,7 @@ test('native source archive restores committed fixture bytes and sparse ancestor
   const files={
     'go.mod':'module fixture\n', 'internal/cli/source_test.go':'package cli\n', 'internal/cli/testdata/input.txt':'first\nsecond\n',
     'docs/PROTOCOL.md':'ancestor file\n', 'docs/protocol/schema.json':'{}\n',
+    'docs/connectors/local.md':'# Local\n',
     'scripts/root-helper.py':'print(1)\n', 'scripts/ci/guard.mjs':'export default 1;\n',
     'connectors/launcher/test/fixture.ts':'export {};\n',
     'docs/design/large.png':'not in the native sparse checkout',
@@ -61,6 +62,7 @@ test('package source includes the release manifest and runtime comparison inputs
     'scripts/shared.mjs':'ancestor\n', 'internal/cli/fixture.txt':'go fixture\n',
     'futurecoverage/new_test.go':'package futurecoverage\n',
     'docs/protocol/schema.json':'{}\n',
+    'docs/connectors/local.md':'# Local\n',
   };
   for(const [name,bytes] of Object.entries(files)){
     await mkdir(path.dirname(path.join(root,name)),{recursive:true});
@@ -76,7 +78,7 @@ test('package source includes the release manifest and runtime comparison inputs
   for(const [name,bytes] of Object.entries(files).filter(([name])=>!name.startsWith('internal/')&&!name.startsWith('docs/')&&!name.startsWith('futurecoverage/'))){
     assert.equal(await readFile(path.join(destination,name),'utf8'),bytes,name);
   }
-  for(const name of ['.git','internal/cli/fixture.txt','futurecoverage/new_test.go','docs/protocol/schema.json'])await assert.rejects(access(path.join(destination,name)));
+  for(const name of ['.git','internal/cli/fixture.txt','futurecoverage/new_test.go','docs/protocol/schema.json','docs/connectors/local.md'])await assert.rejects(access(path.join(destination,name)));
   await assert.rejects(stageSource(root,path.join(temp,'invalid'),'typo'),/scope/);
 });
 
