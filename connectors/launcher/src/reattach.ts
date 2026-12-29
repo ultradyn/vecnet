@@ -2,14 +2,15 @@ import { OWNED_LAUNCH_REFUSAL, SessionKept, SessionRefused } from './backend.ts'
 import type { OwnedLaunchRefusal, SessionHandle } from './backend.ts';
 import type { JobRow } from './ledger.ts';
 import type { LaunchDeps } from './launch.ts';
-import { hasCancelFor, storedEnd } from './session.ts';
+import { hasCancelFor, ledgerFailure, storedEnd } from './session.ts';
 import { clearPending, launchMissed, markPending, pendingDue, recordRunning, recoverFailedLaunch, reportUnattached, settleLateHandle, startLaunch } from './launch.ts';
 
 export type ReattachOutcome =
   | { job: JobRow; outcome: 'live' | 'parked' | 'adopted'; handle: SessionHandle }
   | { job: JobRow; outcome: 'launch_started'; result: Awaited<ReturnType<typeof startLaunch>> }
   | { job: JobRow; outcome: 'lost' }
-  /** Refused: the backend has the session, but not with the permissions of the job. Kept: it answers that it will not give the session back. */
+  /** Refused: the backend has the session, but not with the permissions of the job. Kept: it answers that it will not give the session back,
+   * or its sessions end with the launcher. */
   | { job: JobRow; outcome: 'unreachable'; refused?: string; kept?: true };
 
 // Task 17 owns the event pump and its exactly-once posting transaction. Supply
@@ -122,7 +123,10 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
       const outcome = await recoverFailedLaunch(current,backend,deps,false);
       return {job:deps.ledger.job(job.jobId)!,outcome};
     }
-    return {...unreachable(current,deps),...(wait ? {} : error instanceof SessionRefused ? {refused:error.message} : error instanceof SessionKept ? {kept:true as const} : {})};
+    // A session that ends with its launcher never comes back, so an end that is stored goes on. Its agent may still run: the mark stays.
+    // A ledger that fails says nothing about that: this process can have the session itself.
+    const never = error instanceof SessionKept || deps.resumes?.(job.backend) === false && !ledgerFailure(error);
+    return {...unreachable(current,deps),...(wait ? {} : error instanceof SessionRefused ? {refused:error.message} : never ? {kept:true as const} : {})};
   }
 }
 /** The job with the nearest deadline has the least time to wait for the others. */

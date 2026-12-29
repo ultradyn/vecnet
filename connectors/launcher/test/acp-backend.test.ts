@@ -684,7 +684,7 @@ async function endsFirst(t: TestContext, scenario?: string, speed = 0) {
   await h.restart({ backends: new Map([['acp', b]]) });
   // Another process has no session, and only what the first one stored.
   const next = async () => h.restart({ backends: new Map([['acp', await plugin.create(f.config, f.ctx)]]) });
-  return { h, settles, answers, next, job: await launched(h, { backend: 'acp', preset: 'fake' }) };
+  return { f, h, settles, answers, next, job: await launched(h, { backend: 'acp', preset: 'fake' }) };
 }
 test('ACP: the result of a turn that ends by itself directly behind a settle is posted', async t => {
   const { h, settles, job } = await endsFirst(t), d = message(job.thread, REQUESTER, 'settle'); d.message.metadata = { 'launch.control': 'settle' };
@@ -714,6 +714,28 @@ for (const by of ['a settle, behind which the turn writes on', 'its deadline'] a
     assert.deepEqual([end.state, output.ended, output.turns, [...texts.values()]], ['succeeded', late ? 'deadline' : 'settled', 1, ['Hi 🌊 there']]);
     await until(() => h.receipts().some(r => r.state === 'processed'), 'the receipt of the launch'); assert.ok(!h.receipts().some(r => r.state === 'failed'));
   });
+for (const by of ['a settle', 'its deadline', 'a settle, then a cancel that is stored'] as const)
+  test(`ACP: ${by} ends a job, its turn ends by itself, and the launcher is killed before it tries again: the next one records that end`, async t => {
+    const { f, h, settles, answers, next, job } = await endsFirst(t), d = message(job.thread, REQUESTER, 'settle'), row = () => h.inspect(l => l.job(job.jobId)!); d.message.metadata = { 'launch.control': 'settle' };
+    if (by === 'its deadline') h.clock.advance(row().deadlineAt - h.clock.now() - 6 * 60_000); else void h.push('delivery', d).catch(() => {});
+    await until(() => { if (by === 'its deadline' && !answers.length) h.clock.advance(1000); return answers.length === 1; }, 'the settle'); await answers[0];
+    await until(() => h.replies(job.thread).length === 1 && h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the text noted as sent'); // The clock stands still.
+    assert.deepEqual([row().state, h.statuses(job.jobId).length], ['settling', 2]); if (by.endsWith('stored')) h.inspect(l => l.kv(`lane:${job.jobId}`).set('cancel', REQUESTER));
+    await next(); await until(() => h.statuses(job.jobId).length > 2, 'the end of the job'); for (let n = 0; n < 15; n++) { h.clock.advance(30_000); await settle(5); }
+    const ends = h.statuses(job.jobId).slice(2), output = ends[0].output as Record<string, unknown>;
+    assert.deepEqual([ends.length, ends[0].state, output.ended, output.turns], by.endsWith('stored') ? [1, 'cancelled', undefined, undefined] : [1, 'succeeded', by === 'a settle' ? 'settled' : 'deadline', 1]);
+    assert.deepEqual([h.replies(job.thread).map(r => r.content.text), h.inspect(l => l.counts().open), settles.length], [['Hi 🌊 there'], 0, 1]);
+    if (by !== 'its deadline') assert.deepEqual(h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state), ['processed']);
+    // Nobody has seen the agent of the killed launcher end: its session keeps its mark, its record and its workspace.
+    const { reattachPending, sessionRef } = row(), left = await plugin.create(f.config, f.ctx); assert.equal(reattachPending, true);
+    assert.equal(JSON.parse(f.values.get(`session:vl-${job.jobId}`)!).phase, 'live'); assert.deepEqual(await left.cleanupWorkspace!(sessionRef!), { removed: false, reason: 'session_not_settled' });
+  });
+test('ACP: the launcher is killed while no end of the job has begun: the job stays open until its requester decides', async t => {
+  const { h, next, job } = await endsFirst(t), d = message(job.thread, REQUESTER, 'settle'); d.message.metadata = { 'launch.control': 'settle' };
+  await next(); for (let n = 0; n < 12; n++) { h.clock.advance(30_000); await settle(5); }
+  await until(() => h.replies(job.thread).length === 1, 'the note'); assert.match(h.replies(job.thread)[0].content.text!, /cannot resume a session/); assert.deepEqual([h.statuses(job.jobId).length, h.inspect(l => l.counts().open)], [2, 1]);
+  await h.push('delivery', d); await until(() => h.statuses(job.jobId).length > 2, 'the end of the job'); assert.equal(h.statuses(job.jobId)[2].state, 'succeeded');
+});
 test('ACP: a cancel does not wait for the result of a turn that ends by itself directly behind it', async t => {
   const { h, settles, job } = await endsFirst(t), d = message(job.thread, REQUESTER, 'cancel');
   Object.assign(d.message, { kind: 'job_status', job_status: { job_id: job.jobId, sequence: 1, state: 'cancelled' } });

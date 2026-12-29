@@ -1443,18 +1443,22 @@ test('a stored settle of an idle session waits for its backend behind a restart,
   away = false; for (let n = 0; n < 4 && h.statuses(jobId).length < 3; n++) await tick(h, 30_000, 20); assert.deepEqual(h.statuses(jobId).slice(2).map(x => x.state), ['succeeded']); await until(() => finals(h, stop).length > 0, 'the receipt'); assert.equal(backend.sessions()[0].settles, 1);
 });
 for (const before of ['', 'a message, '] as const) {
-  test(`a launcher that died while it ended a session which cannot come back: ${before}then a settle ends the job at once, with one receipt`, async t => {
+  test(`a launcher that died while it ended a session which cannot come back: ${before}then a settle ends the job at once, with one receipt, also before the first check of the backend has ended`, async t => {
     const backend = createFakeBackend({ clock: fakeClock(T0), caps: { resume: 'none' } }), launchIt = backend.launch.bind(backend);
     backend.launch = async (...args) => { const x = await launchIt(...args); x.settle = () => new Promise(() => {}); return x; };
     const h = await harness(t, { backend }), { jobId, thread } = await launched(h), stop = control(thread, jobId, 'settle'), refused = [message(thread, REQUESTER, 'go on'), message(thread, REQUESTER, 'interrupt'), message(thread, REQUESTER, 'extend')];
     refused[1].message.metadata = { 'launch.control': 'interrupt' }; refused[2].message.metadata = { 'launch.control': 'extend' };
     h.backend.finishTurn(jobId, 'the result'); await until(() => h.replies(thread).length === 1, 'the reply');
     for (let n = 0; n < 180 && h.inspect(l => l.job(jobId)!.state) !== 'settling'; n++) await tick(h, 60_000, 3); assert.equal(h.inspect(l => l.job(jobId)!.state), 'settling');
-    backend.reattach = async () => { throw new Error('acp_reconnect_outcome_unknown'); }; await h.restart(); await settle();
+    backend.reattach = async () => { throw new Error('acp_reconnect_outcome_unknown'); };
+    // Behind that check the stored end goes on by itself.
+    const { capabilities } = backend; let answer!: () => void, asked = false; const hold = new Promise<void>(resolve => { answer = resolve; }); t.after(() => answer());
+    backend.capabilities = async () => { asked = true; await hold; return capabilities.call(backend); };
+    const restarted = h.restart(); await until(() => asked, 'the backend asked'); h.clock.advance(10_000); await restarted; await settle(); assert.equal(h.statuses(jobId).length, 2);
     if (before) for (const d of refused) { await h.push('delivery', d); await until(() => finals(h, d).length === 1, 'the refusal'); assert.deepEqual(finals(h, d), ['failed session_ended']); }
     await h.push('delivery', stop); await until(() => h.statuses(jobId).length === 3, 'the end');
     assert.deepEqual([h.statuses(jobId)[2].state, (h.statuses(jobId)[2].output as Record<string, unknown>).ended], ['succeeded', 'settled']);
-    for (let n = 0; n < 5; n++) await tick(h, 60_000, 5); assert.deepEqual(finals(h, stop), ['processed undefined']); assert.equal(h.statuses(jobId).length, 3); assert.equal(h.inspect(l => l.counts().open), 0);
+    answer(); for (let n = 0; n < 5; n++) await tick(h, 60_000, 5); assert.deepEqual(finals(h, stop), ['processed undefined']); assert.equal(h.statuses(jobId).length, 3); assert.equal(h.inspect(l => l.counts().open), 0);
   });
 }
 for (const what of ['settle', 'cancel'] as const) for (const fault of ['one write fails', 'the ledger fails', 'the launcher dies'] as const) {
@@ -2583,6 +2587,22 @@ for (const named of ['the tip', 'an older commit', 'nothing'] as const) for (con
   test(`a git push that the origin refuses is not reported as pushed: the backend names ${named}, the origin has ${there}${crash ? ', and the launcher died before the push' : ''}`, async t => {
     assert.deepEqual(await pushRefused(t, named, there, crash), ['succeeded', false]);
   });
+for (const [what, ended, o, result] of [
+  ['a settle', 'settled', {}, ['succeeded', true, true]], ['a settle, and the origin refuses the branch', 'settled', { refuses: true }, ['succeeded', false, false]],
+  ['a settle, and a cancel is stored', 'settled', { cancel: true }, ['cancelled', undefined, false]],
+  ['an expired thread', 'expired', {}, ['failed', undefined, false]], ['a retired requester', 'requester_retired', {}, ['cancelled', undefined, false]],
+] as Array<[string, string, { refuses?: true; cancel?: true }, [string, boolean | undefined, boolean]]>) test(`a launcher that died while it ended a session which cannot come back, for ${what}: the next one pushes the branch only for an end that does, and says what came of it`, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'launcher-push-')), bare = join(root, 'origin.git'), repo = join(root, 'repo'); t.after(() => removeTree(root));
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  git('init', '-q', '--bare', bare); git('init', '-q', '-b', 'master', repo); git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'base'); git('-C', repo, 'remote', 'add', 'origin', bare);
+  if (o.refuses) writeFileSync(join(bare, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const h = await harness(t, { backend: createFakeBackend({ clock: fakeClock(T0), caps: { resume: 'none' } }), cfg: { projects: { repo: { repo_root: repo, base_ref: 'master' } } } }), { jobId } = await launched(h, { deliver: { push_branch: true } }), branch = `launch/${jobId}`;
+  git('-C', repo, 'checkout', '-q', '-b', branch); git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'work'); h.daemon.crash();
+  h.inspect(l => { l.updateJob(jobId, { workspace: repo, branch, state: 'settling' }); const lane = l.kv(`lane:${jobId}`); lane.set('ending', JSON.stringify({ mode: 'requested', ended, extra: {} })); if (o.cancel) lane.set('cancel', REQUESTER); });
+  h.backend.reattach = async () => { throw new Error('acp_reconnect_outcome_unknown'); }; await h.restart(); await until(() => ends(h, jobId).length > 0, 'the end of the job', GIT_MS);
+  for (let n = 0; n < 3; n++) await tick(h, 60_000, 5); const all = ends(h, jobId); assert.equal(all.length, 1);
+  assert.deepEqual([all[0].state, (all[0].output as Record<string, unknown>).pushed, git('--git-dir', bare, 'for-each-ref') !== ''], result);
+});
 test('a job whose branch is gone is not reported as pushed because the origin has the head that the backend names', async t => {
   assert.deepEqual(await pushRefused(t, 'an older commit', 'an older commit', false, true), ['succeeded', false]);
 });

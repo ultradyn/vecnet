@@ -151,7 +151,7 @@ const unresolved = (error: unknown): error is Error & { cursor?: string } => err
 const inputRefused = (error: unknown): error is Error =>
   error instanceof Error && (error.message === 'input_too_large' || error.message === 'input_line_break_unsupported');
 const neverSent = (error: unknown) => inputRefused(error) || error instanceof SessionRefused;
-const ledgerFailure = (error: unknown) => !!error && typeof error === 'object' &&
+export const ledgerFailure = (error: unknown) => !!error && typeof error === 'object' &&
   (typeof (error as { errcode?: unknown }).errcode === 'number' || (error as { code?: unknown }).code === 'ERR_SQLITE_ERROR');
 
 export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {

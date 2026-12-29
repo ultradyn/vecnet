@@ -310,6 +310,15 @@ test('a session that its backend will not give back is told from one that cannot
   await settleUnattached(job().jobId,{...backend.sessions()[0],settle:async () => { throw new Error('busy'); }} as unknown as SessionHandle,deps); assert.equal(job().reattachPending,true);
 });
 
+test('a session of a backend whose sessions end with the launcher will not come back either, once that backend was checked and unless it is the ledger that fails', async t => {
+  const {deps,clock,job,backend} = setup(t); await startLaunch(job(),deps); let error: Error = new Error('outcome unknown'), checked = false, resumes = false;
+  backend.reattach = async () => { throw error; }; deps.unanswered = () => !checked; deps.resumes = () => resumes;
+  const next = async () => { clock.advance(30000); const [r] = await retryPending(deps); assert.equal(r.outcome,'unreachable'); assert.equal(job().reattachPending,true); return 'kept' in r && r.kept; };
+  assert.equal((await reattachAll(deps))[0].outcome,'unreachable'); assert.equal(await next(),false,'before the first check'); checked = true; assert.equal(await next(),true);
+  error = Object.assign(new Error('disk I/O error'),{errcode:10}); assert.equal(await next(),false,'the ledger'); error = new Error('outcome unknown'); resumes = true; assert.equal(await next(),false,'one that resumes');
+  assert.equal(job().terminal,null);
+});
+
 test('an answer that was asked for before the first check ended is not taken as final either', async t => {
   const {deps,clock,job,backend} = setup(t);
   await startLaunch(job(),deps);
