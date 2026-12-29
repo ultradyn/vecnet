@@ -1117,7 +1117,9 @@ func TestLauncherWindowsHostWaitsForANodeThatIsReplaced(t *testing.T) {
 	launcherTestNeedsPowerShell(t)
 	def, dir := launcherTestHost(t, `import {appendFileSync,readFileSync,renameSync} from 'node:fs';import {join,dirname} from 'node:path';import {fileURLToPath} from 'node:url';
 const log=join(dirname(fileURLToPath(import.meta.url)),'runs.txt');appendFileSync(log,'run\n');const first=readFileSync(log,'utf8')==='run\n';
-setTimeout(()=>{if(first)renameSync(process.execPath,process.execPath+'.away');process.exit(first?1:0);},100);`)
+// Windows refuses this for a moment while something else, a virus scanner for one, has the file open.
+const away=left=>{try{renameSync(process.execPath,process.execPath+'.away');}catch(e){if(left)return setTimeout(away,100,left-1);appendFileSync(log,e+'\n');}process.exit(1);};
+setTimeout(()=>first?away(50):process.exit(0),100);`)
 	node, err := launcherFixtureNode(def.Directory, preparedMutableLauncherNode)
 	if err != nil {
 		t.Fatal(err)
@@ -1138,7 +1140,11 @@ setTimeout(()=>{if(first)renameSync(process.execPath,process.execPath+'.away');p
 	waits := []string{}
 	for lines := bufio.NewScanner(out); lines.Scan(); {
 		if waits = append(waits, lines.Text()); len(waits) == 3 { // after the run, and twice without a Node
-			if err := os.Rename(node+".away", node); err != nil {
+			err := os.Rename(node+".away", node)
+			for end := time.Now().Add(5 * time.Second); err != nil && time.Now().Before(end); err = os.Rename(node+".away", node) {
+				time.Sleep(100 * time.Millisecond)
+			}
+			if err != nil {
 				t.Error(err)
 			}
 		}
