@@ -2645,9 +2645,12 @@ function watchGit(t: TestContext, h: Harness) {
     const child = spawn(file, args, opts); if (!args.includes('-C')) return child;
     running++; started++; if (args.includes('push')) pushes++; child.once('close', () => { running--; }); return child;
   }) as typeof spawn);
+  const calm = async (ms: number, real = 20) => { h.clock.advance(ms); for (let seen = -1; seen !== started; real = 20) { seen = started; await settle(real); await until(() => running === 0, 'the end of git', GIT_MS); } };
   return { pushes: () => pushes,
     /** tick(), and until no git runs any more and none has followed. */
-    async calm(ms: number) { h.clock.advance(ms); for (let seen = -1; seen !== started;) { seen = started; await settle(20); await until(() => running === 0, 'the end of git', GIT_MS); } } };
+    calm,
+    /** calm() before a look that says that nothing was pushed: also a push that slow work held up for a moment would show. */
+    still: (ms: number) => calm(ms, 200) };
 }
 /** A job with a branch to push, whose launcher died with this end stored. No backend gives the session back. */
 async function endStored(t: TestContext, ended: 'settled' | 'deadline') {
@@ -2741,7 +2744,7 @@ for (const [way, resumes] of [...WAYS.map(way => [way, false] as const), [WAYS[0
   test(`a branch is not pushed before the launcher has read what waited at the hub: ${way}${resumes ? ', and its backend gives the session back' : ''}; ${sent} was sent while no launcher ran`, async t => {
     const s = await endLeft(t, way, resumes), { h, jobId, thread } = s, d = control(thread, jobId, 'cancel'), ended = way.startsWith('its wrap-up') ? 'idle_wrapup' : 'settled';
     await s.start({ awayMs: 10_000, waiting: sent === 'nothing' ? [] : [d] });
-    for (const ms of [1, 1999, 3000]) await s.calm(ms); assert.deepEqual([s.result(), s.open(), s.pushes()], [[], 1, 0]); await s.calm(5000); if (sent === 'nothing') { await s.calm(14_000); assert.deepEqual([s.result(), s.open(), s.pushes()], [[], 1, 0]); await tick(h, 1000); } // A cancel ends the job as soon as it comes.
+    for (const ms of [1, 1999]) await s.calm(ms); await s.still(3000); assert.deepEqual([s.result(), s.open(), s.pushes()], [[], 1, 0]); await s.calm(5000); if (sent === 'nothing') { await s.still(14_000); assert.deepEqual([s.result(), s.open(), s.pushes()], [[], 1, 0]); await tick(h, 1000); } // A cancel ends the job as soon as it comes.
     await until(() => s.result().length > 0, 'the end of the job', GIT_MS); for (let n = 0; n < 4; n++) await tick(h, 30_000, 5);
     assert.deepEqual([s.result(), s.open(), s.landed(), s.pushes()], sent === 'a cancel' ? [[['cancelled', undefined, undefined]], 0, false, 0] : [[['succeeded', ended, true]], 0, true, 1]);
     if (sent === 'a cancel') { await until(() => finals(h, d).length > 0, 'the receipt'); assert.deepEqual(finals(h, d), ['processed undefined']); }
@@ -2766,8 +2769,8 @@ for (const what of ['whose branch is not to be pushed', 'whose branch the killed
   await s.start({ awayMs: 30 * DAY }); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); assert.deepEqual([s.result(), s.open(), s.landed()], [[['succeeded', 'settled', pushed]], 0, pushed]);
 });
 for (const next of ['stopped', 'killed'] as const) test(`a push that waits for the hub is not made when the launcher is ${next}, and the one behind it waits again`, async t => {
-  const s = await endLeft(t, 'its session was already over'), { h } = s; await s.start({ awayMs: 5000 }); await s.calm(1); await s.calm(2000); if (next === 'stopped') await h.daemon.stop();
-  assert.deepEqual([s.result(), s.pushes()], [[], 0]); await s.start(); await s.calm(14_000); assert.deepEqual([s.result(), s.pushes()], [[], 0]);
+  const s = await endLeft(t, 'its session was already over'), { h } = s; await s.start({ awayMs: 5000 }); await s.calm(1); await s.still(2000); if (next === 'stopped') await h.daemon.stop();
+  assert.deepEqual([s.result(), s.pushes()], [[], 0]); await s.start(); await s.still(14_000); assert.deepEqual([s.result(), s.pushes()], [[], 0]);
   await tick(h, 1000); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 30_000); assert.deepEqual([s.result(), s.open(), s.landed()], [[['succeeded', 'settled', true]], 0, true]);
 });
 test('no note says that a job waits for its backend when its session was already over, the first check of the backend does not answer and the hub is away', async t => {
@@ -2779,14 +2782,14 @@ test('no note says that a job waits for its backend when its session was already
 });
 for (const resumes of [false, true]) for (const sent of ['while no launcher ran', 'before the launcher had read the hub'] as const) for (const then of ['a cancel', 'nothing'] as const) test(`a branch is not pushed at once for a settle that was sent ${sent}${resumes ? ' and whose backend gives the session back' : ''}: ${then} comes behind it`, async t => {
   const s = await endLeft(t, WAYS[1], resumes), { h, jobId, thread } = s, stop = control(thread, jobId, 'cancel'); h.inspect(l => l.finishIngress(s.settled.delivery_id, 'done'));
-  const late = control(thread, jobId, 'settle'); const first = sent.startsWith('while'), now = () => { late.message.created_at = new Date(h.clock.now()).toISOString(); }; now(); h.clock.advance(1000); await s.start({ waiting: first ? [late] : [] }); if (!first) { now(); void h.push('delivery', late); } await s.calm(1000); assert.deepEqual([s.result(), s.pushes()], [[], 0]);
+  const late = control(thread, jobId, 'settle'); const first = sent.startsWith('while'), now = () => { late.message.created_at = new Date(h.clock.now()).toISOString(); }; now(); h.clock.advance(1000); await s.start({ waiting: first ? [late] : [] }); if (!first) { now(); void h.push('delivery', late); } await s.still(1000); assert.deepEqual([s.result(), s.pushes()], [[], 0]);
   if (then === 'a cancel') await h.push('delivery', stop); else await tick(h, 14_000);
   await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 30_000); assert.deepEqual([s.result(), s.open(), s.landed()], then === 'a cancel' ? [[['cancelled', undefined, undefined]], 0, false] : [[['succeeded', 'settled', true]], 0, true]);
 });
 for (const [what, way] of [['a second settle that was sent while no launcher ran', WAYS[0]], ['its settle, which the hub brings once more', WAYS[1]]] as const) for (const then of ['a cancel', 'nothing'] as const)
   test(`the push for an end from before the restart waits for the hub also behind ${what}, with ${then} behind that`, async t => {
     const s = await endLeft(t, way), { h, jobId, thread } = s; await s.start(); await s.calm(1000);
-    await h.push('delivery', way === WAYS[1] ? s.settled : control(thread, jobId, 'settle')); await s.calm(1000); assert.deepEqual([s.result(), s.pushes()], [[], 0]);
+    await h.push('delivery', way === WAYS[1] ? s.settled : control(thread, jobId, 'settle')); await s.still(1000); assert.deepEqual([s.result(), s.pushes()], [[], 0]);
     if (then === 'a cancel') await h.push('delivery', control(thread, jobId, 'cancel')); else await tick(h, 13_000);
     await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 30_000); assert.deepEqual([s.result(), s.open(), s.landed()], then === 'a cancel' ? [[['cancelled', undefined, undefined]], 0, false] : [[['succeeded', 'settled', true]], 0, true]);
   });
@@ -2799,8 +2802,8 @@ for (const [how, times, result] of [['as asked', 1, ['succeeded', 'settled', tru
   ['as asked, by one more launcher', 1, ['succeeded', 'settled', true]], ['as asked, and the ledger refuses that twice', 2, ['succeeded', 'settled', true]]] as const)
   test(`a settle whose end is stored is answered by the end of the job alone when the ledger does not mark its delivery as done: it ends ${how}`, async t => {
     const s = await endLeft(t, WAYS[1]), { h, jobId, thread } = s, id = s.settled.delivery_id, left = refuse(t, times, marksDone(id)), last = how === 'at its last call', until15 = () => s.deadlineAt - h.clock.now() - 15_000;
-    await s.start({ awayMs: last ? 30 * DAY : 10_000 }); await until(() => left() === 0, 'the refused writes'); await s.calm(1); assert.deepEqual([s.result(), s.open(), s.pushes(), finals(h, s.settled)], [[], 1, 0, []]);
-    if (how.endsWith('one more launcher')) { await s.start(); await s.calm(1); assert.deepEqual([s.result(), s.pushes(), finals(h, s.settled)], [[], 0, []]); }
+    await s.start({ awayMs: last ? 30 * DAY : 10_000 }); await until(() => left() === 0, 'the refused writes'); await s.still(1); assert.deepEqual([s.result(), s.open(), s.pushes(), finals(h, s.settled)], [[], 1, 0, []]);
+    if (how.endsWith('one more launcher')) { await s.start(); await s.still(1); assert.deepEqual([s.result(), s.pushes(), finals(h, s.settled)], [[], 0, []]); }
     if (last) while (until15() > 0) await tick(h, Math.min(until15(), until15() > 3_600_000 ? 600_000 : 30_000), 3); else await tick(h, 10_000, 100);
     if (result[0] === 'cancelled') await h.push('delivery', control(thread, jobId, 'cancel')); else if (!last) await tick(h, 15_000);
     await until(() => s.result().length > 0 && finals(h, s.settled).length > 0, 'the end of the job and the receipt', GIT_MS); for (let n = 0; n < 4; n++) await tick(h, 30_000, 5);
