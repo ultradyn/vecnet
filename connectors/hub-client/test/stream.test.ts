@@ -192,6 +192,27 @@ test('three frameless connects fall back to long-poll and return to SSE', async 
   assert.equal(h.requests[3]?.headers.get('accept'),'application/json');assert.equal(h.requests[3]?.headers.get('last-event-id'),null);assert.equal(h.requests[3]?.url.searchParams.get('after'),'e1.1');assert.equal(h.requests[3]?.url.searchParams.get('wait'),'25');
   assert.equal(h.requests[4]?.headers.get('accept'),'text/event-stream');assert.equal(h.requests[4]?.headers.get('last-event-id'),'e1.2');assert.deepEqual(seen,['e1.2']);h.abort.abort();await run;
 });
+test('idle is said at a heartbeat, behind the handler of every event before it', async () => {
+  const frame=(n:number)=>`id: e1.${n}\nevent: delivery\ndata: ${JSON.stringify(event('delivery',{},`e1.${n}`))}\n\n`,seen:string[]=[];let release!:()=>void;const gate=new Promise<void>(resolve=>{release=resolve;});
+  const h=harness([`retry: 3000\n\nid: e1.1\ndata:\n\n${frame(2)}${frame(3)}: hb\n\n`],'e1.1');
+  const run=h.stream.run(async e=>{seen.push(e.cursor);if(e.cursor==='e1.3')await gate;},h.abort.signal,()=>{seen.push('idle');});
+  await until(()=>seen.length===2);await setImmediate();assert.deepEqual(seen,['e1.2','e1.3']);release();await until(()=>seen.length===3);assert.deepEqual(seen,['e1.2','e1.3','idle']);h.abort.abort();await run;
+});
+/** A poll answer with the events e1.<from> and so on. */
+const page = (from: number, count: number) => new Response(JSON.stringify({events:Array.from({length:count},(_,n)=>event('delivery',{},`e1.${from+n}`)),next_cursor:`e1.${from+count-1}`}),{headers:{'Content-Type':'application/json'}});
+test('idle is said at a poll whose page is not full, behind the handler of its last event', async () => {
+  const seen:string[]=[];let handled=0;
+  const h=harness(['','','',page(2,500),page(502,499),page(1001,0),page(1001,1),hinted(5000,'e1.1001')],'e1.1');
+  const run=h.stream.run(async e=>{await setImmediate();handled++;seen.push(e.cursor);},h.abort.signal,()=>{seen.push(`idle behind ${handled}`);});
+  for(let n=1;n<4;n++)await h.retry(n);await eventually(()=>h.waits.length===4);assert.equal(h.requests.length,8);
+  assert.deepEqual(h.requests.slice(3).map(r=>r.headers.get('accept')),Array(5).fill('application/json'));
+  assert.deepEqual(seen.filter(s=>s.startsWith('idle')),['idle behind 999','idle behind 999','idle behind 1000','idle behind 1000']);h.abort.abort();await run;
+});
+test('idle is not said at a poll whose page is broken off by a stop', async () => {
+  const seen:string[]=[],h=harness(['','','',page(2,3)],'e1.1');
+  const run=h.stream.run(async e=>{seen.push(e.cursor);h.abort.abort();},h.abort.signal,()=>{seen.push('idle');});
+  for(let n=1;n<4;n++)await h.retry(n);assert.deepEqual(await run,{reason:'aborted'});assert.deepEqual(seen,['e1.2']);
+});
 const hinted = (ms: unknown, cursor = 'e1.1') => new Response(JSON.stringify({events:[],next_cursor:cursor,hub_restarting:{retry_after_ms:ms}}),{headers:{'Content-Type':'application/json'}});
 const between = (value: number | undefined, low: number, high: number) => assert.ok(value !== undefined && value >= low && value <= high,`${value} is not within ${low} to ${high}`);
 test('a poll answer with hub_restarting waits about its hint, and the refused reconnect is not a failure', async () => {

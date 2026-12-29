@@ -3,6 +3,9 @@ import { SseParser } from './sse.ts';
 import type { EventStream, CursorStore, Clock, Log } from './ports.ts';
 import type { VecnetEvent } from './wire.ts';
 
+/** The most events in one poll answer (PROTOCOL 2.3): eventsReadLimit of the hub, the same in every release since 0.1.1. */
+const FULL_PAGE = 500;
+
 export function createEventStream(opts: {
   baseUrl: string; credential: string; cursors: CursorStore; clock: Clock; log: Log;
   fetch?: typeof fetch;
@@ -15,7 +18,7 @@ export function createEventStream(opts: {
 }): EventStream {
   const fetcher = opts.fetch ?? fetch;
   return {
-    async run(handler, signal) {
+    async run(handler, signal, onIdle) {
       if (signal.aborted) return {reason:'aborted'};
       // Only this private marker makes history-reconciliation failures terminal.
       const reconciliationFailed = Symbol();
@@ -120,6 +123,7 @@ export function createEventStream(opts: {
               }
               if (!signal.aborted && 'next_cursor' in body && typeof body.next_cursor === 'string' && body.next_cursor !== cursor) await advance(body.next_cursor);
               if ('hub_restarting' in body) restartHint(body.hub_restarting);
+              if (!signal.aborted && body.events.length < FULL_PAGE) onIdle?.(); // The hub answers a poll at once with what waits.
               pollSucceeded = true;
               failures = 0;
             } else {
@@ -136,7 +140,7 @@ export function createEventStream(opts: {
                   receivedFrame = true;
                   failures = 0;
                   armWatchdog();
-                  if (frame.kind === 'comment') continue;
+                  if (frame.kind === 'comment') {onIdle?.();continue;} // A heartbeat: the hub sends it only behind a read that found no more.
                   if (frame.event === 'hub_restarting') {restartHint({retry_after_ms:frame.retryMs});continue;}
                   if (frame.retryMs !== undefined) retryMs = frame.retryMs;
                   // Priming and retry-only frames carry no application Event.

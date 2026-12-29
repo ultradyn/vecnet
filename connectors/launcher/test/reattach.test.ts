@@ -310,6 +310,38 @@ test('a session that its backend will not give back is told from one that cannot
   await settleUnattached(job().jobId,{...backend.sessions()[0],settle:async () => { throw new Error('busy'); }} as unknown as SessionHandle,deps); assert.equal(job().reattachPending,true);
 });
 
+test('a session of a backend whose sessions end with the launcher will not come back either, once that backend was checked and unless it is the ledger that fails', async t => {
+  const {deps,clock,job,backend} = setup(t); await startLaunch(job(),deps); let error: Error = new Error('outcome unknown'), checked = false, resumes = false;
+  backend.reattach = async () => { throw error; }; deps.unanswered = () => !checked; deps.resumes = () => resumes;
+  const next = async () => { clock.advance(30000); const [r] = await retryPending(deps); assert.equal(r.outcome,'unreachable'); assert.equal(job().reattachPending,true); return 'kept' in r && r.kept; };
+  assert.equal((await reattachAll(deps))[0].outcome,'unreachable'); assert.equal(await next(),false,'before the first check'); checked = true; assert.equal(await next(),true);
+  error = Object.assign(new Error('disk I/O error'),{errcode:10}); assert.equal(await next(),false,'the ledger'); error = new Error('outcome unknown'); resumes = true; assert.equal(await next(),false,'one that resumes');
+  assert.equal(job().terminal,null);
+});
+
+for (const says of ['nothing', 'that it is gone'] as const) test(`an end that is stored for a session which ends with the launcher waits until the launcher has read what waited at the hub (the backend says ${says})`, async t => {
+  const {deps,clock,job,backend} = setup(t); await startLaunch(job(),deps); let read = false, resumes = false;
+  backend.reattach = async () => { if (says === 'nothing') throw new Error('outcome unknown'); return {found:'none'}; }; deps.resumes = () => resumes; deps.hubRead = () => read;
+  deps.ledger.kv('lane:job_one').set('ending',JSON.stringify({mode:'requested',ended:'settled',extra:{}})); const next = async () => { clock.advance(30000); const [r] = await retryPending(deps); return 'kept' in r && r.kept ? 'kept' : r.outcome; };
+  assert.equal((await reattachAll(deps))[0].outcome,'unreachable'); assert.equal(await next(),'unreachable'); assert.equal(job().terminal,null);
+  if (says === 'nothing') { resumes = true; assert.equal(await next(),'unreachable'); resumes = false; } // One that resumes waits for its backend anyway.
+  read = true; assert.equal(await next(),says === 'nothing' ? 'kept' : 'live');
+});
+for (const [what,stored,resumes,note] of [['no end is stored',false,false,/cancel it to end it now/],['an end is stored and its backend can resume',true,true,/will be reattached/],['an end is stored that goes on by itself',true,false,undefined],
+  ['an end is stored behind a failed launch',true,false,/cancel it to end it now/],['an end is stored for a job that was not started',true,false,/will be started/]] as const)
+  test(`the requester ${note ? 'gets a note' : 'gets no note'} after 5 minutes without the session when ${what}`, async t => {
+    const {deps,ledger,clock,job,backend} = setup(t), started = !what.endsWith('not started'); if (started) await startLaunch(job(),deps); else deps.unanswered = () => true;
+    backend.reattach = async () => { throw new Error('outcome unknown'); }; deps.resumes = () => resumes; deps.hubRead = () => false; if (what.endsWith('failed launch')) ledger.kv('launch-failure').set('job_one',JSON.stringify({reason:'broken'}));
+    if (stored) ledger.kv('lane:job_one').set('ending',JSON.stringify({mode:'requested',ended:'settled',extra:{}}));
+    const notes = () => ledger.pendingOutbox(100,clock.now()).filter(r => r.key.includes('.unreachable.')).map(r => (r.payload as SendRequest).content.text!);
+    await reattachAll(deps); for (let ms = 0; ms < 270000; ms += 30000) { clock.advance(30000); await retryPending(deps); } assert.deepEqual(notes(),[]);
+    for (let n = 0; n < 4; n++) { clock.advance(30000); await retryPending(deps); } assert.equal(notes().length,note ? 1 : 0); if (note) assert.match(notes()[0],note);
+  });
+test('a session that is gone ends its job at once when no end is stored, also before the launcher has read what waited at the hub', async t => {
+  const {deps,job,backend} = setup(t); await startLaunch(job(),deps); backend.reattach = async () => ({found:'none'}); deps.resumes = () => false; deps.hubRead = () => false;
+  assert.equal((await reattachAll(deps))[0].outcome,'lost'); assert.equal(job().terminal,'failed');
+});
+
 test('an answer that was asked for before the first check ended is not taken as final either', async t => {
   const {deps,clock,job,backend} = setup(t);
   await startLaunch(job(),deps);

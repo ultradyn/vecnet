@@ -61,20 +61,24 @@ export function message(thread: string, sender: string, text: string, overrides:
   return d;
 }
 
-/** An in-memory EventStream: each push is handled in order, like the real stream. */
+/** An in-memory EventStream: each push is handled in order, like the real stream. As with the hub, a heartbeat comes 15 s behind the connection
+ * when nothing waits any more. With `awayMs` the hub cannot be reached for so long. */
 export interface MemoryStream extends EventStream { push(type: EventType, data: unknown): Promise<void> }
-export function memoryStream(counter = { n: 0 }): MemoryStream {
+export function memoryStream(clock: FakeClock, awayMs = 0, counter = { n: 0 }): MemoryStream {
   const queue: Array<{ ev: VecnetEvent; done(): void; fail(e: unknown): void }> = [];
   let wake: (() => void) | undefined;
   return {
-    async run(handler, signal) {
+    async run(handler, signal, onIdle) {
+      let busy = false; const beat = () => { clock.timer(15_000, () => { if (signal.aborted) return; if (busy || queue.length) beat(); else onIdle?.(); }); };
+      if (awayMs) await clock.sleep(awayMs, signal).catch(() => {});
+      if (!signal.aborted) beat();
       while (!signal.aborted) {
         const next = queue.shift();
         if (!next) {
           await new Promise<void>(resolve => { wake = resolve; signal.addEventListener('abort', () => resolve(), { once: true }); });
           continue;
         }
-        try { await handler(next.ev); next.done(); } catch (e) { next.fail(e); }
+        busy = true; try { await handler(next.ev); next.done(); } catch (e) { next.fail(e); } finally { busy = false; }
       }
       return { reason: 'aborted' };
     },
@@ -115,7 +119,8 @@ export interface Harness {
   presence(): Array<Record<string, unknown>>; peersCalls(): number;
   inspect<T>(fn: (ledger: Ledger) => T): T;
   push(type: EventType, data: unknown): Promise<void>;
-  restart(opts?: { backends?: Map<string, Backend>; beforeRecordRef?: (jobId: string) => void; acceptCursorGap?: boolean; me?: () => Promise<unknown> }): Promise<void>;
+  /** `waiting`: what was sent while no launcher ran. `awayMs`: so long the hub cannot be reached behind the start. */
+  restart(opts?: { backends?: Map<string, Backend>; beforeRecordRef?: (jobId: string) => void; acceptCursorGap?: boolean; me?: () => Promise<unknown>; waiting?: Delivery[]; awayMs?: number }): Promise<void>;
 }
 
 export async function harness(t: Pick<TestContext, 'after'>, opts: { cfg?: Record<string, unknown>; peers?: DirectoryEntry[]; backend?: FakeBackend;
@@ -149,7 +154,7 @@ export async function harness(t: Pick<TestContext, 'after'>, opts: { cfg?: Recor
   const client: HubApi & { me(): Promise<unknown> } = { ...real, me: async () => ({ kind: 'peer', peer_id: LAUNCHER }),
     ...(opts.answered ? { send: async (req: SendRequest, signal?: AbortSignal) => opts.answered!(req, await real.send(req, signal)) } : {}) };
   const counter = { n: 0 };
-  let stream = memoryStream(counter);
+  let stream = memoryStream(clock, 0, counter);
   daemon = await startDaemon({ cfg, hub: client, stream, clock, log, env, backends: new Map([['fake', backend]]), beforeRecordRef: opts.beforeRecordRef });
   const bodies = (path: string) => hub.requests.filter(r => r.path === path && r.method === 'POST').map(r => r.body);
   const sends = () => bodies('/v1/messages') as SendRequest[];
@@ -169,7 +174,7 @@ export async function harness(t: Pick<TestContext, 'after'>, opts: { cfg?: Recor
     push: (type, data) => stream.push(type, data),
     async restart(o = {}) {
       daemon!.crash();
-      stream = memoryStream(counter);
+      stream = memoryStream(clock, o.awayMs, counter); for (const d of o.waiting ?? []) void stream.push('delivery', d).catch(() => {});
       daemon = await startDaemon({ cfg, hub: o.me ? { ...client, me: o.me } as HubApi : client, stream, clock, log, env, backends: o.backends ?? new Map([['fake', backend]]),
         beforeRecordRef: o.beforeRecordRef, acceptCursorGap: o.acceptCursorGap });
     },

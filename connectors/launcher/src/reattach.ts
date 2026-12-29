@@ -2,14 +2,15 @@ import { OWNED_LAUNCH_REFUSAL, SessionKept, SessionRefused } from './backend.ts'
 import type { OwnedLaunchRefusal, SessionHandle } from './backend.ts';
 import type { JobRow } from './ledger.ts';
 import type { LaunchDeps } from './launch.ts';
-import { hasCancelFor, storedEnd } from './session.ts';
+import { hasCancelFor, ledgerFailure, storedEnd } from './session.ts';
 import { clearPending, launchMissed, markPending, pendingDue, recordRunning, recoverFailedLaunch, reportUnattached, settleLateHandle, startLaunch } from './launch.ts';
 
 export type ReattachOutcome =
   | { job: JobRow; outcome: 'live' | 'parked' | 'adopted'; handle: SessionHandle }
   | { job: JobRow; outcome: 'launch_started'; result: Awaited<ReturnType<typeof startLaunch>> }
   | { job: JobRow; outcome: 'lost' }
-  /** Refused: the backend has the session, but not with the permissions of the job. Kept: it answers that it will not give the session back. */
+  /** Refused: the backend has the session, but not with the permissions of the job. Kept: it answers that it will not give the session back,
+   * or its sessions end with the launcher. */
   | { job: JobRow; outcome: 'unreachable'; refused?: string; kept?: true };
 
 // Task 17 owns the event pump and its exactly-once posting transaction. Supply
@@ -53,6 +54,8 @@ function unreachable(job: JobRow, deps: LaunchDeps): ReattachOutcome {
   markPending(job.jobId,deps);
   return {job:deps.ledger.job(job.jobId)!,outcome:'unreachable'};
 }
+/** An end that goes on without its session can push the branch, and nobody takes that back: it waits for a cancel that was sent while no launcher ran. */
+const early = (job: JobRow, deps: LaunchDeps) => deps.resumes?.(job.backend) === false && deps.hubRead?.() === false;
 async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome> {
   // The backend no longer finds it, but its end is known: the lane records it.
   if (job.state !== 'ended' && storedEnd(deps.ledger,job.jobId) === 'over') return {job,outcome:'unreachable'};
@@ -95,7 +98,7 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
     if (!hadRef) deps.ledger.updateJob(current.jobId,{sessionRef:ref});
     const result = await backend.reattach(ref,deps.hooks(deps.ledger.job(job.jobId)!));
     const afterReattach = deps.ledger.job(job.jobId)!;
-    if (result.found === 'none') return wait ? unreachable(afterReattach,deps) : gone(afterReattach,deps);
+    if (result.found === 'none') return wait || early(job,deps) && storedEnd(deps.ledger,job.jobId) ? unreachable(afterReattach,deps) : gone(afterReattach,deps);
     if (!recordRunning(afterReattach,result.handle,deps)) {
       await settleLateHandle(deps.ledger.job(job.jobId)!,result.handle,deps);
       return {job:deps.ledger.job(job.jobId)!,outcome:'lost'};
@@ -122,7 +125,10 @@ async function reattach(job: JobRow, deps: LaunchDeps): Promise<ReattachOutcome>
       const outcome = await recoverFailedLaunch(current,backend,deps,false);
       return {job:deps.ledger.job(job.jobId)!,outcome};
     }
-    return {...unreachable(current,deps),...(wait ? {} : error instanceof SessionRefused ? {refused:error.message} : error instanceof SessionKept ? {kept:true as const} : {})};
+    // A session that ends with its launcher never comes back, so an end that is stored goes on. Its agent may still run: the mark stays.
+    // A ledger that fails says nothing about that: this process can have the session itself.
+    const never = error instanceof SessionKept || deps.resumes?.(job.backend) === false && !early(job,deps) && !ledgerFailure(error);
+    return {...unreachable(current,deps),...(wait ? {} : error instanceof SessionRefused ? {refused:error.message} : never ? {kept:true as const} : {})};
   }
 }
 /** The job with the nearest deadline has the least time to wait for the others. */

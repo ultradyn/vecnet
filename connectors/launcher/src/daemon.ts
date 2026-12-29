@@ -35,7 +35,7 @@ import { redactingLog } from './redact.ts';
 import { createRestartFiles, STATUS_EVERY_MS } from './restart-files.ts';
 import { userHome } from '../../hub-client/src/platform.ts';
 import { localPlatform, readPrivateFile } from './private-files.ts';
-import { createLane, hasCancelFor } from './session.ts';
+import { createLane, hasCancelFor, storedEnd } from './session.ts';
 import type { SessionLane } from './session.ts';
 import { sweep } from './sweep.ts';
 import { createUploadGate } from './uploads.ts';
@@ -246,6 +246,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     // The checks that outlast the start. When one ends, the pending jobs of its backend are due at once.
     let first: ReadonlyMap<string, unknown> = new Map(), look = () => {};
     const due = new Set<string>();
+    let hubRead = false; // What waited at the hub at the start is in the ledger.
+    const startedAt = clock.now();
     function check(id: string, backend: Backend): void {
       const entry = { began: clock.now(), done: Promise.resolve() };
       checks.set(id, entry);
@@ -324,7 +326,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       return { alias: job.project, repoRoot: p.repo_root, baseRef: job.input.base_ref ?? p.base_ref, ...(p.scratch === undefined ? {} : {scratch:p.scratch}) };
     };
     const launchDeps: LaunchDeps = {
-      ledger, jobs, backends, clock, log, host: cfg.host, cfg, projects, beforeRecordRef: o.beforeRecordRef, kick: () => outbox.kick(), unanswered: id => unanswered.has(id), resumes: id => !endsWithLauncher(id), mayLaunch,
+      ledger, jobs, backends, clock, log, host: cfg.host, cfg, projects, beforeRecordRef: o.beforeRecordRef, kick: () => outbox.kick(), unanswered: id => unanswered.has(id), hubRead: () => hubRead, resumes: id => !endsWithLauncher(id), mayLaunch,
       beginLaunch: jobId => {
         const ac = new AbortController();
         launches.set(jobId, ac);
@@ -549,6 +551,9 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     function endUnattached(): void {
       for (const job of ledger.openJobs()) {
         if (!unattachedOver(job, launchDeps, pass)) continue;
+        // Its lane goes on with that end, and a push can have begun. The last call ends the job when nothing comes of it.
+        // Not when this launcher started behind the deadline: where the thread ends with it, the hub takes no post any more, and nobody would hear of a push.
+        if (startedAt < job.deadlineAt && endsWithLauncher(job.backend) && lastCalls.has(job.jobId) && storedEnd(ledger, job.jobId)) continue;
         log.warn('unattached job ended at its deadline', { jobId: job.jobId, backend: job.backend });
         if (hasCancelFor(ledger, job)) ledger.tx(() => {
           if (job.state === 'accepted' && job.sessionRef === null) clearPending(job.jobId, launchDeps);
@@ -702,7 +707,13 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     let stopping: Promise<void> | undefined;
     let markStopped!: () => void;
     const stopped = new Promise<void>(resolve => { markStopped = resolve; });
-    loops.add(stream.run(async e => { await ingress.handler(e); dispatcher.kick(); }, signal).then(result => {
+    const read = () => {
+      if (hubRead) return;
+      hubRead = true;
+      for (const id of backends.keys()) if (endsWithLauncher(id)) due.add(id); // Their stored ends go on.
+      if (due.size) look();
+    };
+    loops.add(stream.run(async e => { await ingress.handler(e); dispatcher.kick(); }, signal, read).then(result => {
       if (dead || signal.aborted || result.reason === 'aborted') return;
       log.error('event stream stopped', { reason: result.reason });
       process.exitCode = 1;

@@ -43,6 +43,7 @@ export interface Ledger {
   queued(limit: number): IngressRow[]; queuedStatuses(threadId: string): IngressRow[]; // the second: only the job_status messages of a thread
   finishIngress(deliveryId: string, state: "done" | "failed", note?: string): void;
   deliveryThread(deliveryId: string): string | undefined;                   // the thread of an admitted Delivery
+  isQueued(deliveryId: string): boolean;                                    // admitted, and not finished yet
   createJob(row: Omit<JobRow, "statusSeq" | "terminal" | "turns" | "updatedAt" | "reattachPending" | "endedAt">): boolean; // false: job_id exists
   job(jobId: string): JobRow | undefined; jobByThread(threadId: string): JobRow | undefined;
   jobByEscalationThread(threadId: string): JobRow | undefined;
@@ -212,6 +213,7 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
     queuedStatuses: threadId => queued(" AND json_extract(data, '$.threadId') = ? AND json_extract(data, '$.delivery.message.kind') = 'job_status'", [threadId]),
     finishIngress(id, state, note) { patch<IngressRow>('ingress', id, { state, note: note ?? null }); },
     deliveryThread: id => db.prepare("SELECT json_extract(data, '$.threadId') AS thread FROM ingress WHERE id = ?").get(id)?.thread as string | undefined,
+    isQueued: id => db.prepare("SELECT 1 FROM ingress WHERE id = ? AND json_extract(data, '$.state') = 'queued'").get(id) !== undefined,
     createJob: row => insert('jobs', row.jobId, { ...row, statusSeq: 0, terminal: null, turns: 0, updatedAt: clock.now(), reattachPending: false, endedAt: null }),
     job: id => get<JobRow>('jobs', id),
     jobByThread: id => rows<JobRow>('jobs', "json_extract(data, '$.threadId') = ?", [id])[0],
