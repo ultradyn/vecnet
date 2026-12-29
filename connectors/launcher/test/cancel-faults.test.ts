@@ -94,7 +94,7 @@ async function run(c: Case): Promise<{ reached: boolean; problems: string[] }> {
   async function start(): Promise<void> {
     const own = { dead: false, stop: new AbortController(), lanes: new Map() } as unknown as Life; life = own; own.ledger = guard(own, base);
     const { ledger, lanes } = own, outbox = createOutbox({ ledger, clock, log, hub: { async send() { return never(); }, async receipt() {} } }), jobs = createJobReporter({ ledger, outbox }), uploads = createUploadGate();
-    const dir = { name: () => 'requester', isOperator: () => false, operatorPeerId: () => undefined };
+    const dir = { name: () => 'requester', isOperator: () => false, operatorPeerId: () => undefined, loaded: () => true };
     const caps = { steer: true, queue: 'launcher', interrupt: true, approvals: 'none', questions: 'text-only', resume: 'transcript', backgroundTasks: 'observable', attachments: false, workspace: 'backend-worktree', branchName: 'settable', permissionModes: ['ask'], presets: [] } as const;
     const laneFor = (id: string) => {
       const job = ledger.job(id); if (own.dead || lanes.has(id) || !job || job.state === 'ended') return lanes.get(id);
