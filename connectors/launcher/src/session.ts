@@ -160,7 +160,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   const store = laneStore(ledger, jobId);
   let handle: SessionHandle | undefined;
   let chain: Promise<void> = Promise.resolve(), letGo: (() => void) | undefined; // Ends the wait for the work that runs.
-  let stopped = false;
+  let stopped = false, endsAsked = 0; // And: the ends of the daemon that still wait behind other work of the lane.
   let controller: AbortController | undefined;
   let pump: Promise<void> | undefined, hush: AbortController | undefined; // Hush ends one stream, not the others.
   let sendGeneration = 0;
@@ -991,7 +991,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   /** The job is to end, so the stream must not send the launch prompt any more. One that has sent it goes on. */
   function holdPrompt() { if (promptOpen && !promptHere) hush?.abort(); }
   function startPump() {
-    if (!handle || pump || stopped || known()?.state === 'ended') return;
+    // A lane that stops reads on only for the last tries of an end.
+    if (!handle || pump || stopped && !(endsHere() && !controller!.signal.aborted) || known()?.state === 'ended') return;
     // The stream begins with the launch prompt, which must not go out any more, or with the turn that the end records first.
     try { if ((promptOpen || unrecorded) && heldBack()) return; } catch { streamLater(); return; }
     if (unrecorded) { unrecorded = undefined; missed = true; } // It comes again, and two copies of a long text are too many.
@@ -1109,8 +1110,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       } else await finishEnd(true);
     } catch { endLater(); }
   }
-  /** Whether an end waits for its next try that no later launcher can make: nobody gets this session back. */
-  const endsHere = () => !!ending && !ending.result && !!handle && !jobOver && deps.caps.resume === 'none';
+  /** Whether an end waits for its next try, or for its first, that no later launcher can make: nobody gets this session back. */
+  const endsHere = () => (ending ? !ending.result : endsAsked > 0) && !!handle && !jobOver && deps.caps.resume === 'none';
   /** The last tries of such an end. The first can still meet a turn that the stream is about to give, the second waits for none. */
   async function endHere(): Promise<void> {
     let late = false, limit: ReturnType<Clock['timer']> | undefined;
@@ -1118,9 +1119,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     const tries = (async () => {
       for (const waits of [true, false]) {
         await serial(async () => {
-          if (late || !endsHere()) return;
+          if (late || !ending || !endsHere()) return;
           if (!waits) unreadUntil = clock.now();
-          await end(ending!.mode, ending!.ended);
+          await end(ending.mode, ending.ended);
         });
         // The end of that turn can stand behind other events, which the stream gives one by one, each behind what is in the lane. ACP has them all
         // in memory by now, so none is left when none is in hand behind a turn of the event loop. The count is for a stream without end.
@@ -1341,7 +1342,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     },
     endUpload() { upload?.end(); deliverStop?.abort(); },
     park: () => serial(async () => { if (!stopped && job().state !== 'ended' && !closing() && !queuedCancel() && handle?.park) { await handle.park(); if (!jobOver) ledger.updateJob(jobId, { sessionKind: 'parked', parkedAt: clock.now() }); } }),
-    settle: (mode, ended, extra) => serial(() => end(mode, ended, extra)),
+    settle(mode, ended, extra) { endsAsked++; return serial(() => { endsAsked--; return end(mode, ended, extra); }); },
     expire,
     activity: () => serial(async () => ({ ...(await handle?.activity().catch(error => { if (error instanceof SessionKept) return { ...noActivity(), kept: true as const }; throw error; }) ?? noActivity()), ...(upload ? { turnRunning: true } : {}), launcherBuffered: ledger.inputs(jobId, ['buffered', 'sending']).length, lastRelayAt: Number(store.get('lastRelayAt') ?? initial.lastActivityAt) })),
     notice: ev => serial(() => { ledger.tx(() => approvalWait(ev)); }),

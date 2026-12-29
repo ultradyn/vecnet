@@ -1978,6 +1978,52 @@ test('a launcher that stops waits 10 s at most for what the lane has to do befor
   const { activity } = s.handle; let asked = 0; s.handle.activity = () => asked++ ? new Promise(() => {}) : activity(); void s.lane.activity().catch(() => {});
   meets(); await tick(); await seconds(s, 9); assert.deepEqual([stopped, asked], [false, 2]); await seconds(s, 1); assert.deepEqual([stopped, tries, s.statuses()], [true, 1, []]); assert.ok(s.ledger.kv('lane:job_one').get('ending'));
 });
+/** An activity probe, as the idle clock makes, that holds the lane until free() is called. */
+async function busyLane(s: Awaited<ReturnType<typeof setup>>) {
+  const { activity } = s.handle; let free!: () => void; const held = new Promise<void>(resolve => { free = resolve; }); let first = true;
+  s.handle.activity = async () => { if (first) { first = false; await held; } return activity(); }; void s.lane.activity().catch(() => {}); await tick(); return free;
+}
+for (const ended of ['deadline', 'idle_wrapup'] as const) test(`a launcher that stops while an end (${ended}) still waits behind other work of the lane gives it its last tries too when nobody can resume the session`, async t => {
+  const s = await setup(t, { kind: 'turn_running', caps: { resume: 'none' } }), end = s.handle.settle; let tries = 0; s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
+  s.handle.settle = async mode => { if (++tries > 1) return end(mode); s.publish(finished('T', 'the result')); throw new SettleUnfinished('turn_ended'); };
+  const free = await busyLane(s); void s.lane.settle('wrapup', ended).catch(() => {}); const stopped = s.lane.stop(); await tick(); assert.equal(tries, 0); free(); await stopped;
+  assert.deepEqual([tries, lastEnd(s), results(s)], [2, [['succeeded', ended]], ['the result']]);
+});
+test('a launcher that stops waits 10 s at most for the work before an end that still waits, and then tries that end', async t => {
+  let free = () => {}, stopped = false; t.after(() => free()); // Before the hook that stops the lane.
+  const s = await setup(t, { caps: { resume: 'none' } }); free = await busyLane(s);
+  void s.lane.settle('wrapup', 'deadline').catch(() => {}); void s.lane.stop().then(() => { stopped = true; });
+  await seconds(s, 9); assert.deepEqual([stopped, s.statuses()], [false, []]); await seconds(s, 1); assert.deepEqual([stopped, lastEnd(s)], [true, [['succeeded', 'deadline']]]);
+});
+for (const what of ['event', 'turn'] as const) test(`a launcher that stops within the second after the ledger refused an ${what === 'event' ? 'event of the last turn' : 'end of the last turn'} posts that turn when nobody can resume the session`, async t => {
+  const s = await setup(t, { kind: 'turn_running', caps: { resume: 'none' } }), end = s.handle.settle, { updateJob, recordTurn } = s.ledger; let tries = 0, refused = 0; s.ledger.kv('lane:job_one').set('awaitingTurn', '1');
+  if (what === 'event') s.ledger.updateJob = (id, patch) => { if (patch.turnCursor !== undefined && !refused++) throw new Error('disk full'); updateJob(id, patch); };
+  else s.ledger.recordTurn = (...args) => { if (!refused++) throw new Error('disk full'); return recordTurn(...args); };
+  s.handle.settle = async mode => { if (++tries > 1) return end(mode); s.publish({ type: 'progress', turnId: 'T', summary: 'one' }); s.publish(finished('T', 'the result')); throw new SettleUnfinished('turn_ended'); };
+  await s.lane.settle('requested', 'settled').catch(() => {}); await tick(); assert.deepEqual([refused, results(s)], [1, []]); await s.lane.stop();
+  assert.deepEqual([tries, lastEnd(s), results(s), s.ledger.job('job_one')!.turns], [2, [['succeeded', 'settled']], ['the result'], 1]);
+});
+for (const refused of [false, true]) test(`a launcher that stops does not start a broken stream again when ${refused ? 'the backend has refused the end of the job' : 'no end of the job was asked for'}`, async t => {
+  const s = await setup(t, { kind: 'turn_running', caps: { resume: 'none' } }), { updateJob } = s.ledger, { turns, send } = s.handle; let streams = 0, broken = 0, answer!: () => void;
+  if (refused) { s.handle.settle = async () => { throw new Error('busy'); }; await assert.rejects(s.lane.settle('wrapup', 'idle_wrapup')); await tick(); }
+  s.handle.turns = (after, signal) => { streams++; return turns(after, signal); }; s.ledger.updateJob = (id, patch) => { if (patch.turnCursor !== undefined && !broken++) throw new Error('disk full'); updateJob(id, patch); };
+  await s.emit({ type: 'progress', turnId: 'T', summary: 'one' }); assert.equal(broken, 1); const before = streams;
+  // The answer to a message asks for the stream.
+  s.handle.send = async (...args) => { await new Promise<void>(resolve => { answer = resolve; }); return send(...args); }; void s.lane.handleMessage(s.message('go on')).catch(() => {}); await tick();
+  const stopped = s.lane.stop(); await tick(); answer(); await stopped; assert.deepEqual([s.sends.length, streams - before, s.statuses()], [1, 0, []]);
+});
+test('a launcher that stops ends a download of the lane at once when no end of the job was asked for', async t => {
+  const s = await setup(t, { caps: { resume: 'none' } }), d = s.message('preview'); let stopped = false, stop = () => {}; t.after(() => stop());
+  d.message.content.truncated = true; d.message.attachments = [{ name: 'message.md', sha256: 'b'.repeat(64), size: 40, media_type: 'text/markdown', blob_id: 'blob_one' }];
+  s.deps.hub.fetchBlob = (_locator, { signal }) => new Promise((_resolve, reject) => { stop = () => reject(new Error('aborted')); signal!.addEventListener('abort', stop); });
+  void s.lane.handleMessage(d).catch(() => {}); await tick(); void s.lane.stop().then(() => { stopped = true; }); await tick(); assert.equal(stopped, true); // The clock stands still.
+});
+test('a launcher that has given up the last try of an end opens no stream when the backend answers after all', async t => {
+  let letGo = () => {}, streams = 0; t.after(() => letGo()); // Before the hook that stops the lane.
+  const s = await setup(t, { kind: 'turn_running', caps: { resume: 'none' } }), { turns } = s.handle; s.handle.settle = () => new Promise((_resolve, reject) => { letGo = () => reject(new SettleUnfinished('late')); });
+  void s.lane.settle('requested', 'settled').catch(() => {}); await tick(); const stopped = s.lane.stop(); await seconds(s, 10); await stopped;
+  s.handle.turns = (after, signal) => { streams++; return turns(after, signal); }; letGo(); await tick(); assert.deepEqual([streams, s.statuses()], [0, []]);
+});
 test('a launcher that stops is not held up by a stream that gives events without end', async t => {
   let given = 0, stopped = false; const s = await unfinishedEnd(t, 'none', async () => {}, { endless: () => { given++; } }), before = given; assert.ok(before > 0);
   void s.lane.stop().then(() => { stopped = true; }); for (let i = 0; i < 5000 && !stopped; i++) await new Promise<void>(resolve => { setImmediate(resolve); }); // The clock stands still.
