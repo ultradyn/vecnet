@@ -2676,6 +2676,14 @@ for (const ended of ['settled', 'deadline'] as const) for (const behind of [5, 1
   // Past the word of the hub that nothing more waits, and past the last call.
   for (let n = 0; n < 6; n++) await tick(h, 10_000, 5); assert.deepEqual([s.result(), s.open(), s.landed()], [[['failed', 'outcome_unknown', undefined]], 0, false]);
 });
+for (const when of ['its push has reached the origin and not returned', 'it waits for what the hub holds'] as const) test(`a stored settle ends its job as settled when the machine sleeps over the deadline while ${when}`, async t => {
+  const s = await endStored(t, 'settled'), { h } = s, inside = join(s.bare, 'inside'), go = join(s.bare, 'go'), pushes = when.startsWith('its push'); t.after(() => { try { writeFileSync(go, ''); } catch { /* It is removed already. */ } });
+  if (pushes) writeFileSync(join(s.bare, 'hooks', 'post-receive'), `#!/bin/sh\ntouch '${inside}'\ni=0; while [ ! -e '${go}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n`, { mode: 0o755 });
+  h.clock.advance(s.deadlineAt - h.clock.now() - 600_000); await h.restart(); await tick(h, pushes ? 15_000 : 5000); if (pushes) await until(() => existsSync(inside), 'the push', GIT_MS);
+  const now = h.clock.now; h.clock.now = () => now() + 720_000; assert.ok(h.clock.now() > s.deadlineAt); // A timer does not count that time.
+  if (pushes) { await tick(h, 16_000); assert.deepEqual([s.result(), s.open(), s.landed()], [[], 1, true]); writeFileSync(go, ''); } else await tick(h, 10_000); // Past the next look at the unattached jobs.
+  await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 60_000); assert.deepEqual([s.result(), s.open(), s.landed()], [[['succeeded', 'settled', true]], 0, true]);
+});
 test('a job whose branch is gone is not reported as pushed because the origin has the head that the backend names', async t => {
   assert.deepEqual(await pushRefused(t, 'an older commit', 'an older commit', false, true), ['succeeded', false]);
 });

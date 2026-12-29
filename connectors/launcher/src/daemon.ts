@@ -247,6 +247,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     let first: ReadonlyMap<string, unknown> = new Map(), look = () => {};
     const due = new Set<string>();
     let hubRead = false; // What waited at the hub at the start is in the ledger.
+    const startedAt = clock.now();
     function check(id: string, backend: Backend): void {
       const entry = { began: clock.now(), done: Promise.resolve() };
       checks.set(id, entry);
@@ -551,8 +552,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       for (const job of ledger.openJobs()) {
         if (!unattachedOver(job, launchDeps, pass)) continue;
         // Its lane goes on with that end, and a push can have begun. The last call ends the job when nothing comes of it.
-        // Behind the deadline the hub takes no post any more, so nobody would hear of a push.
-        if (clock.now() < job.deadlineAt && endsWithLauncher(job.backend) && lastCalls.has(job.jobId) && storedEnd(ledger, job.jobId)) continue;
+        // Not when this launcher started behind the deadline: where the thread ends with it, the hub takes no post any more, and nobody would hear of a push.
+        if (startedAt < job.deadlineAt && endsWithLauncher(job.backend) && lastCalls.has(job.jobId) && storedEnd(ledger, job.jobId)) continue;
         log.warn('unattached job ended at its deadline', { jobId: job.jobId, backend: job.backend });
         if (hasCancelFor(ledger, job)) ledger.tx(() => {
           if (job.state === 'accepted' && job.sessionRef === null) clearPending(job.jobId, launchDeps);
