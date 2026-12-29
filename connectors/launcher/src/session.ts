@@ -25,6 +25,12 @@ export interface LaneDeps {
   deadlineMarginMs?: number;
   /** The daemon stops. It waits for the work in its lanes before it stops them, and an upload can hold that work. */
   stopping?: AbortSignal;
+  /** Ends when the launcher has read what waited at the hub at its start; absent = it has. Until then a cancel can still lie there. */
+  hubUnread?: () => Promise<void> | undefined;
+  /** Whether this delivery is one that the hub brought while hubUnread() was given, not one from the ledger. */
+  arrived?: (deliveryId: string) => boolean;
+  /** When the launcher started. */
+  startedAt?: number;
   /** Whether the launch prompt has already gone out to the backend for this job. */
   launchPrompted?: () => boolean;
   deliver(job: JobRow, r: SettleResult, opts?: { signal?: AbortSignal; checkRemote?: boolean; checkOnly?: boolean }): Promise<{ pushed: boolean; started?: boolean }>;
@@ -191,6 +197,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   type Upload = { ev: Finished; cursor: string; place?: UploadPlace; signal: AbortSignal; end(): void; endsIn(ms: number): void; close(): void };
   let upload: Upload | undefined, deliverStop: AbortController | undefined, cancelling = 0; // And the cancels in the chain.
   let recoveredDeliver = false;
+  let askedNow = false, heldPush: Promise<void> | undefined; // A settle that came since the start has begun the end. And: the push waits for the hub.
   let fence: { promise: Promise<void>; release(): void } | undefined;
   // The finished turn that the stream gave last, until it is recorded. A backend does not give it again once its session is over.
   let unrecorded: { ev: Finished; cursor: string } | undefined, missed = false; // Missed: the stream has to give it again.
@@ -671,15 +678,20 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     let final = hasCancel() && e.ended !== 'cancel' && !e.pushed && !checkRemote ? { ...e, mode: 'cancel' as const, ended: 'cancel' as const, extra: {} } : e;
     if (final.pushed === undefined) {
       if (job().input.deliver?.push_branch && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(final.ended)) {
+        // Nobody takes a push back. So it waits for a cancel that was sent while no launcher ran, and a launcher that started behind the
+        // deadline pushes nothing: the hub may take no post about it any more. Whether the killed launcher has pushed is asked all the same.
+        const late = (deps.startedAt ?? 0) >= job().deadlineAt, hold = late || askedNow ? undefined : deps.hubUnread?.();
         const ac = deliverStop = new AbortController();
         if (hasCancel()) ac.abort();
-        let res: { pushed: boolean; started?: boolean };
+        let res: { pushed: boolean; started?: boolean } = { pushed: false };
         try {
-          res = await deps.deliver(job(), result, { signal: ac.signal, ...(checkRemote ? { checkRemote: true, checkOnly: hasCancel() } : {}) });
+          if (checkRemote || !late && !hold) res = await deps.deliver(job(), result, { signal: ac.signal, ...(checkRemote ? { checkRemote: true, checkOnly: late || !!hold || hasCancel() } : {}) });
         } finally {
           if (deliverStop === ac) deliverStop = undefined;
         }
         if (jobOver) return;
+        // The end is stored, and the lane is free for that cancel meanwhile.
+        if (hold && !res.pushed && !hasCancel()) { heldPush ??= hold.then(() => serial(endNow)).catch(() => {}); return; }
         recoveredDeliver = false;
         // Only a cancel outweighs a push that failed. When it stopped the push before that started, e does not say so: the cancel can
         // still be refused, and then the branch is pushed after all.
@@ -1041,6 +1053,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   async function deliveryControl(id: string, command: ControlDecision['command'], from: string) {
     const key = `control:${id}`, saved = store.get(key);
+    if (command === 'settle' && authorized(from) && !begun() && deps.arrived?.(id)) askedNow = true; // The hub keeps the order: a cancel that is older is here.
     const runInterrupt = async (decision: ControlDecision): Promise<boolean> => {
       try { await control('interrupt', from); return true; }
       catch (error) {

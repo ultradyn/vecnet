@@ -2599,7 +2599,7 @@ async function pushRefused(t: TestContext, named: 'the tip' | 'an older commit' 
   writeFileSync(join(bare, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 }); if (gone) git('-C', repo, 'branch', '-q', '-m', branch, 'renamed');
   if (crash) {
     h.daemon.crash(); h.inspect(l => { l.updateJob(jobId, { state: 'settling' }); l.kv(`lane:${jobId}`).set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {}, result: { branch, headSha, workspaceKept: true } })); });
-    await h.restart();
+    await h.restart(); await tick(h, 15_000); // Until then a cancel can wait at the hub.
   } else await h.push('delivery', control(thread, jobId, 'settle'));
   await until(() => ends(h, jobId).length > 0, 'the end of the job', GIT_MS); const [end] = ends(h, jobId);
   assert.notEqual(git('ls-remote', bare, `refs/heads/${branch}`).split(/\s/)[0], tip); return [end.state, (end.output as Record<string, unknown>).pushed];
@@ -2691,6 +2691,71 @@ for (const when of ['its push has reached the origin and not returned', 'it wait
   const now = h.clock.now; h.clock.now = () => now() + 720_000; assert.ok(h.clock.now() > s.deadlineAt); // A timer does not count that time.
   if (pushes) { await tick(h, 16_000); assert.deepEqual([s.result(), s.open(), s.landed()], [[], 1, true]); writeFileSync(go, ''); } else await tick(h, 10_000); // Past the next look at the unattached jobs.
   await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 60_000); assert.deepEqual([s.result(), s.open(), s.landed()], [[['succeeded', 'settled', true]], 0, true]);
+});
+const WAYS = ['its session was already over', 'its settle was still queued in the ledger', 'its settle was taken on and the ledger refused the end', 'the grace of its retired requester has run out', 'its thread has expired'] as const;
+/** As endStored() with a settle, but the launcher died in another moment, or something else carries the end out at the next start. `resumes`: the backend gives the idle session back. */
+async function endLeft(t: TestContext, way: typeof WAYS[number] | 'its wrap-up turn has ended', resumes = false) {
+  const s = await endStored(t, 'settled'), { h, jobId, thread } = s, settled = control(thread, jobId, 'settle'), backend = resumes ? createFakeBackend({ clock: h.clock }) : h.backend;
+  if (resumes) {
+    const handle = await backend.launch({ jobId, tag: `vl-${jobId}`, title: 't', prompt: 'p', attachments: [], branch: `launch/${jobId}`, project: { alias: 'repo', repoRoot: h.inspect(l => l.job(jobId)!.workspace!), baseRef: 'master' }, preset: 'test', permissionMode: 'ask', env: {} } as never, { onEvent() {} } as never);
+    backend.finishTurn(jobId, 'done'); backend.reattach = async () => ({ found: 'live', handle });
+  }
+  h.inspect(l => {
+    const lane = l.kv(`lane:${jobId}`); if (resumes) l.updateJob(jobId, { sessionKind: 'idle' });
+    if (way === 'its session was already over') lane.set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {}, result: { branch: `launch/${jobId}`, workspaceKept: true } }));
+    if (way.startsWith('its settle') || way.startsWith('its wrap-up')) { lane.delete('ending'); l.updateJob(jobId, { state: 'running' }); }
+    if (way.startsWith('its wrap-up')) { lane.set('wrapup', JSON.stringify({ state: 'sent', extra: { quiescence: 'proven' } })); lane.set('awaitingTurn', '1'); }
+    if (way.startsWith('the grace')) l.kv('daemon').set(`retire:${jobId}`, String(h.clock.now() - 1));
+    if (way.startsWith('its thread')) l.enqueue('send', 'vl.nt.late', { idempotency_key: 'vl.nt.late', kind: 'message', thread_id: thread, priority: 'wake_idle', content: { text: 'late' } }, jobId);
+  });
+  if (way.startsWith('its settle')) admit(h, settled);
+  if (way.endsWith('refused the end')) h.inspect(l => { l.kv(`lane:${jobId}`).set(`control:${settled.delivery_id}`, JSON.stringify({ command: 'settle', state: 'claimed', turnSeq: 0 })); l.finishIngress(settled.delivery_id, 'done'); });
+  if (way.startsWith('the grace')) h.hub.setPeers([directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' }), directoryEntry({ peer_id: OPERATOR, name: 'operator', kind: 'operator' })]);
+  if (way.startsWith('its thread')) h.hub.failNext('/v1/messages', 422, { error: { code: 'expired', message: 'expired', details: {} } });
+  return { ...s, settled, start: (o: { awayMs?: number; waiting?: Delivery[] } = {}) => h.restart({ ...o, backends: new Map([['fake', backend]]) }) };
+}
+for (const [way, resumes] of [...WAYS.map(way => [way, false] as const), [WAYS[0], true], [WAYS[1], true], ['its wrap-up turn has ended', true]] as const) for (const sent of ['a cancel', 'nothing'] as const)
+  test(`a branch is not pushed before the launcher has read what waited at the hub: ${way}${resumes ? ', and its backend gives the session back' : ''}; ${sent} was sent while no launcher ran`, async t => {
+    const s = await endLeft(t, way, resumes), { h, jobId, thread } = s, d = control(thread, jobId, 'cancel'), ended = way.startsWith('its wrap-up') ? 'idle_wrapup' : 'settled';
+    await s.start({ awayMs: 10_000, waiting: sent === 'nothing' ? [] : [d] });
+    for (const ms of [1, 1999, 3000]) await tick(h, ms, 200); assert.deepEqual([s.result(), s.open(), s.landed()], [[], 1, false]); await tick(h, 5000, 100); if (sent === 'nothing') { await tick(h, 14_000, 100); assert.deepEqual([s.result(), s.open(), s.landed()], [[], 1, false]); await tick(h, 1000); } // A cancel ends the job as soon as it comes.
+    await until(() => s.result().length > 0, 'the end of the job', GIT_MS); for (let n = 0; n < 4; n++) await tick(h, 30_000, 5);
+    assert.deepEqual([s.result(), s.open(), s.landed()], sent === 'a cancel' ? [[['cancelled', undefined, undefined]], 0, false] : [[['succeeded', ended, true]], 0, true]);
+    if (sent === 'a cancel') { await until(() => finals(h, d).length > 0, 'the receipt'); assert.deepEqual(finals(h, d), ['processed undefined']); }
+    if (way.startsWith('its settle')) assert.deepEqual(finals(h, s.settled), ['processed undefined']);
+    assert.equal(h.replies(thread).filter(r => /cancel it to end it now/.test(r.content.text ?? '')).length, 0);
+  });
+/** What the killed launcher did right before it died. */
+const pushedBefore = (s: Awaited<ReturnType<typeof endLeft>>) => execFileSync('git', ['-C', s.h.inspect(l => l.job(s.jobId)!.workspace!), 'push', '-q', s.bare, `launch/${s.jobId}:refs/heads/launch/${s.jobId}`], { stdio: 'ignore' });
+for (const behind of [5, 3600]) for (const pushed of [false, true]) test(`a job whose session was already over ends without a push when the next launcher starts ${behind} s behind the deadline${pushed ? ', and says so when the killed one had pushed' : ''}`, async t => {
+  const s = await endLeft(t, 'its session was already over'), { h } = s; if (pushed) pushedBefore(s); h.clock.advance(s.deadlineAt - h.clock.now() + behind * 1000); await s.start();
+  await until(() => s.result().length > 0, 'the end of the job', GIT_MS); for (let n = 0; n < 6; n++) await tick(h, 10_000, 5); assert.deepEqual([s.result(), s.open(), s.landed()], [[['succeeded', 'settled', pushed]], 0, pushed]);
+});
+test('a job whose session was already over ends at its last call without a push when the hub does not come back', async t => {
+  const s = await endLeft(t, 'its session was already over'), { h } = s, left = () => s.deadlineAt - h.clock.now(); await s.start({ awayMs: 30 * DAY });
+  while (left() > 16_000) await tick(h, Math.min(left() - 16_000, left() > 3_600_000 ? 600_000 : 30_000), 3);
+  await settle(); assert.deepEqual([s.result(), s.open()], [[], 1]); await tick(h, 1000); await until(() => s.result().length > 0, 'the end of the job'); assert.deepEqual([s.result(), s.open(), s.landed()], [[['succeeded', 'settled', false]], 0, false]);
+});
+for (const what of ['whose branch is not to be pushed', 'whose branch the killed launcher has pushed'] as const) test(`a job ${what} and whose session was already over does not wait for the hub`, async t => {
+  const s = await endLeft(t, 'its session was already over'), { h, jobId } = s, pushed = what.endsWith('has pushed');
+  if (pushed) pushedBefore(s); else h.inspect(l => l.updateJob(jobId, { input: { ...l.job(jobId)!.input, deliver: { push_branch: false } } }));
+  await s.start({ awayMs: 30 * DAY }); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); assert.deepEqual([s.result(), s.open(), s.landed()], [[['succeeded', 'settled', pushed]], 0, pushed]);
+});
+for (const next of ['stopped', 'killed'] as const) test(`a push that waits for the hub is not made when the launcher is ${next}, and the one behind it waits again`, async t => {
+  const s = await endLeft(t, 'its session was already over'), { h } = s; await s.start({ awayMs: 5000 }); await tick(h, 1, 200); await tick(h, 2000, 50); if (next === 'stopped') await h.daemon.stop();
+  assert.deepEqual([s.result(), s.landed()], [[], false]); await s.start(); await tick(h, 14_000, 200); assert.deepEqual([s.result(), s.landed()], [[], false]);
+  await tick(h, 1000); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 30_000); assert.deepEqual([s.result(), s.open(), s.landed()], [[['succeeded', 'settled', true]], 0, true]);
+});
+test('no note says that a job waits for its backend when its session was already over, the first check of the backend does not answer and the hub is away', async t => {
+  const s = await endLeft(t, 'its session was already over', true), { h, jobId, thread } = s, { reattach } = h.backend, b = createFakeBackend({ clock: h.clock }); let asked = false, letGo!: () => void; const never = new Promise<void>(r => { letGo = r; }); t.after(() => letGo()); b.reattach = reattach;
+  h.inspect(l => l.kv('daemon').set('caps:fake', JSON.stringify({ ...JSON.parse(l.kv('daemon').get('caps:fake')!), resume: 'transcript' }))); b.health = async () => { asked = true; await never; return { ok: true, version: 'late' }; };
+  const start = h.restart({ awayMs: 400_000, backends: new Map([['fake', b]]) }); await until(() => asked, 'the check'); await settle(5); h.clock.advance(10_000); await start;
+  for (let ms = 0; ms < 400_000; ms += 10_000) await tick(h, 10_000, 5); assert.deepEqual([s.result(), s.open(), h.inspect(l => l.job(jobId)!.reattachPending)], [[], 1, false]);
+  await tick(h, 15_000); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); await tick(h, 30_000); assert.deepEqual([s.result(), s.landed(), h.replies(thread).map(r => r.content.text)], [[['succeeded', 'settled', true]], true, []]);
+});
+test('a settle that is sent after the restart pushes the branch at once', async t => {
+  const s = await endLeft(t, 'its settle was still queued in the ledger'), { h, thread, jobId } = s; h.inspect(l => l.finishIngress(s.settled.delivery_id, 'done')); await s.start();
+  await settle(); assert.deepEqual([s.result(), s.open()], [[], 1]); await h.push('delivery', control(thread, jobId, 'settle')); await until(() => s.result().length > 0, 'the end of the job', GIT_MS); assert.deepEqual([s.result(), s.landed()], [[['succeeded', 'settled', true]], true]);
 });
 test('a job whose branch is gone is not reported as pushed because the origin has the head that the backend names', async t => {
   assert.deepEqual(await pushRefused(t, 'an older commit', 'an older commit', false, true), ['succeeded', false]);

@@ -246,7 +246,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     // The checks that outlast the start. When one ends, the pending jobs of its backend are due at once.
     let first: ReadonlyMap<string, unknown> = new Map(), look = () => {};
     const due = new Set<string>();
-    let hubRead = false; // What waited at the hub at the start is in the ledger.
+    let hubRead = false, tellRead!: () => void; // What waited at the hub at the start is in the ledger.
+    const untilRead = new Promise<void>(resolve => { tellRead = resolve; }), arrived = new Set<string>(); // And: the new deliveries that came until then.
     const startedAt = clock.now();
     function check(id: string, backend: Backend): void {
       const entry = { began: clock.now(), done: Promise.resolve() };
@@ -467,7 +468,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
         ledger, outbox, jobs, dir, hub, uploads, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms, stopping: signal,
-        launchPrompted: () => launchPrompted.has(jobId),
+        launchPrompted: () => launchPrompted.has(jobId), hubUnread: () => hubRead ? undefined : untilRead, arrived: id => arrived.has(id), startedAt,
         onActivity: id => idle.touch(id),
         onEnded(id) {
           ended(id);
@@ -631,7 +632,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       else {
         laneFor(job.jobId); armLastCall(job.jobId);
         // Left to retryPending, unless the backend is ready before its turn below.
-        if (checks.has(job.backend)) { markPending(job.jobId, launchDeps); noAnswer(job.jobId); }
+        // Not a job whose session is over: its lane needs no backend, and nobody is to be told that it waits for one.
+        if (checks.has(job.backend) && storedEnd(ledger, job.jobId) !== 'over') { markPending(job.jobId, launchDeps); noAnswer(job.jobId); }
       }
     }
     pass.began = clock.now();
@@ -699,7 +701,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       backends: () => info, lane: laneFor, changed, accept: restartFiles.accept,
       accepted: jobId => detach(startJob(jobId).catch(error => { startAgain(jobId); throw error; }), 'launch', jobId),
     });
-    const ingress = createIngress({ ledger, hub, log, self, clock, kick: () => outbox.kick(), onDirectory: data => { detach(dir.onDirectoryUpdated(data), 'directory refresh'); } });
+    const ingress = createIngress({ ledger, hub, log, self, clock, kick: () => outbox.kick(), onNew: id => { if (!hubRead) arrived.add(id); }, onDirectory: data => { detach(dir.onDirectoryUpdated(data), 'directory refresh'); } });
     const stream = o.stream ?? createEventStream({
       baseUrl: cfg.hub.url, credential: credential!, cursors: ingress.cursors, clock, log,
       onCursorPurged: cursorPurgedHook(daemonKv, log, clock),
@@ -709,7 +711,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const stopped = new Promise<void>(resolve => { markStopped = resolve; });
     const read = () => {
       if (hubRead) return;
-      hubRead = true;
+      hubRead = true; tellRead();
       for (const id of backends.keys()) if (endsWithLauncher(id)) due.add(id); // Their stored ends go on.
       if (due.size) look();
     };

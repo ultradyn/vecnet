@@ -38,6 +38,8 @@ function nestedDeeper(value: unknown, limit: number): boolean {
  */
 export function createIngress(deps: { ledger: Ledger; hub: Pick<HubApi, 'ack'>; log: Log; self: string; clock?: Clock;
   onDirectory(data: unknown): void;
+  /** A delivery that the ledger did not have. Told before the dispatcher can see it. */
+  onNew?: (deliveryId: string) => void;
   /** Wakes the outbox after a direct ledger enqueue (the receipt of a dropped delivery). */
   kick?: () => void }): { handler(e: VecnetEvent): Promise<void>; cursors: CursorStore } {
   const { ledger, hub, log, clock } = deps;
@@ -81,8 +83,8 @@ export function createIngress(deps: { ledger: Ledger; hub: Pick<HubApi, 'ack'>; 
         const d = e.data;
         ledger.tx(() => {
           // A duplicate delivery_id (redelivery or replay) is dropped here.
-          ledger.admit({ deliveryId: d.delivery_id, cursor: e.cursor, threadId: d.message.thread_id, messageId: d.message.message_id,
-            sender: d.message.sender, delivery: d, receivedAt: clock?.now() ?? Date.parse(e.at) });
+          if (ledger.admit({ deliveryId: d.delivery_id, cursor: e.cursor, threadId: d.message.thread_id, messageId: d.message.message_id,
+            sender: d.message.sender, delivery: d, receivedAt: clock?.now() ?? Date.parse(e.at) })) deps.onNew?.(d.delivery_id);
           ledger.setCursor(e.cursor);
         });
         saved(e.cursor);
