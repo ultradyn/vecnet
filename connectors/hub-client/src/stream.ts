@@ -89,6 +89,7 @@ export function createEventStream(opts: {
             else headers.set('Last-Event-ID',cursor);
           }
           if (polling) url.searchParams.set('wait',asking ? '0' : '25');
+          if (asking) headers.set('Cache-Control','no-cache'); // An old page would say that nothing more waits.
           const response = await abortable(fetcher(url,{headers,signal:connectionSignal,redirect:'error'}),connectionSignal);
           if (asking && response.status < 500) lost = ASK_TRIES; // Until its page is here. Behind a 5xx, or no connection, the hub is probably away for a stream too.
           streamed = !!response.headers.get('Content-Type')?.toLowerCase().startsWith('text/event-stream');

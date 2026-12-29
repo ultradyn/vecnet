@@ -248,6 +248,10 @@ test('polls that always get a 5xx while streams end before their heartbeat: the 
   const polls=(cursor:string)=>Array(3).fill([POLL,'0',cursor]);assert.deepEqual(h.requests.map(asked),[...polls('e1.1'),[STREAM,null,'e1.1'],...polls('e1.2'),[STREAM,null,'e1.2'],...polls('e1.3'),[STREAM,null,'e1.3']]);
   assert.deepEqual(seen,['e1.2','e1.3']);for(const ms of h.waits)assert.ok(ms>=1500&&ms<=60_000,`a pause of ${ms} ms`);h.abort.abort();await run;
 });
+test('a first poll asks past any cache, because an old page would say that nothing more waits', async () => {
+  const h=harness([page(2,500),page(502,0)],'e1.1'),run=h.stream.run(async()=>{},h.abort.signal,()=>{});await h.next(3);
+  assert.deepEqual(h.requests.map(r=>[r.headers.get('accept'),r.headers.get('cache-control')]),[[POLL,'no-cache'],[POLL,'no-cache'],[STREAM,null]]);h.abort.abort();await run;
+});
 test('no first poll is asked any more once a heartbeat has said idle', async () => {
   let idle=0;const h=harness([answer(422),`${frame('e1.2')}: hb\n\n`],'e1.1'),run=h.stream.run(async()=>{},h.abort.signal,()=>{idle++;});await h.retry(1);await until(()=>idle===1);await h.retry(2);
   assert.deepEqual(h.requests.map(asked),[[POLL,'0','e1.1'],[STREAM,null,'e1.1'],[STREAM,null,'e1.2']]);h.abort.abort();await run;
