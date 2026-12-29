@@ -93,15 +93,16 @@ export function createEventStream(opts: {
           const response = await abortable(fetcher(url,{headers,signal:connectionSignal,redirect:'error'}),connectionSignal);
           if (asking && response.status < 500) lost = ASK_TRIES; // Until its page is here. Behind a 5xx, or no connection, the hub is probably away for a stream too.
           streamed = !!response.headers.get('Content-Type')?.toLowerCase().startsWith('text/event-stream');
-          if (response.status === 401 || response.status === 403) {
+          const ends = !asking; // Something between can forbid the polls alone, so what a first poll is told ends nothing: the stream asks once more.
+          if (ends && (response.status === 401 || response.status === 403)) {
             await response.body?.cancel();
             return {reason:'auth',status:response.status};
           }
-          if (response.status === 410) {
+          if (ends && response.status === 410) {
             await response.body?.cancel();
             return {reason:'moved',status:410};
           }
-          if (response.status === 204) return {reason:'disabled'};
+          if (ends && response.status === 204) return {reason:'disabled'};
           if (response.status === 409) {
             const body: unknown = await abortable(response.json(),connectionSignal).catch(()=>undefined);
             const oldest = oldestCursor(body);
@@ -119,7 +120,7 @@ export function createEventStream(opts: {
               resync = true;
               lost = 0;
             } else refused(409,body);
-          } else if (response.ok) {
+          } else if (response.ok && response.status !== 204) {
             refusalLogged = false;
             restartUntil = 0;
             if (recoveryAfter !== undefined) {cursor = recoveryAfter;recoveryAfter = undefined;}

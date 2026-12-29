@@ -264,9 +264,20 @@ test('a server that takes the first poll and never answers it, but streams well,
   const run=stream.run(async e=>{seen.push(e.cursor);},abort.signal,()=>{seen.push('idle');});await until(()=>requests.length===1);await setImmediate();clock.advance(44_999);await setImmediate();assert.equal(h.waits.length,0);
   clock.advance(1);await until(()=>h.waits.length===1);clock.advance(3000);await until(()=>seen.length===2);assert.deepEqual(requests.map(asked),[[POLL,'0','e1.1'],[STREAM,null,'e1.1']]);assert.deepEqual(seen,['e1.2','idle']);abort.abort();await run;
 });
-for (const [status,result] of [[401,{reason:'auth',status:401}],[403,{reason:'auth',status:403}],[410,{reason:'moved',status:410}],[204,{reason:'disabled'}]] as const) test(`${status} ends the stream also as the answer to the first poll`, async () => {
-  let idle=0;const h=harness([answer(status)],'e1.1');assert.deepEqual(await h.stream.run(async()=>{},h.abort.signal,()=>{idle++;}),result);assert.deepEqual([h.requests.length,idle],[1,0]);
-});
+for (const [status,result] of [[401,{reason:'auth',status:401}],[403,{reason:'auth',status:403}],[410,{reason:'moved',status:410}],[204,{reason:'disabled'}]] as const) {
+  test(`${status} to the first poll does not end the run while streams pass: the heartbeat says idle`, async () => {
+    const seen:string[]=[],states:string[]=[],h=harness([answer(status),`${frame('e1.2')}: hb\n\n`],'e1.1',{onState:s=>{states.push(s);}}),run=h.stream.run(async e=>{seen.push(e.cursor);},h.abort.signal,()=>{seen.push('idle');});
+    await until(()=>h.waits.length===1);assert.equal(h.requests.length,1);between(h.waits[0],1500,3000);assert.deepEqual(states,['recovering']);await h.retry(1);await until(()=>seen.length===2);
+    assert.deepEqual([seen,h.requests.slice(0,2).map(asked),states.slice(0,2)],[['e1.2','idle'],[[POLL,'0','e1.1'],[STREAM,null,'e1.1']],['recovering','connected']]);h.abort.abort();await run;
+  });
+  test(`${status} to the first poll and to the stream ends the run behind these two requests`, async () => {
+    let idle=0;const h=harness([answer(status),answer(status)],'e1.1'),run=h.stream.run(async()=>{},h.abort.signal,()=>{idle++;});await h.retry(1);assert.deepEqual(await run,result);
+    assert.deepEqual([h.requests.map(asked),idle,h.waits.length],[[[POLL,'0','e1.1'],[STREAM,null,'e1.1']],0,1]);
+  });
+  test(`${status} to a poll of the old fallback ends the run at once`, async () => {
+    const h=harness(['','','',answer(status)],'e1.1'),run=h.stream.run(async()=>{},h.abort.signal);for(let n=1;n<4;n++)await h.retry(n);assert.deepEqual(await run,result);assert.deepEqual([h.requests.length,asked(h.requests[3]!)],[4,[POLL,'25','e1.1']]);
+  });
+}
 test('409 as the answer to the first poll waits for the reconciliation, and the poll is asked again from there', async () => {
   let idle=0;const oldest:string[]=[],h=harness([answer(409,JSON.stringify({error:{code:'cursor_purged',details:{oldest_cursor:'e1.40'}}})),page(41,1)],'e1.1',{async onCursorPurged(a){oldest.push(a.oldestCursor);}});
   const run=h.stream.run(async()=>{},h.abort.signal,()=>{idle++;});await h.next(3);assert.deepEqual(h.requests.map(asked),[[POLL,'0','e1.1'],[POLL,'0','e1.40'],[STREAM,null,'e1.41']]);assert.deepEqual([oldest,idle,h.waits.length],[['e1.40'],1,0]);h.abort.abort();await run;
