@@ -1139,7 +1139,7 @@ setTimeout(()=>first?away(50):process.exit(0),100);`)
 	}
 	waits := []string{}
 	for lines := bufio.NewScanner(out); lines.Scan(); {
-		if waits = append(waits, lines.Text()); len(waits) == 3 { // after the run, and twice without a Node
+		if waits = append(waits, lines.Text()); len(waits) == 3 { // after the run, and twice without a Node; more when the rename takes long
 			err := os.Rename(node+".away", node)
 			for end := time.Now().Add(5 * time.Second); err != nil && time.Now().Before(end); err = os.Rename(node+".away", node) {
 				time.Sleep(100 * time.Millisecond)
@@ -1150,7 +1150,7 @@ setTimeout(()=>first?away(50):process.exit(0),100);`)
 		}
 	}
 	err = cmd.Wait()
-	if runs := string(launcherTestRead(t, filepath.Join(dir, "runs.txt"))); err != nil || runs != "run\nrun\n" || len(waits) != 3 {
+	if runs := string(launcherTestRead(t, filepath.Join(dir, "runs.txt"))); err != nil || runs != "run\nrun\n" || len(waits) < 3 {
 		t.Fatalf("%v after %q, %q: %s", err, runs, waits, &said)
 	}
 	def.Executable = node + ".gone.exe"
