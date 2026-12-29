@@ -41,5 +41,6 @@ export type StreamStop = { reason: 'aborted' } | { reason: 'auth'; status: 401 |
   // The hub answers 410 to every request once it has moved. The new address in
   // that answer is unproven, so the client stops and never follows it.
   | { reason: 'moved'; status: 410 };
-export interface EventStream { run(handler: (e: VecnetEvent) => Promise<void>, signal: AbortSignal): Promise<StreamStop> }
+/** onIdle: the hub has nothing more for now, and the handler is through with all that waited there. It can come again and again. */
+export interface EventStream { run(handler: (e: VecnetEvent) => Promise<void>, signal: AbortSignal, onIdle?: () => void): Promise<StreamStop> }
 export interface CursorStore { load(): Promise<string | null>; save(cursor: string): Promise<void> }

@@ -192,6 +192,14 @@ test('three frameless connects fall back to long-poll and return to SSE', async 
   assert.equal(h.requests[3]?.headers.get('accept'),'application/json');assert.equal(h.requests[3]?.headers.get('last-event-id'),null);assert.equal(h.requests[3]?.url.searchParams.get('after'),'e1.1');assert.equal(h.requests[3]?.url.searchParams.get('wait'),'25');
   assert.equal(h.requests[4]?.headers.get('accept'),'text/event-stream');assert.equal(h.requests[4]?.headers.get('last-event-id'),'e1.2');assert.deepEqual(seen,['e1.2']);h.abort.abort();await run;
 });
+test('idle is said at a heartbeat, behind the handler of every event before it, and at a poll that brings nothing', async () => {
+  const frame=(n:number)=>`id: e1.${n}\nevent: delivery\ndata: ${JSON.stringify(event('delivery',{},`e1.${n}`))}\n\n`,seen:string[]=[];let release!:()=>void;const gate=new Promise<void>(resolve=>{release=resolve;});
+  const h=harness([`retry: 3000\n\nid: e1.1\ndata:\n\n${frame(2)}${frame(3)}: hb\n\n`,'','','',...[[event('delivery',{},'e1.4')],[]].map(events=>new Response(JSON.stringify({events,next_cursor:'e1.4'}),{headers:{'Content-Type':'application/json'}}))],'e1.1');
+  const run=h.stream.run(async e=>{seen.push(e.cursor);if(e.cursor==='e1.3')await gate;},h.abort.signal,()=>{seen.push('idle');});
+  await until(()=>seen.length===2);await setImmediate();assert.deepEqual(seen,['e1.2','e1.3']);release();await until(()=>seen.length===3);assert.deepEqual(seen,['e1.2','e1.3','idle']);
+  for(let n=1;n<5;n++)await h.retry(n);await h.next(7);assert.deepEqual(h.requests.slice(4,6).map(r=>r.headers.get('accept')),['application/json','application/json']);
+  assert.deepEqual(seen,['e1.2','e1.3','idle','e1.4','idle']);h.abort.abort();await run;
+});
 const hinted = (ms: unknown, cursor = 'e1.1') => new Response(JSON.stringify({events:[],next_cursor:cursor,hub_restarting:{retry_after_ms:ms}}),{headers:{'Content-Type':'application/json'}});
 const between = (value: number | undefined, low: number, high: number) => assert.ok(value !== undefined && value >= low && value <= high,`${value} is not within ${low} to ${high}`);
 test('a poll answer with hub_restarting waits about its hint, and the refused reconnect is not a failure', async () => {

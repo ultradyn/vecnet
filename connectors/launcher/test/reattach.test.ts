@@ -319,6 +319,19 @@ test('a session of a backend whose sessions end with the launcher will not come 
   assert.equal(job().terminal,null);
 });
 
+for (const says of ['nothing', 'that it is gone'] as const) test(`an end that is stored for a session which ends with the launcher waits until the launcher has read what waited at the hub (the backend says ${says})`, async t => {
+  const {deps,clock,job,backend} = setup(t); await startLaunch(job(),deps); let read = false, resumes = false;
+  backend.reattach = async () => { if (says === 'nothing') throw new Error('outcome unknown'); return {found:'none'}; }; deps.resumes = () => resumes; deps.hubRead = () => read;
+  deps.ledger.kv('lane:job_one').set('ending',JSON.stringify({mode:'requested',ended:'settled',extra:{}})); const next = async () => { clock.advance(30000); const [r] = await retryPending(deps); return 'kept' in r && r.kept ? 'kept' : r.outcome; };
+  assert.equal((await reattachAll(deps))[0].outcome,'unreachable'); assert.equal(await next(),'unreachable'); assert.equal(job().terminal,null);
+  if (says === 'nothing') { resumes = true; assert.equal(await next(),'unreachable'); resumes = false; } // One that resumes waits for its backend anyway.
+  read = true; assert.equal(await next(),says === 'nothing' ? 'kept' : 'live');
+});
+test('a session that is gone ends its job at once when no end is stored, also before the launcher has read what waited at the hub', async t => {
+  const {deps,job,backend} = setup(t); await startLaunch(job(),deps); backend.reattach = async () => ({found:'none'}); deps.resumes = () => false; deps.hubRead = () => false;
+  assert.equal((await reattachAll(deps))[0].outcome,'lost'); assert.equal(job().terminal,'failed');
+});
+
 test('an answer that was asked for before the first check ended is not taken as final either', async t => {
   const {deps,clock,job,backend} = setup(t);
   await startLaunch(job(),deps);

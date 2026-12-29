@@ -721,7 +721,8 @@ for (const by of ['a settle', 'its deadline', 'a settle, then a cancel that is s
     await until(() => { if (by === 'its deadline' && !answers.length) h.clock.advance(1000); return answers.length === 1; }, 'the settle'); await answers[0];
     await until(() => h.replies(job.thread).length === 1 && h.inspect(l => l.pendingOutbox(1, Number.MAX_SAFE_INTEGER)).length === 0, 'the text noted as sent'); // The clock stands still.
     assert.deepEqual([row().state, h.statuses(job.jobId).length], ['settling', 2]); if (by.endsWith('stored')) h.inspect(l => l.kv(`lane:${job.jobId}`).set('cancel', REQUESTER));
-    await next(); await until(() => h.statuses(job.jobId).length > 2, 'the end of the job'); for (let n = 0; n < 15; n++) { h.clock.advance(30_000); await settle(5); }
+    await next(); if (!by.endsWith('stored')) { await settle(); assert.equal(h.statuses(job.jobId).length, 2); h.clock.advance(15_000); } // Until then a cancel can wait at the hub.
+    await until(() => h.statuses(job.jobId).length > 2, 'the end of the job'); for (let n = 0; n < 15; n++) { h.clock.advance(30_000); await settle(5); }
     const ends = h.statuses(job.jobId).slice(2), output = ends[0].output as Record<string, unknown>;
     assert.deepEqual([ends.length, ends[0].state, output.ended, output.turns], by.endsWith('stored') ? [1, 'cancelled', undefined, undefined] : [1, 'succeeded', by === 'a settle' ? 'settled' : 'deadline', 1]);
     assert.deepEqual([h.replies(job.thread).map(r => r.content.text), h.inspect(l => l.counts().open), settles.length], [['Hi 🌊 there'], 0, 1]);

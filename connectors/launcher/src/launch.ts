@@ -20,6 +20,8 @@ export interface LaunchDeps {
   resumes?: (backend: string) => boolean;
   /** Whether no check of this backend has ended since the start. Until then only a session that it finds counts. */
   unanswered?: (backend: string) => boolean;
+  /** Whether the launcher has read what waited at the hub when it started; absent = yes. Until then a cancel can still lie there. */
+  hubRead?: () => boolean;
   /** Marks a launch in flight in this process so ended() can abort it and retryPending does not race it or clear its mark early. */
   beginLaunch?: (jobId: string) => { signal: AbortSignal; done(): void };
   /** Whether a launch for this job is currently running in this process. */
