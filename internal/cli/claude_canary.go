@@ -170,8 +170,7 @@ func (a *app) cmdClaudeCanary(args []string) error {
 	if blocked, err := a.claudeCanaryOptOutApplies(scope); err == nil && blocked {
 		human += "; a durable opt-out still applies and claude enable is required to clear it"
 	}
-	human += "\n" + claudeCanaryNextSteps(profile)
-	return a.ok(human)
+	return a.okDone(human+"\n"+claudeCanaryNextSteps(profile), human)
 }
 
 // claudeCanaryNextSteps is the fixed guidance after a successful enable. The

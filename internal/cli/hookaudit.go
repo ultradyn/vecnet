@@ -334,7 +334,8 @@ func hookRepairAdvice(profile, file string, state hookInstallState) string {
 	if abs, err := filepath.Abs(file); err == nil {
 		file = abs
 	}
-	return "`" + hookRepairCommand(profile, state.flags.autoAck, state.flags.mcp) + " --settings " + hookShellWord(file) + "`"
+	word, note := pathWord(file, "FILE")
+	return "`" + hookRepairCommand(profile, state.flags.autoAck, state.flags.mcp) + " --settings " + word + "`" + note
 }
 
 // hookStaleProblem names the events none of the profile's handlers covers,

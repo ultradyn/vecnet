@@ -678,8 +678,9 @@ func (a *app) cmdClaudeResolve(args []string) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	done := "claude resolve: " + delivery + " " + human
 	if a.json {
-		return a.emitValue(map[string]any{"ok": true, "delivery": delivery, "state": state})
+		return unwritten(done, a.emitValue(map[string]any{"ok": true, "delivery": delivery, "state": state}))
 	}
-	return a.ok("claude resolve: " + delivery + " " + human)
+	return a.ok(done)
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // All credentials and URLs in this file are synthetic. Tests use RunContext,
@@ -301,8 +303,19 @@ func TestInviteHubURLResponseRefusesUnsafe(t *testing.T) {
 						t.Run(verb+"/"+tc.name+"/"+policy.name+"/"+mode.name, func(t *testing.T) {
 							f.prepareResponse(t, tc.hub)
 							code, out, errs := f.run(verb, mode)
-							if code != exitUsage || errs != "vecnet: invalid invitation hub URL\n" {
-								t.Errorf("want fixed invalid invitation hub URL refusal/exit 1; got exit %d, stderr %q", code, errs)
+							// This hub did not tell its URL beforehand, so the token was made.
+							done := "the peer was invited (" + inviteURLPeer + ", " + inviteURLPrn + ")"
+							if verb == "reissue" {
+								done = "a new invitation was issued for " + inviteURLPeer + ", and any earlier one has ended"
+							}
+							reason := "is not one that an agent can use; start the hub with --public-url set to the URL that agents use"
+							if tc.publicHTTP {
+								reason = "is plain http with a host outside the local network, which agents refuse because their credential would be sent in the clear; " +
+									"start the hub with --public-url set to the URL that agents use, or set " + insecureEnv + "=1 if you mean it (the agent then needs --allow-insecure-http with enrol)"
+							}
+							again := "`vecnet --net 'p' peer invite '" + inviteURLPeer + "' --ttl '2h' --profile 'issued'` issues a new one for the same peer\n"
+							if code != exitUsage || errs != "vecnet: "+done+", but its token is not shown: the hub's public URL "+reason+"; then "+again {
+								t.Errorf("want what was done, why there is no invitation and the next command/exit 1; got exit %d, stderr %q", code, errs)
 							}
 							if out != "" {
 								t.Error("refused invitation emitted stdout/JSON/a paste block")
@@ -319,6 +332,82 @@ func TestInviteHubURLResponseRefusesUnsafe(t *testing.T) {
 				}
 			}()
 		}
+	}
+}
+
+// A hub that answers for any peer: what was typed is shown on one line, without what a
+// terminal would obey.
+func TestInviteHubURLRefusalShowsTypedTextClean(t *testing.T) {
+	for name, answer := range map[string]map[string]any{
+		"bad URL":    {"enrol_expires_at": inviteURLExpiry, "hub_url": "ftp://returned.example"},
+		"incomplete": {"hub_url": "https://returned.example"},
+	} {
+		t.Run(name, func(t *testing.T) { inviteRefusalShowsTypedTextClean(t, answer) })
+	}
+}
+
+func inviteRefusalShowsTypedTextClean(t *testing.T, answer map[string]any) {
+	answer["peer_id"], answer["name"], answer["enrol_token"] = inviteURLPeer, "Scout", inviteURLToken
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(answer)
+	}))
+	defer srv.Close()
+	_, env := pinTestEnv(t, fmt.Sprintf("[profiles.p]\nhub = %q\nsecret = %q\n", srv.URL, inviteURLSecret))
+	code, out, errs := pinRun(env, "peer", "invite", "peer_\x1b[31m\nx\u202e")
+	if code != exitUsage || out != "" || !strings.Contains(errs, "its token is not shown") {
+		t.Errorf("%d %q %q", code, out, errs)
+	}
+	if !strings.Contains(errs, "; for PEER put ") {
+		t.Errorf("it does not say what belongs in the place of PEER: %q", errs)
+	}
+	if strings.ContainsAny(errs, "\x1b\u202e") || strings.Count(errs, "\n") != 1 || strings.Contains(errs, inviteURLToken) {
+		t.Errorf("stderr %q", errs)
+	}
+}
+
+// What the hub answers can be incomplete, and its identity can be missing, empty or slow:
+// then only the answer with the token shows that there is no invitation.
+func TestInviteIncompleteAnswers(t *testing.T) {
+	saved := hubIdentityLimit
+	t.Cleanup(func() { hubIdentityLimit = saved })
+	hubIdentityLimit = 50 * time.Millisecond
+	for _, tc := range []struct{ name, identity, peer, expires, hub, want string }{
+		{"identity without a URL", "{}", inviteURLPeer, inviteURLExpiry, "https://returned.example", ""},
+		{"no identity", "null", inviteURLPeer, inviteURLExpiry, "https://returned.example", ""},
+		{"slow identity", "", inviteURLPeer, inviteURLExpiry, "https://returned.example", ""},
+		{"no expiry", "{}", inviteURLPeer, "", "https://returned.example", "the peer was invited (" + inviteURLPeer + "), but its token is not shown: the hub's answer is incomplete; " +
+			"`vecnet --net 'p' peer invite '" + inviteURLPeer + "'` issues a new one for the same peer\n"},
+		{"no peer and a bad URL", "{}", "wrong", inviteURLExpiry, "ftp://returned.example", "the peer was invited, but its token is not shown: the hub's public URL is not one that an agent can use; " +
+			"start the hub with --public-url set to the URL that agents use; then `vecnet --net 'p' peer invite PEER` issues a new one for the same peer; the hub gave no valid id for PEER\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost:
+					_ = json.NewEncoder(w).Encode(map[string]any{"peer_id": tc.peer, "name": "Scout", "enrol_token": inviteURLToken, "enrol_expires_at": tc.expires, "hub_url": tc.hub})
+				case strings.HasSuffix(r.URL.Path, "/v1/peers/me"):
+					_, _ = io.WriteString(w, `{"kind":"operator"}`)
+				case tc.identity == "" && !r.URL.Query().Has("challenge"):
+					<-r.Context().Done() // The hub never answers.
+				default:
+					_, _ = io.WriteString(w, tc.identity)
+				}
+			}))
+			defer srv.Close()
+			_, env := pinTestEnv(t, fmt.Sprintf("[profiles.p]\nhub = %q\nsecret = %q\n", srv.URL, inviteURLSecret))
+			from := time.Now()
+			code, out, errs := pinRun(env, "peer", "invite", "--name", "Scout")
+			if tc.want == "" && (code != 0 || !strings.Contains(out, "--hub https://returned.example --token - ")) || tc.want != "" && (code != exitUsage || out != "" || errs != "vecnet: "+tc.want) {
+				t.Errorf("%d %q %q", code, out, errs)
+			}
+			if took := time.Since(from); took > 30*time.Second {
+				t.Errorf("it took %s", took)
+			}
+		})
 	}
 }
 

@@ -109,22 +109,22 @@ func (a *app) cmdHookRebind(args []string) error {
 		was = fmt.Sprintf("it was bound to session %s since %s", inert(prev, 64), prevAt.UTC().Format("2006-01-02 15:04 UTC"))
 	}
 	p := inert(name, 64)
-	if session != "" {
-		if prev == session {
-			_, err = fmt.Fprintf(a.stdout, "vecnet: profile %s's hook is already bound to this Claude Code session (%s).\n", p, session)
-			return err
-		}
-		_, err = fmt.Fprintf(a.stdout, "vecnet: profile %s's hook is now bound to this Claude Code session (%s); %s.\n", p, session, was)
-		return err
+	say := func(before, done, after string) error {
+		return unwritten(done, a.writeStdout([]byte("vecnet: "+before+done+after+"\n")))
 	}
-	if piSession != "" {
-		if prev == piSession {
-			_, err = fmt.Fprintf(a.stdout, "vecnet: profile %s's hook is already bound to this pi session (%s).\n", p, piSession)
-			return err
-		}
-		_, err = fmt.Fprintf(a.stdout, "vecnet: profile %s's hook will bind to this pi session (%s) at its next hook run before %s (%s): this session's next tool call or prompt, if it is an interactive session; %s.\n", p, piSession, now.Add(hookRebindWindow).UTC().Format("15:04 UTC"), hookRebindWindow, was)
-		return err
+	until := now.Add(hookRebindWindow).UTC().Format("15:04 UTC")
+	switch {
+	case session != "" && prev == session:
+		return say("", fmt.Sprintf("profile %s's hook is already bound to this Claude Code session (%s)", p, session), ".")
+	case session != "":
+		return say("", fmt.Sprintf("profile %s's hook is now bound to this Claude Code session (%s)", p, session), "; "+was+".")
+	case piSession != "" && prev == piSession:
+		return say("", fmt.Sprintf("profile %s's hook is already bound to this pi session (%s)", p, piSession), ".")
+	case piSession != "":
+		return say("", fmt.Sprintf("profile %s's hook will bind to this pi session (%s) at its next hook run before %s (%s)", p, piSession, until, hookRebindWindow),
+			": this session's next tool call or prompt, if it is an interactive session; "+was+".")
 	}
-	_, err = fmt.Fprintf(a.stdout, "vecnet: CLAUDE_CODE_SESSION_ID is not set here, so profile %s's hook will bind to the next Claude Code session whose hook runs before %s (%s); %s. From a session's Bash tool, that session's own PostToolUse hook runs next.\n", p, now.Add(hookRebindWindow).UTC().Format("15:04 UTC"), hookRebindWindow, was)
-	return err
+	return say("CLAUDE_CODE_SESSION_ID is not set here, so ",
+		fmt.Sprintf("profile %s's hook will bind to the next Claude Code session whose hook runs before %s (%s)", p, until, hookRebindWindow),
+		"; "+was+". From a session's Bash tool, that session's own PostToolUse hook runs next.")
 }

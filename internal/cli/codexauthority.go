@@ -112,7 +112,8 @@ func codexRowHint(b codexBinding, config, authority string) string {
 	if codexHasPending(authority, b) {
 		return problem + "; restore it: `vecnet codex unbind` is refused while its last send is unresolved"
 	}
-	command := fmt.Sprintf("`vecnet codex unbind --thread %s --codex-home %s`", b.ThreadID, hookShellWord(b.CodexHome))
+	home, note := pathWord(b.CodexHome, "DIR")
+	command := fmt.Sprintf("`vecnet codex unbind --thread %s --codex-home %s`%s", b.ThreadID, home, note)
 	if b.ConfigPath != config && codexConfigProblem(b) == "" { // Only its own config may unbind a row whose config still works.
 		command += " with VECNET_CONFIG set to " + b.ConfigPath
 	}

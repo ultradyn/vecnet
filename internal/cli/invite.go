@@ -18,6 +18,9 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/XertroV/vecnet/internal/envelope"
+	"github.com/XertroV/vecnet/internal/hubid"
+	"github.com/XertroV/vecnet/internal/ids"
 	"github.com/XertroV/vecnet/internal/onboarding"
 )
 
@@ -180,6 +183,16 @@ func (a *app) peerInvite(o opts) error {
 		return errLocalReserved
 	}
 	var out inviteAnswer
+	var c *client
+	issue := func(path string, body any) (err error) {
+		if c, _, _, err = a.connect(); err != nil {
+			return err
+		}
+		if err = a.checkInviteURL(c); err != nil {
+			return err
+		}
+		return c.do(a.ctx, http.MethodPost, path, nil, body, &out)
+	}
 	suggested := false
 	switch {
 	case len(o.pos) == 1:
@@ -205,7 +218,7 @@ func (a *app) peerInvite(o opts) error {
 		if ttl > 0 {
 			body["enrol_ttl_seconds"] = ttl
 		}
-		if err := a.call(http.MethodPost, "/v1/admin/peers", body, &out); err != nil {
+		if err := issue("/v1/admin/peers", body); err != nil {
 			return addUnknownKindHint(err, "kind", []string{kind}, "allowed invite kinds", allowedInviteKinds)
 		}
 	case len(o.pos) == 2:
@@ -213,7 +226,7 @@ func (a *app) peerInvite(o opts) error {
 		if ttl > 0 {
 			body = map[string]any{"enrol_ttl_seconds": ttl}
 		}
-		if err := a.call(http.MethodPost, "/v1/admin/peers/"+pathEscape(o.pos[1])+"/enrol-token", body, &out); err != nil {
+		if err := issue("/v1/admin/peers/"+pathEscape(o.pos[1])+"/enrol-token", body); err != nil {
 			return err
 		}
 		suggested = out.NameOpen && !strings.HasPrefix(out.Name, placeholderPrefix)
@@ -231,14 +244,19 @@ func (a *app) peerInvite(o opts) error {
 	}
 	hubURL := out.HubURL
 	if hubURL == "" { // an older hub: fall back to this profile's hub
-		if c, _, _, err := a.connect(); err == nil {
-			hubURL = c.base
-		}
+		hubURL = c.base
 	}
-	// Check the effective URL without normalizing it or contacting its hub.
-	_, _, selectedProfile, err := a.profileSelection()
-	if err != nil || checkHubURL(hubURL, selectedProfile.AllowInsecureHTTP || a.getenv(insecureEnv) == "1") != nil {
-		return usageErr("invalid invitation hub URL")
+	peer, done := hubID(ids.Peer, out.PeerID), "the peer was invited"+inParens(hubID(ids.Peer, out.PeerID), hubID(ids.Prn, out.PrincipalID))
+	if len(o.pos) == 2 {
+		peer = o.pos[1]
+		done = "a new invitation was issued for " + peer + ", and any earlier one has ended"
+	}
+	again, missing := a.nextCommand("peer invite", peer, "PEER", o, "ttl", "profile")
+	again += " issues a new one for the same peer"
+	// Check the effective URL without normalizing it or contacting its hub. It can be a
+	// bad one when the hub did not tell it to checkInviteURL.
+	if reason := badInviteURL(hubURL, c.allowHTTP); reason != "" {
+		return usageErr(displayText(done) + ", but its token is not shown: " + reason + "; then " + again + missing)
 	}
 	in := invite{Owner: out.HubOwner, HubURL: hubURL, Profile: profile, Token: out.EnrolToken, Expires: out.EnrolExpiresAt, Open: out.NameOpen}
 	if suggested {
@@ -246,13 +264,16 @@ func (a *app) peerInvite(o opts) error {
 	}
 	block := inviteBlock(in)
 	if block == "" {
-		return usageErr("peer invite: the invitation text could not be rendered")
+		return usageErr(displayText(done) + ", but its token is not shown: the hub's answer is incomplete; " + again + missing)
+	}
+	lost := func(err error) error {
+		return a.lostOutput(done, err, "its token"+lostSecret+"; "+again+endedSecret+missing)
 	}
 	if a.json {
-		return a.emitValue(map[string]any{"peer_id": out.PeerID, "principal_id": out.PrincipalID, "name": out.Name, "name_open": out.NameOpen,
-			"profile": profile, "hub_url": hubURL, "enrol_token": out.EnrolToken, "enrol_expires_at": out.EnrolExpiresAt, "invite": block})
+		return lost(a.emitValue(map[string]any{"peer_id": out.PeerID, "principal_id": out.PrincipalID, "name": out.Name, "name_open": out.NameOpen,
+			"profile": profile, "hub_url": hubURL, "enrol_token": out.EnrolToken, "enrol_expires_at": out.EnrolExpiresAt, "invite": block}))
 	}
-	if _, err := fmt.Fprint(a.stdout, block); err != nil {
+	if err := lost(a.writeStdout([]byte(block))); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.stderr, "invited peer %s (profile %s); the token works once and expires %s\n", out.PeerID, profile, out.EnrolExpiresAt)
@@ -264,6 +285,49 @@ func (a *app) peerInvite(o opts) error {
 		}
 	}
 	return nil
+}
+
+// checkInviteURL refuses an invitation whose hub URL could not be used, before the hub
+// makes its token: a token cannot be taken back, and a new one ends the one before it.
+// When the hub does not tell its URL, that is left to the answer with the token.
+func (a *app) checkInviteURL(c *client) error {
+	ctx, cancel := context.WithTimeout(a.ctx, hubIdentityLimit)
+	defer cancel()
+	var doc envelope.HubIdentity
+	if newClient(c.base, "").do(ctx, http.MethodGet, "/v1/hub/identity", nil, nil, &doc) != nil || doc.PublicURL == "" {
+		return nil
+	}
+	reason := badInviteURL(doc.PublicURL, c.allowHTTP)
+	if reason == "" {
+		return nil
+	}
+	// The URL is not what stops someone when the hub has moved, or does not know them.
+	var me struct {
+		Kind string `json:"kind"`
+	}
+	if err := c.do(a.ctx, http.MethodGet, "/v1/peers/me", nil, nil, &me); err != nil {
+		return err
+	}
+	if me.Kind != "operator" {
+		return nil // The hub refuses the invitation itself and says why.
+	}
+	return usageErr("no invitation was made: " + reason)
+}
+
+// badInviteURL says why the hub's own URL cannot stand in an invitation and what to do,
+// or "" when it can. It names no part of the URL.
+func badInviteURL(raw string, allowHTTP bool) string {
+	const fix = "start the hub with --public-url set to the URL that agents use"
+	err := hubid.CheckHubURL(raw)
+	switch {
+	case checkHubURL(raw, allowHTTP) == nil:
+		return ""
+	case hubid.UnspecifiedHost(raw): // Also with the opt-in no other machine could reach it.
+		return "the hub's public URL is an unspecified address, which agents cannot use; " + fix
+	case errors.Is(err, hubid.ErrPlainHTTP):
+		return "the hub's public URL is plain http with a host outside the local network, which agents refuse because their credential would be sent in the clear; " + fix + ", or set " + insecureEnv + "=1 if you mean it (the agent then needs --allow-insecure-http with enrol)"
+	}
+	return "the hub's public URL is not one that an agent can use; " + fix
 }
 
 // placeholderPrefix starts the name the hub gives an open invite with no
@@ -379,19 +443,27 @@ func (a *app) inviteState(verb, peer string) error {
 	if err := a.call(method, path, nil, &st); err != nil {
 		return err
 	}
-	if a.json {
-		return a.emitValue(st)
-	}
 	if verb == "revoke" {
-		if st.Revoked != nil && *st.Revoked {
-			_, err := fmt.Fprintf(a.stdout, "revoked the invite of %s; its token no longer enrols\n", st.PeerID)
+		revoked := st.Revoked != nil && *st.Revoked
+		human := fmt.Sprintf("%s has no live invite (%s); nothing to revoke", st.PeerID, st.State)
+		done := peer + " has no live invite; nothing to revoke"
+		if revoked {
+			human = fmt.Sprintf("revoked the invite of %s; its token no longer enrols", st.PeerID)
+			done = "revoked the invite of " + peer + "; its token no longer enrols"
+		}
+		if a.json {
+			return unwritten(done, a.emitValue(st))
+		}
+		if err := unwritten(done, a.writeStdout([]byte(human+"\n"))); err != nil {
 			return err
 		}
-		_, err := fmt.Fprintf(a.stdout, "%s has no live invite (%s); nothing to revoke\n", st.PeerID, st.State)
-		if err == nil && st.State == "claimed" {
-			fmt.Fprintf(a.stderr, "it has enrolled: stop it with `vecnet peer disable %s` or replace its secret with `vecnet peer rotate %s`\n", st.PeerID, st.PeerID)
+		if !revoked && st.State == "claimed" {
+			fmt.Fprintf(a.stderr, "it has enrolled: stop it with `vecnet peer disable %s` or replace its secret with `vecnet peer rotate %s`\n", displayText(peer), displayText(peer))
 		}
-		return err
+		return nil
+	}
+	if a.json {
+		return a.emitValue(st)
 	}
 	line := st.PeerID + "  " + st.State
 	switch st.State {

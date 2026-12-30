@@ -136,6 +136,17 @@ func lanHost(host string) bool {
 	return false
 }
 
+// UnspecifiedHost reports a URL whose host is 0.0.0.0 or ::, which is what a
+// hub listening on every interface calls itself without a --public-url.
+func UnspecifiedHost(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	a, err := netip.ParseAddr(strings.TrimSuffix(u.Hostname(), "."))
+	return err == nil && a.Unmap().IsUnspecified()
+}
+
 // NormalizeURL normalizes an absolute HTTP(S) hub base URL. Credentials,
 // queries and fragments are forbidden, including empty query/fragment markers.
 func NormalizeURL(raw string) (string, error) {

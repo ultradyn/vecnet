@@ -6,9 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/netip"
-	"net/url"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -93,13 +90,13 @@ func (h *Hub) prepareNotice(r NoticeRequest) (envelope.HubNotice, error) {
 // EnsureMovingNotice skips this check: a relocated hub must start with the
 // --relocated-to it was given.
 func checkNoticeURLs(n envelope.HubNotice) error {
-	if unspecifiedHost(n.Hub) {
+	if hubid.UnspecifiedHost(n.Hub) {
 		return invalidValue("hub", "the hub's public URL is an unspecified address, which clients cannot use; restart the hub with --public-url set to the address clients use")
 	}
 	if n.NewURL == "" {
 		return nil
 	}
-	if unspecifiedHost(n.NewURL) {
+	if hubid.UnspecifiedHost(n.NewURL) {
 		return invalidValue("new_url", "new_url is an unspecified address, which clients cannot use; give the new hub's own address")
 	}
 	err := hubid.CheckHubURL(n.NewURL)
@@ -110,17 +107,6 @@ func checkNoticeURLs(n envelope.HubNotice) error {
 		return invalidValue("new_url", "new_url is plain http on a public host, which clients refuse; use https")
 	}
 	return nil
-}
-
-// unspecifiedHost reports a URL whose host is 0.0.0.0 or ::, which is what a
-// hub listening on every interface calls itself without a --public-url.
-func unspecifiedHost(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	a, err := netip.ParseAddr(strings.TrimSuffix(u.Hostname(), "."))
-	return err == nil && a.Unmap().IsUnspecified()
 }
 
 // PostNotice atomically replaces the same kind and appends each change to

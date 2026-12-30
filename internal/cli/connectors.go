@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/XertroV/vecnet/internal/ids"
 	"github.com/XertroV/vecnet/internal/platform"
 )
 
@@ -32,7 +33,10 @@ func (a *app) peerLink(peer string) error {
 	if err := a.call(http.MethodPost, "/v1/admin/dot-links", map[string]string{"peer_id": peer}, &out); err != nil {
 		return err
 	}
-	return a.emitObject(out, "code", "expires_at")
+	command, missing := a.nextCommand("peer link", peer, "PEER", opts{})
+	expires, _ := out["expires_at"].(string)
+	return a.lostOutput("a link code was issued for "+peer, a.emitObject(out, "code", "expires_at"),
+		"it"+lostSecret+"; "+command+" issues a new one"+usableSecret(expires)+missing)
 }
 
 // routeAddBody builds the POST /v1/admin/routes body. A grokbot key comes
@@ -150,7 +154,8 @@ func (a *app) cmdSource(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/sources", body, &out); err != nil {
 			return addUnknownKindHint(err, "kind", []string{o.str("kind")}, "allowed source kinds", allowedSourceKinds)
 		}
-		return a.emitObject(out, "source_id", "ingress_url", "secret")
+		return a.lostOutput("the source was added"+inParens(hubField(ids.Src, out, "source_id")), a.emitObject(out, "source_id", "ingress_url", "secret"),
+			"its secret"+lostSecret+", and no command shows, replaces or ends it: add another source, and leave this one unused; a secret in the output stays valid")
 	case sub == "list" && len(o.pos) == 1:
 		items, err := a.getList("/v1/admin/sources", nil, "sources")
 		if err != nil {

@@ -89,7 +89,7 @@ func (a *app) cmdCodexSetup(args []string, nowTime func() time.Time) error {
 	if err := a.cmdHookInstall(append(installArgs, "--write")); err != nil {
 		return fmt.Errorf("Codex binding saved but hook migration failed: %w", err)
 	}
-	return a.reportCodexSetup(profile, thread, home, config, nowTime())
+	return a.reportCodexSetup(profile, thread, home, config, nowTime(), "bound "+profile+" to Codex thread "+thread+" and installed its hooks")
 }
 
 // Status is read-only, including when no binding or status file exists.
@@ -105,7 +105,7 @@ func (a *app) cmdCodexStatus(args []string, nowTime func() time.Time) error {
 	if err != nil {
 		return err
 	}
-	return a.reportCodexSetup(profile, thread, home, config, nowTime())
+	return a.reportCodexSetup(profile, thread, home, config, nowTime(), "")
 }
 
 func (a *app) codexSetupTarget(o opts) (profile, thread, home, config string, err error) {
@@ -219,7 +219,9 @@ type codexConnectorStatus struct {
 	} `json:"bindings"`
 }
 
-func (a *app) reportCodexSetup(profile, thread, home, config string, now time.Time) error {
+// reportCodexSetup prints the state of the binding. done is what this run changed, or
+// "" for a run that only reads.
+func (a *app) reportCodexSetup(profile, thread, home, config string, now time.Time, done string) error {
 	r := codexSetupReport{Profile: profile, ThreadID: thread, CodexHome: home, ConfigPath: config, Delivery: "unavailable", Migration: "legacy_check_clear"}
 	r.Reason = "no matching active binding; run codex setup"
 	path, err := codexBindingsPath(a.getenv)
@@ -294,17 +296,26 @@ func (a *app) reportCodexSetup(profile, thread, home, config string, now time.Ti
 		}
 	}
 	if a.json {
-		return a.emitValue(r)
+		err := a.emitValue(r)
+		if done == "" {
+			return err
+		}
+		return unwritten(done, err)
 	}
+	var out bytes.Buffer
 	if r.Enrolled {
-		fmt.Fprintln(a.stdout, "Codex enrollment: exact owner registered (enrollment alone is not delivery readiness)")
+		fmt.Fprintln(&out, "Codex enrollment: exact owner registered (enrollment alone is not delivery readiness)")
 	}
-	fmt.Fprintf(a.stdout, "Codex automatic delivery %s: %s\n", r.Delivery, r.Reason)
+	fmt.Fprintf(&out, "Codex automatic delivery %s: %s\n", r.Delivery, r.Reason)
 	if r.Delivery != "ready" {
-		fmt.Fprintln(a.stdout, "A supported app-server host and running delivery connector are required; embedded/unsupported hosts have no automatic delivery. Manual inbox remains available.")
-		fmt.Fprintln(a.stdout, r.NextStep)
+		fmt.Fprintln(&out, "A supported app-server host and running delivery connector are required; embedded/unsupported hosts have no automatic delivery. Manual inbox remains available.")
+		fmt.Fprintln(&out, r.NextStep)
 	}
-	return nil
+	if done == "" {
+		_, _ = a.stdout.Write(out.Bytes())
+		return nil
+	}
+	return unwritten(done, a.writeStdout(out.Bytes()))
 }
 
 func codexSetupReadiness(path string, b codexBinding, now time.Time) (string, string) {
@@ -356,11 +367,7 @@ func codexSetupReadiness(path string, b codexBinding, now time.Time) (string, st
 		return "unavailable", "conflicting connector status rows"
 	}
 	if len(aside) > 0 {
-		inbox := "vecnet --net " + hookShellWord(b.Profile)
-		if b.As != "" {
-			inbox += " --as " + b.As
-		}
-		reason += "; Codex has not confirmed these messages of an earlier binding of this thread, so they are not sent again (read them in the inbox of the profile that was bound then; if it was this one, with `" + inbox + " inbox`): " + strings.Join(aside, ", ")
+		reason += "; Codex has not confirmed these messages of an earlier binding of this thread, so they are not sent again (read them in the inbox of the profile that was bound then; if it was this one, with " + codexInboxCommand(b) + "): " + strings.Join(aside, ", ")
 	}
 	return delivery, reason
 }
