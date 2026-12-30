@@ -392,12 +392,15 @@ class PaseoSession implements SessionHandle {
     const commit = async (dir: string, ...args: string[]) => commitId(await ask(dir, ...args));
     const ref = `refs/heads/${branch}`, notes: string[] = [];
     let name: string | undefined = branch, repo = workspace;
-    // A workspace without its .git can lie in another repository or in the project's own checkout, which then answers: only at the top of its files the prefix is empty.
-    const [inside, prefix, dir, id, full] = (await ask(workspace, 'rev-parse', '--is-inside-work-tree', '--show-prefix', '--absolute-git-dir', '--revs-only', ref, '--symbolic-full-name', ref))?.split(/\r?\n/) ?? [];
-    const isTop = inside === 'true' && prefix === '' && !!dir;
+    // Without its .git the workspace can lie in another repository, which then answers: only at the top of its files the way up is empty.
+    // No path is asked for here: an agent can put line breaks into one, and what stands behind them would pass for the next answer.
+    const [inside, up, id, full] = (await ask(workspace, 'rev-parse', '--is-inside-work-tree', '--show-cdup', '--revs-only', ref, '--symbolic-full-name', ref))?.split(/\r?\n/) ?? [];
+    const isTop = inside === 'true' && up === '';
     // The full name is another one when only a tag has this name, or when the branch stands for another. show-ref takes it for nothing but a ref.
-    let head = isTop ? full === ref ? commitId(id) : await commit(workspace, 'show-ref', '--verify', '--hash', ref) : undefined;
-    const own = !head && isTop && await isRecordOf(dir, workspace);
+    let head = isTop && id ? full === ref ? commitId(id) : await commit(workspace, 'show-ref', '--verify', '--hash', ref) : undefined;
+    const lastIn = (record: string) => commit(record, '--git-dir=.', 'show-ref', '--verify', '--hash', 'HEAD');
+    const dir = !head && isTop ? await ask(workspace, 'rev-parse', '--absolute-git-dir') : undefined, mine = dir ? await lastIn(dir) : undefined;
+    const own = !!dir && !!mine && await isRecordOf(dir, workspace);
     if (!head && !own) {
       if (typeof this.ref.extra?.repoRoot === 'string') repo = this.ref.extra.repoRoot;
       head = await commit(repo, 'show-ref', '--verify', '--hash', ref);
@@ -407,7 +410,7 @@ class PaseoSession implements SessionHandle {
       const common = own ? dir : await ask(repo, 'rev-parse', '--git-common-dir');
       // The project's repository keeps the HEAD of a worktree in this record, also when the workspace is gone. A relative answer begins at the real directory.
       const record = own ? dir : common && join(resolve(await realpath(repo).catch(() => repo), common), 'worktrees', basename(workspace));
-      const last = record ? await commit(record, '--git-dir=.', 'show-ref', '--verify', '--hash', 'HEAD') : undefined;
+      const last = own ? mine : record ? await lastIn(record) : undefined;
       let on: string | undefined;
       if (record && last && (own || await isRecordOf(record, workspace))) {
         head = last;
