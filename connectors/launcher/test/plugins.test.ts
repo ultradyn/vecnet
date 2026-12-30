@@ -17,6 +17,7 @@ import type { PluginContext } from '../src/backend.ts';
 import { ConfigError } from '../src/config.ts';
 import { openLedger } from '../src/ledger.ts';
 import { loadBackends, pluginContext } from '../src/plugins.ts';
+import { cleanupGit } from '../src/worktrees.ts';
 import { testConfig } from './daemon-harness.ts';
 
 function tmp(t: { after(fn: () => void): void }) {
@@ -329,8 +330,8 @@ function hangingLab(t: TestContext) {
   });
   syncBuiltinESMExports(); t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
   /** Runs one to its end and gives the number of commands that were started until now. "exit" is the code or the signal that ends it. */
-  const run = async (argv: string[], { cwd, exit }: { cwd?: string; exit?: number | 'SIGTERM' } = {}) => {
-    const running = f.ctx.exec(argv, { timeoutMs: 1000, cwd });
+  const run = async (argv: string[], { cwd, exit, hungRetryMs }: { cwd?: string; exit?: number | 'SIGTERM'; hungRetryMs?: number } = {}) => {
+    const running = f.ctx.exec(argv, { timeoutMs: 1000, cwd, hungRetryMs });
     if (exit !== undefined) {
       const child: { exitCode: number | null; signalCode: string | null; emit: EventEmitter['emit'] } = children.at(-1)!;
       if (typeof exit === 'number') child.exitCode = exit; else child.signalCode = exit;
@@ -376,6 +377,33 @@ test('exec counts the hour from the last one that hangs, and of several calls at
   f.clock.advance(hour); const calls = [1, 2, 3].map(() => f.ctx.exec(['git'], { timeoutMs: 1000 }));
   await someTurns(); assert.equal(f.children.length, 4); f.clock.advance(1000); await someTurns(); f.clock.advance(KILLED_WAIT);
   assert.deepEqual((await Promise.all(calls)).map(answer => answer.code), [-1, -1, -1]);
+});
+
+test('exec starts a command as usual again when its hourly try ends only by the kill', async t => {
+  const f = hangingLab(t), { run } = f; for (let i = 0; i < 3; i++) await run(['git']);
+  f.clock.advance(3_600_000); const slow = f.ctx.exec(['git'], { timeoutMs: 1000 });
+  await someTurns(); f.clock.advance(1000); await someTurns(); f.children[3]!.emit('exit', null, 'SIGKILL'); f.clock.advance(KILLED_WAIT);
+  assert.equal((await slow).code, -1); assert.deepEqual([await run(['git']), await run(['git'])], [5, 6]);
+});
+
+test('an hourly try that ends late does not clear the count of those that began to hang meanwhile', async t => {
+  const f = hangingLab(t), { run } = f; for (let i = 0; i < 3; i++) await run(['git']);
+  f.clock.advance(3_600_000); const slow = f.ctx.exec(['git'], { timeoutMs: 600_000 }), late = f.children[3]!;
+  for (const child of f.children.slice(0, 3)) child.emit('exit', null, 'SIGKILL');
+  assert.deepEqual([await run(['git']), await run(['git']), await run(['git'])], [5, 6, 7]);
+  late.exitCode = 0; late.emit('exit', 0, null); late.emit('close', 0); assert.equal((await slow).code, 0);
+  assert.equal(await run(['git']), 7);
+});
+
+// The cleanup asks a little more than an hour behind its last end, so an hourly try would let each of its commands through.
+test('a cleanup behind a drive that does not answer tries its Git only once a day', async t => {
+  const f = hangingLab(t), git = cleanupGit(f.ctx, '/worktree'), started: number[] = [];
+  for (let hour = 0; hour < 48; hour++) {
+    const look = assert.rejects(git(['status'], 1000), /workspace git operation failed/);
+    await someTurns(); f.clock.advance(1000); await someTurns(); f.clock.advance(KILLED_WAIT); await look;
+    started.push(f.children.length); f.clock.advance(3_600_000);
+  }
+  assert.deepEqual([started[2], started[25], started[47]], [3, 3, 4]);
 });
 
 test('exec tries a hanging command again also when the clock was set back', async t => {

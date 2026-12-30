@@ -16,8 +16,9 @@ import { commandInvocation, endInput, terminateProcess } from '../../hub-client/
 const MAX_EXEC_OUTPUT = 16 * 1024 * 1024;
 /** How long exec waits for the end of a command that it has killed. On Windows taskkill has 30 s (terminateProcess). */
 const KILLED_WAIT_MS = process.platform === 'win32' ? 35_000 : 5_000;
-/** When so many of one command hang, only one more is started in HUNG_RETRY_MS. Callers try again for hours, and each try would leave one more
- * process that nobody can end. Those can hang for ever although the command works again, as when the network drive was replaced. */
+/** When so many of one command hang, only one more is started in HUNG_RETRY_MS, or in the time that the caller names. Callers try again for
+ * hours, and each try would leave one more process that nobody can end. Those can hang for ever although the command works again, as when the
+ * network drive was replaced. */
 const MAX_HUNG = 3, HUNG_RETRY_MS = 3_600_000;
 
 function isPlugin(x: unknown): x is Plugin {
@@ -86,7 +87,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         const key = JSON.stringify([opts.cwd, argv]), before = hung.get(key), now = a.clock.now(), again = !!before && before.count >= MAX_HUNG;
         if (again) {
           // The clock can have been set back.
-          if (Math.abs(now - before.tried) < HUNG_RETRY_MS) { resolve({ code: -1, stdout: '', stderr: '' }); return; } // As for one that was cut off.
+          if (Math.abs(now - before.tried) < (opts.hungRetryMs ?? HUNG_RETRY_MS)) { resolve({ code: -1, stdout: '', stderr: '' }); return; } // As for one that was cut off.
           before.tried = now;
         }
         const env = scrubEnv({ ...process.env, ...opts.env }, []);
@@ -108,7 +109,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
               const all = hung.get(key) ?? { count: 0, tried: now }; hung.set(key, all); all.count++; all.tried = now; gaveUp = true;
               child.once('exit', () => { if (!--all.count && hung.get(key) === all) hung.delete(key); });
               // The arguments can hold a prompt.
-              if (all.count === MAX_HUNG) log.warn('a command hangs although it was killed, and is tried only once an hour until one of them ends', { command: basename(argv[0]!), hanging: all.count });
+              if (all.count === MAX_HUNG) log.warn('a command hangs although it was killed, and is tried only now and then until it ends again', { command: basename(argv[0]!), hanging: all.count, every_ms: opts.hungRetryMs ?? HUNG_RETRY_MS });
             }
             answer(child.exitCode);
           });
@@ -141,7 +142,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         // in which nothing came in shows that the pipes are empty.
         const drain = (): void => { const before = size; turns(2, () => { if (size === before) drained = true; else drain(); }); };
         child.on('exit', () => {
-          if (again && !gaveUp) hung.delete(key); // It works again, so it is started as usual.
+          if (again && !gaveUp && hung.get(key) === before) hung.delete(key); // It works again, so it is started as usual.
           // Once the leader is reaped and no member remains in its group, no process can join that pgid unless the id is reused.
           if (process.platform !== 'win32' && child.pid) {
             try { process.kill(-child.pid, 0); }

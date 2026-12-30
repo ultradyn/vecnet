@@ -6,6 +6,8 @@ import type { PluginContext } from './backend.ts';
 const windows = process.platform === 'win32';
 // Reading every file of a large tree, or deleting it, takes minutes on a busy disk.
 const LONG_MS = 10 * 60000;
+// The sweep asks every hour, and nobody waits for it: each try behind a drive that does not answer can leave a process that nobody can end.
+const HUNG_RETRY_MS = 24 * 3_600_000;
 // The agent could write the repository's configuration: run no hook and no file monitor that it names, believe no cache, and tell
 // names apart by case where the file system does. Git has no such switch for a clean filter.
 const options = ['core.fsmonitor=false', 'core.hooksPath=/dev/null', 'core.untrackedCache=false', 'core.splitIndex=false', 'index.sparse=false',
@@ -20,7 +22,7 @@ const none = (error: unknown): never[] => {
 /** Git as every cleanup runs it in a directory. Throws unless it succeeds. */
 export function cleanupGit(ctx: PluginContext, cwd: string) {
   return async (args: string[], timeoutMs = 60000, env?: Record<string, string>): Promise<string> => {
-    const r = await ctx.exec(['git', ...options, '-C', cwd, ...args], { timeoutMs, env });
+    const r = await ctx.exec(['git', ...options, '-C', cwd, ...args], { timeoutMs, env, hungRetryMs: HUNG_RETRY_MS });
     if (r.code !== 0) throw new Error('workspace git operation failed');
     return r.stdout.replace(/\r?\n$/, ''); // A name can end with a space.
   };
