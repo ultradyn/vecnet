@@ -169,35 +169,35 @@ func (a *app) agentAdd(o opts) error {
 	lostLink := keepHuman && spec.SubmitAction == onboarding.ActionOAuthLink
 	if !wantsGuidedLink(spec, inputs, res.Status) {
 		if err := a.showAgent(res, mode, keepHuman); err != nil {
-			return a.agentAddWriteErr(res, lostInvite, lostLink, "", err)
+			return a.agentAddWriteErr(o, res, lostInvite, lostLink, "", err)
 		}
 		return nil
 	}
 	if err := a.confirmBearerRevoke(res.PeerID, o.has("confirm-revoke")); err != nil {
 		if showErr := a.showAgent(res, mode, keepHuman); showErr != nil {
-			return a.agentAddWriteErr(res, lostInvite, lostLink, "", showErr)
+			return a.agentAddWriteErr(o, res, lostInvite, lostLink, "", showErr)
 		}
 		return err
 	}
 	var link map[string]any
 	if err := a.call(http.MethodPost, "/v1/admin/dot-links", map[string]string{"peer_id": res.PeerID}, &link); err != nil {
 		if showErr := a.showAgent(res, mode, keepHuman); showErr != nil {
-			return a.agentAddWriteErr(res, lostInvite, lostLink, "", showErr)
+			return a.agentAddWriteErr(o, res, lostInvite, lostLink, "", showErr)
 		}
 		return err
 	}
 	expires, _ := link["expires_at"].(string)
 	if a.json {
 		if err := a.emitValue(agentView(res, mode, keepHuman, link)); err != nil {
-			return a.agentAddWriteErr(res, lostInvite, true, expires, err)
+			return a.agentAddWriteErr(o, res, lostInvite, true, expires, err)
 		}
 		return nil
 	}
 	if err := a.showAgent(res, mode, keepHuman); err != nil {
-		return a.agentAddWriteErr(res, lostInvite, true, expires, err)
+		return a.agentAddWriteErr(o, res, lostInvite, true, expires, err)
 	}
 	if err := a.emitObject(link, "code", "expires_at"); err != nil {
-		return a.agentAddWriteErr(res, false, true, expires, err)
+		return a.agentAddWriteErr(o, res, false, true, expires, err)
 	}
 	return nil
 }
@@ -726,7 +726,7 @@ func agentView(res onboarding.SubmitResult, mode string, keepHuman bool, link ma
 
 // agentAddWriteErr says what an agent add has done whose output could not be written.
 // expires is when the link code expires, if the answer says so.
-func (a *app) agentAddWriteErr(res onboarding.SubmitResult, lostInvite, lostLink bool, expires string, err error) error {
+func (a *app) agentAddWriteErr(o opts, res onboarding.SubmitResult, lostInvite, lostLink bool, expires string, err error) error {
 	id := a.retainedRequestID // as this run sent it
 	peer, route := hubID(ids.Peer, res.PeerID), hubID("route", res.RouteID)
 	if route != "" {
@@ -738,7 +738,7 @@ func (a *app) agentAddWriteErr(res onboarding.SubmitResult, lostInvite, lostLink
 	command := ""
 	switch {
 	case lostInvite:
-		command, missing = a.nextCommand("peer invite", peer, "PEER", opts{})
+		command, missing = a.nextCommand("peer invite", peer, "PEER", o, "ttl")
 		extra += "; its one-time token" + lostSecret + "; " + command + " issues a new one" + endedSecret
 	case lostLink:
 		command, missing = a.nextCommand("peer link", peer, "PEER", opts{})

@@ -458,8 +458,12 @@ func TestAgentAddWriteErrCommandsWorkAsPrinted(t *testing.T) {
 		{
 			name:    "session",
 			kind:    "session",
+			extra:   []string{"--ttl", "1h"},
 			wantSub: []string{"agent status", "peer invite"},
 			checkOut: func(t *testing.T, cmd, out string) {
+				if strings.Contains(cmd, "peer invite") && !strings.HasSuffix(cmd, "' --ttl '1h'") {
+					t.Errorf("printed %q without the --ttl of the run", cmd)
+				}
 				if strings.Contains(cmd, "peer invite") && !enrolTokRE.MatchString(out) {
 					t.Errorf("printed %q output missing enrol token: %q", cmd, out)
 				}
@@ -1209,6 +1213,9 @@ type partDisk struct {
 func (d *partDisk) Write(p []byte) (int, error) {
 	n := d.take(len(p))
 	d.got.Write(p[:n])
+	if n == len(p) {
+		return n, nil
+	}
 	return n, errors.New("no space left on device")
 }
 
@@ -1316,6 +1323,49 @@ func TestUnwrittenSecretCanBeInTheOutput(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// In text the link code of a Grok Bot is a second write. The agent stands in the output
+// by then, and what is lost is the code.
+func TestUnwrittenLinkCodeAfterTheAgent(t *testing.T) {
+	env := testhub.Start(t)
+	op := profileUser(t, env.URL, env.OperatorSecret)
+	key := filepath.Join(t.TempDir(), "key")
+	if err := cliFixtureWriteFile(key, []byte("crsr_k123456\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, take := range map[string]func(int) int{
+		"nothing": func(int) int { return 0 }, "half": func(n int) int { return n / 2 }, "all-but-a-byte": func(n int) int { return n - 1 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			writes := 0
+			disk := partDisk{take: func(size int) int {
+				if writes++; writes == 1 {
+					return size
+				}
+				return take(size)
+			}}
+			id := "req-" + name
+			var errb bytes.Buffer
+			code := cli.Run([]string{"agent", "add", "--kind", "grokbot", "--name", "Grok", "--url", routineURL, "--key-file", key,
+				"--connector-name", "vecnet-" + name, "--request-id", id}, strings.NewReader(""), &disk, &errb, op.getenv)
+			out, errs := disk.got.String(), errb.String()
+			if code != 1 || writes != 2 {
+				t.Fatalf("exit %d after %d writes, want 1 after 2; stderr %q", code, writes, errs)
+			}
+			peer, route := regexp.MustCompile(`peer_[0-9A-Z]+`).FindString(out), regexp.MustCompile(`route_[0-9A-Z]+`).FindString(out)
+			link := "`vecnet --net 'p' peer link '" + peer + "'`"
+			want := "request_id " + id + "\nvecnet: the agent was added (" + peer + ", request " + id + ", route " + route + "), but the output could not be written: no space left on device; " +
+				"do not add it again (inspect with `vecnet --net 'p' agent status '" + id + "'`); the link code is lost unless the output holds all of it; " +
+				link + " issues a new one, and one in the output can still be used until " + envelope.FormatTime(env.Now.Now().Add(10*time.Minute)) + "\n"
+			if peer == "" || route == "" || errs != want {
+				t.Errorf("stderr = %q, want %q", errs, want)
+			}
+			if again := op.mustRun(parseShellWords(t, strings.Trim(link, "`"))[1:]...); !linkCodeRE.MatchString(again) {
+				t.Errorf("%s gives no code: %q", link, again)
+			}
+		})
 	}
 }
 
