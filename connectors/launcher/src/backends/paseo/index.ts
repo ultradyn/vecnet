@@ -1,6 +1,6 @@
-import { lstat, mkdtemp, mkdir, readdir, writeFile, rm, realpath } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readdir, readFile, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve, relative, isAbsolute } from 'node:path';
+import { basename, dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { beforeLaunch, cleanupGit, CommandRefusedError, definePlugin, hasMount, LaunchAborted, LaunchNotStarted, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
 import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec, SettleResult } from '../../backend.ts';
 import { Bridge, fullAccessModes } from './bridge.ts';
@@ -385,40 +385,59 @@ class PaseoSession implements SessionHandle {
    */
   private async work(workspace: string, branch: string, base: string): Promise<SettleResult> {
     const ask = (dir: string, ...args: string[]) => this.backend.bridge.ask(['-C', dir, ...args]);
-    const notes: string[] = [];
-    let repo = workspace, name: string | undefined = branch, readable = true;
-    // The second name fails when only a tag or a file has the first.
-    let head = (await ask(repo, 'rev-parse', branch, `refs/heads/${branch}`))?.split(/\r?\n/)[0];
-    if (!head) {
-      // The project's repository keeps this record of the worktree also when the workspace is gone.
-      const record = `worktrees/${basename(workspace)}/HEAD`;
-      // A workspace without its .git can lie in another repository or in the project's own checkout, which then answers.
-      // At the top of a worktree the prefix is empty, and only the project's repository has the record.
-      readable = /^\r?\n/.test(await ask(workspace, 'rev-parse', '--show-prefix', record) ?? '');
-      if (!readable) {
-        if (typeof this.ref.extra?.repoRoot === 'string') repo = this.ref.extra.repoRoot;
-        head = await ask(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`);
-      }
-      if (!head) {
-        head = await ask(repo, 'rev-parse', '--verify', '--quiet', record);
-        const on = head && await ask(repo, 'symbolic-ref', '--quiet', record);
-        // The agent chose this name, and somebody can paste it into a shell.
-        name = on ? /^refs\/heads\/([A-Za-z0-9][A-Za-z0-9._/-]{0,199})$/.exec(on)?.[1] : undefined;
-        if (head) notes.push(`the branch ${branch} no longer exists; its workspace was last at commit ${head}, ${name ? `on branch ${name}` : on ? 'on a branch with a long or unusual name, which is not given here' : 'on no branch'}`);
-        else if (await ask(repo, 'rev-parse', '--git-dir')) notes.push(`the branch ${branch} no longer exists, and Git does not know the last commit of its workspace`);
-        else notes.push('Git cannot read the repository of the project, so the last commit is not known');
-      }
+    const commit = async (dir: string, ...args: string[]) => commitId(await ask(dir, ...args));
+    const ref = `refs/heads/${branch}`, notes: string[] = [];
+    let name: string | undefined = branch, repo = workspace;
+    // A workspace without its .git can lie in another repository or in the project's own checkout, which then answers: its top is not the workspace.
+    const [top, dir, id, full] = (await ask(workspace, 'rev-parse', '--show-toplevel', '--absolute-git-dir', '--revs-only', ref, '--symbolic-full-name', ref))?.split(/\r?\n/) ?? [];
+    const isTop = !!top && !!dir && await realpath(top).then(async at => at === await realpath(workspace)).catch(() => false);
+    // The full name is another one when only a tag has this name, or when the branch stands for another. show-ref takes it for nothing but a ref.
+    let head = isTop ? full === ref ? commitId(id) : await commit(workspace, 'show-ref', '--verify', '--hash', ref) : undefined;
+    const own = !head && isTop && await isRecordOf(dir, workspace);
+    if (!head && !own) {
+      if (typeof this.ref.extra?.repoRoot === 'string') repo = this.ref.extra.repoRoot;
+      head = await commit(repo, 'show-ref', '--verify', '--hash', ref);
     }
-    const dirty = readable ? await ask(workspace, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none') : undefined;
-    const commits = head ? await ask(repo, 'log', '--format=%H', `${base}..${head}`) : undefined;
+    if (!head) {
+      name = undefined;
+      const common = own ? dir : await ask(repo, 'rev-parse', '--git-common-dir');
+      // The project's repository keeps the HEAD of a worktree in this record, also when the workspace is gone.
+      const record = own ? dir : common && join(resolve(repo, common), 'worktrees', basename(workspace));
+      let on: string | undefined;
+      if (record && (own || await isRecordOf(record, workspace))) {
+        head = await commit(record, '--git-dir=.', 'show-ref', '--verify', '--hash', 'HEAD');
+        on = head && (await ask(record, '--git-dir=.', 'symbolic-ref', '--quiet', 'HEAD'))?.match(/^refs\/heads\/(.*)$/s)?.[1];
+      }
+      // The agent chose this name, and somebody can paste it into a shell.
+      if (on && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(on)) name = on;
+      if (head) notes.push(`Git does not find the branch ${branch}; its workspace was last at commit ${head}, ${name ? `on branch ${name}` : on ? 'on a branch with a long or unusual name, which is not given here' : 'on no branch'}`);
+      else if (common) notes.push(`Git does not find the branch ${branch} or the last commit of its workspace`);
+      else notes.push('Git cannot read the repository of the project, so the last commit is not known');
+    }
+    const dirty = isTop ? await ask(workspace, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none') : undefined;
+    // Not git log, which runs the gpg.program of the repository when log.showSignature is set. A list of 1000 is already too long for the job's status.
+    const commits = head ? await ask(repo, 'rev-list', '--max-count=1000', `${base}..${head}`, '--') : undefined;
     if (head && commits === undefined) notes.push(`Git cannot list the commits up to ${head}`);
     const workspaceKept = dirty !== undefined || await lstat(workspace).then(() => true, error => (error as NodeJS.ErrnoException).code !== 'ENOENT');
     if (!workspaceKept) notes.push(`the workspace ${workspace} no longer exists`);
-    else if (dirty === undefined) notes.push(`Git cannot check the workspace ${workspace} for uncommitted changes`);
+    else if (dirty === undefined) notes.push(`the workspace ${workspace} was not checked for uncommitted changes`);
     else if (dirty) notes.push(`uncommitted changes left in ${workspace}`);
     return { branch: name, headSha: head, commits: commits?.split('\n').filter(Boolean), workspaceKept,
       summary: notes.length ? this.backend.ctx.redact(notes.join('; ')) : undefined };
   }
+}
+
+const commitId = (text?: string) => text && /^[0-9a-f]{40,64}$/.test(text) ? text : undefined;
+/** Whether this is the Git directory of the worktree at `workspace`. Its name does not tell: when worktrees/<job id> is taken, Git calls the job's own one <job id>1. */
+async function isRecordOf(record: string, workspace: string): Promise<boolean> {
+  const same = (a: string, b: string) => a === b || process.platform === 'win32' && a.toLowerCase() === b.toLowerCase();
+  try {
+    const dotGit = resolve(record, (await readFile(join(record, 'gitdir'), 'utf8')).trimEnd()), noted = dirname(dotGit);
+    // The last part is compared as it stands: the workspace can be gone, or a link to the worktree of another job. Compared first, because
+    // the other path can lie on a mount that hangs.
+    if (basename(dotGit) !== '.git' || !same(basename(noted), basename(workspace))) return false;
+    return same(noted, workspace) || same(await realpath(dirname(noted)), await realpath(dirname(workspace)));
+  } catch { return false; }
 }
 
 export const paseoPlugin = definePlugin<PaseoConfig>({
