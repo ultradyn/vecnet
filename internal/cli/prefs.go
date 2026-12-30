@@ -189,7 +189,7 @@ func (a *app) prefsSet(args []string) error {
 	}
 	done := "the preference " + key + " was reset"
 	if !reset {
-		done = "the preference " + key + " was set to " + displayText(o.pos[1])
+		done = "the preference " + key + " was set to " + o.pos[1]
 	}
 	if a.json {
 		return unwritten(done, a.emitValue(next))

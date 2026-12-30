@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/XertroV/vecnet/internal/ids"
 	"github.com/XertroV/vecnet/internal/onboarding"
 )
 
@@ -249,11 +250,13 @@ func (a *app) peerInvite(o opts) error {
 		return usageErr("peer invite: the invitation text could not be rendered")
 	}
 	lost := func(err error) error {
-		done, what := "the peer was invited"+inParens(out.PeerID, out.PrincipalID), "the invitation"
+		peer := hubID(ids.Peer, out.PeerID)
+		done, what := "the peer was invited"+inParens(peer, hubID(ids.Prn, out.PrincipalID)), "the invitation"
 		if len(o.pos) == 2 {
-			done, what = "a new invitation was issued for "+displayText(out.PeerID)+", which ended the one before it", "it"
+			peer = o.pos[1]
+			done, what = "a new invitation was issued for "+peer+", and any earlier one has ended", "it"
 		}
-		command, missing := a.nextCommand("peer invite", out.PeerID, "PEER", o, "ttl", "profile")
+		command, missing := a.nextCommand("peer invite", peer, "PEER", o, "ttl", "profile")
 		return a.lostOutput(done, err, what+" was not written, issue a new one for the same peer with "+command+missing)
 	}
 	if a.json {
@@ -389,14 +392,16 @@ func (a *app) inviteState(verb, peer string) error {
 	}
 	if verb == "revoke" {
 		revoked := st.Revoked != nil && *st.Revoked
-		done := fmt.Sprintf("%s has no live invite (%s); nothing to revoke", st.PeerID, st.State)
+		human := fmt.Sprintf("%s has no live invite (%s); nothing to revoke", st.PeerID, st.State)
+		done := peer + " has no live invite; nothing to revoke"
 		if revoked {
-			done = fmt.Sprintf("revoked the invite of %s; its token no longer enrols", st.PeerID)
+			human = fmt.Sprintf("revoked the invite of %s; its token no longer enrols", st.PeerID)
+			done = "revoked the invite of " + peer + "; its token no longer enrols"
 		}
 		if a.json {
 			return unwritten(done, a.emitValue(st))
 		}
-		if err := unwritten(done, a.writeStdout([]byte(done+"\n"))); err != nil {
+		if err := unwritten(done, a.writeStdout([]byte(human+"\n"))); err != nil {
 			return err
 		}
 		if !revoked && st.State == "claimed" {

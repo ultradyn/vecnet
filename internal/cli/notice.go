@@ -10,6 +10,7 @@ import (
 
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/hubnotice"
+	"github.com/XertroV/vecnet/internal/ids"
 )
 
 func noticeText(n envelope.HubNotice, cleared bool) string {
@@ -163,7 +164,7 @@ func (a *app) cmdNotice(args []string) error {
 		}
 		return nil
 	default:
-		ids := o.pos
+		chosen, named := o.pos, slices.Clone(o.pos)
 		if o.has("kind") {
 			if k := o.str("kind"); !slices.Contains(allowedNoticeKinds, k) {
 				msg := "notice clear: unknown notice kind"
@@ -178,19 +179,20 @@ func (a *app) cmdNotice(args []string) error {
 			}
 			for _, n := range notices {
 				if n.Kind == o.str("kind") {
-					ids = append(ids, n.NoticeID)
+					chosen = append(chosen, n.NoticeID)
+					named = append(named, hubID(ids.Ntc, n.NoticeID))
 				}
 			}
-			if len(ids) == 0 {
+			if len(chosen) == 0 {
 				return a.ok("no active " + o.str("kind") + " notice")
 			}
 		}
-		for _, id := range ids {
+		for _, id := range chosen {
 			if err = c.do(a.ctx, http.MethodPost, "/v1/admin/notices/"+pathEscape(id)+"/clear", nil, nil, nil); err != nil {
 				return err
 			}
 		}
-		return a.okDone("notice cleared", "notice cleared ("+strings.Join(ids, ", ")+")")
+		return a.okDone("notice cleared", "notice cleared"+inParens(named...))
 	}
 }
 

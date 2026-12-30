@@ -655,7 +655,23 @@ func unwritten(done string, err error) error {
 	if err == nil {
 		return nil
 	}
-	return fmt.Errorf("%s, but the output could not be written: %w", done, err)
+	return fmt.Errorf("%s, but the output could not be written: %w", displayText(done), err)
+}
+
+// hubID is value, which the hub gave as an id of kind, or "" when it has not the form
+// of one. A message on stderr names no other: a wrong answer could hold a secret there.
+func hubID(kind ids.Prefix, value string) string {
+	tail, ok := strings.CutPrefix(value, string(kind)+"_")
+	if !ok || !ids.Is(ids.Peer, string(ids.Peer)+"_"+tail) { // ids knows not all kinds; the form is the same
+		return ""
+	}
+	return value
+}
+
+// hubField is hubID for a field of an answer.
+func hubField(kind ids.Prefix, answer map[string]any, name string) string {
+	value, _ := answer[name].(string)
+	return hubID(kind, value)
 }
 
 // dispatch runs one command.
@@ -2578,7 +2594,7 @@ func (a *app) cmdPrincipal(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/principals", map[string]string{"name": o.str("name")}, &out); err != nil {
 			return err
 		}
-		id, _ := out["principal_id"].(string)
+		id := hubField(ids.Prn, out, "principal_id")
 		return a.lostOutput("the principal was added"+inParens(id), a.emitObject(out, "principal_id", "secret"),
 			"do not add it again: its secret was not written, and "+a.rotateAgain(id))
 	case "limits":
@@ -2693,20 +2709,26 @@ func (a *app) rotateAgain(id string) string {
 }
 
 // nextCommand is a command to go on with, in backquotes: words, id, and those flags
-// of keep that this run was given. name stands for an id that cannot be quoted, and
-// missing then says what to put there.
+// of keep that this run was given. name stands for an id that cannot be quoted or that
+// the hub did not give, and missing then says so.
 func (a *app) nextCommand(words, id, name string, o opts, keep ...string) (command, missing string) {
 	selection, missing := a.commandSelection()
 	command = "vecnet" + selection + " " + words
 	if name != "" {
-		word, instead := commandWord(id, name)
-		command, missing = command+" "+word, instead+missing
+		word, ok := shownWord(id)
+		switch {
+		case id == "":
+			word, missing = name, "; the hub gave no valid id for "+name+missing
+		case !ok:
+			word, missing = name, putInQuotes(id, name)+missing
+		}
+		command += " " + word
 	}
 	for _, flag := range keep {
 		if !o.has(flag) {
 			continue
 		}
-		if word, ok := shellQuote(o.str(flag)); ok {
+		if word, ok := shownWord(o.str(flag)); ok {
 			command += " --" + flag + " " + word
 		} else {
 			missing += "; pass the original --" + flag
@@ -2730,7 +2752,7 @@ func inParens(ids ...string) string {
 	if len(ids) == 0 {
 		return ""
 	}
-	return " (" + displayText(strings.Join(ids, ", ")) + ")"
+	return " (" + strings.Join(ids, ", ") + ")"
 }
 
 // postRotate asks the hub for id's new secret. When no answer says whether it was
@@ -2918,9 +2940,8 @@ func (a *app) cmdPeer(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/peers", body, &out); err != nil {
 			return addUnknownKindHint(err, "kind", []string{o.str("kind")}, "allowed peer kinds", allowedPeerKinds)
 		}
-		id, _ := out["peer_id"].(string)
-		prn, _ := out["principal_id"].(string)
-		done := "the peer was added" + inParens(id, prn)
+		id := hubField(ids.Peer, out, "peer_id")
+		done := "the peer was added" + inParens(id, hubField(ids.Prn, out, "principal_id"))
 		if out["enrol_token"] == "" { // a dot: it holds no vecnet secret
 			delete(out, "enrol_token")
 			command, missing := a.nextCommand("peer link", id, "PEER", opts{})
@@ -2956,7 +2977,7 @@ func (a *app) cmdPeer(args []string) error {
 			return err
 		}
 		command, missing := a.nextCommand("peer rotate", o.pos[1], "PEER", opts{})
-		return a.lostOutput("the secret of "+displayText(o.pos[1])+" was replaced", a.emitObject(out, "secret"),
+		return a.lostOutput("the secret of "+o.pos[1]+" was replaced", a.emitObject(out, "secret"),
 			"the old one has already ended, and the new one is lost unless the output holds all of it; "+command+" makes another one"+missing)
 	case sub == "scope" && len(o.pos) == 2:
 		body, err := scopeLists("peer scope", o)
@@ -3040,7 +3061,7 @@ func (a *app) cmdRoute(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/routes", body, &out); err != nil {
 			return err
 		}
-		id, _ := out["route_id"].(string)
+		id := hubField("route", out, "route_id")
 		next := "do not add it again"
 		if _, ok := out["whsec"]; ok {
 			command, missing := a.nextCommand("route remove", id, "ROUTE", opts{})
@@ -3150,8 +3171,7 @@ func (a *app) cmdTeam(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/teams", body, &out); err != nil {
 			return err
 		}
-		id, _ := out["team_id"].(string)
-		return a.lostOutput("the team was added"+inParens(id), a.emitObject(out, "team_id"), "do not add it again")
+		return a.lostOutput("the team was added"+inParens(hubField(ids.Team, out, "team_id")), a.emitObject(out, "team_id"), "do not add it again")
 	case "list":
 		if len(o.pos) != 1 || o.has("name") || o.has("members") || o.has("add") {
 			return usageErr(usage)

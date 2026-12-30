@@ -3,6 +3,7 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"image/color"
 	"io"
 	"net/http"
@@ -782,7 +783,7 @@ func TestUnwrittenSecretNamesTheNextStep(t *testing.T) {
 				return []string{"peer", "invite", f.peer, "--ttl", "1h", "--profile", "other"}
 			},
 			want: func(f fixture, _ string) string {
-				return "a new invitation was issued for " + f.peer + ", which ended the one before it" + cause + "it was not written, issue a new one for the same peer with `vecnet --net 'p' peer invite '" + f.peer + "' --ttl '1h' --profile 'other'`"
+				return "a new invitation was issued for " + f.peer + ", and any earlier one has ended" + cause + "it was not written, issue a new one for the same peer with `vecnet --net 'p' peer invite '" + f.peer + "' --ttl '1h' --profile 'other'`"
 			}},
 		{name: "route add", secret: true,
 			args: func(f fixture) []string {
@@ -952,7 +953,7 @@ func TestUnwrittenChangesSayWhatWasDone(t *testing.T) {
 			if got := full(t, op, "peer", "invite", "revoke", peer); got != "vecnet: revoked the invite of "+peer+"; its token no longer enrols"+cause {
 				t.Errorf("stderr = %q", got)
 			}
-			if got := full(t, op, "invite", "revoke", peer); got != "vecnet: "+peer+" has no live invite (revoked); nothing to revoke"+cause {
+			if got := full(t, op, "invite", "revoke", peer); got != "vecnet: "+peer+" has no live invite; nothing to revoke"+cause {
 				t.Errorf("stderr = %q", got)
 			}
 		})
@@ -969,5 +970,163 @@ func TestUnwrittenChangesSayWhatWasDone(t *testing.T) {
 				t.Errorf("%d changes were sent, want 2", patches)
 			}
 		})
+	}
+}
+
+// The hub's answer can be wrong. What stands in the place of an id or a time goes to
+// stderr only when it has that form: it could be the secret.
+func TestUnwrittenNamesOnlyIDsAndTimes(t *testing.T) {
+	type field struct {
+		name, value string
+	}
+	for _, tc := range []struct {
+		name string
+		args func(peer, dot string) []string
+		// what the command names in the place of an id that the answer does not hold
+		instead map[string]string
+	}{
+		{"principal add", func(_, _ string) []string { return []string{"principal", "add", "--name", "x"} }, map[string]string{"principal_id": "PRINCIPAL"}},
+		{"peer add", func(_, _ string) []string { return []string{"peer", "add", "--kind", "session", "--name", "x"} }, map[string]string{"peer_id": "PEER"}},
+		{"peer add dot", func(_, _ string) []string { return []string{"peer", "add", "--kind", "dot", "--name", "x"} }, map[string]string{"peer_id": "PEER"}},
+		{"peer rotate", func(peer, _ string) []string { return []string{"peer", "rotate", peer} }, nil},
+		{"peer link", func(_, dot string) []string { return []string{"peer", "link", dot} }, nil},
+		{"peer invite", func(_, _ string) []string { return []string{"peer", "invite", "--name", "x"} }, map[string]string{"peer_id": "PEER"}},
+		{"peer invite again", func(peer, _ string) []string { return []string{"peer", "invite", peer} }, nil},
+		{"route add", func(peer, _ string) []string {
+			return []string{"route", "add", "--owner", peer, "--url", "https://example.com/hook"}
+		}, map[string]string{"route_id": "ROUTE"}},
+		{"source add", func(peer, _ string) []string {
+			return []string{"source", "add", "--kind", "github", "--name", "x", "--route", peer}
+		}, nil},
+		{"team add", func(_, _ string) []string { return []string{"team", "add", "--name", "x"} }, nil},
+		{"host invite", func(_, _ string) []string { return []string{"host", "invite"} }, nil},
+		{"invite revoke", func(peer, _ string) []string { return []string{"invite", "revoke", peer} }, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testhub.Start(t)
+			prn, _ := env.NewPrincipal("owner")
+			var wrong field // is put into the answer
+			var answer map[string]any
+			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				status, _, raw, err := proxyHub(env.URL, r, body)
+				if err != nil {
+					panic(http.ErrAbortHandler)
+				}
+				if r.Method != http.MethodGet {
+					answer = nil
+					if json.Unmarshal(raw, &answer) == nil && wrong.name != "" {
+						answer[wrong.name] = wrong.value
+						raw, _ = json.Marshal(answer)
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = w.Write(raw)
+			}))
+			defer front.Close()
+			op := profileUser(t, front.URL, env.OperatorSecret)
+			run := func(form string) string {
+				t.Helper()
+				peer, _, err := env.Hub.AddPeer(context.Background(), "session", "waiting", prn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dot, _, err := env.Hub.AddPeer(context.Background(), "dot", "a dot", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				args := tc.args(peer, dot)
+				if form != "" {
+					args = append([]string{form}, args...)
+				}
+				var disk fullDisk
+				var errb bytes.Buffer
+				if code := cli.Run(args, strings.NewReader(""), &disk, &errb, op.getenv); code != 1 {
+					t.Fatalf("%s is %q: exit %d, want 1; stderr %q", wrong.name, wrong.value, code, errb.String())
+				}
+				return errb.String()
+			}
+			wrong = field{}
+			run("")
+			var names []string
+			for name := range answer {
+				names = append(names, name)
+			}
+			if len(names) == 0 {
+				t.Fatal("the hub gave no answer to change")
+			}
+			const secret = "vn_peer_Zq8Wv3Lk7Xc5Rt9Yb2Nm4Hd6"
+			for _, name := range names {
+				// The last is an id, but of no kind that is asked for.
+				for _, value := range []string{secret, "x\n\x1b[2J" + secret, "peer_" + secret, "prn_" + secret, "route_" + secret, okDly} {
+					wrong = field{name, value}
+					for _, form := range []string{"", "--json"} {
+						if name == "name_open" || name == "revoked" { // No string is taken there.
+							continue
+						}
+						errs := run(form)
+						if strings.Contains(errs, secret[8:]) || strings.Contains(errs, okDly) || strings.Contains(errs, "\x1b") || strings.Count(errs, "\n") != 1 {
+							t.Errorf("%s %s is %q: stderr %q", form, name, value, errs)
+						}
+						if instead := tc.instead[name]; instead != "" {
+							wantAll(t, name+" is no id: stderr", errs, " "+instead+"`", "; the hub gave no valid id for "+instead)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// notice clear --kind takes the ids from the hub too.
+func TestUnwrittenNoticeClearNamesOnlyIDs(t *testing.T) {
+	const good, secret = "ntc_01JZZZZZZZZZZZZZZZZZZZZZZK", "vn_peer_Zq8Wv3Lk7Xc5Rt9Yb2Nm4Hd6"
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, `{"notices":[{"notice_id":"`+good+`","kind":"restart","hub":"https://hub.example.com"},{"notice_id":"`+secret+`","kind":"restart","hub":"https://hub.example.com"}]}`)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer hub.Close()
+	op := profileUser(t, hub.URL, "vn_operator_stub")
+	var disk fullDisk
+	var errb bytes.Buffer
+	code := cli.Run([]string{"notice", "clear", "--kind", "restart"}, strings.NewReader(""), &disk, &errb, op.getenv)
+	if want := "vecnet: notice cleared (" + good + "), but the output could not be written: no space left on device\n"; code != 1 || errb.String() != want {
+		t.Errorf("exit %d, stderr %q, want 1 and %q", code, errb.String(), want)
+	}
+}
+
+// stdout gets what a person typed as it is. On stderr it stays on one line, with
+// nothing invisible in it, and a command holds no word that the terminal does not show.
+func TestUnwrittenMessagesAreOneSafeLine(t *testing.T) {
+	const odd = "a\x1b[2Jb\u202ec\u009bd\ne"
+	const shown = "a [2Jb c d e"
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/rotate") {
+			_, _ = io.WriteString(w, `{"secret":"vn_peer_Zq8Wv3Lk7Xc5Rt9Yb2Nm4Hd6"}`)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer hub.Close()
+	op := profileUser(t, hub.URL, "vn_operator_stub")
+	if out := op.mustRun("peer", "rename", okPeer, odd); out != "renamed "+okPeer+" to "+odd+"\n" {
+		t.Errorf("stdout = %q", out)
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"peer", "rename", okPeer, odd}, "renamed " + okPeer + " to " + shown + ", but the output could not be written: no space left on device"},
+		{[]string{"peer", "rotate", "x\u202ey"}, "`vecnet --net 'p' peer rotate PEER` makes another one; for PEER put x y in the quotes of your shell"},
+	} {
+		var disk fullDisk
+		var errb bytes.Buffer
+		if code := cli.Run(tc.args, strings.NewReader(""), &disk, &errb, op.getenv); code != 1 || !strings.HasSuffix(errb.String(), tc.want+"\n") {
+			t.Errorf("%q: exit %d, stderr %q, want %q", tc.args, code, errb.String(), tc.want)
+		}
 	}
 }

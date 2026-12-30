@@ -285,7 +285,7 @@ func (a *app) commandSelection() (flags, missing string) {
 		if f.value == "" {
 			continue
 		}
-		if word, ok := shellQuote(f.value); ok {
+		if word, ok := shownWord(f.value); ok {
 			flags += " " + f.name + " " + word
 		} else {
 			missing += "; pass the original " + f.name + " selection"
@@ -300,7 +300,20 @@ func commandWord(value, name string) (word, missing string) {
 	if word, ok := shellQuote(value); ok {
 		return word, ""
 	}
-	return name, "; for " + name + " put " + displayText(value) + " in the quotes of your shell"
+	return name, putInQuotes(value, name)
+}
+
+func putInQuotes(value, name string) string {
+	return "; for " + name + " put " + displayText(value) + " in the quotes of your shell"
+}
+
+// shownWord is shellQuote for a word that a terminal shows as it is. What a terminal
+// hides or puts in another order cannot be checked before it is copied.
+func shownWord(value string) (string, bool) {
+	if displayText(value) != value {
+		return "", false
+	}
+	return shellQuote(value)
 }
 
 // pathWord is commandWord for the commands about hooks and Codex, whose words have no
