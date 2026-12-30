@@ -257,7 +257,7 @@ func (a *app) peerInvite(o opts) error {
 			done, what = "a new invitation was issued for "+peer+", and any earlier one has ended", "it"
 		}
 		command, missing := a.nextCommand("peer invite", peer, "PEER", o, "ttl", "profile")
-		return a.lostOutput(done, err, what+" was not written, issue a new one for the same peer with "+command+missing)
+		return a.lostOutput(done, err, what+lostSecret+"; "+command+" issues a new one for the same peer"+endedSecret+missing)
 	}
 	if a.json {
 		return lost(a.emitValue(map[string]any{"peer_id": out.PeerID, "principal_id": out.PrincipalID, "name": out.Name, "name_open": out.NameOpen,

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image/color"
 	"io"
 	"net/http"
@@ -12,10 +13,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/XertroV/vecnet/internal/auth"
 	"github.com/XertroV/vecnet/internal/cli"
 	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/testhub"
@@ -73,7 +77,9 @@ func TestUnwrittenOutputExitsOneAndExplainsWorkDone(t *testing.T) {
 				if id == "" || sec == "" {
 					t.Fatalf("refused stdout missing id or whsec: %q", refused)
 				}
-				wantAll(t, "stderr", errs, id, "no space left on device", "run the same command again")
+				if want := "vecnet: notification routes were set (" + id + "), but the output could not be written: no space left on device; run the same command again to print their signing secrets\n"; errs != want {
+					t.Errorf("stderr = %q, want %q", errs, want)
+				}
 				if strings.Contains(errs, sec) || whsecRE.MatchString(errs) {
 					t.Errorf("stderr leaked signing secret: %q", errs)
 				}
@@ -251,7 +257,8 @@ func TestUnwrittenOutputExitsOneAndExplainsWorkDone(t *testing.T) {
 				if code != 1 {
 					t.Fatalf("agent add (session) exit = %d, want 1 (refused=%q stderr=%q)", code, refused, errs)
 				}
-				wantAll(t, "stderr", errs, reqSession, "no space left on device", "do not add it again", "agent status")
+				wantAll(t, "stderr", errs, reqSession, "no space left on device", "do not add it again", "agent status",
+					"; the one-time invitation is lost unless the output holds all of it; ", " issues a new one, and one in the output then no longer works")
 				if enrolTokRE.MatchString(errs) {
 					t.Errorf("stderr leaked enrol token: %q", errs)
 				}
@@ -286,7 +293,8 @@ func TestUnwrittenOutputExitsOneAndExplainsWorkDone(t *testing.T) {
 				if code != 1 {
 					t.Fatalf("agent add (grokbot) exit = %d, want 1 (refused=%q stderr=%q)", code, refused, errs)
 				}
-				wantAll(t, "stderr", errs, reqGrok, "no space left on device", "do not add it again")
+				wantAll(t, "stderr", errs, reqGrok, "no space left on device", "do not add it again",
+					"; the link code is lost unless the output holds all of it; ", " issues a new one, and one in the output can still be used until "+envelope.FormatTime(env.Now.Now().Add(10*time.Minute)))
 				if link := linkCodeRE.FindString(refused); link != "" && strings.Contains(errs, link) {
 					t.Errorf("stderr leaked link code %s: %q", link, errs)
 				}
@@ -304,7 +312,7 @@ func TestUnwrittenOutputExitsOneAndExplainsWorkDone(t *testing.T) {
 				if dotID == "" {
 					t.Fatalf("agent add (dot) stderr missing peer_id: %q", errs)
 				}
-				wantAll(t, "stderr", errs, dotID, reqDot, "no space left on device", "do not add it again", "link code was not written")
+				wantAll(t, "stderr", errs, dotID, reqDot, "no space left on device", "do not add it again", "; the link code is lost unless the output holds all of it; ", " issues a new one, and one in the output can still be used until it expires")
 				if strings.Contains(errs, "invitation") || strings.Contains(errs, "peer invite") {
 					t.Errorf("agent add (dot) stderr wrongly mentions invitation/peer invite: %q", errs)
 				}
@@ -724,7 +732,12 @@ var credentialRE = regexp.MustCompile(`(vn_[a-z]+|whsec)_[A-Za-z0-9+/=_-]{6,}|\b
 // A command that prints an id or a secret once says, when it cannot, what the hub has
 // done and how to go on. The commands in its words work as printed.
 func TestUnwrittenSecretNamesTheNextStep(t *testing.T) {
-	const cause = ", but the output could not be written: no space left on device; "
+	const (
+		cause  = ", but the output could not be written: no space left on device; "
+		lost   = " is lost unless the output holds all of it"
+		ended  = ", and one in the output then no longer works"
+		usable = ", and one in the output can still be used until "
+	)
 	type fixture struct {
 		env  *testhub.Env
 		peer string // a session that has not enrolled
@@ -744,13 +757,13 @@ func TestUnwrittenSecretNamesTheNextStep(t *testing.T) {
 			args: func(fixture) []string { return []string{"principal", "add", "--name", "owner"} },
 			want: func(_ fixture, out string) string {
 				id := regexp.MustCompile(`prn_\w+`).FindString(out)
-				return added("principal", id) + cause + "do not add it again: its secret was not written, and `vecnet --net 'p' principal rotate '" + id + "'` makes another one"
+				return added("principal", id) + cause + "do not add it again: its secret" + lost + "; `vecnet --net 'p' principal rotate '" + id + "'` makes another one" + ended
 			}},
 		{name: "peer add", secret: true, next: enrolTokRE,
 			args: func(fixture) []string { return []string{"peer", "add", "--kind", "session", "--name", "scout"} },
 			want: func(_ fixture, out string) string {
 				id, prn := peerIDRE.FindString(out), regexp.MustCompile(`prn_\w+`).FindString(out)
-				return added("peer", id+", "+prn) + cause + "do not add it again: its enrolment token was not written, and `vecnet --net 'p' peer invite '" + id + "'` issues a new one"
+				return added("peer", id+", "+prn) + cause + "do not add it again: its enrolment token" + lost + "; `vecnet --net 'p' peer invite '" + id + "'` issues a new one" + ended
 			}},
 		{name: "peer add dot", next: linkCodeRE,
 			args: func(fixture) []string { return []string{"peer", "add", "--kind", "dot", "--name", "dot"} },
@@ -766,24 +779,24 @@ func TestUnwrittenSecretNamesTheNextStep(t *testing.T) {
 		{name: "peer link", secret: true, next: linkCodeRE,
 			args: func(f fixture) []string { return []string{"peer", "link", f.dot} },
 			want: func(f fixture, _ string) string {
-				return "a link code was issued for " + f.dot + cause + "it was not written, issue a new one with `vecnet --net 'p' peer link '" + f.dot + "'`"
+				return "a link code was issued for " + f.dot + cause + "it" + lost + "; `vecnet --net 'p' peer link '" + f.dot + "'` issues a new one" + usable + envelope.FormatTime(f.env.Now.Now().Add(10*time.Minute))
 			}},
 		{name: "agent link", secret: true, next: linkCodeRE,
 			args: func(f fixture) []string { return []string{"agent", "link", f.dot} },
 			want: func(f fixture, _ string) string {
-				return "a link code was issued for " + f.dot + cause + "it was not written, issue a new one with `vecnet --net 'p' peer link '" + f.dot + "'`"
+				return "a link code was issued for " + f.dot + cause + "it" + lost + "; `vecnet --net 'p' peer link '" + f.dot + "'` issues a new one" + usable + envelope.FormatTime(f.env.Now.Now().Add(10*time.Minute))
 			}},
 		{name: "peer invite", secret: true, next: enrolTokRE,
 			args: func(fixture) []string { return []string{"peer", "invite", "--name", "scout"} },
 			want: func(_ fixture, out string) string {
-				return "the peer was invited (<ids>)" + cause + "the invitation was not written, issue a new one for the same peer with `vecnet --net 'p' peer invite '<peer>'`"
+				return "the peer was invited (<ids>)" + cause + "the invitation" + lost + "; `vecnet --net 'p' peer invite '<peer>'` issues a new one for the same peer" + ended
 			}},
 		{name: "peer invite again", secret: true, next: enrolTokRE,
 			args: func(f fixture) []string {
 				return []string{"peer", "invite", f.peer, "--ttl", "1h", "--profile", "other"}
 			},
 			want: func(f fixture, _ string) string {
-				return "a new invitation was issued for " + f.peer + ", and any earlier one has ended" + cause + "it was not written, issue a new one for the same peer with `vecnet --net 'p' peer invite '" + f.peer + "' --ttl '1h' --profile 'other'`"
+				return "a new invitation was issued for " + f.peer + ", and any earlier one has ended" + cause + "it" + lost + "; `vecnet --net 'p' peer invite '" + f.peer + "' --ttl '1h' --profile 'other'` issues a new one for the same peer" + ended
 			}},
 		{name: "route add", secret: true,
 			args: func(f fixture) []string {
@@ -791,7 +804,7 @@ func TestUnwrittenSecretNamesTheNextStep(t *testing.T) {
 			},
 			want: func(_ fixture, out string) string {
 				id := regexp.MustCompile(`route_[0-9A-Z]+`).FindString(out)
-				return added("route", id) + cause + "its signing secret was not written, and no command shows it again: remove the route with `vecnet --net 'p' route remove '" + id + "'`, then add it again"
+				return added("route", id) + cause + "its signing secret" + lost + ", and no command shows it again; to get a new one, remove the route with `vecnet --net 'p' route remove '" + id + "'`, which ends that secret, then add the route again"
 			},
 			next: regexp.MustCompile(`^removed route_`),
 			check: func(t *testing.T, _ fixture, op *user) {
@@ -811,7 +824,7 @@ func TestUnwrittenSecretNamesTheNextStep(t *testing.T) {
 				return []string{"source", "add", "--kind", "github", "--name", "gh", "--route", f.peer}
 			},
 			want: func(_ fixture, out string) string {
-				return added("source", regexp.MustCompile(`src_[0-9A-Z]+`).FindString(out)) + cause + "its secret was not written, and no command shows it again or replaces it: add another source, and leave this one unused"
+				return added("source", regexp.MustCompile(`src_[0-9A-Z]+`).FindString(out)) + cause + "its secret" + lost + ", and no command shows, replaces or ends it: add another source, and leave this one unused; a secret in the output stays valid"
 			}},
 		{name: "team add",
 			args: func(fixture) []string { return []string{"team", "add", "--name", "crew"} },
@@ -821,7 +834,7 @@ func TestUnwrittenSecretNamesTheNextStep(t *testing.T) {
 		{name: "host invite", secret: true, next: regexp.MustCompile(`vn_hostinvite_`),
 			args: func(fixture) []string { return []string{"host", "invite", "--ttl", "1h"} },
 			want: func(f fixture, _ string) string {
-				return "a host invite was issued" + cause + "its command was not written; `vecnet --net 'p' host invite --ttl '1h'` makes another one, and the lost one expires " + envelope.FormatTime(f.env.Now.Now().Add(time.Hour))
+				return "a host invite was issued" + cause + "its command" + lost + "; `vecnet --net 'p' host invite --ttl '1h'` makes another one" + usable + envelope.FormatTime(f.env.Now.Now().Add(time.Hour))
 			}},
 	} {
 		for _, form := range []string{"text", "--json"} {
@@ -979,6 +992,11 @@ func TestUnwrittenNamesOnlyIDsAndTimes(t *testing.T) {
 	type field struct {
 		name, value string
 	}
+	added := 0
+	key := filepath.Join(t.TempDir(), "key")
+	if err := cliFixtureWriteFile(key, []byte("crsr_secretkey\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name string
 		args func(peer, dot string) []string
@@ -1000,6 +1018,16 @@ func TestUnwrittenNamesOnlyIDsAndTimes(t *testing.T) {
 		}, nil},
 		{"team add", func(_, _ string) []string { return []string{"team", "add", "--name", "x"} }, nil},
 		{"host invite", func(_, _ string) []string { return []string{"host", "invite"} }, nil},
+		{"agent add", func(_, _ string) []string { return []string{"agent", "add", "--kind", "session", "--name", "Scout"} }, map[string]string{"peer_id": "PEER"}},
+		{"agent add dot", func(_, _ string) []string { return []string{"agent", "add", "--kind", "dot", "--name", "Dot"} }, map[string]string{"peer_id": "PEER"}},
+		{"agent add grokbot", func(_, _ string) []string {
+			added++ // Each needs a connector name of its own.
+			return []string{"agent", "add", "--kind", "grokbot", "--name", "Grok", "--url", routineURL, "--key-file", key, "--skip-mcp",
+				"--connector-name", "vecnet-grok-" + strconv.Itoa(added)}
+		}, nil},
+		{"notify set", func(_, _ string) []string {
+			return []string{"notify", "set", "--url", "https://example.com/hook", "--filter", "all"}
+		}, nil},
 		{"invite revoke", func(peer, _ string) []string { return []string{"invite", "revoke", peer} }, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1014,10 +1042,16 @@ func TestUnwrittenNamesOnlyIDsAndTimes(t *testing.T) {
 					panic(http.ErrAbortHandler)
 				}
 				if r.Method != http.MethodGet {
-					answer = nil
-					if json.Unmarshal(raw, &answer) == nil && wrong.name != "" {
-						answer[wrong.name] = wrong.value
-						raw, _ = json.Marshal(answer)
+					var whole map[string]any
+					if json.Unmarshal(raw, &whole) == nil {
+						answer = whole
+						if routes, ok := whole["routes"].([]any); ok { // of notify set
+							answer = routes[0].(map[string]any)
+						}
+						if wrong.name != "" {
+							answer[wrong.name] = wrong.value
+							raw, _ = json.Marshal(whole)
+						}
 					}
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -1026,15 +1060,20 @@ func TestUnwrittenNamesOnlyIDsAndTimes(t *testing.T) {
 			}))
 			defer front.Close()
 			op := profileUser(t, front.URL, env.OperatorSecret)
+			peer, _, err := env.Hub.AddPeer(context.Background(), "session", "waiting", prn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dot, _, err := env.Hub.AddPeer(context.Background(), "dot", "a dot", "")
+			if err != nil {
+				t.Fatal(err)
+			}
 			run := func(form string) string {
 				t.Helper()
-				peer, _, err := env.Hub.AddPeer(context.Background(), "session", "waiting", prn)
-				if err != nil {
-					t.Fatal(err)
-				}
-				dot, _, err := env.Hub.AddPeer(context.Background(), "dot", "a dot", "")
-				if err != nil {
-					t.Fatal(err)
+				if tc.name == "invite revoke" { // So that there is one to revoke.
+					if _, _, err := env.Hub.ReissueEnrolToken(context.Background(), peer, 0); err != nil {
+						t.Fatal(err)
+					}
 				}
 				args := tc.args(peer, dot)
 				if form != "" {
@@ -1042,10 +1081,12 @@ func TestUnwrittenNamesOnlyIDsAndTimes(t *testing.T) {
 				}
 				var disk fullDisk
 				var errb bytes.Buffer
-				if code := cli.Run(args, strings.NewReader(""), &disk, &errb, op.getenv); code != 1 {
-					t.Fatalf("%s is %q: exit %d, want 1; stderr %q", wrong.name, wrong.value, code, errb.String())
+				code := cli.Run(args, strings.NewReader(""), &disk, &errb, op.getenv)
+				errs := errb.String()
+				if refused := strings.Contains(errs, "bad_response: "); code != 1 && !(refused && code == 2 && wrong.name != "") {
+					t.Fatalf("%s is %q: exit %d, want 1; stderr %q", wrong.name, wrong.value, code, errs)
 				}
-				return errb.String()
+				return errs
 			}
 			wrong = field{}
 			run("")
@@ -1059,23 +1100,51 @@ func TestUnwrittenNamesOnlyIDsAndTimes(t *testing.T) {
 			const secret = "vn_peer_Zq8Wv3Lk7Xc5Rt9Yb2Nm4Hd6"
 			for _, name := range names {
 				// The last is an id, but of no kind that is asked for.
-				for _, value := range []string{secret, "x\n\x1b[2J" + secret, "peer_" + secret, "prn_" + secret, "route_" + secret, okDly} {
+				for i, value := range []string{secret, "x\n\x1b[2J" + secret, "peer_" + secret, "prn_" + secret, "route_" + secret, okDly} {
 					wrong = field{name, value}
-					for _, form := range []string{"", "--json"} {
-						if name == "name_open" || name == "revoked" { // No string is taken there.
-							continue
+					errs := run([]string{"", "--json"}[i%2])
+					if strings.Contains(errs, secret[8:]) || strings.Contains(errs, okDly) || strings.Contains(errs, "\x1b") {
+						t.Errorf("%s is %q: stderr %q", name, value, errs)
+					}
+					for line := range strings.Lines(errs) { // agent add has notes that begin with request_id.
+						if !strings.HasPrefix(line, "vecnet: ") && !strings.HasPrefix(line, "request_id ") && !strings.HasPrefix(line, "bad_response: ") {
+							t.Errorf("%s is %q: the line %q on stderr", name, value, line)
 						}
-						errs := run(form)
-						if strings.Contains(errs, secret[8:]) || strings.Contains(errs, okDly) || strings.Contains(errs, "\x1b") || strings.Count(errs, "\n") != 1 {
-							t.Errorf("%s %s is %q: stderr %q", form, name, value, errs)
-						}
-						if instead := tc.instead[name]; instead != "" {
-							wantAll(t, name+" is no id: stderr", errs, " "+instead+"`", "; the hub gave no valid id for "+instead)
-						}
+					}
+					if name == "expires_at" && (tc.name == "peer link" || tc.name == "host invite") {
+						wantAll(t, "no time: stderr", errs, "can still be used until it expires")
+					}
+					if instead := tc.instead[name]; instead != "" {
+						wantAll(t, name+" is no id: stderr", errs, " "+instead+"`", "; the hub gave no valid id for "+instead)
 					}
 				}
 			}
 		})
+	}
+}
+
+// Two answers without the ids that the commands ask for.
+func TestUnwrittenWithoutAnID(t *testing.T) {
+	const secret = "vn_peer_Zq8Wv3Lk7Xc5Rt9Yb2Nm4Hd6"
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"routes":[{"url":"https://example.com/hook","whsec":"`+secret+`"}],"request_id":"`+secret+`"}`)
+	}))
+	defer hub.Close()
+	op := profileUser(t, hub.URL, "vn_operator_stub")
+	for want, args := range map[string][]string{
+		"notification routes were set, but the output could not be written: no space left on device; run the same command again to print their signing secrets": {"notify", "set", "--url", "https://example.com/hook", "--filter", "all"},
+		"agent status (req-1) could not be written: no space left on device":                                                                                    {"agent", "status", "req-1"},
+	} {
+		for _, form := range []string{"text", "--json"} {
+			if form == "--json" {
+				args = append([]string{form}, args...)
+			}
+			var disk fullDisk
+			var errb bytes.Buffer
+			if code := cli.Run(args, strings.NewReader(""), &disk, &errb, op.getenv); code != 1 || errb.String() != "vecnet: "+want+"\n" {
+				t.Errorf("%q: exit %d, stderr %q, want %q", args, code, errb.String(), want)
+			}
+		}
 	}
 }
 
@@ -1127,6 +1196,121 @@ func TestUnwrittenMessagesAreOneSafeLine(t *testing.T) {
 		var errb bytes.Buffer
 		if code := cli.Run(tc.args, strings.NewReader(""), &disk, &errb, op.getenv); code != 1 || !strings.HasSuffix(errb.String(), tc.want+"\n") {
 			t.Errorf("%q: exit %d, stderr %q, want %q", tc.args, code, errb.String(), tc.want)
+		}
+	}
+}
+
+// partDisk takes a part of what is written to it, as a disk does that runs full.
+type partDisk struct {
+	take func(size int) int
+	got  bytes.Buffer
+}
+
+func (d *partDisk) Write(p []byte) (int, error) {
+	n := d.take(len(p))
+	d.got.Write(p[:n])
+	return n, errors.New("no space left on device")
+}
+
+// A disk that runs full can hold the whole secret all the same. The message never
+// denies that, and what it says about a secret in the output is so at the hub.
+func TestUnwrittenSecretCanBeInTheOutput(t *testing.T) {
+	ctx := context.Background()
+	principalLive := func(env *testhub.Env, _, secret string) bool {
+		resp, _ := env.Do(secret, "GET", "/v1/peers/me", nil)
+		return resp.StatusCode == http.StatusOK
+	}
+	tokenLive := func(env *testhub.Env, _, token string) bool { return env.Hub.Auth.Spendable(ctx, token) == nil }
+	codeLive := func(env *testhub.Env, _, code string) bool {
+		live, err := env.Hub.DotLinkLive(ctx, code)
+		return err == nil && live
+	}
+	routeRE, sourceRE, hexRE := regexp.MustCompile(`route_[0-9A-Z]{26}`), regexp.MustCompile(`src_[0-9A-Z]{26}`), regexp.MustCompile(`\b[0-9a-f]{64}\b`)
+	for _, tc := range []struct {
+		name   string
+		args   func(peer, dot string) []string
+		secret *regexp.Regexp
+		live   func(env *testhub.Env, out, secret string) bool // is it good at the hub?
+		ended  string                                          // what says that the next step ends it
+		stays  string                                          // or that it stays
+	}{
+		{"principal add", func(_, _ string) []string { return []string{"principal", "add", "--name", "x"} }, rotatedSecret, principalLive, "then no longer works", ""},
+		{"peer add", func(_, _ string) []string { return []string{"peer", "add", "--kind", "session", "--name", "x"} }, enrolTokRE, tokenLive, "then no longer works", ""},
+		{"peer invite", func(_, _ string) []string { return []string{"peer", "invite", "--name", "x"} }, enrolTokRE, tokenLive, "then no longer works", ""},
+		{"peer invite again", func(peer, _ string) []string { return []string{"peer", "invite", peer} }, enrolTokRE, tokenLive, "then no longer works", ""},
+		{"agent add session", func(_, _ string) []string { return []string{"agent", "add", "--kind", "session", "--name", "Scout"} }, enrolTokRE, tokenLive, "then no longer works", ""},
+		{"route add", func(peer, _ string) []string {
+			return []string{"route", "add", "--owner", peer, "--url", "https://example.com/hook"}
+		}, whsecRE, func(env *testhub.Env, out, secret string) bool {
+			keys, _ := env.Hub.RouteKeys(ctx, routeRE.FindString(out), env.Now.Now())
+			return slices.Contains(keys, secret)
+		}, "which ends that secret", ""},
+		{"source add", func(peer, _ string) []string {
+			return []string{"source", "add", "--kind", "github", "--name", "x", "--route", peer}
+		}, hexRE, func(env *testhub.Env, out, secret string) bool {
+			_, stored, err := env.Hub.SourceSecret(ctx, sourceRE.FindString(out))
+			return err == nil && stored == secret
+		}, "", "a secret in the output stays valid"},
+		{"peer link", func(_, dot string) []string { return []string{"peer", "link", dot} }, linkCodeRE, codeLive, "", "can still be used until "},
+		{"agent add dot", func(_, _ string) []string { return []string{"agent", "add", "--kind", "dot", "--name", "Dot"} }, linkCodeRE, codeLive, "", "can still be used until "},
+		{"host invite", func(_, _ string) []string { return []string{"host", "invite"} }, regexp.MustCompile(`vn_hostinvite_[A-Za-z0-9_-]+`), func(env *testhub.Env, _, token string) bool {
+			var good bool
+			err := env.Hub.DB.QueryRowContext(ctx, `SELECT used_at IS NULL AND expires_at > ? FROM host_invites WHERE token_hash = ?`,
+				envelope.FormatTime(env.Now.Now()), auth.HashSecret(token)).Scan(&good)
+			return err == nil && good
+		}, "", "can still be used until "},
+	} {
+		env := testhub.Start(t)
+		op := profileUser(t, env.URL, env.OperatorSecret)
+		prn, _ := env.NewPrincipal("owner")
+		peer, _, err := env.Hub.AddPeer(ctx, "session", "waiting", prn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dot, _, err := env.Hub.AddPeer(ctx, "dot", "a dot", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, form := range []string{"text", "--json"} {
+			for size, take := range map[string]func(int) int{
+				"nothing": func(int) int { return 0 }, "a piece": func(n int) int { return min(n, 10) }, "half": func(n int) int { return n / 2 },
+				"all but a byte": func(n int) int { return n - 1 },
+			} {
+				t.Run(tc.name+" "+form+" "+size, func(t *testing.T) {
+					args := tc.args(peer, dot)
+					if form == "--json" {
+						args = append([]string{form}, args...)
+					}
+					disk := partDisk{take: take}
+					var errb bytes.Buffer
+					code := cli.Run(args, strings.NewReader(""), &disk, &errb, op.getenv)
+					out, errs := disk.got.String(), errb.String()
+					if code != 1 {
+						t.Fatalf("exit %d, want 1; stderr %q", code, errs)
+					}
+					wantAll(t, "stderr", errs, " is lost unless the output holds all of it")
+					if strings.Contains(errs, "not written") || (tc.ended != "") != strings.Contains(errs, "no longer works") && tc.name != "route add" {
+						t.Errorf("stderr = %q", errs)
+					}
+					wantAll(t, "stderr", errs, tc.ended, tc.stays)
+					if got := credentialRE.FindString(errs); got != "" {
+						t.Errorf("stderr holds a secret: %q", errs)
+					}
+					if size != "all but a byte" {
+						return
+					}
+					secret := tc.secret.FindString(out)
+					if secret == "" || !tc.live(env, out, secret) {
+						t.Fatalf("the output holds no secret that is good: %d bytes", len(out))
+					}
+					for _, command := range backtickVecnetCommands(errs) {
+						op.mustRun(parseShellWords(t, command)[1:]...)
+					}
+					if got, want := tc.live(env, out, secret), tc.stays != ""; got != want {
+						t.Errorf("after the advice the secret in the output is good: %t, but stderr says %q", got, errs)
+					}
+				})
+			}
 		}
 	}
 }

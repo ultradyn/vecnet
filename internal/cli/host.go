@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/ids"
 	"github.com/XertroV/vecnet/internal/opapi"
 )
@@ -74,11 +73,8 @@ func (a *app) hostInvite(o opts) error {
 	}
 	lost := func(err error) error {
 		again, missing := a.nextCommand("host invite", "", "", o, "ttl")
-		next := "its command was not written; " + again + " makes another one"
-		if _, e := envelope.ParseTime(inv.ExpiresAt); e == nil {
-			next += ", and the lost one expires " + inv.ExpiresAt
-		}
-		return a.lostOutput("a host invite was issued", err, next+missing)
+		return a.lostOutput("a host invite was issued", err,
+			"its command"+lostSecret+"; "+again+" makes another one"+usableSecret(inv.ExpiresAt)+missing)
 	}
 	if a.json {
 		return lost(a.emitJSON(raw))

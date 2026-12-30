@@ -124,6 +124,19 @@ func TestUnwrittenCodexCommandsSayWhatWasDone(t *testing.T) {
 	}
 }
 
+// codex status changes nothing, so its lost text is no error, as for other commands
+// that only read.
+func TestUnwrittenCodexStatusIsNoError(t *testing.T) {
+	f := newBindFixture(t)
+	f.bind("p", bindT1)
+	var errs bytes.Buffer
+	a := &app{ctx: context.Background(), stdin: strings.NewReader(""), stdout: noSpace{}, stderr: &errs, getenv: func(k string) string { return f.env[k] }}
+	err := a.cmdCodex([]string{"status", "--thread", bindT1}, func() time.Time { return f.now })
+	if code := a.exit(err); code != 0 || errs.Len() != 0 {
+		t.Errorf("exit %d, stderr %q, want 0 and nothing", code, errs.String())
+	}
+}
+
 func TestUnwrittenRebindSaysWhatWasDone(t *testing.T) {
 	env, path, _ := sessionHub(t)
 	noVecnetProfile(env)

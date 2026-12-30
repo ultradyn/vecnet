@@ -34,8 +34,9 @@ func (a *app) peerLink(peer string) error {
 		return err
 	}
 	command, missing := a.nextCommand("peer link", peer, "PEER", opts{})
+	expires, _ := out["expires_at"].(string)
 	return a.lostOutput("a link code was issued for "+peer, a.emitObject(out, "code", "expires_at"),
-		"it was not written, issue a new one with "+command+missing)
+		"it"+lostSecret+"; "+command+" issues a new one"+usableSecret(expires)+missing)
 }
 
 // routeAddBody builds the POST /v1/admin/routes body. A grokbot key comes
@@ -154,7 +155,7 @@ func (a *app) cmdSource(args []string) error {
 			return addUnknownKindHint(err, "kind", []string{o.str("kind")}, "allowed source kinds", allowedSourceKinds)
 		}
 		return a.lostOutput("the source was added"+inParens(hubField(ids.Src, out, "source_id")), a.emitObject(out, "source_id", "ingress_url", "secret"),
-			"its secret was not written, and no command shows it again or replaces it: add another source, and leave this one unused")
+			"its secret"+lostSecret+", and no command shows, replaces or ends it: add another source, and leave this one unused; a secret in the output stays valid")
 	case sub == "list" && len(o.pos) == 1:
 		items, err := a.getList("/v1/admin/sources", nil, "sources")
 		if err != nil {

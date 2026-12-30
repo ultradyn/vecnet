@@ -20,6 +20,7 @@ import (
 
 	"github.com/oklog/ulid/v2"
 
+	"github.com/XertroV/vecnet/internal/ids"
 	"github.com/XertroV/vecnet/internal/onboarding"
 	"github.com/XertroV/vecnet/internal/platform"
 )
@@ -166,34 +167,35 @@ func (a *app) agentAdd(o opts) error {
 	lostLink := keepHuman && spec.SubmitAction == onboarding.ActionOAuthLink
 	if !wantsGuidedLink(spec, inputs, res.Status) {
 		if err := a.showAgent(res, mode, keepHuman); err != nil {
-			return a.agentAddWriteErr(res, lostInvite, lostLink, err)
+			return a.agentAddWriteErr(res, lostInvite, lostLink, "", err)
 		}
 		return nil
 	}
 	if err := a.confirmBearerRevoke(res.PeerID, o.has("confirm-revoke")); err != nil {
 		if showErr := a.showAgent(res, mode, keepHuman); showErr != nil {
-			return a.agentAddWriteErr(res, lostInvite, lostLink, showErr)
+			return a.agentAddWriteErr(res, lostInvite, lostLink, "", showErr)
 		}
 		return err
 	}
 	var link map[string]any
 	if err := a.call(http.MethodPost, "/v1/admin/dot-links", map[string]string{"peer_id": res.PeerID}, &link); err != nil {
 		if showErr := a.showAgent(res, mode, keepHuman); showErr != nil {
-			return a.agentAddWriteErr(res, lostInvite, lostLink, showErr)
+			return a.agentAddWriteErr(res, lostInvite, lostLink, "", showErr)
 		}
 		return err
 	}
+	expires, _ := link["expires_at"].(string)
 	if a.json {
 		if err := a.emitValue(agentView(res, mode, keepHuman, link)); err != nil {
-			return a.agentAddWriteErr(res, lostInvite, true, err)
+			return a.agentAddWriteErr(res, lostInvite, true, expires, err)
 		}
 		return nil
 	}
 	if err := a.showAgent(res, mode, keepHuman); err != nil {
-		return a.agentAddWriteErr(res, lostInvite, true, err)
+		return a.agentAddWriteErr(res, lostInvite, true, expires, err)
 	}
 	if err := a.emitObject(link, "code", "expires_at"); err != nil {
-		return a.agentAddWriteErr(res, false, true, err)
+		return a.agentAddWriteErr(res, false, true, expires, err)
 	}
 	return nil
 }
@@ -224,7 +226,7 @@ func (a *app) agentStatus(o opts) error {
 	}
 	res.HumanOutput = ""
 	if err := a.showAgent(res, "", false); err != nil {
-		return fmt.Errorf("agent status (%s) could not be written: %w", res.RequestID, err)
+		return fmt.Errorf("agent status (%s) could not be written: %w", o.pos[0], err)
 	}
 	return nil
 }
@@ -708,58 +710,30 @@ func agentView(res onboarding.SubmitResult, mode string, keepHuman bool, link ma
 	return view
 }
 
-func (a *app) agentAddWriteErr(res onboarding.SubmitResult, lostInvite, lostLink bool, err error) error {
-	var parts []string
-	if res.PeerID != "" {
-		parts = append(parts, res.PeerID)
+// agentAddWriteErr says what an agent add has done whose output could not be written.
+// expires is when the link code expires, if the answer says so.
+func (a *app) agentAddWriteErr(res onboarding.SubmitResult, lostInvite, lostLink bool, expires string, err error) error {
+	id := a.retainedRequestID // as this run sent it
+	peer, route := hubID(ids.Peer, res.PeerID), hubID("route", res.RouteID)
+	if route != "" {
+		route = "route " + route
 	}
-	if res.RequestID != "" {
-		parts = append(parts, "request "+res.RequestID)
-	}
-	if res.RouteID != "" {
-		parts = append(parts, "route "+res.RouteID)
-	}
-	idInfo := ""
-	if len(parts) > 0 {
-		idInfo = " (" + strings.Join(parts, ", ") + ")"
-	}
-	vecnet, missing := "vecnet", ""
-	if profile := a.namedProfile(); profile != "" {
-		if qp, ok := shellQuote(profile); ok {
-			vecnet += " --net " + qp
-		} else {
-			missing = "; pass the original --net selection"
-		}
-	}
-	extra := ""
-	hasCmd := false
-	if qid, ok := shellQuote(res.RequestID); ok && res.RequestID != "" {
-		extra = fmt.Sprintf(" (inspect with `%s agent status %s`)", vecnet, qid)
-		hasCmd = true
-	}
-	if lostInvite && res.PeerID != "" {
-		if qpeer, ok := shellQuote(res.PeerID); ok {
-			extra += fmt.Sprintf("; the one-time invitation was not written, issue a new one with `%s peer invite %s`", vecnet, qpeer)
-			hasCmd = true
-		} else {
-			extra += "; the one-time invitation was not written"
-		}
-	}
-	if lostLink && res.PeerID != "" {
-		if qpeer, ok := shellQuote(res.PeerID); ok {
-			extra += fmt.Sprintf("; the link code was not written, issue a new one with `%s peer link %s`", vecnet, qpeer)
-			hasCmd = true
-		} else {
-			extra += "; the link code was not written"
-		}
-	}
-	if hasCmd && missing != "" {
-		extra += missing
+	about := inParens(peer, "request "+id, route)
+	inspect, missing := a.nextCommand("agent status", id, "REQUEST_ID", opts{})
+	extra := " (inspect with " + inspect + ")"
+	command := ""
+	switch {
+	case lostInvite:
+		command, missing = a.nextCommand("peer invite", peer, "PEER", opts{})
+		extra += "; the one-time invitation" + lostSecret + "; " + command + " issues a new one" + endedSecret
+	case lostLink:
+		command, missing = a.nextCommand("peer link", peer, "PEER", opts{})
+		extra += "; the link code" + lostSecret + "; " + command + " issues a new one" + usableSecret(expires)
 	}
 	if res.Status == "created" {
-		return fmt.Errorf("the agent was added%s, but the output could not be written: %w; do not add it again%s", idInfo, err, extra)
+		return a.lostOutput("the agent was added"+about, err, "do not add it again"+extra+missing)
 	}
-	return fmt.Errorf("the agent already exists%s, but the output could not be written: %w%s", idInfo, err, extra)
+	return fmt.Errorf("%w%s%s", unwritten("the agent already exists"+about, err), extra, missing)
 }
 
 func (a *app) showAgent(res onboarding.SubmitResult, mode string, keepHuman bool) error {

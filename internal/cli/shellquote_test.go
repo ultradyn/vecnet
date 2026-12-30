@@ -124,9 +124,13 @@ func TestPrintedCommandsOnWindows(t *testing.T) {
 		"recovery, odd":         {hint("a&b", func(a *app) { a.noteLostAgentSubmit("req_1", &netError{err: errors.New("lost")}) }), "--request-id req_1; pass the original --net selection\n"},
 		"rotate":                {hint("p", rotated("prn_1")), "`vecnet --net p principal rotate prn_1` makes another one"},
 		"rotate, odd":           {hint("p", rotated("prn$1")), "`vecnet --net p principal rotate PRINCIPAL` makes another one; for PRINCIPAL put prn$1 in the quotes of your shell"},
-		"recovery":              {hint("my hub", func(a *app) { a.noteLostAgentSubmit("req_1", &netError{err: errors.New("lost")}) }), "recover with `vecnet --net \"my hub\" agent status req_1` or the same agent add with --net \"my hub\" --request-id req_1\n"},
-		"install":               {launcherInstallCommand(launcherManaged{Profile: "launcher/test", Node: node, SourceDefault: true, PublicBinDefault: true}, true), "vecnet --net launcher/test launcher install --write --start --node \"" + node + "\""},
-		"install, odd":          {launcherInstallCommand(launcherManaged{Profile: "p", Node: odd, SourceDefault: true, PublicBinDefault: true}, false), "vecnet --net p launcher install --write --node NODE (for NODE put " + odd + " in the quotes of your shell)"},
+		"again, odd flags": {hint("p", func(a *app) {
+			command, missing := a.nextCommand("peer invite", "peer_1", "PEER", opts{vals: map[string][]string{"ttl": {"5%"}, "profile": {"a$b"}}}, "ttl", "profile")
+			a.stderr.Write([]byte(command + missing))
+		}), "`vecnet --net p peer invite peer_1`; pass the original --ttl; pass the original --profile"},
+		"recovery":     {hint("my hub", func(a *app) { a.noteLostAgentSubmit("req_1", &netError{err: errors.New("lost")}) }), "recover with `vecnet --net \"my hub\" agent status req_1` or the same agent add with --net \"my hub\" --request-id req_1\n"},
+		"install":      {launcherInstallCommand(launcherManaged{Profile: "launcher/test", Node: node, SourceDefault: true, PublicBinDefault: true}, true), "vecnet --net launcher/test launcher install --write --start --node \"" + node + "\""},
+		"install, odd": {launcherInstallCommand(launcherManaged{Profile: "p", Node: odd, SourceDefault: true, PublicBinDefault: true}, false), "vecnet --net p launcher install --write --node NODE (for NODE put " + odd + " in the quotes of your shell)"},
 	} {
 		if !strings.HasSuffix(tc.got, tc.want) || tc.want == "" && tc.got != "" {
 			t.Errorf("%s: %q, want %q", name, tc.got, tc.want)

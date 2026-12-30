@@ -2595,8 +2595,9 @@ func (a *app) cmdPrincipal(args []string) error {
 			return err
 		}
 		id := hubField(ids.Prn, out, "principal_id")
+		command, missing := a.nextCommand("principal rotate", id, "PRINCIPAL", opts{})
 		return a.lostOutput("the principal was added"+inParens(id), a.emitObject(out, "principal_id", "secret"),
-			"do not add it again: its secret was not written, and "+a.rotateAgain(id))
+			"do not add it again: its secret"+lostSecret+"; "+command+" makes another one"+endedSecret+missing)
 	case "limits":
 		max, errMax := strconv.Atoi(o.str("max-peers"))
 		rate, errRate := strconv.Atoi(o.str("creates-per-hour"))
@@ -2690,7 +2691,7 @@ func (a *app) principalRotate(id string, confirm bool) error {
 			next = "without it nobody can administer the hub, and no command makes another operator secret; " +
 				"a backup of the hub's database from before the rotation still takes the old one"
 		}
-		return fmt.Errorf("the new secret could not be written (%w): the old secret has already ended, and the new one is lost unless the output holds all of it; %s", err, next)
+		return fmt.Errorf("the new secret could not be written (%w): the old secret has already ended, and the new one"+lostSecret+"; %s", err, next)
 	}
 	if own {
 		where := "the config"
@@ -2744,6 +2745,21 @@ func (a *app) lostOutput(done string, err error, next string) error {
 		return nil
 	}
 	return fmt.Errorf("%w; %s", err, next)
+}
+
+// A write can fail after a part of the output, or all of it, has gone out. So no message
+// says that a secret was not written, and each says what becomes of one that was.
+const (
+	lostSecret  = " is lost unless the output holds all of it"
+	endedSecret = ", and one in the output then no longer works"
+)
+
+// usableSecret is for a secret that the next step does not end. expires is the hub's.
+func usableSecret(expires string) string {
+	if _, err := envelope.ParseTime(expires); err != nil {
+		expires = "it expires"
+	}
+	return ", and one in the output can still be used until " + expires
 }
 
 // inParens is the ids that are there, in parentheses after a space, or "".
@@ -2960,7 +2976,7 @@ func (a *app) cmdPeer(args []string) error {
 		}
 		command, missing := a.nextCommand("peer invite", id, "PEER", opts{})
 		return a.lostOutput(done, a.emitObject(out, "peer_id", "enrol_token", "principal_id"),
-			"do not add it again: its enrolment token was not written, and "+command+" issues a new one"+missing)
+			"do not add it again: its enrolment token"+lostSecret+"; "+command+" issues a new one"+endedSecret+missing)
 	case sub == "move" && len(o.pos) == 2 && o.str("principal") != "":
 		if err := a.call(http.MethodPost, "/v1/admin/peers/"+pathEscape(o.pos[1])+"/move",
 			map[string]string{"principal_id": o.str("principal")}, nil); err != nil {
@@ -2978,7 +2994,7 @@ func (a *app) cmdPeer(args []string) error {
 		}
 		command, missing := a.nextCommand("peer rotate", o.pos[1], "PEER", opts{})
 		return a.lostOutput("the secret of "+o.pos[1]+" was replaced", a.emitObject(out, "secret"),
-			"the old one has already ended, and the new one is lost unless the output holds all of it; "+command+" makes another one"+missing)
+			"the old one has already ended, and the new one"+lostSecret+"; "+command+" makes another one"+missing)
 	case sub == "scope" && len(o.pos) == 2:
 		body, err := scopeLists("peer scope", o)
 		if err != nil {
@@ -3065,7 +3081,7 @@ func (a *app) cmdRoute(args []string) error {
 		next := "do not add it again"
 		if _, ok := out["whsec"]; ok {
 			command, missing := a.nextCommand("route remove", id, "ROUTE", opts{})
-			next = "its signing secret was not written, and no command shows it again: remove the route with " + command + ", then add it again" + missing
+			next = "its signing secret" + lostSecret + ", and no command shows it again; to get a new one, remove the route with " + command + ", which ends that secret, then add the route again" + missing
 		}
 		return a.lostOutput("the route was added"+inParens(id), a.emitObject(out, "route_id", "whsec"), next)
 	case len(o.pos) == 1 && o.pos[0] == "list":
@@ -3292,16 +3308,14 @@ func (a *app) cmdNotify(args []string) error {
 		return err
 	}
 	notifyWriteErr := func(routeIDs []string, writeErr error) error {
-		if len(routeIDs) == 0 {
-			return fmt.Errorf("notification routes were cleared, but the output could not be written: %w", writeErr)
+		if len(routes) == 0 {
+			return unwritten("notification routes were cleared", writeErr)
 		}
 		// PUT /v1/admin/notify keeps an unchanged URL's id and whsec_.
-		noun, pronoun := "signing secret was", "it"
-		if len(routeIDs) > 1 {
-			noun, pronoun = "signing secrets were", "them"
+		for i, id := range routeIDs {
+			routeIDs[i] = hubID("ntf", id)
 		}
-		return fmt.Errorf("notification routes were set (%s), but the output could not be written: %w; the %s not written, run the same command again to print %s",
-			strings.Join(routeIDs, ", "), writeErr, noun, pronoun)
+		return a.lostOutput("notification routes were set"+inParens(routeIDs...), writeErr, "run the same command again to print their signing secrets")
 	}
 	if a.json {
 		if err := a.emitJSON(raw); err != nil {
