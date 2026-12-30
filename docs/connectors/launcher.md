@@ -348,7 +348,7 @@ A Paseo agent can rename or delete its branch, or remove its workspace. Its job 
 - When Git does not find `launch/<job_id>`, `head_sha` is the last commit of the workspace, `commits` are those from the base to it, and `branch` is the branch that the workspace is on. The launcher passes on a branch name only when it begins with a letter or digit, has at most 200 characters, and consists of the letters `A` to `Z` and `a` to `z`, digits, `.`, `_`, `/` and `-`. For another name, and when the workspace is on no branch, `branch` still says `launch/<job_id>`; go by `head_sha` then.
 - `head_sha` is missing when Git does not know the last commit of the workspace either, for example after `git worktree remove`.
 - `summary` says what is missing and where the work is, unless a wrap-up turn gave its own summary. A `cancelled` result has no `summary`.
-- `workspace_kept`, which only a `cancelled` result has, is `false` when the workspace no longer exists.
+- `workspace_kept`, which only a `cancelled` result has, is `false` when the launcher found the workspace gone. It is `true` also when the launcher could not tell.
 - `deliver.push_branch` pushes only `launch/<job_id>`, and from the workspace. When either is gone, `pushed` is `false`.
 
 While Git cannot be started or does not answer in time, a Paseo job does not end before its deadline. The launcher tries a cancel and an idle end again until then. A `settle` can get a `failed` receipt instead and must then be sent again (see **Controls**).
