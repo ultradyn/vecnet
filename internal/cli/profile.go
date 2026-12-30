@@ -207,7 +207,11 @@ func (a *app) cmdProfile(args []string) error {
 	}); err != nil {
 		return err
 	}
-	return a.ok("profile identity saved")
+	done := "profile identity saved"
+	if args[0] == "repoint" {
+		done = "profile repointed, and its identity saved"
+	}
+	return a.okDone("profile identity saved", done)
 }
 
 // The pins lock encloses the conditional config edit, so neither enrol nor a

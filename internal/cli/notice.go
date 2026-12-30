@@ -190,7 +190,7 @@ func (a *app) cmdNotice(args []string) error {
 				return err
 			}
 		}
-		return a.ok("notice cleared")
+		return a.okDone("notice cleared", "notice cleared ("+strings.Join(ids, ", ")+")")
 	}
 }
 

@@ -638,12 +638,24 @@ func (a *app) emitList(items []json.RawMessage) error {
 }
 
 // ok reports success of a command without output (a 204).
-func (a *app) ok(human string) error {
+func (a *app) ok(human string) error { return a.okDone(human, human) }
+
+// okDone is ok for a command whose output alone does not say what it did: done says
+// it when the output cannot be written.
+func (a *app) okDone(human, done string) error {
 	if a.json {
-		return a.emitValue(map[string]bool{"ok": true})
+		return unwritten(done, a.emitValue(map[string]bool{"ok": true}))
 	}
-	fmt.Fprintln(a.stdout, human)
-	return nil
+	return unwritten(done, a.writeStdout([]byte(human+"\n")))
+}
+
+// unwritten is the error of a command that did its work and could not write its
+// output, or nil without a write error. It goes to stderr: done holds no secret.
+func unwritten(done string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s, but the output could not be written: %w", done, err)
 }
 
 // dispatch runs one command.
@@ -2132,11 +2144,11 @@ func (a *app) cmdAck(args []string) error {
 	if err := a.ack(c, o.pos[0]); err != nil {
 		return err
 	}
+	done := "acked " + o.pos[0]
 	if a.json {
-		return a.emitValue(map[string]string{"acked": o.pos[0]})
+		return unwritten(done, a.emitValue(map[string]string{"acked": o.pos[0]}))
 	}
-	fmt.Fprintf(a.stdout, "acked %s\n", o.pos[0])
-	return nil
+	return unwritten(done, a.writeStdout([]byte(done+"\n")))
 }
 
 // rememberMessages caches message → thread for reply. That a stopped command did not
@@ -2334,7 +2346,7 @@ func (a *app) threadBudget(o opts) error {
 	if err := a.call(http.MethodPatch, "/v1/admin/threads/"+pathEscape(o.pos[1]), map[string]int{"budget_remaining": n}, nil); err != nil {
 		return err
 	}
-	return a.ok("budget " + o.pos[1] + " " + strconv.Itoa(n))
+	return a.okDone("budget "+o.pos[1]+" "+strconv.Itoa(n), "the budget of "+o.pos[1]+" was set to "+strconv.Itoa(n))
 }
 
 func (a *app) cmdPeers(args []string) error {
@@ -2405,7 +2417,7 @@ func (a *app) cmdGroups(args []string) error {
 		if err := a.callQuery(http.MethodPost, "/v1/groups/"+pathEscape(o.pos[1])+"/members", asQ, map[string][]string{"members": o.pos[2:]}, nil); err != nil {
 			return err
 		}
-		return a.ok("ok")
+		return a.okDone("ok", "the members were added to "+o.pos[1])
 	case sub == "unarchive" && len(o.pos) == 2:
 		// Operator only: POST /v1/admin/groups/{id}/unarchive (204).
 		if err := a.call(http.MethodPost, "/v1/admin/groups/"+pathEscape(o.pos[1])+"/unarchive", nil, nil); err != nil {
@@ -2476,12 +2488,12 @@ func (a *app) cmdPresence(args []string) error {
 		if err := a.callQuery(http.MethodPost, "/v1/presence", q, body, nil); err != nil {
 			return err
 		}
-		return a.ok("presence " + o.pos[1])
+		return a.okDone("presence "+o.pos[1], "the presence was set to "+o.pos[1])
 	case len(o.pos) == 2 && o.pos[0] == "subscribe" && !o.has("note"):
 		if err := a.call(http.MethodPatch, "/v1/peers/me", map[string]string{"subscribe_presence": o.pos[1]}, nil); err != nil {
 			return err
 		}
-		return a.ok("subscribe_presence " + o.pos[1])
+		return a.okDone("subscribe_presence "+o.pos[1], "the presence subscription was set to "+o.pos[1])
 	}
 	return usageErr("usage: vecnet presence set <idle|working|blocked|offline> [--note T] | presence subscribe <all|teams|none>")
 }
@@ -2501,7 +2513,7 @@ func (a *app) cmdReceipt(args []string) error {
 	if err := a.call(http.MethodPost, "/v1/receipts", body, nil); err != nil {
 		return err
 	}
-	return a.ok("receipt " + o.pos[1] + " " + o.pos[0])
+	return a.okDone("receipt "+o.pos[1]+" "+o.pos[0], "the receipt "+o.pos[1]+" was recorded for "+o.pos[0])
 }
 
 // --- admin ---
@@ -3169,7 +3181,11 @@ func (a *app) cmdDeadLetters(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/dead-letters/"+pathEscape(o.pos[1])+"/"+o.pos[0], nil, nil); err != nil {
 			return err
 		}
-		return a.ok(o.pos[0] + " " + o.pos[1])
+		done := "the delivery " + o.pos[1] + " was queued again"
+		if o.pos[0] == "discard" {
+			done = "the dead letter " + o.pos[1] + " was discarded"
+		}
+		return a.okDone(o.pos[0]+" "+o.pos[1], done)
 	}
 	return usageErr("usage: vecnet dead-letters list | dead-letters retry <dly> | dead-letters discard <dly>")
 }
