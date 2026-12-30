@@ -1479,6 +1479,8 @@ test('a settle leaves out what Git answers with an error, and does not end the s
   // The directory of all workspaces is gone, so the path in the record of the worktree is compared as it stands.
   instead('refs/heads/x'); const answers=h.ctx.exec; h.ctx.exec=async(argv,opts)=>argv.includes('--show-toplevel')?{code:128,stdout:'',stderr:''}:argv.includes('--git-common-dir')?{code:0,stdout:join(h.repo,'.git'),stderr:''}:answers(argv,opts);
   await removeTree(h.ws); const result=await settle(); assert.deepEqual([result.branch,result.headSha,result.workspaceKept],['x',h.base,false]);
+  // The record names a neighbour of the workspace, as after "git worktree move".
+  await mkdir(h.ws); await writeFile(join(h.repo,'.git','worktrees','job_test','gitdir'),`${join(h.ws,'job_moved','.git')}\n`); assert.equal((await settle()).headSha,undefined);
 });
 
 test('Paseo: a job whose agent renamed its branch or removed its workspace ends at once with a settle and with a cancel, says where the work is, and pushes nothing', async t => {
