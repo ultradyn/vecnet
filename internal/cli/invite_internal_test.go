@@ -346,10 +346,13 @@ func TestPeerInviteBadHubURLIsNotTheFirstReason(t *testing.T) {
 	t.Run("no operator", func(t *testing.T) {
 		env := testhub.Start(t)
 		env.Hub.Cfg.PublicURL = "http://hub.example"
-		_, env.OperatorSecret = env.NewPeer("session", "an agent")
-		code, out, errs := cliRun(t, operatorDir(t, env), "", "--net", "op", "peer", "invite", "--name", "Scout")
-		if code == 0 || out != "" || !strings.HasPrefix(errs, "forbidden: ") {
-			t.Errorf("%d %q %q", code, out, errs)
+		_, agent := env.NewPeer("session", "an agent")
+		_, principal := env.NewPrincipal("a person")
+		for _, env.OperatorSecret = range []string{agent, principal} {
+			code, out, errs := cliRun(t, operatorDir(t, env), "", "--net", "op", "peer", "invite", "--name", "Scout")
+			if code == 0 || out != "" || !strings.HasPrefix(errs, "forbidden: ") {
+				t.Errorf("%d %q %q", code, out, errs)
+			}
 		}
 	})
 }

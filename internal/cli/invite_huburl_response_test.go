@@ -338,18 +338,31 @@ func TestInviteHubURLResponseRefusesUnsafe(t *testing.T) {
 // A hub that answers for any peer: what was typed is shown on one line, without what a
 // terminal would obey.
 func TestInviteHubURLRefusalShowsTypedTextClean(t *testing.T) {
+	for name, answer := range map[string]map[string]any{
+		"bad URL":    {"enrol_expires_at": inviteURLExpiry, "hub_url": "ftp://returned.example"},
+		"incomplete": {"hub_url": "https://returned.example"},
+	} {
+		t.Run(name, func(t *testing.T) { inviteRefusalShowsTypedTextClean(t, answer) })
+	}
+}
+
+func inviteRefusalShowsTypedTextClean(t *testing.T, answer map[string]any) {
+	answer["peer_id"], answer["name"], answer["enrol_token"] = inviteURLPeer, "Scout", inviteURLToken
 	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.NotFound(w, r)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"peer_id": inviteURLPeer, "name": "Scout", "enrol_token": inviteURLToken, "enrol_expires_at": inviteURLExpiry, "hub_url": "ftp://returned.example"})
+		_ = json.NewEncoder(w).Encode(answer)
 	}))
 	defer srv.Close()
 	_, env := pinTestEnv(t, fmt.Sprintf("[profiles.p]\nhub = %q\nsecret = %q\n", srv.URL, inviteURLSecret))
 	code, out, errs := pinRun(env, "peer", "invite", "peer_\x1b[31m\nx\u202e")
 	if code != exitUsage || out != "" || !strings.Contains(errs, "its token is not shown") {
 		t.Errorf("%d %q %q", code, out, errs)
+	}
+	if !strings.Contains(errs, "; for PEER put ") {
+		t.Errorf("it does not say what belongs in the place of PEER: %q", errs)
 	}
 	if strings.ContainsAny(errs, "\x1b\u202e") || strings.Count(errs, "\n") != 1 || strings.Contains(errs, inviteURLToken) {
 		t.Errorf("stderr %q", errs)
@@ -376,6 +389,8 @@ func TestInviteIncompleteAnswers(t *testing.T) {
 				switch {
 				case r.Method == http.MethodPost:
 					_ = json.NewEncoder(w).Encode(map[string]any{"peer_id": tc.peer, "name": "Scout", "enrol_token": inviteURLToken, "enrol_expires_at": tc.expires, "hub_url": tc.hub})
+				case strings.HasSuffix(r.URL.Path, "/v1/peers/me"):
+					_, _ = io.WriteString(w, `{"kind":"operator"}`)
 				case tc.identity == "" && !r.URL.Query().Has("challenge"):
 					<-r.Context().Done() // The hub never answers.
 				default:
