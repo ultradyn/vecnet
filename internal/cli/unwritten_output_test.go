@@ -826,7 +826,7 @@ func TestUnwrittenSecretNamesTheNextStep(t *testing.T) {
 		for _, form := range []string{"text", "--json"} {
 			t.Run(tc.name+" "+form, func(t *testing.T) {
 				f := fixture{env: testhub.Start(t), key: filepath.Join(t.TempDir(), "key")}
-				if err := os.WriteFile(f.key, []byte("crsr_secretkey\n"), 0o600); err != nil {
+				if err := cliFixtureWriteFile(f.key, []byte("crsr_secretkey\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				prn, _ := f.env.NewPrincipal("owner")

@@ -367,11 +367,7 @@ func codexSetupReadiness(path string, b codexBinding, now time.Time) (string, st
 		return "unavailable", "conflicting connector status rows"
 	}
 	if len(aside) > 0 {
-		inbox := "vecnet --net " + hookShellWord(b.Profile)
-		if b.As != "" {
-			inbox += " --as " + b.As
-		}
-		reason += "; Codex has not confirmed these messages of an earlier binding of this thread, so they are not sent again (read them in the inbox of the profile that was bound then; if it was this one, with `" + inbox + " inbox`): " + strings.Join(aside, ", ")
+		reason += "; Codex has not confirmed these messages of an earlier binding of this thread, so they are not sent again (read them in the inbox of the profile that was bound then; if it was this one, with " + codexInboxCommand(b) + "): " + strings.Join(aside, ", ")
 	}
 	return delivery, reason
 }

@@ -303,6 +303,19 @@ func commandWord(value, name string) (word, missing string) {
 	return name, "; for " + name + " put " + displayText(value) + " in the quotes of your shell"
 }
 
+// pathWord is commandWord for the commands about hooks and Codex, whose words have no
+// quotes in a POSIX shell that needs none. note stands behind the command.
+func pathWord(value, name string) (word, note string) {
+	if shellOS != "windows" && hookShellSafe.MatchString(value) {
+		return value, ""
+	}
+	word, missing := commandWord(value, name)
+	if missing != "" {
+		note = " (" + strings.TrimPrefix(missing, "; ") + ")"
+	}
+	return word, note
+}
+
 // noteAgentReplay says how to replace the one-time output, which a replay
 // leaves out. The first answer may have been lost behind a gateway status that
 // postAgent retried. A connected peer no longer needs it.

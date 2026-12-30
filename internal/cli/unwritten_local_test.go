@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,11 +14,16 @@ import (
 	"github.com/XertroV/vecnet/internal/testhub"
 )
 
+// noSpace is a stdout on a full disk.
+type noSpace struct{}
+
+func (noSpace) Write([]byte) (int, error) { return 0, errors.New("no space left on device") }
+
 // brokenRun runs a command whose stdout cannot be written and returns its stderr.
 func brokenRun(t *testing.T, env func(string) string, args ...string) string {
 	t.Helper()
 	var errs bytes.Buffer
-	if code := Run(args, strings.NewReader(""), brokenWriter{}, &errs, env); code != 1 {
+	if code := Run(args, strings.NewReader(""), noSpace{}, &errs, env); code != 1 {
 		t.Errorf("vecnet %s: exit %d, want 1; stderr %q", strings.Join(args, " "), code, errs.String())
 	}
 	return errs.String()
@@ -88,7 +94,7 @@ func TestUnwrittenCodexCommandsSayWhatWasDone(t *testing.T) {
 	run := func(want string, args ...string) {
 		t.Helper()
 		var errs bytes.Buffer
-		a := &app{ctx: context.Background(), stdin: strings.NewReader(""), stdout: brokenWriter{}, stderr: &errs, getenv: func(k string) string { return f.env[k] }}
+		a := &app{ctx: context.Background(), stdin: strings.NewReader(""), stdout: noSpace{}, stderr: &errs, getenv: func(k string) string { return f.env[k] }}
 		rest, _, err := a.parseGlobal(args)
 		if err == nil {
 			err = a.cmdCodex(rest, func() time.Time { return f.now })
