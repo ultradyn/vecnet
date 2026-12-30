@@ -576,19 +576,19 @@ for (const back of ['later', 'first', undefined] as const) test(`the interrupt f
     const armed = () => h.inspect(l => l.kv('daemon').get(`retire:${jobId}`)) !== undefined, readable = failReads(/FROM jobs WHERE/); t.after(readable); await pass(90); readable(); assert.deepEqual([stored(), armed()], [true, true]);
     const heal = failWrites(h, 'DELETE ON kv', "OLD.key = 'stop'"); await pass(60); assert.deepEqual([stored(), armed()], [true, true]); heal(); await pass(30); assert.deepEqual([stored(), armed()], [false, false]);
   } else if (!back) await pass(120); h.backend.failReattach(0); await pass(900);
-  assert.equal(h.inspect(l => l.job(jobId)!.state), back ? 'running' : 'ended'); if (back) assert.equal(h.backend.sessions()[0].interrupts, 0); else assert.deepEqual(h.statuses(jobId).at(-1)!.state, 'cancelled');
+  if (!back) await until(() => h.statuses(jobId).at(-1)!.state === 'cancelled', 'the cancel'); assert.equal(h.inspect(l => l.job(jobId)!.state), back ? 'running' : 'ended'); if (back) assert.equal(h.backend.sessions()[0].interrupts, 0); else assert.deepEqual(h.statuses(jobId).at(-1)!.state, 'cancelled');
 });
 for (const [by, damaged] of [['cancel', '{"command":"inter'], ['settle', 'null']] as const) test(`a control that cannot be read (${damaged}), whose delivery is still queued, is answered and does not hold up a ${by} of its job`, async t => {
   const h = await harness(t), { jobId, thread } = await launched(h), stop = message(thread, REQUESTER, 'stop'), end = message(thread, REQUESTER, 'end'), answers = (d: Delivery) => h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state);
   stop.message.metadata = { 'launch.control': 'interrupt' }; if (by === 'settle') end.message.metadata = { 'launch.control': 'settle' }; else Object.assign(end.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
   h.daemon.crash(); h.inspect(l => l.kv(`lane:${jobId}`).set(`control:${stop.delivery_id}`, damaged)); await h.restart({ waiting: [stop] }); await settle(20); await h.push('delivery', end);
-  for (let n = 0; n < 60 && answers(end).length === 0; n++) { h.clock.advance(1000); await settle(2); } assert.deepEqual([answers(stop), answers(end)], [['failed'], ['processed']]); assert.equal(h.statuses(jobId).at(-1)!.state, by === 'cancel' ? 'cancelled' : 'succeeded');
+  const state = () => h.statuses(jobId).at(-1)!.state, over = () => answers(stop).length > 0 && answers(end).length > 0 && state() !== 'running'; for (let n = 0; n < 60 && !over(); n++) { h.clock.advance(1000); await settle(2); } await until(over, 'the end and both receipts'); assert.deepEqual([answers(stop), answers(end)], [['failed'], ['processed']]); assert.equal(state(), by === 'cancel' ? 'cancelled' : 'succeeded');
 });
 test('a settle that cannot be read, whose end is stored and whose delivery is still queued, is answered once, by that end', async t => {
   const h = await harness(t), { jobId, thread } = await launched(h), end = message(thread, REQUESTER, 'end'); end.message.metadata = { 'launch.control': 'settle' }; h.daemon.crash();
   h.inspect(l => { const kv = l.kv(`lane:${jobId}`); kv.set(`control:${end.delivery_id}`, '{"command":"set'); kv.set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {} })); l.updateJob(jobId, { state: 'settling' }); });
   h.backend.failReattach(2); await h.restart({ waiting: [end] }); await settle(20); for (let n = 0; n < 60 && h.statuses(jobId).at(-1)!.state === 'running'; n++) { h.clock.advance(5000); await settle(2); }
-  assert.equal(h.statuses(jobId).at(-1)!.state, 'succeeded'); assert.deepEqual(h.receipts().filter(r => r.delivery_id === end.delivery_id).map(r => r.state), ['processed']);
+  const answers = () => h.receipts().filter(r => r.delivery_id === end.delivery_id).map(r => r.state); await until(() => answers().length > 0, 'the receipt'); await settle(20); assert.equal(h.statuses(jobId).at(-1)!.state, 'succeeded'); assert.deepEqual(answers(), ['processed']);
 });
 test('requester message relays to the agent; a stranger gets not_relayed', async t => {
   const h = await harness(t);
