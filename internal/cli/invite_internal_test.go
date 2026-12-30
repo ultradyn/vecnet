@@ -271,6 +271,75 @@ func TestPeerInviteBadProfileReachesNoHub(t *testing.T) {
 	}
 }
 
+// The hub's own URL cannot go into an invitation: that is said before the hub is asked
+// for a token, so no peer is created and a token that was already given out still enrols.
+func TestPeerInviteBadHubURLMakesNoToken(t *testing.T) {
+	// The first is what a hub with --listen 0.0.0.0:45752 and no --public-url calls itself.
+	for _, publicURL := range []string{"http://0.0.0.0:45752", "http://hub.example"} {
+		t.Run(publicURL, func(t *testing.T) {
+			env := testhub.Start(t)
+			opDir := operatorDir(t, env)
+			peer, token, err := env.Hub.AddPeer(t.Context(), "session", "waiting", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := func() (n int) {
+				t.Helper()
+				if err := env.Hub.DB.QueryRow(`SELECT count(*) FROM peers`).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			before := count()
+			env.Hub.Cfg.PublicURL = publicURL
+			for _, args := range [][]string{{"--name", "Scout"}, {}, {peer}, {peer, "--ttl", "1h"}} {
+				code, out, errs := cliRun(t, opDir, "", append([]string{"--net", "op", "peer", "invite"}, args...)...)
+				if code != exitUsage || out != "" || !strings.HasPrefix(errs, "vecnet: no invitation was made: the hub's public URL is plain http") ||
+					!strings.Contains(errs, "--public-url") || !strings.Contains(errs, insecureEnv+"=1") {
+					t.Errorf("peer invite %q: %d %q %q", args, code, out, errs)
+				}
+			}
+			if n := count(); n != before {
+				t.Errorf("the refused invitations created %d peers", n-before)
+			}
+			// Whoever means it gets one, with that URL.
+			code, out, errs := cliRunEnv(t, opDir, "", map[string]string{insecureEnv: "1"}, "--net", "op", "peer", "invite", "--name", "Meant")
+			if code != 0 || !strings.Contains(out, "--hub "+publicURL+" ") {
+				t.Errorf("with the opt-in: %d %q %q", code, out, errs)
+			}
+			env.Hub.Cfg.PublicURL = env.URL
+			if code, _, errs := cliRun(t, t.TempDir(), token, "enrol", "--hub", env.URL, "--token", "-", "--profile", "waiting"); code != 0 {
+				t.Errorf("a refused invitation ended the first token: %d %s", code, errs)
+			}
+		})
+	}
+}
+
+// What else stands in the way of the invitation is told first: that the hub has moved,
+// perhaps to https, or that it does not take the credential.
+func TestPeerInviteBadHubURLIsNotTheFirstReason(t *testing.T) {
+	t.Run("moved", func(t *testing.T) {
+		a := testhub.Start(t)
+		b := a.CloneDB(t)
+		opDir := operatorDir(t, a)
+		a.Hub.Cfg.PublicURL = "http://hub.example"
+		a.Relocate(t, b.URL)
+		code, out, errs := cliRunEnv(t, opDir, "", map[string]string{"VECNET_NO_FOLLOW": "1"}, "--net", "op", "peer", "invite", "--name", "Scout")
+		if code == 0 || out != "" || !strings.Contains(errs, "hub moved") || strings.Contains(errs, "public URL") {
+			t.Errorf("%d %q %q", code, out, errs)
+		}
+	})
+	t.Run("credential", func(t *testing.T) {
+		env := testhub.Start(t)
+		env.Hub.Cfg.PublicURL = "http://hub.example"
+		env.OperatorSecret += "x"
+		code, out, errs := cliRun(t, operatorDir(t, env), "", "--net", "op", "peer", "invite", "--name", "Scout")
+		if code == 0 || out != "" || !strings.HasPrefix(errs, "unauthenticated: ") {
+			t.Errorf("%d %q %q", code, out, errs)
+		}
+	})
+}
+
 // --copy pipes the block into the first clipboard tool on PATH and still
 // prints it; with none it says so.
 func TestPeerInviteCopy(t *testing.T) {

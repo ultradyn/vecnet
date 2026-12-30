@@ -301,8 +301,14 @@ func TestInviteHubURLResponseRefusesUnsafe(t *testing.T) {
 						t.Run(verb+"/"+tc.name+"/"+policy.name+"/"+mode.name, func(t *testing.T) {
 							f.prepareResponse(t, tc.hub)
 							code, out, errs := f.run(verb, mode)
-							if code != exitUsage || errs != "vecnet: invalid invitation hub URL\n" {
-								t.Errorf("want fixed invalid invitation hub URL refusal/exit 1; got exit %d, stderr %q", code, errs)
+							// This hub did not tell its URL beforehand, so the token was made.
+							done := "the peer was invited (" + inviteURLPeer + ", " + inviteURLPrn + ")"
+							if verb == "reissue" {
+								done = "a new invitation was issued for " + inviteURLPeer + ", and any earlier one has ended"
+							}
+							again := "`vecnet --net 'p' peer invite '" + inviteURLPeer + "' --ttl '2h' --profile 'issued'` issues a new one for the same peer\n"
+							if code != exitUsage || !strings.HasPrefix(errs, "vecnet: "+done+", but its token is not shown: the hub's public URL ") || !strings.HasSuffix(errs, again) {
+								t.Errorf("want what was done, why there is no invitation and the next command/exit 1; got exit %d, stderr %q", code, errs)
 							}
 							if out != "" {
 								t.Error("refused invitation emitted stdout/JSON/a paste block")
@@ -319,6 +325,27 @@ func TestInviteHubURLResponseRefusesUnsafe(t *testing.T) {
 				}
 			}()
 		}
+	}
+}
+
+// A hub that answers for any peer: what was typed is shown on one line, without what a
+// terminal would obey.
+func TestInviteHubURLRefusalShowsTypedTextClean(t *testing.T) {
+	srv := httptest.NewServer(OwnRequests(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"peer_id": inviteURLPeer, "name": "Scout", "enrol_token": inviteURLToken, "enrol_expires_at": inviteURLExpiry, "hub_url": "ftp://returned.example"})
+	}))
+	defer srv.Close()
+	_, env := pinTestEnv(t, fmt.Sprintf("[profiles.p]\nhub = %q\nsecret = %q\n", srv.URL, inviteURLSecret))
+	code, out, errs := pinRun(env, "peer", "invite", "peer_\x1b[31m\nx\u202e")
+	if code != exitUsage || out != "" || !strings.Contains(errs, "its token is not shown") {
+		t.Errorf("%d %q %q", code, out, errs)
+	}
+	if strings.ContainsAny(errs, "\x1b\u202e") || strings.Count(errs, "\n") != 1 || strings.Contains(errs, inviteURLToken) {
+		t.Errorf("stderr %q", errs)
 	}
 }
 
