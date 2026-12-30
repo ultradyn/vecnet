@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from 'node:fs';
+import { closeSync, constants, existsSync, openSync, readdirSync, writeSync } from 'node:fs';
 import test, { after } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
@@ -1429,7 +1429,7 @@ test('a session is settled also when its branch is renamed or gone, and the resu
 });
 
 test('a session is settled also when its workspace is damaged or gone, and the result says where the work is', async t => {
-  const {h,ws,step,head,work}=await settledAfter(t), dotGit=join(ws,'.git'), record=join(h.repo,'.git','worktrees','job_test','gitdir');
+  const {h,ws,step,head,work}=await settledAfter(t), dotGit=join(ws,'.git'), record=join(await realpath(h.repo),'.git','worktrees','job_test','gitdir');
   const better=`${lost}; its workspace was last at commit ${head}, on branch better-name`, unread=`the workspace ${ws} was not checked for uncommitted changes`, gone=`the workspace ${ws} no longer exists`;
   const point=async(text:string)=>{ await rm(dotGit,{force:true}); await writeFile(dotGit,text); }; // Git hides this file on Windows, and Node cannot overwrite a hidden one.
   await step('its .git is damaged',()=>point('junk'),{branch:BRANCH,...work,summary:unread});
@@ -1437,10 +1437,7 @@ test('a session is settled also when its workspace is damaged or gone, and the r
   await step('its .git is gone',async()=>{ await rm(dotGit); await writeFile(join(h.ws,'.git'),gitdir(h.repo)); },{branch:BRANCH,...work,summary:unread});
   await step('the branch is renamed too',()=>h.git('branch','-m',BRANCH,'better-name'),{branch:'better-name',...work,summary:`${better}; ${unread}`});
   await step('its .git names the project itself, so that Git compares its files with those',()=>point(gitdir(h.repo)),{branch:'better-name',...work,summary:`${better}; uncommitted changes left in ${ws}`});
-  await step('it is gone, and Git has noted it by a relative path through a link',async()=>{
-    const link=join(h.root,'link'); await removeTree(ws); await symlink(h.ws,link); await writeFile(record,`${relative(join(record,'..'),join(link,'job_test','.git')).replaceAll('\\','/')}\n`);
-  },
-    {branch:'better-name',...work,workspaceKept:false,summary:`${better}; ${gone}`});
+  await step('it is gone, and Git has noted it by a relative path',async()=>{ await removeTree(ws); await writeFile(record,`${relative(join(record,'..'),dotGit).replaceAll('\\','/')}\n`); },{branch:'better-name',...work,workspaceKept:false,summary:`${better}; ${gone}`});
   await step('Git has forgotten it',()=>h.git('worktree','prune'),{workspaceKept:false,summary:`${lost} or the last commit of its workspace; ${gone}`});
   await step('only the workspace is gone',()=>h.git('branch',BRANCH,head),{branch:BRANCH,...work,workspaceKept:false,summary:gone});
   await step('the repository of the project is gone too',()=>removeTree(h.repo),{workspaceKept:false,summary:`Git cannot read the repository of the project, so the last commit is not known; ${gone}`});
@@ -1455,21 +1452,29 @@ test('a settle never reports the work of another worktree that has the name of t
   await step('a link to the other one is in its place',()=>symlink(other,ws),{workspaceKept:true,summary:nothing});
 });
 
-test('a settle leaves out what Git answers with an error, and does not end the session while Git gives no answer or the bridge refuses', async t => {
+type Answer=(argv:readonly string[])=>{code:number; stdout?:string};
+const none=()=>({code:128}), text=(...lines:string[])=>()=>({code:0,stdout:lines.map(l=>`${l}\n`).join('')});
+/** A session in a real worktree, after whose launch the test makes up what Git answers. */
+async function answeredBy(t:TestContext) {
   const h=await harness(t), {agents}=bridgeHere(h), s=await (await h.create()).launch(h.spec,h.hooks), ws=s.ref.extra!.workspace as string, exec=h.ctx.exec, dir=await h.git('-C',ws,'rev-parse','--absolute-git-dir');
-  type Answer=(argv:readonly string[])=>{code:number; stdout?:string}; const none=()=>({code:128}), text=(...lines:string[])=>()=>({code:0,stdout:lines.map(l=>`${l}\n`).join('')});
   const git=(answers:Record<string,Answer>)=>{ h.ctx.exec=async(argv,opts)=>argv[0]==='git'?{stdout:'',stderr:'',...answers[argv.find(a=>Object.hasOwn(answers,a))!](argv)}:exec(argv,opts); };
   const settle=async()=>{ agents[0].archived=false; const result=JSON.parse(JSON.stringify(await s.settle('requested'))); assert.equal(agents[0].archived,true); return result; };
-  const usual:Record<string,Answer>={'rev-parse':text(ws,dir,h.base,`refs/heads/${BRANCH}`),status:text(),'rev-list':argv=>argv.includes('--max-count=1000')?text()():none()}, known={branch:BRANCH,headSha:h.base,workspaceKept:true};
-  const refused=async(error:RegExp|typeof CommandRefusedError)=>{ await assert.rejects(s.settle('requested'),error); assert.equal(agents[0].archived,false); assert.notEqual(s.state().kind,'ended'); };
+  const refused=async(error:RegExp|typeof CommandRefusedError)=>{ agents[0].archived=false; await assert.rejects(s.settle('requested'),error); assert.equal(agents[0].archived,false); };
+  const usual:Record<string,Answer>={'rev-parse':text('true','',dir,h.base,`refs/heads/${BRANCH}`),status:text(),'rev-list':argv=>argv.includes('--max-count=1000')?text()():none()};
+  // Git does not find the branch, and HEAD of the worktree names this instead.
+  const instead=(on:string,at=h.base,more:Record<string,Answer>={})=>git({...usual,'rev-parse':text('true','',dir),'show-ref':argv=>argv.at(-1)==='HEAD'?text(at)():none(),'symbolic-ref':text(on),...more});
+  return {h,s,ws,dir,exec,git,usual,settle,refused,instead};
+}
+
+test('a settle leaves out what Git answers with an error, and does not end the session while Git gives no answer or the bridge refuses', async t => {
+  const {h,s,ws,exec,git,usual,settle,refused,instead}=await answeredBy(t), known={branch:BRANCH,headSha:h.base,workspaceKept:true};
   for (const command of ['rev-parse','status','rev-list']) for (const answer of [()=>({code:-1}),()=>{ throw Error('exec failed'); }]) { git({...usual,[command]:answer}); await refused(/^Error: paseo_git_unreachable$/); }
   git({...usual,status:()=>{ throw new CommandRefusedError('too_long','refused'); }}); await refused(CommandRefusedError);
   git(usual); const answered=h.ctx.exec; h.ctx.exec=async(argv,opts)=>argv.includes('settle')?{code:1,stdout:'{"ok":false}',stderr:''}:answered(argv,opts); await refused(/^Error: paseo_settle_failed$/);
+  assert.notEqual(s.state().kind,'ended');
   git(usual); assert.deepEqual(await settle(),{...known,commits:[]});
   git({...usual,status:none}); assert.deepEqual(await settle(),{...known,commits:[],summary:`the workspace ${ws} was not checked for uncommitted changes`});
   git({...usual,'rev-list':none}); assert.deepEqual(await settle(),{...known,summary:`Git cannot list the commits up to ${h.base}`});
-  // Git does not find the branch, and HEAD names this instead.
-  const instead=(on:string,at=h.base)=>git({...usual,'rev-parse':text(ws,dir),'show-ref':argv=>argv.at(-1)==='HEAD'?text(at)():none(),'symbolic-ref':text(on)});
   for (const [on,given] of [['a'.repeat(200),true],['a'.repeat(201),false],['-x',false],['.x',false]] as const) {
     instead(`refs/heads/${on}`); const result=await settle(); assert.equal(result.branch,given?on:undefined); assert.equal(result.headSha,h.base); assert.equal(result.summary.includes(on),given);
   }
@@ -1480,10 +1485,34 @@ test('a settle leaves out what Git answers with an error, and does not end the s
     try { assert.deepEqual(await settle(),{...known,commits:[],summary:`the workspace ${ws} was not checked for uncommitted changes`}); } finally { await chmod(h.ws,0o700); }
   }
   // The directory of all workspaces is gone, so the path in the record of the worktree is compared as it stands.
-  instead('refs/heads/x'); const answers=h.ctx.exec; h.ctx.exec=async(argv,opts)=>argv.includes('--show-toplevel')?{code:128,stdout:'',stderr:''}:argv.includes('--git-common-dir')?{code:0,stdout:join(h.repo,'.git'),stderr:''}:answers(argv,opts);
-  await removeTree(h.ws); const result=await settle(); assert.deepEqual([result.branch,result.headSha,result.workspaceKept],['x',h.base,false]);
+  const away:Record<string,Answer>={'rev-parse':argv=>argv.includes('--git-common-dir')?text(join(h.repo,'.git'))():none()};
+  instead('refs/heads/x',h.base,away); await removeTree(h.ws); const result=await settle(); assert.deepEqual([result.branch,result.headSha,result.workspaceKept],['x',h.base,false]);
   // The record names a neighbour of the workspace, as after "git worktree move".
-  await mkdir(h.ws); await writeFile(join(h.repo,'.git','worktrees','job_test','gitdir'),`${join(h.ws,'job_moved','.git')}\n`); assert.equal((await settle()).headSha,undefined);
+  await mkdir(h.ws); const record=join(h.repo,'.git','worktrees','job_test'); await writeFile(join(record,'gitdir'),`${join(h.ws,'job_moved','.git')}\n`); assert.equal((await settle()).headSha,undefined);
+  // The agent can put a link to a mount that hangs in the place of that record, so Git has to answer from there before the launcher looks into it.
+  instead('refs/heads/x',h.base,{...away,'show-ref':argv=>argv.at(-1)==='HEAD' && argv.includes(record)?{code:-1}:none()}); await refused(/^Error: paseo_git_unreachable$/);
+});
+
+test('a settle neither waits for what the agent has put in the place of the note of its worktree, nor reads all of it', async t => {
+  let writer:number|undefined, free=()=>{}; t.after(()=>{ free(); if(writer!==undefined) closeSync(writer); }); // Before the directory of the test goes.
+  const {h,dir,ws,instead,settle}=await answeredBy(t), note=join(dir,'gitdir'), right=`${join(ws,'.git')}\n`; instead('refs/heads/x');
+  const head=async()=>{
+    let timer:ReturnType<typeof setTimeout>|undefined; const late=new Promise<string>(resolve=>{ timer=setTimeout(()=>resolve('no end'),5000); });
+    const end=settle().then(r=>r.headSha as string|undefined); end.catch(()=>{}); try { return await Promise.race([end,late]); } finally { clearTimeout(timer); }
+  };
+  assert.equal(await head(),h.base);
+  await writeFile(note,right.padEnd(65_536)); assert.equal(await head(),h.base,'64 KiB');
+  await writeFile(note,right.padEnd(65_537)); assert.equal(await head(),undefined,'more than 64 KiB');
+  // The agent can name a mount that hangs in it, so the launcher looks up no path that stands there, also when it leads to the workspace.
+  const link=join(h.root,'link'); await symlink(h.ws,link); await writeFile(note,`${join(link,'job_test','.git')}\n`); assert.equal(await head(),undefined,'a path through a link');
+  if (process.platform==='win32') return; // No user can make such files there.
+  const other=join(h.root,'note'); await writeFile(other,right); await rm(note); await symlink(other,note); assert.equal(await head(),undefined,'a link');
+  await rm(note); await symlink('/dev/zero',note); assert.equal(await head(),undefined,'a device');
+  await rm(note); execFileSync('mkfifo',[note]);
+  // Ends the open() of a launcher that waits for a writer: else its thread keeps this process alive.
+  free=()=>{ try { closeSync(openSync(note,constants.O_WRONLY|constants.O_NONBLOCK)); } catch { /* Nobody waits. */ } };
+  assert.equal(await head(),undefined,'a pipe without a writer');
+  writer=openSync(note,constants.O_RDWR|constants.O_NONBLOCK); writeSync(writer,right); assert.equal(await head(),undefined,'a pipe with the right text');
 });
 
 test('Paseo: a job whose agent renamed its branch or removed its workspace ends at once with a settle and with a cancel, says where the work is, and pushes nothing', async t => {

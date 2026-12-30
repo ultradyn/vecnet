@@ -1,4 +1,5 @@
-import { lstat, mkdtemp, mkdir, readdir, readFile, writeFile, rm, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdtemp, mkdir, open, readdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { beforeLaunch, cleanupGit, CommandRefusedError, definePlugin, hasMount, LaunchAborted, LaunchNotStarted, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
@@ -383,15 +384,17 @@ class PaseoSession implements SessionHandle {
   /**
    * What Git tells about the work. The agent can have renamed or deleted its branch, or removed or damaged its workspace:
    * what Git then answers with an error is left out, and the summary says so. It throws only when Git gives no answer.
+   * The agent can also put a link to a mount that hangs in many places here, and only Git has a time limit: the launcher
+   * itself looks into a directory only when Git has answered from there.
    */
   private async work(workspace: string, branch: string, base: string): Promise<SettleResult> {
     const ask = (dir: string, ...args: string[]) => this.backend.bridge.ask(['-C', dir, ...args]);
     const commit = async (dir: string, ...args: string[]) => commitId(await ask(dir, ...args));
     const ref = `refs/heads/${branch}`, notes: string[] = [];
     let name: string | undefined = branch, repo = workspace;
-    // A workspace without its .git can lie in another repository or in the project's own checkout, which then answers: its top is not the workspace.
-    const [top, dir, id, full] = (await ask(workspace, 'rev-parse', '--show-toplevel', '--absolute-git-dir', '--revs-only', ref, '--symbolic-full-name', ref))?.split(/\r?\n/) ?? [];
-    const isTop = !!top && !!dir && await realpath(top).then(async at => at === await realpath(workspace)).catch(() => false);
+    // A workspace without its .git can lie in another repository or in the project's own checkout, which then answers: only at the top of its files the prefix is empty.
+    const [inside, prefix, dir, id, full] = (await ask(workspace, 'rev-parse', '--is-inside-work-tree', '--show-prefix', '--absolute-git-dir', '--revs-only', ref, '--symbolic-full-name', ref))?.split(/\r?\n/) ?? [];
+    const isTop = inside === 'true' && prefix === '' && !!dir;
     // The full name is another one when only a tag has this name, or when the branch stands for another. show-ref takes it for nothing but a ref.
     let head = isTop ? full === ref ? commitId(id) : await commit(workspace, 'show-ref', '--verify', '--hash', ref) : undefined;
     const own = !head && isTop && await isRecordOf(dir, workspace);
@@ -404,10 +407,11 @@ class PaseoSession implements SessionHandle {
       const common = own ? dir : await ask(repo, 'rev-parse', '--git-common-dir');
       // The project's repository keeps the HEAD of a worktree in this record, also when the workspace is gone.
       const record = own ? dir : common && join(resolve(repo, common), 'worktrees', basename(workspace));
+      const last = record ? await commit(record, '--git-dir=.', 'show-ref', '--verify', '--hash', 'HEAD') : undefined;
       let on: string | undefined;
-      if (record && (own || await isRecordOf(record, workspace))) {
-        head = await commit(record, '--git-dir=.', 'show-ref', '--verify', '--hash', 'HEAD');
-        on = head && (await ask(record, '--git-dir=.', 'symbolic-ref', '--quiet', 'HEAD'))?.match(/^refs\/heads\/(.*)$/s)?.[1];
+      if (record && last && (own || await isRecordOf(record, workspace))) {
+        head = last;
+        on = (await ask(record, '--git-dir=.', 'symbolic-ref', '--quiet', 'HEAD'))?.match(/^refs\/heads\/(.*)$/s)?.[1];
       }
       // The agent chose this name, and somebody can paste it into a shell.
       if (on && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(on)) name = on;
@@ -429,15 +433,26 @@ class PaseoSession implements SessionHandle {
 }
 
 const commitId = (text?: string) => text && /^[0-9a-f]{40,64}$/.test(text) ? text : undefined;
+const MAX_NOTE_BYTES = 65_536;
+/** Reads a small file that the agent can replace: a pipe would hold up the launcher, a device or a large file fill its memory, a link lead to a mount that hangs. */
+async function readNote(path: string): Promise<string> {
+  const file = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+  try {
+    if (!(await file.stat()).isFile()) throw new Error('not a file');
+    const bytes = Buffer.alloc(MAX_NOTE_BYTES + 1);
+    let n = 0;
+    while (n < bytes.length) { const { bytesRead } = await file.read(bytes, n, bytes.length - n, null); if (!bytesRead) break; n += bytesRead; }
+    if (n > MAX_NOTE_BYTES) throw new Error('too long');
+    return bytes.subarray(0, n).toString('utf8');
+  } finally { await file.close(); }
+}
 /** Whether this is the Git directory of the worktree at `workspace`. Its name does not tell: when worktrees/<job id> is taken, Git calls the job's own one <job id>1. */
 async function isRecordOf(record: string, workspace: string): Promise<boolean> {
   const same = (a: string, b: string) => a === b || process.platform === 'win32' && a.toLowerCase() === b.toLowerCase();
   try {
-    const noted = dirname(resolve(record, (await readFile(join(record, 'gitdir'), 'utf8')).trimEnd()));
-    // The last part is compared as it stands: the workspace can be gone, or a link to the worktree of another job. Compared first, because
-    // the other path can lie on a mount that hangs.
-    if (!same(basename(noted), basename(workspace))) return false;
-    return same(noted, workspace) || same(await realpath(dirname(noted)), await realpath(dirname(workspace)));
+    // Only compared, never looked up: the agent can name any place in that file. The launch made the workspace by its real path, and Git writes the real path too.
+    const noted = dirname(resolve(record, (await readNote(join(record, 'gitdir'))).trimEnd()));
+    return same(noted, workspace) || same(noted, join(await realpath(dirname(workspace)), basename(workspace)));
   } catch { return false; }
 }
 
