@@ -433,10 +433,10 @@ const commitId = (text?: string) => text && /^[0-9a-f]{40,64}$/.test(text) ? tex
 async function isRecordOf(record: string, workspace: string): Promise<boolean> {
   const same = (a: string, b: string) => a === b || process.platform === 'win32' && a.toLowerCase() === b.toLowerCase();
   try {
-    const dotGit = resolve(record, (await readFile(join(record, 'gitdir'), 'utf8')).trimEnd()), noted = dirname(dotGit);
+    const noted = dirname(resolve(record, (await readFile(join(record, 'gitdir'), 'utf8')).trimEnd()));
     // The last part is compared as it stands: the workspace can be gone, or a link to the worktree of another job. Compared first, because
     // the other path can lie on a mount that hangs.
-    if (basename(dotGit) !== '.git' || !same(basename(noted), basename(workspace))) return false;
+    if (!same(basename(noted), basename(workspace))) return false;
     return same(noted, workspace) || same(await realpath(dirname(noted)), await realpath(dirname(workspace)));
   } catch { return false; }
 }
