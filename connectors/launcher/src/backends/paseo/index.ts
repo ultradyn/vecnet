@@ -387,13 +387,14 @@ class PaseoSession implements SessionHandle {
     const ask = (dir: string, ...args: string[]) => this.backend.bridge.ask(['-C', dir, ...args]);
     const notes: string[] = [];
     let repo = workspace, name: string | undefined = branch, readable = true;
-    // The second name fails when only a tag has the first, and "--" when only a file has it.
-    let head = (await ask(repo, 'rev-parse', branch, `refs/heads/${branch}`, '--'))?.split(/\r?\n/)[0];
+    // The second name fails when only a tag or a file has the first.
+    let head = (await ask(repo, 'rev-parse', branch, `refs/heads/${branch}`))?.split(/\r?\n/)[0];
     if (!head) {
       // The project's repository keeps this record of the worktree also when the workspace is gone.
       const record = `worktrees/${basename(workspace)}/HEAD`;
-      // A workspace without its .git can lie in another repository or in the project's own checkout, which then answers. At the top of a worktree the prefix is empty.
-      readable = /^\r?\n/.test(await ask(workspace, 'rev-parse', '--show-prefix', record, '--') ?? '');
+      // A workspace without its .git can lie in another repository or in the project's own checkout, which then answers.
+      // At the top of a worktree the prefix is empty, and only the project's repository has the record.
+      readable = /^\r?\n/.test(await ask(workspace, 'rev-parse', '--show-prefix', record) ?? '');
       if (!readable) {
         if (typeof this.ref.extra?.repoRoot === 'string') repo = this.ref.extra.repoRoot;
         head = await ask(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`);

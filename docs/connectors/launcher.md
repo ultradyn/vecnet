@@ -343,6 +343,8 @@ Native Codex can lose its connection while it takes your message. The launcher t
 
 An `output` over 8 KiB is replaced by `{output_truncated: true, summary}`.
 
+`branch` is `launch/<job_id>` in most cases. When a Paseo agent has renamed or deleted that branch, or removed its workspace, the result says where the work is: [P2 rollout](#p2-rollout) has the details.
+
 **`failed` error codes.**
 
 | `error` | Meaning |
@@ -370,6 +372,15 @@ Every step here is **coordinator-only**: Max or the coordinator runs it, never a
 The Paseo config also takes `poll_ms` (optional, 3000): the least time in milliseconds between two looks at a session that is idle or waits for a permission in Paseo.
 
 A Paseo settle never removes work: the agent's commits stay on `launch/<job_id>` (pushed too, when the requester set `deliver.push_branch`), and the sweep reclaims a workspace only after `workspace_retention_ms` and by the rules under [Workspaces of finished jobs](#workspaces-of-finished-jobs).
+
+A Paseo agent can rename or delete its branch, or remove its workspace. The session is settled or cancelled all the same, and the result gives what Git still knows:
+
+- When `launch/<job_id>` no longer exists, `head_sha` is the last commit of the workspace, `commits` are those from the base to it, and `branch` is the branch that the workspace is on. The launcher does not pass on a branch name that is longer than 200 characters, does not begin with a letter or digit, or has characters other than letters, digits, `.`, `_`, `/` and `-`. For such a name, and when the workspace is on no branch, `branch` still says `launch/<job_id>`; go by `head_sha` then.
+- `summary` says what is missing and where the work is, unless a wrap-up turn gave its own summary. A `cancelled` result has no summary.
+- `deliver.push_branch` pushes only `launch/<job_id>`, and from the workspace. When either is gone, `pushed` is `false`.
+- `workspace_kept` is `false` when the workspace no longer exists.
+
+When Git cannot be started or does not answer in time, the session is not settled yet, and the launcher tries again until the deadline of the job.
 
 **Build boxes x-tuf, x-p35, x-tall**, one at a time (coordinator-only):
 1. Clone `t3-bridge` unmodified. Pairing an auto token there is Max's step; no shared token is touched.

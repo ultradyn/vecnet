@@ -3664,3 +3664,9 @@ for (const how of ['settle', 'idle clock', 'cancel'] as const) for (const restar
     assertFirstTurnKept(await endBehindFirstTurn(s.h, 'codex-app-server', { make: async () => { s.f.daemon.disconnect(); return s.f.create(); }, input: s.input, turnEnds, how, restart }), how, 'first result');
   });
 }
+
+test('a settle archives the thread also when its branch and its workspace are gone', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), spec = f.spec(), handle = await (await f.create()).launch(spec, f.hooks), workspace = String(handle.ref.extra!.workspace);
+  await f.git('-C', workspace, 'switch', '--detach'); await f.git('-C', workspace, 'branch', '-D', spec.branch); await rm(workspace, { recursive: true });
+  assert.equal((await handle.settle('requested')).headSha, undefined); assert.equal(f.daemon.threads.get(handle.ref.id)!.archived, true);
+});

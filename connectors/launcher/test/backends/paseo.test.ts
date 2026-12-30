@@ -1427,10 +1427,14 @@ test('a settle leaves out what Git answers with an error, and does not end the s
     fails(command,()=>({code:128})); await h.change(now=>{ now.agents[0].archived=false; });
     assert.deepEqual(JSON.parse(JSON.stringify(await s.settle('requested'))),expected); assert.equal((await h.agents())[0].archived,true);
   }
+  if (process.platform!=='win32' && process.getuid?.()!==0) {
+    h.ctx.exec=exec; await h.change(now=>{ now.agents[0].archived=false; }); await chmod(h.ws,0);
+    try { assert.deepEqual(JSON.parse(JSON.stringify(await s.settle('requested'))),{...known,commits:[],summary:`Git cannot check the workspace ${ws} for uncommitted changes`}); } finally { await chmod(h.ws,0o700); }
+  }
   for (const [name,given] of [['a'.repeat(200),true],['a'.repeat(201),false]] as const) {
     // The branch of the job is gone, and Git answers everything else.
     h.ctx.exec=async(argv,opts)=>argv[0]!=='git'?exec(argv,opts):argv.includes('refs/heads/launch/job_test')?{code:128,stdout:'',stderr:''}
-      :{code:0,stdout:argv.includes('symbolic-ref')?`refs/heads/${name}\n`:argv.includes('--show-prefix')?`\n${h.base}\n--\n`:argv.includes('--verify')?`${h.base}\n`:'',stderr:''};
+      :{code:0,stdout:argv.includes('symbolic-ref')?`refs/heads/${name}\n`:argv.includes('--show-prefix')?`\n${h.base}\n`:argv.includes('--verify')?`${h.base}\n`:'',stderr:''};
     await h.change(now=>{ now.agents[0].archived=false; });
     const result=await s.settle('requested'); assert.equal(result.branch,given?name:undefined); assert.equal(result.summary!.includes(name),given); assert.equal(result.headSha,h.base);
   }
@@ -1462,8 +1466,7 @@ test('Paseo: a job whose agent renamed or deleted its branch, or removed its wor
     const [{state,output}]=over(), out=output as Record<string,unknown>; assert.equal(out.head_sha,head);
     if(how==='cancel') { assert.equal(state,'cancelled'); assert.equal(out.branch,change[2]); assert.equal(out.workspace_kept,true); continue; }
     assert.deepEqual([state,out.ended,out.commits,out.pushed],['succeeded','settled',[head],false]);
-    if(agent==='a1') assert.equal(out.branch,'better-1');
-    if(agent==='a4') assert.equal(out.branch,`launch/${jobId}`);
+    assert.equal(out.branch,agent==='a1'?'better-1':`launch/${jobId}`); // Without a name from the backend the launcher reports the branch of the job.
     const last=`the branch launch/${jobId} no longer exists; its workspace was last at commit ${head}, `;
     assert.equal(out.summary,agent==='a1'?`${last}on branch better-1`:agent==='a3'?`${last}on no branch`:`the workspace ${await realpath(p.ws).then(root=>join(root,jobId))} no longer exists`);
   }

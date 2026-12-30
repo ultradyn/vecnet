@@ -1,7 +1,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
-import { chmod, cp, mkdir, mkdtemp, writeFile, readFile, rename, readdir, realpath, unlink } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, writeFile, readFile, rename, readdir, realpath, unlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -398,4 +398,10 @@ test('the sweep reclaims ACP workspaces after retention, also after a failed lau
   assert.deepEqual((await readdir(f.root)).sort(), ['job_failed_temp', 'job_full', 'job_open']);
   for (const jobId of ['job_tree', 'job_failed']) assert.ok(await f.git(f.repo, 'rev-parse', `refs/heads/launch/${jobId}`));
   assert.deepEqual(log.entries.filter(e => e.meta?.path !== undefined).map(e => e.meta), ['job_full', 'job_failed_temp'].map(jobId => ({ jobId, path: join(f.root, jobId) })), 'the log names each kept directory once');
+});
+
+test('a settle ends the agent also when its branch is renamed and the .git of its workspace is gone', async t => {
+  const f = await cleanupLab(t), h = await f.launch('job_renamed', 'worktree'), path = join(f.root, 'job_renamed');
+  await f.git(path, 'branch', '-m', 'better-name'); await rm(join(path, '.git'));
+  assert.equal((await h.settle('requested')).workspaceKept, true); assert.deepEqual(h.state(), { kind: 'ended', reason: 'settled', resumable: false });
 });
