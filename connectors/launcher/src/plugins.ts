@@ -16,8 +16,9 @@ import { commandInvocation, endInput, terminateProcess } from '../../hub-client/
 const MAX_EXEC_OUTPUT = 16 * 1024 * 1024;
 /** How long exec waits for the end of a command that it has killed. On Windows taskkill has 30 s (terminateProcess). */
 const KILLED_WAIT_MS = process.platform === 'win32' ? 35_000 : 5_000;
-/** So many of one command can hang at a time. Callers try again for hours, and each try would leave one more process that nobody can end. */
-const MAX_HUNG = 3;
+/** When so many of one command hang, only one more is started in HUNG_RETRY_MS. Callers try again for hours, and each try would leave one more
+ * process that nobody can end. Those can hang for ever although the command works again, as when the network drive was replaced. */
+const MAX_HUNG = 3, HUNG_RETRY_MS = 3_600_000;
 
 function isPlugin(x: unknown): x is Plugin {
   return !!x && typeof x === 'object' && typeof (x as Plugin).id === 'string' && typeof (x as Plugin).create === 'function';
@@ -71,7 +72,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
     error: (msg, meta) => inner.error(msg, { ...meta, plugin: a.id }),
   };
   const store = { ...a.ledger.kv(`plugin:${a.id}`), tx: <T>(fn: () => T) => a.ledger.tx(fn) };
-  const hung = new Map<string, number>(); // Commands that exec gave up on and that have not ended yet.
+  const hung = new Map<string, { count: number; tried: number }>(); // Commands that exec gave up on and that have not ended yet.
   return {
     host: a.host, log, store, readSecretFile,
     now: () => new Date(a.clock.now()),
@@ -82,13 +83,17 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
       return new Promise((resolve, reject) => {
         if (!argv.length || !argv[0]) { reject(new Error('exec needs a command')); return; }
         if (opts.signal?.aborted) { reject(new Error('exec aborted')); return; }
-        const key = JSON.stringify([opts.cwd, argv]);
-        if ((hung.get(key) ?? 0) >= MAX_HUNG) { resolve({ code: -1, stdout: '', stderr: '' }); return; } // As for one that was cut off.
+        const key = JSON.stringify([opts.cwd, argv]), before = hung.get(key), now = a.clock.now(), again = !!before && before.count >= MAX_HUNG;
+        if (again) {
+          // The clock can have been set back.
+          if (Math.abs(now - before.tried) < HUNG_RETRY_MS) { resolve({ code: -1, stdout: '', stderr: '' }); return; } // As for one that was cut off.
+          before.tried = now;
+        }
         const env = scrubEnv({ ...process.env, ...opts.env }, []);
         const command = commandInvocation(argv, env, opts.cwd);
         const child = spawn(command.file, command.args, { env, ...command, cwd: opts.cwd, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
         const out: Buffer[] = [], err: Buffer[] = [];
-        let size = 0, settled = false, cut = false, drained = false, groupGone = false, givingUp: { cancel(): void } | undefined;
+        let size = 0, settled = false, cut = false, drained = false, groupGone = false, gaveUp = false, givingUp: { cancel(): void } | undefined;
         const kill = () => {
           // Code 0 means that the whole output was read: callers take an empty "git status" for a clean workspace. Only a worker
           // that outlives its command and has written nothing since is missed: it looks like a helper that only holds the pipes.
@@ -100,10 +105,10 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
           if (!settled) givingUp ??= a.clock.timer(KILLED_WAIT_MS, () => {
             child.stdin?.destroy(); child.unref();
             if (child.exitCode === null && child.signalCode === null) {
-              const count = (hung.get(key) ?? 0) + 1; hung.set(key, count);
-              child.once('exit', () => { const left = hung.get(key)! - 1; if (left) hung.set(key, left); else hung.delete(key); });
+              const all = hung.get(key) ?? { count: 0, tried: now }; hung.set(key, all); all.count++; all.tried = now; gaveUp = true;
+              child.once('exit', () => { if (!--all.count && hung.get(key) === all) hung.delete(key); });
               // The arguments can hold a prompt.
-              if (count === MAX_HUNG) log.warn('a command hangs although it was killed, and is not started again until one of them has ended', { command: basename(argv[0]!), hanging: count });
+              if (all.count === MAX_HUNG) log.warn('a command hangs although it was killed, and is tried only once an hour until one of them ends', { command: basename(argv[0]!), hanging: all.count });
             }
             answer(child.exitCode);
           });
@@ -136,6 +141,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         // in which nothing came in shows that the pipes are empty.
         const drain = (): void => { const before = size; turns(2, () => { if (size === before) drained = true; else drain(); }); };
         child.on('exit', () => {
+          if (again && !gaveUp) hung.delete(key); // It works again, so it is started as usual.
           // Once the leader is reaped and no member remains in its group, no process can join that pgid unless the id is reused.
           if (process.platform !== 'win32' && child.pid) {
             try { process.kill(-child.pid, 0); }

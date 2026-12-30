@@ -328,20 +328,51 @@ function hangingLab(t: TestContext) {
     children.push(child); return child;
   });
   syncBuiltinESMExports(); t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
-  /** Runs one to its end and gives the number of commands that were started until now. */
-  const run = async (argv: string[], { cwd, exit = false }: { cwd?: string; exit?: boolean } = {}) => {
+  /** Runs one to its end and gives the number of commands that were started until now. "exit" is the code or the signal that ends it. */
+  const run = async (argv: string[], { cwd, exit }: { cwd?: string; exit?: number | 'SIGTERM' } = {}) => {
     const running = f.ctx.exec(argv, { timeoutMs: 1000, cwd });
-    if (exit) { const child = children.at(-1)!; child.exitCode = 0; child.emit('exit', 0, null); }
+    if (exit !== undefined) {
+      const child: { exitCode: number | null; signalCode: string | null; emit: EventEmitter['emit'] } = children.at(-1)!;
+      if (typeof exit === 'number') child.exitCode = exit; else child.signalCode = exit;
+      child.emit('exit', child.exitCode, child.signalCode);
+    }
     await someTurns(); f.clock.advance(1000); await someTurns(); f.clock.advance(KILLED_WAIT);
-    assert.deepEqual(await running, { code: exit ? 0 : -1, stdout: '', stderr: '' }); return children.length;
+    assert.deepEqual(await running, { code: typeof exit === 'number' ? exit : -1, stdout: '', stderr: '' }); return children.length;
   };
   return { ...f, children, run };
 }
 
 test('exec counts no command as hanging that has ended', async t => {
   const f = hangingLab(t), started: number[] = [];
-  for (let i = 0; i < 5; i++) started.push(await f.run(['command'], { exit: true }));
-  assert.deepEqual(started, [1, 2, 3, 4, 5]); assert.doesNotMatch(f.log.text(), /hangs/);
+  for (const exit of [0, 0, 0, 0, 'SIGTERM', 'SIGTERM', 'SIGTERM', 'SIGTERM'] as const) started.push(await f.run(['command'], { exit }));
+  assert.deepEqual(started, [1, 2, 3, 4, 5, 6, 7, 8]); assert.doesNotMatch(f.log.text(), /hangs/);
+});
+
+// The old ones can hang for ever although the command works again, as when the drive was replaced.
+test('exec tries a command of which three hang once an hour, and starts it as usual when it ends again', async t => {
+  const f = hangingLab(t), { run } = f, hour = 3_600_000, one = 1000 + KILLED_WAIT;
+  for (let i = 1; i <= 3; i++) assert.equal(await run(['git']), i);
+  f.clock.advance(hour - 4 * one); assert.equal(await run(['git']), 3, 'before the hour was over');
+  f.clock.advance(4 * one); assert.equal(await run(['git']), 4, 'after an hour');
+  assert.equal(await run(['git']), 4, 'only one more');
+  f.clock.advance(hour); assert.equal(await run(['git'], { exit: 0 }), 5);
+  assert.deepEqual([await run(['git'], { exit: 0 }), await run(['git'], { exit: 0 })], [6, 7], 'it works again');
+  // The ends of the old ones do not count for those that hang now.
+  assert.deepEqual([await run(['git']), await run(['git']), await run(['git'])], [8, 9, 10]);
+  for (const child of f.children.slice(0, 4)) child.emit('exit', null, 'SIGKILL');
+  assert.equal(await run(['git']), 10);
+});
+
+test('exec does not forget those that hang because another one ended', async t => {
+  const f = hangingLab(t), { run } = f;
+  for (let i = 0; i < 2; i++) { await run(['git']); await run(['git'], { exit: 0 }); }
+  assert.deepEqual([await run(['git']), await run(['git'])], [5, 5]);
+});
+
+test('exec tries a hanging command again also when the clock was set back', async t => {
+  const f = hangingLab(t), { now } = f.clock; for (let i = 0; i < 3; i++) await f.run(['git']);
+  f.clock.now = () => now() - 30 * 24 * 3_600_000;
+  assert.equal(await f.run(['git']), 4);
 });
 
 test('exec does not start a command again while three of it hang', async t => {
