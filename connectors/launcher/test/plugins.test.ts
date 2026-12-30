@@ -386,6 +386,13 @@ test('exec starts a command as usual again when its hourly try ends only by the 
   assert.equal((await slow).code, -1); assert.deepEqual([await run(['git']), await run(['git'])], [5, 6]);
 });
 
+for (const [who, ends] of [['the hourly one', 3], ['an old one', 0]] as const) test(`an hourly try that hangs counts as the others do: ${who} ends first`, async t => {
+  const f = hangingLab(t), { run } = f; for (let i = 0; i < 3; i++) await run(['git']);
+  f.clock.advance(3_600_000); assert.equal(await run(['git']), 4);
+  f.children[ends]!.emit('exit', null, 'SIGKILL'); assert.equal(await run(['git']), 4, 'three still hang');
+  f.children[1]!.emit('exit', null, 'SIGKILL'); assert.equal(await run(['git']), 5);
+});
+
 test('an hourly try that ends late does not clear the count of those that began to hang meanwhile', async t => {
   const f = hangingLab(t), { run } = f; for (let i = 0; i < 3; i++) await run(['git']);
   f.clock.advance(3_600_000); const slow = f.ctx.exec(['git'], { timeoutMs: 600_000 }), late = f.children[3]!;
