@@ -5,6 +5,7 @@ import type { BackendCapabilities, BackendHealth, PermissionMode } from './backe
 import type { LauncherConfig } from './config.ts';
 import { parseLaunchRequest } from './contract/launch-input.ts';
 import type { LaunchInput, LaunchRequest } from './contract/launch-input.ts';
+import { parseDecision } from './contract/metadata.ts';
 import type { Directory } from './directory.ts';
 import type { JobReporter } from './jobs.ts';
 import type { IngressRow, JobRow, Ledger } from './ledger.ts';
@@ -14,7 +15,7 @@ import type { ParentBridge } from './parent-bridge.ts';
 import { accountKeyFor, gateLaunch, policyKeyFor } from './policy.ts';
 import type { GateResult } from './policy.ts';
 import { cancelsJob, relayDecision } from './relay.ts';
-import { storedCancel } from './session.ts';
+import { settleStands, storedCancel } from './session.ts';
 import type { SessionLane } from './session.ts';
 
 export interface DispatchDeps {
@@ -38,6 +39,9 @@ const BATCH = 500;
 // A launch from a peer the directory does not hold waits for a failed read this often and this long.
 const DIRECTORY_READS = 8;
 const DIRECTORY_WAIT_MS = 600_000;
+/** While rows wait for the peers, the queue is looked at so often. The first read of the peers has its own look. */
+const WAITING_LOOK_MS = 5_000;
+const CONTROLS = new Set<unknown>(['interrupt', 'settle', 'extend']);
 /** How long the queue, or a row that cannot be finished, waits after the ledger failed. */
 const LEDGER_RETRY_MS = 30_000;
 const JOB_ID = /^job_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -209,6 +213,38 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     return true;
   }
 
+  /**
+   * Whether only the peers say if the sender of this row is the operator, and they
+   * were not read yet. The daemon asks for them.
+   */
+  function senderUnknown(row: IngressRow): boolean {
+    const m = row.delivery.message;
+    if (dir.loaded() || m.kind !== 'message' || m.job_request) return false;
+    const job = ledger.jobByThread(m.thread_id) ?? ledger.jobByEscalationThread(m.thread_id);
+    if (!job) return false;
+    // Only the operator decides about a request in words, whoever else he is. The requester controls the session as he does, a relay_from peer only talks to the agent.
+    if (parseDecision(m.metadata) !== undefined) return true;
+    return m.sender !== job.requester && (!job.input.relay_from?.includes(m.sender) || CONTROLS.has(m.metadata['launch.control']));
+  }
+  /** The rows that wait for the peers, and since when. They stay queued, and the others of their thread pass them. */
+  const waiting = new Map<string, number>();
+  function waitsForPeers(row: IngressRow): boolean {
+    if (waiting.has(row.deliveryId)) return true;
+    try { if (!senderUnknown(row)) return false; } catch { return false; } // Its turn says what is wrong with it.
+    waiting.set(row.deliveryId, clock.now());
+    return true;
+  }
+  /** Refuses the rows that have waited long enough. All in one commit: a turn for each would look at the whole queue again behind every one. */
+  function refuseLate(rows: IngressRow[]) {
+    const late = rows.filter(row => clock.now() - (waiting.get(row.deliveryId) ?? Infinity) >= DIRECTORY_WAIT_MS);
+    if (!late.length) return;
+    let refused = 0;
+    try {
+      // Each whole or not at all: a row that has its receipt and stays queued would be passed on once the peers are read.
+      ledger.tx(() => { for (const row of late) try { ledger.tx(() => failed(row, 'directory_unavailable')); refused++; } catch { /* It does not keep the others. */ } });
+    } catch { refused = 0; }
+    log.warn('messages refused: peer directory unavailable', { messages: refused, ...(refused < late.length ? { not_recorded: late.length - refused } : {}) }); // Those come again with the next look.
+  }
   async function route(row: IngressRow, signal: AbortSignal): Promise<void> {
     const d = row.delivery, m = d.message;
     if (m.job_request) {
@@ -229,6 +265,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       return;
     }
     if (m.kind === 'approval_response' && await deps.bridge.handleApprovalResponse(d) === 'consumed') { done(row); return; }
+    if (senderUnknown(row)) return; // The look could not read that. It stays queued, and the next look lets it wait.
     const job = ledger.jobByThread(m.thread_id);
     if (job) {
       const reply = await deps.bridge.handleThreadReply(d, signal);
@@ -261,6 +298,17 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
     finish(row, 'processed', 'not_a_job_thread');
   }
 
+  /** For a transaction: a row that could not be handled gets its receipt, unless something else answers it. */
+  function failed(row: IngressRow, code: string) {
+    if (laneHolds(row) || receipted(row)) { done(row); return; }
+    const cancelled = cancels(row);
+    // A cancel that was not stored is not kept: its sender is told, and nothing acts on it later.
+    if (cancelled && (cancelled.state === 'ended' || storedCancel(ledger, cancelled.jobId))) { finish(row, 'processed'); return; }
+    const job = ledger.jobByThread(row.threadId);
+    if (job && settleStands(ledger, job.jobId, row.deliveryId)) { done(row); return; }
+    receipt(row.deliveryId, 'failed', code);
+    ledger.finishIngress(row.deliveryId, 'failed', code);
+  }
   async function processRow(row: IngressRow, signal: AbortSignal): Promise<void> {
     try { await route(row, signal); }
     catch (err) {
@@ -268,14 +316,7 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       // Never log the error or the body: either can quote message text.
       log.warn('ingress row failed', { ...named(row), code });
       try {
-        ledger.tx(() => {
-          if (laneHolds(row) || receipted(row)) { done(row); return; }
-          const cancelled = cancels(row);
-          // A cancel that was not stored is not kept: its sender is told, and nothing acts on it later.
-          if (cancelled && (cancelled.state === 'ended' || storedCancel(ledger, cancelled.jobId))) { finish(row, 'processed'); return; }
-          receipt(row.deliveryId, 'failed', code);
-          ledger.finishIngress(row.deliveryId, 'failed', code);
-        });
+        ledger.tx(() => failed(row, code));
       } catch {
         // The row stays queued. Without a pause it would be tried again at once, for as long as the ledger fails.
         log.warn('ingress row failure not recorded', named(row));
@@ -292,10 +333,11 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
       const running = new Set<Promise<void>>();
       let unread = false, first = true;
       signal.addEventListener('abort', kick, { once: true });
+      dir.onRefreshed?.(() => { if (waiting.size) kick(); });
       while (!signal.aborted) {
         kicked = false;
         let rows: IngressRow[];
-        try { rows = ledger.queued(BATCH); }
+        try { rows = ledger.queued(BATCH + waiting.size); }
         catch {
           if (signal.aborted) break;
           if (!unread) log.error('delivery queue not read; trying again');
@@ -306,8 +348,12 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
         if (unread) log.info('delivery queue read again');
         if (unread || first) outbox.kick(); // This look can have set a delivery aside, with a receipt for its sender.
         unread = first = false;
-        const blocked = new Set<string>();
+        const queued = new Set(rows.map(row => row.deliveryId));
+        for (const id of waiting.keys()) if (dir.loaded() || !queued.has(id)) waiting.delete(id);
+        refuseLate(rows);
+        const blocked = new Set<string>(), waited = waiting.size;
         for (const row of rows) {
+          if (waitsForPeers(row)) continue;
           // One row at a time per thread, in admission order; threads run in parallel.
           if (blocked.has(row.threadId) || threads.has(row.threadId)) {
             blocked.add(row.threadId);
@@ -320,8 +366,10 @@ export function createDispatcher(deps: DispatchDeps): { run(signal: AbortSignal)
           const work: Promise<void> = processRow(row, signal).finally(() => { threads.delete(row.threadId); running.delete(work); kick(); });
           running.add(work);
         }
-        if (kicked || signal.aborted) continue;
+        if (kicked || signal.aborted || waiting.size > waited) continue; // The rows that began to wait made room for others.
+        const look = waiting.size ? clock.timer(WAITING_LOOK_MS, kick) : undefined;
         await new Promise<void>(resolve => { wake = resolve; });
+        look?.cancel();
       }
       await Promise.allSettled([...running]);
     },

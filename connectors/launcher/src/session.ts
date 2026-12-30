@@ -25,6 +25,10 @@ export interface LaneDeps {
   deadlineMarginMs?: number;
   /** The daemon stops. It waits for the work in its lanes before it stops them, and an upload can hold that work. */
   stopping?: AbortSignal;
+  /** For a job from before the start of the launcher: ends when that has read what waited at the hub. Absent = it has. Until then a cancel can still lie there. */
+  hubUnread?: () => Promise<void> | undefined;
+  /** When the launcher started, for a job from before that. A clock that was ahead then and is set right later must not hold back the push of a newer one. */
+  startedAt?: number;
   /** Whether the launch prompt has already gone out to the backend for this job. */
   launchPrompted?: () => boolean;
   deliver(job: JobRow, r: SettleResult, opts?: { signal?: AbortSignal; checkRemote?: boolean; checkOnly?: boolean }): Promise<{ pushed: boolean; started?: boolean }>;
@@ -80,6 +84,35 @@ export function answeredByEnd(ledger: Ledger, job: JobRow): string[] {
 export function storedEnd(ledger: Pick<Ledger, 'kv'>, jobId: string): 'begun' | 'over' | undefined {
   const saved = laneStore(ledger, jobId).get('ending');
   return saved === undefined ? undefined : (JSON.parse(saved) as Ending).result ? 'over' : 'begun';
+}
+/** Whether a delivery has its receipt, sent or waiting. A settle that has one, also `not_relayed`, ends no job later. */
+const hasReceipt = (ledger: Pick<Ledger, 'enqueued'>, id: string) => ['processed', 'failed'].some(state => ledger.enqueued(`vl.rc.${id}.${state}`));
+/** At the start: takes each stored end that cannot be read out of the way, because every look at such a job would throw. A settle
+ * that the lane has taken on and not answered is stored beside it: that end begins again. Without one the job goes on as if no end had begun. */
+export function setUnreadableEndsAside(ledger: Ledger, log: Pick<Log, 'warn'>): void {
+  for (const job of ledger.openJobs()) {
+    const store = laneStore(ledger, job.jobId), saved = store.get('ending');
+    if (saved === undefined) continue;
+    try { if (typeof (JSON.parse(saved) as Ending).ended === 'string') continue; } catch { /* Damaged. */ }
+    ledger.tx(() => {
+      ledger.kv('ending:unreadable').set(job.jobId, saved); store.delete('ending');
+      // A settle that was taken on and has no answer: its end is known, also when the session is over already.
+      if (store.keys('control:').some(key => { try { const c = JSON.parse(store.get(key)!) as ControlDecision; return c.command === 'settle' && c.state === 'claimed' && !hasReceipt(ledger, key.slice('control:'.length)); } catch { return false; } }))
+        store.set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {} } satisfies Ending));
+      else if (job.state === 'settling' && job.sessionRef) ledger.updateJob(job.jobId, { state: 'running' });
+    });
+    log.warn('took a stored end that cannot be read out of the way; the ledger keeps it under kv ending:unreadable', { jobId: job.jobId });
+  }
+}
+/** Whether the session of an open job is over, for those who count sessions. An end that cannot be read says no: one such job must not stop the count. */
+export const sessionOver = (ledger: Pick<Ledger, 'kv'>, jobId: string) => { try { return storedEnd(ledger, jobId) === 'over'; } catch { return false; } };
+/** Whether the end of the job answers this settle: the lane has taken it on, and that end, or a cancel, is stored, so it goes on also after a restart. */
+export function settleStands(ledger: Pick<Ledger, 'kv'>, jobId: string, deliveryId: string): boolean {
+  const saved = laneStore(ledger, jobId).get(`control:${deliveryId}`);
+  if (saved === undefined) return false;
+  const { command, state } = JSON.parse(saved) as ControlDecision, raw = laneStore(ledger, jobId).get('ending'), e = raw === undefined ? undefined : JSON.parse(raw) as Ending;
+  // An idle end can still give way to its wrap-up turn, and the session then goes on.
+  return command === 'settle' && state === 'claimed' && (storedCancel(ledger, jobId) || !!e && (e.ended !== 'idle_wrapup' || e.result !== undefined));
 }
 /** Plugins report an approval that only their own UI can answer as this progress summary. */
 export const APPROVAL_WAIT = /^waiting for (?:approval|permission) in \S/i;
@@ -191,6 +224,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   type Upload = { ev: Finished; cursor: string; place?: UploadPlace; signal: AbortSignal; end(): void; endsIn(ms: number): void; close(): void };
   let upload: Upload | undefined, deliverStop: AbortController | undefined, cancelling = 0; // And the cancels in the chain.
   let recoveredDeliver = false;
+  let heldPush: Promise<void> | undefined; // The push waits for the hub.
   let fence: { promise: Promise<void>; release(): void } | undefined;
   // The finished turn that the stream gave last, until it is recorded. A backend does not give it again once its session is over.
   let unrecorded: { ev: Finished; cursor: string } | undefined, missed = false; // Missed: the stream has to give it again.
@@ -671,15 +705,21 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     let final = hasCancel() && e.ended !== 'cancel' && !e.pushed && !checkRemote ? { ...e, mode: 'cancel' as const, ended: 'cancel' as const, extra: {} } : e;
     if (final.pushed === undefined) {
       if (job().input.deliver?.push_branch && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(final.ended)) {
+        // Nobody takes a push back. So it waits for a cancel that was sent while no launcher ran, and a launcher that started behind the
+        // deadline pushes nothing: the hub may take no post about it any more. Whether the killed launcher has pushed is asked all the same.
+        const late = (deps.startedAt ?? 0) >= job().deadlineAt, hold = late ? undefined : deps.hubUnread?.();
         const ac = deliverStop = new AbortController();
         if (hasCancel()) ac.abort();
-        let res: { pushed: boolean; started?: boolean };
+        let res: { pushed: boolean; started?: boolean } = { pushed: false };
         try {
-          res = await deps.deliver(job(), result, { signal: ac.signal, ...(checkRemote ? { checkRemote: true, checkOnly: hasCancel() } : {}) });
+          if (checkRemote || !late && !hold) res = await deps.deliver(job(), result, { signal: ac.signal, ...(checkRemote ? { checkRemote: true, checkOnly: late || !!hold || hasCancel() } : {}) });
         } finally {
           if (deliverStop === ac) deliverStop = undefined;
         }
         if (jobOver) return;
+        if (late && !res.pushed && !hasCancel()) log.warn('launch branch not pushed', { jobId, reason: 'the launcher started after the deadline' });
+        // The end is stored, and the lane is free for that cancel meanwhile.
+        if (hold && !res.pushed && !hasCancel()) { heldPush ??= hold.then(() => serial(endNow)).catch(() => {}); return; }
         recoveredDeliver = false;
         // Only a cancel outweighs a push that failed. When it stopped the push before that started, e does not say so: the cancel can
         // still be refused, and then the branch is pushed after all.
@@ -731,6 +771,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     try { await endWait(true); } catch (error) { if (expiries++ < 3) throw error; }
     if (jobOver) return;
     const e = begun();
+    if (heldPush && deps.hubUnread?.() && !hasCancel()) log.warn('launch branch not pushed', { jobId, reason: 'the hub could not be read before the deadline' });
     if (e?.result) recordEnd(hasCancel() && !e.pushed ? { ...e, mode: 'cancel', ended: 'cancel', extra: {} } : e, e.result); // The session is over, so its end is known.
     else {
       ledger.tx(() => {
@@ -1361,7 +1402,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
    * has its receipt. One that is still queued comes again, behind what the stream gives first. */
   const openSettle = () => store.keys('control:').some(key => {
     const { command, state } = JSON.parse(store.get(key)!) as ControlDecision, id = key.slice('control:'.length);
-    return command === 'settle' && state === 'claimed' && !ledger.enqueued(`vl.rc.${id}.failed`) && !ledger.isQueued(id);
+    return command === 'settle' && state === 'claimed' && !hasReceipt(ledger, id) && !ledger.isQueued(id);
   });
   // After a restart no handle comes for a session that is over.
   const resume = () => {
