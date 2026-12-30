@@ -1441,9 +1441,19 @@ test('only the refusal of Codex for a turn that is over counts as an interrupt t
     f.daemon.failNext('turn/interrupt', error); await assert.rejects(handle.interrupt('requested'), { message: error.message }); f.daemon.failNext('turn/interrupt', error); await assert.rejects(handle.settle('requested'), e => !(e instanceof SettleUnfinished));
   }
   f.daemon.failNext('turn/interrupt', 'drop'); await assert.rejects(handle.settle('requested'), SettleUnfinished); const over = { code: -32600, message: 'no active turn to interrupt' };
-  f.daemon.failNext('turn/interrupt', over); await handle.interrupt('requested'); assert.equal(f.methods('thread/archive').length, 0);
+  const before = f.methods('turn/interrupt').length; f.daemon.failNext('turn/interrupt', over); const again = handle.interrupt('requested'); await until(() => f.methods('turn/interrupt').length === before + 1, 'the refusal'); await settle(20); f.clock.advance(50); await again;
+  assert.equal(f.methods('turn/interrupt').length, before + 2); assert.equal(f.methods('thread/archive').length, 0); f.daemon.threads.get(handle.ref.id)!.turns[0].status = 'inProgress'; // Codex said so of a turn that it had only just begun.
   // Nobody reads the turns of a session that is ended by its id.
   f.daemon.failNext('turn/interrupt', over); await backend.settleOwned!(handle.ref, 'lost'); assert.equal(f.owned().settled, true);
+});
+for (const [shown, times, answer] of [['no turn', 3, 'processed'], ['the turn as interrupted', 3, 'processed'], ['no turn at all', 60, 'failed']] as const) test(`an interrupt that waited for the launch stops the first turn although Codex shows ${shown}${times < 40 ? ' at first' : ', or says that it failed'}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, d = launch(h.clock.now(), s.input), hold = f.daemon.holdNextResponse('turn/start'); await h.push('delivery', d); await hold.received; const stop = message(d.message.thread_id, REQUESTER, 'stop'); stop.message.metadata = { 'launch.control': 'interrupt' }; await h.push('delivery', stop); await settle(20); assert.deepEqual(s.receipts(stop.delivery_id), []);
+  for (let n = 0; n < times; n++) f.daemon.nextResponse('thread/turns/list', r => ({ ...r, data: shown.startsWith('no') ? [] : r.data.map((x: object) => ({ ...x, status: 'interrupted' })) })); hold.release();
+  await until(() => { h.clock.advance(50); return s.receipts(stop.delivery_id).length > 0; }, 'the receipt'); assert.deepEqual(s.receipts(stop.delivery_id).map(r => r.state), [answer]); assert.deepEqual([f.methods('turn/interrupt').length, s.thread().turns[0].status], answer === 'processed' ? [1, 'interrupted'] : [0, 'inProgress']);
+});
+test('an interrupt still finds a turn that has only begun when the launcher asked for the activity meanwhile, and does not wait for one that is over', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), none = () => f.daemon.nextResponse('thread/turns/list', r => ({ ...r, data: [] })); none(); assert.equal((await handle.activity()).turnRunning, false); none();
+  const stop = handle.interrupt('requested'); await until(() => { f.clock.advance(50); return f.methods('turn/interrupt').length > 0; }, 'the interrupt'); await stop; await handle.interrupt('requested'); assert.equal(f.methods('turn/interrupt').length, 1);
 });
 test('a second settle while the first waits for Codex joins it, and each has one receipt', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input); f.daemon.complete(s.thread().turns[0].id, [final('initial')]); await until(() => h.replies(job.thread).length === 1, 'the reply');

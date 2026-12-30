@@ -72,7 +72,8 @@ export const hasCancelFor = (ledger: Pick<Ledger, 'kv' | 'queuedStatuses'>, job:
 export function answeredByEnd(ledger: Ledger, job: JobRow): string[] {
   const store = laneStore(ledger, job.jobId), ids: string[] = [];
   for (const key of store.keys('control:')) {
-    const decision = JSON.parse(store.get(key)!) as ControlDecision, id = key.slice('control:'.length);
+    let decision: Partial<ControlDecision> = {}; const id = key.slice('control:'.length);
+    try { decision = JSON.parse(store.get(key)!) as ControlDecision; } catch { /* Damaged: it is answered, and must not keep the job from ending. */ }
     if (decision.state === 'done' || ledger.enqueued(`vl.rc.${id}.failed`)) continue;
     store.set(key, JSON.stringify({ ...decision, state: 'done' })); ids.push(id);
   }
@@ -266,7 +267,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   /** Whether the turn that runs behind a waiting text can be steered: only when the backend
    * names it, because its input must not be credited to the turn of the text. */
   const steersBehind = () => { const s = handle?.state(); return s?.kind === 'turn_running' && !!s.turnId && s.turnId !== upload?.ev.turnId; };
-  const blocked = (mode?: SendMode) => !adopted || held || promptOpen || uncertain() || wrapupUnsure() || upload !== undefined && !(mode === 'steer' && steersBehind());
+  const blocked = (mode?: SendMode) => !adopted || held || promptOpen || uncertain() || wrapupUnsure() || waitingStops().length > 0 || upload !== undefined && !(mode === 'steer' && steersBehind());
   /** The end that has begun and is not recorded, also from before a restart. One whose session is over goes first. */
   function begun(): Ending | undefined {
     const saved = ending?.result ? undefined : store.get('ending');
@@ -659,9 +660,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (!e) return;
     const { mode, ended, extra } = e;
     const asks = !e.result && mode === 'wrapup' && ended === 'idle_wrapup' && job().input.idle?.wrapup_turn === true, w = asks ? wrapup() : undefined;
-    const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); if (!wrapupSure) scheduleRecovery(); };
+    const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); scheduleRecovery(); };
     if (w?.state === 'sent' && handle) { running(); return; } // the wrap-up turn is still running
-    const cut = await endWait(again);
+    await endWait(again);
     const asked = !jobOver && asks && !w && !hasCancel() && !(stopped && deps.caps.resume === 'none') && await startWrapup(extra);
     if (isOver()) return; // Its deadline came meanwhile, and nothing opens it again.
     if (asked) { running(); return; }
@@ -687,7 +688,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         if (goesOn) {
           ending = undefined;
           startPump(); // It may have the launch prompt to send.
-          if (cut || stopsWait()) scheduleRecovery(); // Input that waited behind the text is sent after all, and an interrupt that the end was to answer goes out.
+          scheduleRecovery(); // Input that waited behind the text is sent after all, and an interrupt that the end was to answer goes out.
         }
         throw error;
       }
@@ -991,7 +992,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       store.set('awaitingTurn', awaitingNow());
     });
     recovering = promptOpen = false;
-    try { await stopWaiting(); } catch { scheduleRecovery(); return; } // It sends what waits, behind the interrupt.
+    await stopWaiting().catch(scheduleRecovery); // Until then nothing is sent.
     if (!busy) await drive();
   }
   /** The launch prompt has arrived. Its turn sends what waited when it ends. It can have ended already: until the stream gives it, an end waits for it. */
@@ -1082,8 +1083,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (job().state !== 'ended') throw new Error('settle not begun');
     return false;
   }
-  /** Nothing can be stopped yet: the backend has not given the session, or the agent still lacks its launch prompt. */
-  const noTurnYet = () => !handle || promptOpen;
+  /** Nothing can be stopped yet: the backend has not given the session, or the agent still lacks its launch prompt. When a turn runs all the same, only the answer to the prompt was lost. */
+  const noTurnYet = () => !handle || promptOpen && !['turn_running', 'waiting_approval'].includes(handle.state().kind);
   type Stop = { key: string; decision: ControlDecision };
   /** The interrupts that wait for a turn. The one for a requester that is gone has the key `stop` and no delivery. */
   function waitingStops(): Stop[] {
@@ -1094,7 +1095,6 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       return decision.waits && (key === 'stop' || !hasReceipt(ledger, key.slice('control:'.length))) ? [{ key, decision }] : [];
     });
   }
-  const stopsWait = () => { try { return waitingStops().length > 0; } catch { return true; } };
   function answerStops(stops: Stop[], failure?: string) {
     if (stops.length) ledger.tx(() => {
       for (const { key, decision } of stops) {
@@ -1119,6 +1119,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     const state = handle!.state(), turnSeq = job().turns, turnId = state.kind === 'turn_running' ? state.turnId : undefined;
     // One that may have gone out before the launcher died is only for the same turn, as in deliveryControl.
     const due = stops.filter(({ decision: d }) => !d.tried || !!d.turnId && d.turnId === turnId && d.turnSeq === turnSeq); // Codex names no turn at first behind a restart.
+    const lost = stops.filter(s => !due.includes(s)), unsure = lost.filter(({ decision: d }) => state.kind === 'turn_running' && !(d.turnId && turnId)); // Nobody can tell whether this is the turn.
     let failure: string | undefined;
     if (due.length) {
       ledger.tx(() => { for (const { key, decision } of due) store.set(key, JSON.stringify({ ...decision, tried: true, turnSeq, turnId })); });
@@ -1129,7 +1130,10 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       }
       if (isOver()) return; // The end has answered them.
     }
-    ledger.tx(() => { answerStops(due, failure); answerStops(stops.filter(s => !due.includes(s))); });
+    ledger.tx(() => {
+      answerStops(due, failure); answerStops(lost.filter(s => !unsure.includes(s)));
+      answerStops(unsure, 'the launcher stopped while it sent this interrupt, and cannot tell whether the turn that runs is the one it was for; send it again if that turn is to stop');
+    });
   }
   async function deliveryControl(id: string, command: ControlDecision['command'], from: string) {
     const key = `control:${id}`, saved = store.get(key);
@@ -1400,7 +1404,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           remaining = `> ${remaining.slice(chunk.length)}`;
         }
         if (chunks.length) chunks.push(remaining);
-        const ready = handle && adopted && !recovering && !owed && !held && !promptOpen && !uncertain() && !wrapupUnsure();
+        const ready = handle && adopted && !recovering && !owed && !held && !promptOpen && !uncertain() && !wrapupUnsure() && !waitingStops().length;
         // While a long text waits, the stored kind is still that of its turn.
         const planned = planInput(m.priority, ready ? (upload ? handle!.state().kind : job().sessionKind) ?? 'starting' : 'launching', deps.caps);
         // No backend seam can amend an already queued batch. Keep next-turn

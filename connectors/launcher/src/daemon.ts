@@ -602,7 +602,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         if (open && !dir.loaded() && clock.now() < until) { armRetire(jobId, clock.now() + PEERS_AGAIN_MS, until); return; }
         daemonKv.delete(`retire:${jobId}`);
         if (!open) return;
-        if (dir.get(job.requester)) { log.info('requester returned within the grace; session kept', { jobId }); return; }
+        if (dir.get(job.requester)) { ledger.kv(`lane:${jobId}`).delete('stop'); log.info('requester returned within the grace; session kept', { jobId }); return; } // Its interrupt can still wait for the session.
         const lane = laneFor(jobId);
         if (lane) detach(lane.settle('cancel', 'requester_retired'), 'requester_retired settle', jobId);
       }));

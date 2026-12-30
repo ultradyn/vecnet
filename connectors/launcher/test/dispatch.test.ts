@@ -568,6 +568,12 @@ test('a requester retired while the daemon was down → after restart: interrupt
   assert.equal(h.replies(thread).filter(r => /retired/.test(r.content.text)).length, 1);
 });
 
+for (const back of [true, false]) test(`the interrupt for a requester who is gone, whose session is away, ${back ? 'is taken back when the requester returns' : 'does not stand in the way of the cancel'}`, async t => {
+  const h = await harness(t), { jobId } = await launched(h), peers = (...more: ReturnType<typeof directoryEntry>[]) => h.hub.setPeers([directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' }), directoryEntry({ peer_id: OPERATOR, name: 'operator', kind: 'operator' }), ...more]), stored = () => h.inspect(l => l.kv(`lane:${jobId}`).get('stop')) !== undefined;
+  const pass = async (s: number) => { for (let n = 0; n < s; n += 5) { h.clock.advance(5000); await settle(2); } }; h.daemon.crash(); h.backend.failReattach(Infinity); peers(); await h.restart(); await until(stored, 'the stored interrupt');
+  if (back) { peers(directoryEntry({ peer_id: REQUESTER, name: 'requester', kind: 'session' })); await h.push('directory_updated', { change: 'added', peer_id: REQUESTER }); } await pass(660); if (back) assert.equal(stored(), false); h.backend.failReattach(0); await pass(900);
+  assert.equal(h.inspect(l => l.job(jobId)!.state), back ? 'running' : 'ended'); if (back) assert.equal(h.backend.sessions()[0].interrupts, 0); else assert.deepEqual(h.statuses(jobId).at(-1)!.state, 'cancelled');
+});
 test('requester message relays to the agent; a stranger gets not_relayed', async t => {
   const h = await harness(t);
   const { jobId, thread } = await launched(h);
