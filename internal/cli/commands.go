@@ -638,12 +638,40 @@ func (a *app) emitList(items []json.RawMessage) error {
 }
 
 // ok reports success of a command without output (a 204).
-func (a *app) ok(human string) error {
+func (a *app) ok(human string) error { return a.okDone(human, human) }
+
+// okDone is ok for a command whose output alone does not say what it did: done says
+// it when the output cannot be written.
+func (a *app) okDone(human, done string) error {
 	if a.json {
-		return a.emitValue(map[string]bool{"ok": true})
+		return unwritten(done, a.emitValue(map[string]bool{"ok": true}))
 	}
-	fmt.Fprintln(a.stdout, human)
-	return nil
+	return unwritten(done, a.writeStdout([]byte(human+"\n")))
+}
+
+// unwritten is the error of a command that did its work and could not write its
+// output, or nil without a write error. It goes to stderr: done holds no secret.
+func unwritten(done string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s, but the output could not be written: %w", displayText(done), err)
+}
+
+// hubID is value, which the hub gave as an id of kind, or "" when it has not the form
+// of one. A message on stderr names no other: a wrong answer could hold a secret there.
+func hubID(kind ids.Prefix, value string) string {
+	tail, ok := strings.CutPrefix(value, string(kind)+"_")
+	if !ok || !ids.Is(ids.Peer, string(ids.Peer)+"_"+tail) { // ids knows not all kinds; the form is the same
+		return ""
+	}
+	return value
+}
+
+// hubField is hubID for a field of an answer.
+func hubField(kind ids.Prefix, answer map[string]any, name string) string {
+	value, _ := answer[name].(string)
+	return hubID(kind, value)
 }
 
 // dispatch runs one command.
@@ -2132,11 +2160,11 @@ func (a *app) cmdAck(args []string) error {
 	if err := a.ack(c, o.pos[0]); err != nil {
 		return err
 	}
+	done := "acked " + o.pos[0]
 	if a.json {
-		return a.emitValue(map[string]string{"acked": o.pos[0]})
+		return unwritten(done, a.emitValue(map[string]string{"acked": o.pos[0]}))
 	}
-	fmt.Fprintf(a.stdout, "acked %s\n", o.pos[0])
-	return nil
+	return unwritten(done, a.writeStdout([]byte(done+"\n")))
 }
 
 // rememberMessages caches message → thread for reply. That a stopped command did not
@@ -2334,7 +2362,7 @@ func (a *app) threadBudget(o opts) error {
 	if err := a.call(http.MethodPatch, "/v1/admin/threads/"+pathEscape(o.pos[1]), map[string]int{"budget_remaining": n}, nil); err != nil {
 		return err
 	}
-	return a.ok("budget " + o.pos[1] + " " + strconv.Itoa(n))
+	return a.okDone("budget "+o.pos[1]+" "+strconv.Itoa(n), "the budget of "+o.pos[1]+" was set to "+strconv.Itoa(n))
 }
 
 func (a *app) cmdPeers(args []string) error {
@@ -2405,7 +2433,7 @@ func (a *app) cmdGroups(args []string) error {
 		if err := a.callQuery(http.MethodPost, "/v1/groups/"+pathEscape(o.pos[1])+"/members", asQ, map[string][]string{"members": o.pos[2:]}, nil); err != nil {
 			return err
 		}
-		return a.ok("ok")
+		return a.okDone("ok", "the members were added to "+o.pos[1])
 	case sub == "unarchive" && len(o.pos) == 2:
 		// Operator only: POST /v1/admin/groups/{id}/unarchive (204).
 		if err := a.call(http.MethodPost, "/v1/admin/groups/"+pathEscape(o.pos[1])+"/unarchive", nil, nil); err != nil {
@@ -2476,12 +2504,12 @@ func (a *app) cmdPresence(args []string) error {
 		if err := a.callQuery(http.MethodPost, "/v1/presence", q, body, nil); err != nil {
 			return err
 		}
-		return a.ok("presence " + o.pos[1])
+		return a.okDone("presence "+o.pos[1], "the presence was set to "+o.pos[1])
 	case len(o.pos) == 2 && o.pos[0] == "subscribe" && !o.has("note"):
 		if err := a.call(http.MethodPatch, "/v1/peers/me", map[string]string{"subscribe_presence": o.pos[1]}, nil); err != nil {
 			return err
 		}
-		return a.ok("subscribe_presence " + o.pos[1])
+		return a.okDone("subscribe_presence "+o.pos[1], "the presence subscription was set to "+o.pos[1])
 	}
 	return usageErr("usage: vecnet presence set <idle|working|blocked|offline> [--note T] | presence subscribe <all|teams|none>")
 }
@@ -2501,7 +2529,7 @@ func (a *app) cmdReceipt(args []string) error {
 	if err := a.call(http.MethodPost, "/v1/receipts", body, nil); err != nil {
 		return err
 	}
-	return a.ok("receipt " + o.pos[1] + " " + o.pos[0])
+	return a.okDone("receipt "+o.pos[1]+" "+o.pos[0], "the receipt "+o.pos[1]+" was recorded for "+o.pos[0])
 }
 
 // --- admin ---
@@ -2566,7 +2594,10 @@ func (a *app) cmdPrincipal(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/principals", map[string]string{"name": o.str("name")}, &out); err != nil {
 			return err
 		}
-		return a.emitObject(out, "principal_id", "secret")
+		id := hubField(ids.Prn, out, "principal_id")
+		command, missing := a.nextCommand("principal rotate", id, "PRINCIPAL", opts{})
+		return a.lostOutput("the principal was added"+inParens(id), a.emitObject(out, "principal_id", "secret"),
+			"do not add it again: its secret"+lostSecret+"; "+command+" makes another one"+endedSecret+missing)
 	case "limits":
 		max, errMax := strconv.Atoi(o.str("max-peers"))
 		rate, errRate := strconv.Atoi(o.str("creates-per-hour"))
@@ -2660,7 +2691,7 @@ func (a *app) principalRotate(id string, confirm bool) error {
 			next = "without it nobody can administer the hub, and no command makes another operator secret; " +
 				"a backup of the hub's database from before the rotation still takes the old one"
 		}
-		return fmt.Errorf("the new secret could not be written (%w): the old secret has already ended, and the new one is lost unless the output holds all of it; %s", err, next)
+		return fmt.Errorf("the new secret could not be written (%w): the old secret has already ended, and the new one"+lostSecret+"; %s", err, next)
 	}
 	if own {
 		where := "the config"
@@ -2674,9 +2705,70 @@ func (a *app) principalRotate(id string, confirm bool) error {
 
 // rotateAgain says how to replace a secret that is lost.
 func (a *app) rotateAgain(id string) string {
+	command, missing := a.nextCommand("principal rotate", id, "PRINCIPAL", opts{})
+	return command + " makes another one" + missing
+}
+
+// nextCommand is a command to go on with, in backquotes: words, id, and those flags
+// of keep that this run was given. name stands for an id that cannot be quoted or that
+// the hub did not give, and missing then says so.
+func (a *app) nextCommand(words, id, name string, o opts, keep ...string) (command, missing string) {
 	selection, missing := a.commandSelection()
-	word, instead := commandWord(id, "PRINCIPAL")
-	return fmt.Sprintf("`vecnet%s principal rotate %s` makes another one%s%s", selection, word, instead, missing)
+	command = "vecnet" + selection + " " + words
+	if name != "" {
+		word, ok := shownWord(id)
+		switch {
+		case id == "":
+			word, missing = name, "; the hub gave no valid id for "+name+missing
+		case !ok:
+			word, missing = name, putInQuotes(id, name)+missing
+		}
+		command += " " + word
+	}
+	for _, flag := range keep {
+		if !o.has(flag) {
+			continue
+		}
+		if word, ok := shownWord(o.str(flag)); ok {
+			command += " --" + flag + " " + word
+		} else {
+			missing += "; pass the original --" + flag
+		}
+	}
+	return "`" + command + "`", missing
+}
+
+// lostOutput is unwritten for output that cannot be asked for again: next says how
+// to go on. Like done, it holds no secret.
+func (a *app) lostOutput(done string, err error, next string) error {
+	if err = unwritten(done, err); err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w; %s", err, next)
+}
+
+// A write can fail after a part of the output, or all of it, has gone out. So no message
+// says that a secret was not written, and each says what becomes of one that was.
+const (
+	lostSecret  = " is lost unless the output holds all of it"
+	endedSecret = ", and one in the output then no longer works"
+)
+
+// usableSecret is for a secret that the next step does not end. expires is the hub's.
+func usableSecret(expires string) string {
+	if _, err := envelope.ParseTime(expires); err != nil {
+		expires = "it expires"
+	}
+	return ", and one in the output can still be used until " + expires
+}
+
+// inParens is the ids that are there, in parentheses after a space, or "".
+func inParens(ids ...string) string {
+	ids = slices.DeleteFunc(ids, func(id string) bool { return id == "" })
+	if len(ids) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(ids, ", ") + ")"
 }
 
 // postRotate asks the hub for id's new secret. When no answer says whether it was
@@ -2864,10 +2956,14 @@ func (a *app) cmdPeer(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/peers", body, &out); err != nil {
 			return addUnknownKindHint(err, "kind", []string{o.str("kind")}, "allowed peer kinds", allowedPeerKinds)
 		}
+		id := hubField(ids.Peer, out, "peer_id")
+		done := "the peer was added" + inParens(id, hubField(ids.Prn, out, "principal_id"))
 		if out["enrol_token"] == "" { // a dot: it holds no vecnet secret
 			delete(out, "enrol_token")
+			command, missing := a.nextCommand("peer link", id, "PEER", opts{})
+			next := "do not add it again: " + command + " connects it" + missing
 			if a.json {
-				return a.emitValue(out)
+				return a.lostOutput(done, a.emitValue(out), next)
 			}
 			var b bytes.Buffer
 			for _, k := range []string{"peer_id", "principal_id"} {
@@ -2876,9 +2972,11 @@ func (a *app) cmdPeer(args []string) error {
 				}
 			}
 			fmt.Fprintf(&b, "dots have no enrolment token; run `vecnet peer link %v` to connect it\n", out["peer_id"])
-			return a.writeStdout(b.Bytes())
+			return a.lostOutput(done, a.writeStdout(b.Bytes()), next)
 		}
-		return a.emitObject(out, "peer_id", "enrol_token", "principal_id")
+		command, missing := a.nextCommand("peer invite", id, "PEER", opts{})
+		return a.lostOutput(done, a.emitObject(out, "peer_id", "enrol_token", "principal_id"),
+			"do not add it again: its enrolment token"+lostSecret+"; "+command+" issues a new one"+endedSecret+missing)
 	case sub == "move" && len(o.pos) == 2 && o.str("principal") != "":
 		if err := a.call(http.MethodPost, "/v1/admin/peers/"+pathEscape(o.pos[1])+"/move",
 			map[string]string{"principal_id": o.str("principal")}, nil); err != nil {
@@ -2894,7 +2992,9 @@ func (a *app) cmdPeer(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/peers/"+pathEscape(o.pos[1])+"/rotate", nil, &out); err != nil {
 			return err
 		}
-		return a.emitObject(out, "secret")
+		command, missing := a.nextCommand("peer rotate", o.pos[1], "PEER", opts{})
+		return a.lostOutput("the secret of "+o.pos[1]+" was replaced", a.emitObject(out, "secret"),
+			"the old one has already ended, and the new one"+lostSecret+"; "+command+" makes another one"+missing)
 	case sub == "scope" && len(o.pos) == 2:
 		body, err := scopeLists("peer scope", o)
 		if err != nil {
@@ -2977,7 +3077,13 @@ func (a *app) cmdRoute(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/routes", body, &out); err != nil {
 			return err
 		}
-		return a.emitObject(out, "route_id", "whsec")
+		id := hubField("route", out, "route_id")
+		next := "do not add it again"
+		if _, ok := out["whsec"]; ok {
+			command, missing := a.nextCommand("route remove", id, "ROUTE", opts{})
+			next = "its signing secret" + lostSecret + ", and no command shows it again; to get a new one, remove the route with " + command + ", which ends that secret, then add the route again" + missing
+		}
+		return a.lostOutput("the route was added"+inParens(id), a.emitObject(out, "route_id", "whsec"), next)
 	case len(o.pos) == 1 && o.pos[0] == "list":
 		items, err := a.getList("/v1/admin/routes", nil, "routes")
 		if err != nil {
@@ -3081,7 +3187,7 @@ func (a *app) cmdTeam(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/teams", body, &out); err != nil {
 			return err
 		}
-		return a.emitObject(out, "team_id")
+		return a.lostOutput("the team was added"+inParens(hubField(ids.Team, out, "team_id")), a.emitObject(out, "team_id"), "do not add it again")
 	case "list":
 		if len(o.pos) != 1 || o.has("name") || o.has("members") || o.has("add") {
 			return usageErr(usage)
@@ -3169,7 +3275,11 @@ func (a *app) cmdDeadLetters(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/dead-letters/"+pathEscape(o.pos[1])+"/"+o.pos[0], nil, nil); err != nil {
 			return err
 		}
-		return a.ok(o.pos[0] + " " + o.pos[1])
+		done := "the delivery " + o.pos[1] + " was queued again"
+		if o.pos[0] == "discard" {
+			done = "the dead letter " + o.pos[1] + " was discarded"
+		}
+		return a.okDone(o.pos[0]+" "+o.pos[1], done)
 	}
 	return usageErr("usage: vecnet dead-letters list | dead-letters retry <dly> | dead-letters discard <dly>")
 }
@@ -3198,16 +3308,14 @@ func (a *app) cmdNotify(args []string) error {
 		return err
 	}
 	notifyWriteErr := func(routeIDs []string, writeErr error) error {
-		if len(routeIDs) == 0 {
-			return fmt.Errorf("notification routes were cleared, but the output could not be written: %w", writeErr)
+		if len(routes) == 0 {
+			return unwritten("notification routes were cleared", writeErr)
 		}
 		// PUT /v1/admin/notify keeps an unchanged URL's id and whsec_.
-		noun, pronoun := "signing secret was", "it"
-		if len(routeIDs) > 1 {
-			noun, pronoun = "signing secrets were", "them"
+		for i, id := range routeIDs {
+			routeIDs[i] = hubID("ntf", id)
 		}
-		return fmt.Errorf("notification routes were set (%s), but the output could not be written: %w; the %s not written, run the same command again to print %s",
-			strings.Join(routeIDs, ", "), writeErr, noun, pronoun)
+		return a.lostOutput("notification routes were set"+inParens(routeIDs...), writeErr, "run the same command again to print their signing secrets")
 	}
 	if a.json {
 		if err := a.emitJSON(raw); err != nil {

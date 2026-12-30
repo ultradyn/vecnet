@@ -408,11 +408,7 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 			if remove && codexHasPending(path, b) {
 				msg := "unresolved Codex send blocks unbind; recover its receipt first"
 				if problem := codexRowProblem(b); problem != "" {
-					inbox := "vecnet --net " + hookShellWord(b.Profile)
-					if b.As != "" {
-						inbox += " --as " + b.As
-					}
-					msg += ": " + problem + "; restore it, so that the delivery connector can do that. If it is gone for good, the binding stays, because nothing else shows whether Codex has the message: check it yourself with `" + inbox + " inbox`"
+					msg += ": " + problem + "; restore it, so that the delivery connector can do that. If it is gone for good, the binding stays, because nothing else shows whether Codex has the message: check it yourself with " + codexInboxCommand(b)
 				}
 				return usageErr(msg)
 			}
@@ -590,8 +586,8 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	}
 	sweepStateTemps(filepath.Dir(path), time.Now())
 	if args[0] == "unbind" {
-		fmt.Fprintln(a.stdout, "unbound Codex binding")
-		return nil
+		const done = "unbound Codex binding"
+		return unwritten(done, a.writeStdout([]byte(done+"\n")))
 	}
 	if !a.localEnrollmentRetry && optouts.disabled(binding.ConfigPath, binding.Profile, binding.As) {
 		optouts.enable(binding.ConfigPath, binding.Profile, binding.As)
@@ -603,8 +599,8 @@ func (a *app) cmdCodexWithBindingLockContext(args []string, nowTime func() time.
 	if !binding.Attended {
 		hint = " (needs -a never or the auto reviewer; pass --attended if a human answers approvals)"
 	}
-	fmt.Fprintf(a.stdout, "bound %s to Codex thread %s; the launcher connector picks it up within 10 s%s\n", binding.Profile, binding.ThreadID, hint)
-	return nil
+	done := "bound " + binding.Profile + " to Codex thread " + binding.ThreadID
+	return unwritten(done, a.writeStdout([]byte(done+"; the launcher connector picks it up within 10 s"+hint+"\n")))
 }
 
 // codexStartCursor marks where a new binding begins, so that a wake that comes
@@ -646,6 +642,16 @@ func (a *app) codexStartCursor(c *client, b codexBinding, authority string, rows
 		s.AppCursor = head.NextCursor
 		return nil
 	})
+}
+
+// codexInboxCommand is the command, in backquotes, that reads the inbox of b's profile.
+func codexInboxCommand(b codexBinding) string {
+	profile, note := pathWord(b.Profile, "PROFILE")
+	command := "vecnet --net " + profile
+	if b.As != "" {
+		command += " --as " + b.As
+	}
+	return "`" + command + " inbox`" + note
 }
 
 // Acting as a peer addresses that peer's inbox; the credential's principal is

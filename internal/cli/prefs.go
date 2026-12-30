@@ -187,15 +187,18 @@ func (a *app) prefsSet(args []string) error {
 	if err != nil {
 		return err
 	}
+	done := "the preference " + key + " was reset"
+	if !reset {
+		done = "the preference " + key + " was set to " + o.pos[1]
+	}
 	if a.json {
-		return a.emitValue(next)
+		return unwritten(done, a.emitValue(next))
 	}
 	d, err := prefDescriptor(next, key)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(a.stdout, prefLine(d))
-	return nil
+	return unwritten(done, a.writeStdout([]byte(prefLine(d)+"\n")))
 }
 
 func (a *app) operatorPrefs() (*client, error) {
@@ -473,14 +476,16 @@ func (a *app) reportPrefs(code, message string, details map[string]any, hint str
 	hint = prefText(hint)
 	details = safePrefsDetails(details)
 	if a.json {
-		_ = a.emitValue(map[string]any{
+		if a.emitValue(map[string]any{
 			"error": map[string]any{
 				"code":    code,
 				"message": message,
 				"details": details,
 			},
-		})
-		return
+		}) == nil {
+			return
+		}
+		// stdout cannot be written, so the error goes to stderr.
 	}
 	if hubFormat {
 		fmt.Fprintf(a.stderr, "%s: %s\n", code, message)

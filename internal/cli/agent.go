@@ -17,9 +17,12 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/oklog/ulid/v2"
 
+	"github.com/XertroV/vecnet/internal/ids"
 	"github.com/XertroV/vecnet/internal/onboarding"
 	"github.com/XertroV/vecnet/internal/platform"
 )
@@ -166,34 +169,35 @@ func (a *app) agentAdd(o opts) error {
 	lostLink := keepHuman && spec.SubmitAction == onboarding.ActionOAuthLink
 	if !wantsGuidedLink(spec, inputs, res.Status) {
 		if err := a.showAgent(res, mode, keepHuman); err != nil {
-			return a.agentAddWriteErr(res, lostInvite, lostLink, err)
+			return a.agentAddWriteErr(o, res, lostInvite, lostLink, "", err)
 		}
 		return nil
 	}
 	if err := a.confirmBearerRevoke(res.PeerID, o.has("confirm-revoke")); err != nil {
 		if showErr := a.showAgent(res, mode, keepHuman); showErr != nil {
-			return a.agentAddWriteErr(res, lostInvite, lostLink, showErr)
+			return a.agentAddWriteErr(o, res, lostInvite, lostLink, "", showErr)
 		}
 		return err
 	}
 	var link map[string]any
 	if err := a.call(http.MethodPost, "/v1/admin/dot-links", map[string]string{"peer_id": res.PeerID}, &link); err != nil {
 		if showErr := a.showAgent(res, mode, keepHuman); showErr != nil {
-			return a.agentAddWriteErr(res, lostInvite, lostLink, showErr)
+			return a.agentAddWriteErr(o, res, lostInvite, lostLink, "", showErr)
 		}
 		return err
 	}
+	expires, _ := link["expires_at"].(string)
 	if a.json {
 		if err := a.emitValue(agentView(res, mode, keepHuman, link)); err != nil {
-			return a.agentAddWriteErr(res, lostInvite, true, err)
+			return a.agentAddWriteErr(o, res, lostInvite, true, expires, err)
 		}
 		return nil
 	}
 	if err := a.showAgent(res, mode, keepHuman); err != nil {
-		return a.agentAddWriteErr(res, lostInvite, true, err)
+		return a.agentAddWriteErr(o, res, lostInvite, true, expires, err)
 	}
 	if err := a.emitObject(link, "code", "expires_at"); err != nil {
-		return a.agentAddWriteErr(res, false, true, err)
+		return a.agentAddWriteErr(o, res, false, true, expires, err)
 	}
 	return nil
 }
@@ -224,7 +228,7 @@ func (a *app) agentStatus(o opts) error {
 	}
 	res.HumanOutput = ""
 	if err := a.showAgent(res, "", false); err != nil {
-		return fmt.Errorf("agent status (%s) could not be written: %w", res.RequestID, err)
+		return fmt.Errorf("agent status (%s) could not be written: %w", o.pos[0], err)
 	}
 	return nil
 }
@@ -285,7 +289,7 @@ func (a *app) commandSelection() (flags, missing string) {
 		if f.value == "" {
 			continue
 		}
-		if word, ok := shellQuote(f.value); ok {
+		if word, ok := shownWord(f.value); ok {
 			flags += " " + f.name + " " + word
 		} else {
 			missing += "; pass the original " + f.name + " selection"
@@ -300,7 +304,45 @@ func commandWord(value, name string) (word, missing string) {
 	if word, ok := shellQuote(value); ok {
 		return word, ""
 	}
-	return name, "; for " + name + " put " + displayText(value) + " in the quotes of your shell"
+	return name, putInQuotes(value, name)
+}
+
+// putInQuotes says what belongs in the place of name in a command.
+func putInQuotes(value, name string) string {
+	shown := displayText(value)
+	if shown != value {
+		return "; for " + name + " put the original, which has characters that are not shown here: " + shown
+	}
+	return "; for " + name + " put " + shown + " in the quotes of your shell"
+}
+
+// copiesAsShown is false for text with a character that a terminal obeys or that puts
+// others in another order, and for text that is not UTF-8, which is copied as U+FFFD.
+// A joiner or a soft hyphen can belong to a name and is copied with it.
+func copiesAsShown(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool {
+		return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Bidi_Control, r)
+	})
+}
+
+// shownWord is shellQuote for a word that a person copies from a terminal.
+func shownWord(value string) (string, bool) {
+	if !copiesAsShown(value) {
+		return "", false
+	}
+	return shellQuote(value)
+}
+
+// pathWord is commandWord for the commands about hooks and Codex, whose words have no
+// quotes in a POSIX shell that needs none. note stands behind the command.
+func pathWord(value, name string) (word, note string) {
+	if shellOS != "windows" && hookShellSafe.MatchString(value) {
+		return value, ""
+	}
+	if word, ok := shownWord(value); ok {
+		return word, ""
+	}
+	return name, " (" + strings.TrimPrefix(putInQuotes(value, name), "; ") + ")"
 }
 
 // noteAgentReplay says how to replace the one-time output, which a replay
@@ -682,58 +724,30 @@ func agentView(res onboarding.SubmitResult, mode string, keepHuman bool, link ma
 	return view
 }
 
-func (a *app) agentAddWriteErr(res onboarding.SubmitResult, lostInvite, lostLink bool, err error) error {
-	var parts []string
-	if res.PeerID != "" {
-		parts = append(parts, res.PeerID)
+// agentAddWriteErr says what an agent add has done whose output could not be written.
+// expires is when the link code expires, if the answer says so.
+func (a *app) agentAddWriteErr(o opts, res onboarding.SubmitResult, lostInvite, lostLink bool, expires string, err error) error {
+	id := a.retainedRequestID // as this run sent it
+	peer, route := hubID(ids.Peer, res.PeerID), hubID("route", res.RouteID)
+	if route != "" {
+		route = "route " + route
 	}
-	if res.RequestID != "" {
-		parts = append(parts, "request "+res.RequestID)
-	}
-	if res.RouteID != "" {
-		parts = append(parts, "route "+res.RouteID)
-	}
-	idInfo := ""
-	if len(parts) > 0 {
-		idInfo = " (" + strings.Join(parts, ", ") + ")"
-	}
-	vecnet, missing := "vecnet", ""
-	if profile := a.namedProfile(); profile != "" {
-		if qp, ok := shellQuote(profile); ok {
-			vecnet += " --net " + qp
-		} else {
-			missing = "; pass the original --net selection"
-		}
-	}
-	extra := ""
-	hasCmd := false
-	if qid, ok := shellQuote(res.RequestID); ok && res.RequestID != "" {
-		extra = fmt.Sprintf(" (inspect with `%s agent status %s`)", vecnet, qid)
-		hasCmd = true
-	}
-	if lostInvite && res.PeerID != "" {
-		if qpeer, ok := shellQuote(res.PeerID); ok {
-			extra += fmt.Sprintf("; the one-time invitation was not written, issue a new one with `%s peer invite %s`", vecnet, qpeer)
-			hasCmd = true
-		} else {
-			extra += "; the one-time invitation was not written"
-		}
-	}
-	if lostLink && res.PeerID != "" {
-		if qpeer, ok := shellQuote(res.PeerID); ok {
-			extra += fmt.Sprintf("; the link code was not written, issue a new one with `%s peer link %s`", vecnet, qpeer)
-			hasCmd = true
-		} else {
-			extra += "; the link code was not written"
-		}
-	}
-	if hasCmd && missing != "" {
-		extra += missing
+	about := inParens(peer, "request "+id, route)
+	inspect, missing := a.nextCommand("agent status", id, "REQUEST_ID", opts{})
+	extra := " (inspect with " + inspect + ")"
+	command := ""
+	switch {
+	case lostInvite:
+		command, missing = a.nextCommand("peer invite", peer, "PEER", o, "ttl")
+		extra += "; its one-time token" + lostSecret + "; " + command + " issues a new one" + endedSecret
+	case lostLink:
+		command, missing = a.nextCommand("peer link", peer, "PEER", opts{})
+		extra += "; the link code" + lostSecret + "; " + command + " issues a new one" + usableSecret(expires)
 	}
 	if res.Status == "created" {
-		return fmt.Errorf("the agent was added%s, but the output could not be written: %w; do not add it again%s", idInfo, err, extra)
+		return a.lostOutput("the agent was added"+about, err, "do not add it again"+extra+missing)
 	}
-	return fmt.Errorf("the agent already exists%s, but the output could not be written: %w%s", idInfo, err, extra)
+	return fmt.Errorf("%w%s%s", unwritten("the agent already exists"+about, err), extra, missing)
 }
 
 func (a *app) showAgent(res onboarding.SubmitResult, mode string, keepHuman bool) error {

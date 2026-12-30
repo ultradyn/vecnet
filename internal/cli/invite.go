@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/XertroV/vecnet/internal/ids"
 	"github.com/XertroV/vecnet/internal/onboarding"
 )
 
@@ -248,11 +249,21 @@ func (a *app) peerInvite(o opts) error {
 	if block == "" {
 		return usageErr("peer invite: the invitation text could not be rendered")
 	}
-	if a.json {
-		return a.emitValue(map[string]any{"peer_id": out.PeerID, "principal_id": out.PrincipalID, "name": out.Name, "name_open": out.NameOpen,
-			"profile": profile, "hub_url": hubURL, "enrol_token": out.EnrolToken, "enrol_expires_at": out.EnrolExpiresAt, "invite": block})
+	lost := func(err error) error {
+		peer := hubID(ids.Peer, out.PeerID)
+		done := "the peer was invited" + inParens(peer, hubID(ids.Prn, out.PrincipalID))
+		if len(o.pos) == 2 {
+			peer = o.pos[1]
+			done = "a new invitation was issued for " + peer + ", and any earlier one has ended"
+		}
+		command, missing := a.nextCommand("peer invite", peer, "PEER", o, "ttl", "profile")
+		return a.lostOutput(done, err, "its token"+lostSecret+"; "+command+" issues a new one for the same peer"+endedSecret+missing)
 	}
-	if _, err := fmt.Fprint(a.stdout, block); err != nil {
+	if a.json {
+		return lost(a.emitValue(map[string]any{"peer_id": out.PeerID, "principal_id": out.PrincipalID, "name": out.Name, "name_open": out.NameOpen,
+			"profile": profile, "hub_url": hubURL, "enrol_token": out.EnrolToken, "enrol_expires_at": out.EnrolExpiresAt, "invite": block}))
+	}
+	if err := lost(a.writeStdout([]byte(block))); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.stderr, "invited peer %s (profile %s); the token works once and expires %s\n", out.PeerID, profile, out.EnrolExpiresAt)
@@ -379,19 +390,27 @@ func (a *app) inviteState(verb, peer string) error {
 	if err := a.call(method, path, nil, &st); err != nil {
 		return err
 	}
-	if a.json {
-		return a.emitValue(st)
-	}
 	if verb == "revoke" {
-		if st.Revoked != nil && *st.Revoked {
-			_, err := fmt.Fprintf(a.stdout, "revoked the invite of %s; its token no longer enrols\n", st.PeerID)
+		revoked := st.Revoked != nil && *st.Revoked
+		human := fmt.Sprintf("%s has no live invite (%s); nothing to revoke", st.PeerID, st.State)
+		done := peer + " has no live invite; nothing to revoke"
+		if revoked {
+			human = fmt.Sprintf("revoked the invite of %s; its token no longer enrols", st.PeerID)
+			done = "revoked the invite of " + peer + "; its token no longer enrols"
+		}
+		if a.json {
+			return unwritten(done, a.emitValue(st))
+		}
+		if err := unwritten(done, a.writeStdout([]byte(human+"\n"))); err != nil {
 			return err
 		}
-		_, err := fmt.Fprintf(a.stdout, "%s has no live invite (%s); nothing to revoke\n", st.PeerID, st.State)
-		if err == nil && st.State == "claimed" {
-			fmt.Fprintf(a.stderr, "it has enrolled: stop it with `vecnet peer disable %s` or replace its secret with `vecnet peer rotate %s`\n", st.PeerID, st.PeerID)
+		if !revoked && st.State == "claimed" {
+			fmt.Fprintf(a.stderr, "it has enrolled: stop it with `vecnet peer disable %s` or replace its secret with `vecnet peer rotate %s`\n", displayText(peer), displayText(peer))
 		}
-		return err
+		return nil
+	}
+	if a.json {
+		return a.emitValue(st)
 	}
 	line := st.PeerID + "  " + st.State
 	switch st.State {

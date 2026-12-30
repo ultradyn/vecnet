@@ -71,11 +71,16 @@ func (a *app) hostInvite(o opts) error {
 	if json.Unmarshal(raw, &inv) != nil || inv.Command == "" {
 		return &hubError{Code: "bad_response", Message: "the answer is not a host invite"}
 	}
+	lost := func(err error) error {
+		again, missing := a.nextCommand("host invite", "", "", o, "ttl")
+		return a.lostOutput("a host invite was issued", err,
+			"its token"+lostSecret+"; "+again+" makes another one"+usableSecret(inv.ExpiresAt)+missing)
+	}
 	if a.json {
-		return a.emitJSON(raw)
+		return lost(a.emitJSON(raw))
 	}
 	command := displayText(inv.Command)
-	if _, err := fmt.Fprintln(a.stdout, command); err != nil {
+	if err := lost(a.writeStdout([]byte(command + "\n"))); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.stderr, "the command works once and expires %s. Shown once.\n", displayText(inv.ExpiresAt))

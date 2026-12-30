@@ -644,7 +644,8 @@ func brokenLocalHooks(projects []localProject, checked map[string]bool) error {
 // codexHookInstallCommand moves the hooks at path to the CLI that runs it, also
 // where repair leaves hooks alone.
 func codexHookInstallCommand(path string) string {
-	return "vecnet hook install --client codex --settings " + hookShellWord(path) + " --write"
+	file, note := pathWord(path, "FILE")
+	return "vecnet hook install --client codex --settings " + file + " --write" + note
 }
 
 // dropLocalProjects forgets the given projects unless something was installed

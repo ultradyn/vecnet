@@ -42,8 +42,8 @@ func avatarBody(arg string) (any, error) {
 	return rawBody{r: bytes.NewReader(data), contentType: mediaTypeOf(arg), length: int64(len(data))}, nil
 }
 
-// putAvatar sends an avatar PUT and prints {avatar}.
-func (a *app) putAvatar(path string, q url.Values, arg string) error {
+// putAvatar sends an avatar PUT and prints {avatar}. done says what that did.
+func (a *app) putAvatar(path string, q url.Values, arg, done string) error {
 	body, err := avatarBody(arg)
 	if err != nil {
 		return err
@@ -58,7 +58,7 @@ func (a *app) putAvatar(path string, q url.Values, arg string) error {
 	if err := c.doNoTimeout(ctx, http.MethodPut, path, q, body, &out); err != nil {
 		return err
 	}
-	return a.emitObject(out, "avatar")
+	return unwritten(done, a.emitObject(out, "avatar"))
 }
 
 // cmdAvatar sets or clears the caller's own avatar; a principal names its
@@ -74,7 +74,7 @@ func (a *app) cmdAvatar(args []string) error {
 	}
 	switch {
 	case len(o.pos) == 2 && o.pos[0] == "set":
-		return a.putAvatar("/v1/peers/me/avatar", q, o.pos[1])
+		return a.putAvatar("/v1/peers/me/avatar", q, o.pos[1], "avatar set")
 	case len(o.pos) == 1 && o.pos[0] == "clear":
 		if err := a.callQuery(http.MethodDelete, "/v1/peers/me/avatar", q, nil, nil); err != nil {
 			return err
@@ -94,7 +94,7 @@ func (a *app) peerAvatar(peer, arg string, clear bool) error {
 		}
 		return a.ok("avatar cleared for " + peer)
 	case !clear && arg != "":
-		return a.putAvatar(path, nil, arg)
+		return a.putAvatar(path, nil, arg, "avatar set for "+peer)
 	}
 	return usageErr("usage: vecnet peer avatar <peer> (FILE|https://URL|--clear)")
 }

@@ -361,7 +361,7 @@ func (a *app) launcherSetup(p launcherPaths, o opts) error {
 		return err
 	}
 
-	return a.emitValue(map[string]any{"write": true, "profile": p.Name, "peer_id": me.PeerID, "config_path": p.Config, "credential_file": p.Credential, "next": "vecnet --net " + p.Name + " launcher install --write"})
+	return unwritten("the launcher of profile "+p.Name+" was set up in "+p.Config, a.emitValue(map[string]any{"write": true, "profile": p.Name, "peer_id": me.PeerID, "config_path": p.Config, "credential_file": p.Credential, "next": "vecnet --net " + p.Name + " launcher install --write"}))
 }
 
 func (a *app) launcherRun(bin string, args ...string) error {

@@ -117,11 +117,11 @@ func (a *app) cmdBlob(args []string) error {
 		return usageErr("blob get: cannot publish output (destination may already exist)")
 	}
 	ref := blobwire.Ref{BlobID: g.BlobID, SHA256: g.SHA256, Size: g.Size, ExpiresAt: g.ObjectExpiresAt, RetentionClass: g.RetentionClass, SHA256Verified: g.SHA256Verified, Integrity: g.Integrity}
+	done := fmt.Sprintf("saved %s (%d bytes)", path, g.Size)
 	if a.json {
-		return a.emitValue(map[string]any{"reference": ref, "status": "saved"})
+		return unwritten(done, a.emitValue(map[string]any{"reference": ref, "status": "saved"}))
 	}
-	fmt.Fprintf(a.stdout, "saved %s (%d bytes)\n", path, g.Size)
-	return nil
+	return unwritten(done, a.writeStdout([]byte(done+"\n")))
 }
 
 func blobLabels(atts []envelope.Attachment, states map[string]blobwire.State) []string {

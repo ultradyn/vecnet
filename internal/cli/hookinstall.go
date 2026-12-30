@@ -65,7 +65,8 @@ var codexHookEvents = []hookInstallEvent{
 var hookInstallProfile = regexp.MustCompile(`^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$`)
 var hookShellSafe = regexp.MustCompile(`^[A-Za-z0-9/._-]+$`)
 
-// hookShellWord is the only shell quoting hookCommand uses.
+// hookShellWord is the only shell quoting hookCommand uses. It is for the text of a
+// hook, whose shell is known; pathWord is for a command that a person copies.
 func hookShellWord(bin string) string {
 	if hookShellSafe.MatchString(bin) {
 		return bin
@@ -713,17 +714,26 @@ func (a *app) cmdHookInstall(args []string) error {
 }
 
 // printMCPRegistration prints the `claude mcp add` command for argv on
-// stderr, shell-quoted as the hooks are.
+// stderr, for the shells of this system.
 func (a *app) printMCPRegistration(argv []string) {
-	words := make([]string, len(argv))
+	words, notes := make([]string, len(argv)), ""
 	for i, w := range argv {
-		if conf, ok := strings.CutPrefix(w, "VECNET_CONFIG="); ok {
-			words[i] = "VECNET_CONFIG=" + hookShellWord(conf)
-		} else {
-			words[i] = hookShellWord(w)
+		conf, isConf := strings.CutPrefix(w, "VECNET_CONFIG=")
+		note := ""
+		switch {
+		case isConf && shellOS != "windows":
+			words[i], note = pathWord(conf, "CONFIG")
+			words[i] = "VECNET_CONFIG=" + words[i]
+		case isConf:
+			words[i], note = pathWord(w, "SETTING")
+		case len(w) > 2 && strings.HasPrefix(w, "--"):
+			words[i] = w // A flag. PowerShell takes a bare -- away from a script such as npm's claude.ps1.
+		default:
+			words[i], note = pathWord(w, "VECNET")
 		}
+		notes += note
 	}
-	fmt.Fprintf(a.stderr, "MCP registration (local scope: this project only): claude %s\n", strings.Join(words, " "))
+	fmt.Fprintf(a.stderr, "MCP registration (local scope: this project only): claude %s%s\n", strings.Join(words, " "), notes)
 }
 
 // registerMCP replaces the local-scope MCP server name in dir's project
@@ -1705,7 +1715,9 @@ func (a *app) installCodexHooksExpected(path, bin string, o opts, expected strin
 		}
 	} else {
 		a.pruneCodexHookBackups(target)
-		fmt.Fprintf(a.stderr, "backup %s; rollback: vecnet hook install --client codex --settings %s --rollback %s --write\n", saved, hookShellWord(path), hookShellWord(saved))
+		file, fileNote := pathWord(path, "FILE")
+		backup, backupNote := pathWord(saved, "BACKUP")
+		fmt.Fprintf(a.stderr, "backup %s; rollback: vecnet hook install --client codex --settings %s --rollback %s --write%s%s\n", saved, file, backup, fileNote, backupNote)
 		fmt.Fprintf(a.stderr, "wrote %s (SessionStart, UserPromptSubmit, PostToolUse)\n", path)
 		installed()
 	}
