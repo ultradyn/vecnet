@@ -878,6 +878,69 @@ test('an uncertain interrupt retry is fenced to its original backend turn identi
   } finally { await resumed.stop(); }
 });
 
+/** A lane whose session is not there yet, and an interrupt for it. */
+async function early(t: TestContext, o: { kind?: SessionState['kind']; from?: string } = {}) {
+  const s = await setup(t, { attach: false, kind: o.kind ?? 'turn_running' }), stop = (from = o.from ?? 'req') => { const d = s.message('stop', 'wake', from); d.message.metadata['launch.control'] = 'interrupt'; return d; };
+  const next = async (attach = true) => { await s.lane.stop(); const lane = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => lane.stop()); if (attach) { lane.attach(s.handle); await tick(); } return lane; };
+  return { ...s, stop, next, attach: async () => { s.lane.attach(s.handle); await tick(); }, answers: (d: { delivery_id: string }) => s.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => `${r.state} ${r.note ?? ''}`.trim()) };
+}
+for (const from of ['req', 'op']) test(`an interrupt of ${from === 'op' ? 'the operator' : 'the requester'} that comes before the session is there waits for it, stops what runs then, and has one receipt`, async t => {
+  const s = await early(t, { from }), d = s.stop(), go = s.message('go on'); assert.equal(await s.lane.handleMessage(d), 'relayed'); await s.lane.handleMessage(go); await s.lane.handleMessage(d);
+  assert.deepEqual(s.answers(d), []); let sentBefore = -1; s.handle.interrupt = async () => { s.calls.push('interrupt'); sentBefore = s.sends.length; };
+  await s.attach(); assert.deepEqual(s.calls, ['interrupt']); assert.equal(sentBefore, 0); assert.deepEqual(s.answers(d), ['processed']);
+  await s.lane.handleMessage(d); await s.emit(finished('one', '')); assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(s.answers(d), ['processed']); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[go.delivery_id]]);
+});
+test('an interrupt that waits for the session is kept over a restart, also when the operator is not known then', async t => {
+  const s = await early(t, { from: 'op' }), d = s.stop(); await s.lane.handleMessage(d); s.deps.dir = { ...s.deps.dir, isOperator: () => false }; await s.next(); assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(s.answers(d), ['processed']);
+});
+for (const [name, first, then, same] of [['stops its turn again', 'one', 'one', true], ['does not stop another turn', 'one', 'two', false], ['does not stop a turn without a name', '', '', false]] as const) test(`an interrupt that waited, and whose launcher died before the answer, ${name}`, async t => {
+  const s = await early(t), d = s.stop(); let turnId: string = first; s.handle.state = () => ({ kind: 'turn_running', turnId, since: '' }) as SessionState; await s.lane.handleMessage(d);
+  let died!: () => void; const dead = new Promise<void>(done => { died = done; }); s.handle.interrupt = async () => { s.calls.push(turnId); died(); await new Promise(() => {}); }; s.lane.attach(s.handle); await dead;
+  turnId = then; s.handle.interrupt = async () => { s.calls.push(`again ${turnId}`); }; const lane = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => lane.stop()); s.lane.stop = async () => {};
+  lane.attach(s.handle); await tick(); assert.deepEqual(s.calls, same ? [first, 'again one'] : [first]); assert.deepEqual(s.answers(d), ['processed']);
+});
+test('an interrupt whose launcher died before it went out, and that comes again before the session is there, still stops its turn', async t => {
+  const s = await early(t), d = s.stop(); s.handle.state = () => ({ kind: 'turn_running', turnId: 'one', since: '' }) as SessionState;
+  s.ledger.kv('lane:job_one').set(`control:${d.delivery_id}`, JSON.stringify({ command: 'interrupt', state: 'claimed', turnSeq: 0, turnId: 'one' }));
+  await s.lane.handleMessage(d); assert.deepEqual(s.answers(d), []); await s.attach(); assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(s.answers(d), ['processed']);
+});
+for (const reason of [undefined, 'sandbox']) test(`an interrupt is refused when the backend ${reason ? 'gives the session other permissions' : 'does not give the session back'}, also one that comes later`, async t => {
+  const s = await early(t), d = s.stop(), later = s.stop(); await s.lane.handleMessage(d); await s.lane.refuse(reason); await s.lane.handleMessage(later); for (const x of [d, later]) { assert.equal(s.answers(x).length, 1); assert.match(s.answers(x)[0], reason ? /^failed .*permissions.*sandbox.*settle or cancel the job/ : /^failed .*does not give the session back.*settle or cancel the job/); }
+  await s.attach(); assert.deepEqual(s.calls, []); const now = s.stop(); await s.lane.handleMessage(now); assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(s.answers(now), ['processed']);
+});
+test('an interrupt that waits for the session is answered once by the end of its job', async t => {
+  const s = await early(t), d = s.stop(); await s.lane.handleMessage(d); await s.lane.cancel('req'); await tick(); await s.attach(); for (let n = 0; n < 5; n++) { s.clock.advance(10_000); await tick(); }
+  assert.deepEqual(s.statuses().map(x => x.state), ['cancelled']); assert.deepEqual(s.answers(d), ['processed']);
+});
+test('an interrupt that waited is told when the backend fails with it, and does not hold up what comes behind it', async t => {
+  const s = await early(t, { kind: 'idle' }), d = s.stop(), go = s.message('go on'); s.handle.interrupt = async () => { s.calls.push('interrupt'); throw new Error('unreachable'); }; await s.lane.handleMessage(d); await s.lane.handleMessage(go); await s.attach();
+  assert.deepEqual(s.answers(d), ['failed internal_error']); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[go.delivery_id]]); s.clock.advance(60_000); await tick(); assert.deepEqual(s.calls, ['interrupt']);
+});
+test('an interrupt that waited and was already told as failed stops nothing', async t => {
+  const s = await early(t), d = s.stop(); await s.lane.handleMessage(d); s.deps.outbox.enqueue('receipt', `vl.rc.${d.delivery_id}.failed`, { delivery_id: d.delivery_id, state: 'failed', note: 'internal_error' }, 'ingress'); await s.attach(); assert.deepEqual(s.calls, []); assert.deepEqual(s.answers(d), ['failed internal_error']);
+});
+test('a stored interrupt that cannot be read does not keep the session from its messages', async t => {
+  const s = await early(t, { kind: 'idle' }), go = s.message('go on'); s.ledger.kv('lane:job_one').set('control:dly_damaged', '{"command":"inter'); await s.lane.handleMessage(go); await s.attach(); assert.equal(s.sends.length, 1);
+});
+for (const how of ['arrives', 'is given up'] as const) test(`an interrupt while the launch prompt is open waits until the prompt ${how}`, async t => {
+  const s = await early(t, { kind: 'idle' }), before = s.stop(); let arrived!: () => void; s.ledger.addInput({ deliveryId: 'dly_launch', jobId: 'job_one', messageId: 'msg_launch', sender: 'req', text: '', priority: 'wake', createdAt: 100 }); s.ledger.markInputs(['dly_launch'], { state: 'sent', mode: 'start', turnSeq: 0 });
+  s.handle.promptArrival = () => new Promise<void>(done => { arrived = done; }); const turns = s.handle.turns.bind(s.handle); if (how === 'is given up') s.handle.turns = (after, signal) => after?.value === '0' ? turns(after, signal) : (async function* () { throw Object.assign(new Error('input_unresolved'), { cursor: '0' }); })();
+  let state: SessionState = { kind: 'idle' } as SessionState; s.handle.state = () => state; await s.lane.handleMessage(before); await s.attach(); const d = s.stop(); await s.lane.handleMessage(d);
+  assert.deepEqual(s.calls, []); assert.deepEqual([s.answers(before), s.answers(d)], [[], []]); state = { kind: 'turn_running', turnId: 'one', since: '' } as SessionState;
+  if (how === 'arrives') arrived(); else for (let n = 0; n < 700 && !s.calls.length; n++) { s.clock.advance(1000); await tick(); } await tick();
+  assert.ok(s.calls.length >= 1); assert.deepEqual([s.answers(before), s.answers(d)], [['processed'], ['processed']]);
+});
+for (const restart of [false, true]) test(`the interrupt for a retired requester waits for the session as well${restart ? ', also over a restart' : ''}, and stops one turn`, async t => {
+  const s = await early(t); await s.lane.control('interrupt', 'self'); await s.lane.control('interrupt', 'stranger'); assert.deepEqual(s.calls, []); if (restart) await s.next(); else await s.attach(); assert.deepEqual(s.calls, ['interrupt']); s.clock.advance(60_000); await tick(); assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(s.receipts(), []);
+});
+test('an interrupt that waited goes out when a cancel that is queued behind it is refused after all', async t => {
+  const s = await early(t), d = s.stop(), heal = refuseCancel(t); await s.lane.handleMessage(d); const cancel = queueCancel(s); await s.attach(); assert.deepEqual([s.calls, s.answers(d)], [[], []]);
+  heal(); cancel.refuse(); for (let n = 0; n < 40 && !s.answers(d).length; n++) { s.clock.advance(1000); await tick(); } assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(s.answers(d), ['processed']);
+});
+test('an interrupt that waited goes out when the backend refuses the end ahead of it', async t => {
+  const s = await early(t), d = s.stop(); await s.lane.handleMessage(d); const settle = s.handle.settle; s.handle.settle = async () => { throw new Error('still running'); };
+  s.lane.attach(s.handle); await s.lane.settle('requested', 'settled').catch(() => {}); s.handle.settle = settle; for (let n = 0; n < 40 && !s.answers(d).length; n++) { s.clock.advance(1000); await tick(); } assert.ok(s.calls.includes('interrupt')); assert.deepEqual(s.answers(d), ['processed']);
+});
 test('a wake racing the exited iterator closing starts only one replacement pump', async t => {
   const s = await setup(t, { attach: false });
   const turns = s.handle.turns;

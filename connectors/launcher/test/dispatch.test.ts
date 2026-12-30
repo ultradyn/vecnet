@@ -806,6 +806,17 @@ for (const what of ['that runs', 'that runs, behind a second restart', 'whose me
   if (what.endsWith('after it')) { await over('two'); await go('part 3'); await running(3); } if (what.endsWith('restart')) { await s.h.restart(); await settle(20); assert.deepEqual(s.answer(d), []); }
   assert.equal(session().interrupts, 0); await s.read(); for (let n = 0; n < 60 && !session().interrupts; n++) await s.pass(1000, 1000); assert.equal(session().interrupts, 1); await until(() => s.answer(d).length > 0, 'the receipt'); assert.deepEqual(s.answer(d), ['processed undefined']);
 });
+for (const who of ['the requester', 'the operator', 'the operator, whose name is read later'] as const) test(`an interrupt of ${who} that comes before the backend gives the session back stops the turn that runs, and is answered then`, async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h), stop = message(thread, who === 'the requester' ? REQUESTER : OPERATOR, 'stop'), session = () => h.backend.sessions()[0], answers = () => h.receipts().filter(r => r.delivery_id === stop.delivery_id).map(r => `${r.state} ${r.note}`);
+  stop.message.metadata = { 'launch.control': 'interrupt' }; h.daemon.crash(); h.backend.failReattach(Infinity); if (who.endsWith('later')) for (let n = 0; n < 3; n++) h.hub.failNext('/v1/peers', 503); const pass = async (s: number) => { for (let n = 0; n < s; n++) { h.clock.advance(1000); await settle(2); } };
+  await h.restart(); await settle(20); await h.push('delivery', stop); await pass(60); assert.deepEqual(answers(), []); assert.equal(session().interrupts, 0); h.backend.failReattach(0);
+  for (let n = 0; n < 700 && !session().interrupts; n++) await pass(1); assert.equal(session().interrupts, 1); await until(() => answers().length > 0, 'the receipt'); assert.deepEqual(answers(), ['processed undefined']); assert.deepEqual(h.inspect(l => l.job(jobId)!.state), 'running');
+});
+test('an interrupt while the session is still being started stops its first turn', async t => {
+  const h = await harness(t), start = h.backend.launch.bind(h.backend), d = launch(h.clock.now()); let go!: () => void; const gate = new Promise<void>(done => { go = done; }); t.after(() => go()); h.backend.launch = async (...a) => { await gate; return start(...a); };
+  await h.push('delivery', d); await until(() => h.statuses(d.message.metadata['vecnet.job_id'] as string).length > 0, 'the accepted job'); const stop = message(d.message.thread_id, REQUESTER, 'stop'); stop.message.metadata = { 'launch.control': 'interrupt' }; await h.push('delivery', stop); await settle(20);
+  const answers = () => h.receipts().filter(r => r.delivery_id === stop.delivery_id).map(r => r.state); assert.deepEqual(answers(), []); go(); await until(() => answers().length > 0, 'the receipt'); assert.deepEqual(answers(), ['processed']); assert.equal(h.backend.sessions()[0].interrupts, 1);
+});
 for (const late of [false, true]) test(`an interrupt that waited for the peers stops its turn, although the one before that ended while no launcher ran${late ? ' and is given late' : ''}`, async t => {
   const h = await harness(t), { jobId, thread } = await launched(h), stop = message(thread, OPERATOR, 'stop'), session = () => h.backend.sessions()[0]; stop.message.metadata = { 'launch.control': 'interrupt' }; h.daemon.crash(); h.backend.finishTurn(jobId, 'one'); h.backend.startTurn(jobId);
   let give!: () => void; const gate = new Promise<void>(done => { give = done; }), reattach = h.backend.reattach.bind(h.backend); t.after(() => give()); if (!late) give();
