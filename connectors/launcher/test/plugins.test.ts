@@ -120,7 +120,11 @@ test('pluginContext: exec scrubs VECNET_* and *_API_KEY from the child env; reda
 
 // One command that starts a helper outside its process group, which keeps the output open, as a Git filter can.
 function execLab(t: TestContext) {
-  const clock = fakeClock(0), ledger = openLedger(':memory:', clock), dir = tmp(t), pids = join(dir, 'pids');
+  const clock = fakeClock(0), ledger = openLedger(':memory:', clock), dir = tmp(t), pids = join(dir, 'pids'), timers = new Set<object>(), { timer } = clock;
+  clock.timer = (ms, fn) => {
+    const key = {}, running = timer(ms, () => { timers.delete(key); fn(); }); timers.add(key);
+    return { cancel() { timers.delete(key); running.cancel(); } };
+  };
   t.after(() => { clock.advance(1000); ledger.close(); }); // A test that failed half way leaves no command behind.
   const ctx = pluginContext({ host: 'h', log: memoryLog(), ledger, id: 'fake', clock });
   const start = (then: string) => ctx.exec([process.execPath, '-e', `const { spawn } = require('node:child_process'), fs = require('node:fs');
@@ -132,7 +136,7 @@ function execLab(t: TestContext) {
     t.after(() => { try { process.kill(helper, 'SIGKILL'); } catch { /* has ended */ } });
     return command;
   };
-  return { clock, ctx, dir, pids, start, started };
+  return { clock, ctx, dir, pids, start, started, timers };
 }
 // These wait without letting the event loop run: for a file, and for a child that has ended and that Node has not seen yet.
 const until = (done: () => boolean) => { for (let i = 0; !done(); i++) { assert.ok(i < 3000, 'nothing happened'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); } };
@@ -272,6 +276,7 @@ test('exec ends soon after its limit although a helper writes on in every turn o
   exit(); f.clock.advance(1000);
   for (let i = 0; i < 60 && !child.stdout.destroyed; i++) { child.stdout.write('more'); await turn(); }
   assert.ok(child.stdout.destroyed, 'it waits for the helper'); await running; assert.equal(code, -1);
+  assert.equal(f.timers.size, 0, 'a timer keeps the launcher alive');
 });
 
 // The answer comes from a program behind the command, as with a wrapper that starts one and ends.
@@ -302,7 +307,7 @@ for (const what of ['limit', 'abort', 'too much output']) test(`exec gives up on
   const wait = process.platform === 'win32' ? 35_000 : 5_000;
   f.clock.advance(wait - 1); await settle(); assert.equal(answer, undefined, 'it did not wait for the end');
   f.clock.advance(1); await settle(); assert.deepEqual(answer, { code: -1, stdout: 'begun', stderr: '' });
-  assert.equal(child.held, false, 'the command keeps the launcher alive'); await running;
+  assert.deepEqual([child.held, child.stdin.destroyed, f.timers.size], [false, true, 0], 'something keeps the launcher alive'); await running;
   child.emit('exit', null, 'SIGKILL'); child.emit('close', null); await settle(); // It ends after all.
 });
 
