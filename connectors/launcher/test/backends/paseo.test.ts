@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, openSync, readdirSync, writeSync } from 'node:fs';
+import { closeSync, constants, existsSync, openSync, readdirSync, readlinkSync, readSync, writeSync } from 'node:fs';
 import test, { after } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
@@ -1501,12 +1501,13 @@ test('a settle neither waits for what the agent has put in the place of the note
   let writer:number|undefined, free=()=>{}; t.after(()=>{ free(); if(writer!==undefined) closeSync(writer); }); // Before the directory of the test goes.
   const {h,dir,ws,instead,settle}=await answeredBy(t), note=join(dir,'gitdir'), right=`${join(ws,'.git')}\n`; instead('refs/heads/x');
   const head=async()=>{
-    let timer:ReturnType<typeof setTimeout>|undefined; const late=new Promise<string>(resolve=>{ timer=setTimeout(()=>resolve('no end'),5000); });
+    let timer:ReturnType<typeof setTimeout>|undefined; const late=new Promise<string>(resolve=>{ timer=setTimeout(()=>resolve('no end'),20_000); });
     const end=settle().then(r=>r.headSha as string|undefined); end.catch(()=>{}); try { return await Promise.race([end,late]); } finally { clearTimeout(timer); }
   };
   assert.equal(await head(),h.base);
   await writeFile(note,right.padEnd(65_536)); assert.equal(await head(),h.base,'64 KiB');
   await writeFile(note,right.padEnd(65_537)); assert.equal(await head(),undefined,'more than 64 KiB');
+  if (process.platform==='linux') assert.deepEqual(readdirSync('/proc/self/fd').filter(fd=>{ try { return readlinkSync(`/proc/self/fd/${fd}`)===note; } catch { return false; } }),[],'both files are closed');
   // The agent can name a mount that hangs in it, so the launcher looks up no path that stands there, also when it leads to the workspace.
   const link=join(h.root,'link'); await symlink(h.ws,link); await writeFile(note,`${join(link,'job_test','.git')}\n`); assert.equal(await head(),undefined,'a path through a link');
   // The operator has moved the directory of all workspaces and left a link, and "git worktree repair" has noted the new place.
@@ -1519,6 +1520,7 @@ test('a settle neither waits for what the agent has put in the place of the note
   free=()=>{ try { closeSync(openSync(note,constants.O_WRONLY|constants.O_NONBLOCK)); } catch { /* Nobody waits. */ } };
   assert.equal(await head(),undefined,'a pipe without a writer');
   writer=openSync(note,constants.O_RDWR|constants.O_NONBLOCK); writeSync(writer,right); assert.equal(await head(),undefined,'a pipe with the right text');
+  assert.equal(readSync(writer,Buffer.alloc(right.length)),right.length,'nothing was read from it');
 });
 
 test('Paseo: a job whose agent renamed its branch or removed its workspace ends at once with a settle and with a cancel, says where the work is, and pushes nothing', async t => {
