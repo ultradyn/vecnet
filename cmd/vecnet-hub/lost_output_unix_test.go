@@ -30,7 +30,7 @@ func TestClosedPipeSaysWhatHappened(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"init", "--data-dir", dir, "--operator-name", "Max"}, "the operator was not created"},
+		{[]string{"init", "--data-dir", dir, "--operator-name", "Someone"}, "the operator was not created"},
 		{[]string{"identity", "rotate", "--data-dir", dir, "--yes"}, "the identity was not rotated"},
 	} {
 		r, w, err := os.Pipe()

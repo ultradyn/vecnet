@@ -69,14 +69,14 @@ func storedOperators(t *testing.T, dir, secret string) (rows int, works bool) {
 func TestInitWithoutOutputCreatesNothing(t *testing.T) {
 	ctx := context.Background()
 	var whole bytes.Buffer
-	if err := runInit(ctx, t.TempDir(), "Max", &whole); err != nil {
+	if err := runInit(ctx, t.TempDir(), "Someone", &whole); err != nil {
 		t.Fatal(err)
 	}
 	secretEnd := operatorSecretRE.FindStringIndex(whole.String())[1]
 	dir := t.TempDir()
 	for _, taken := range []int{0, 20, secretEnd - 5, secretEnd, whole.Len() - 1} {
 		out := &cutWriter{left: taken}
-		err := runInit(ctx, dir, "Max", out)
+		err := runInit(ctx, dir, "Someone", out)
 		if !errors.Is(err, errCut) || !strings.Contains(err.Error(), "the operator was not created") || !strings.Contains(err.Error(), "run init again") {
 			t.Fatalf("%d bytes taken: %v", taken, err)
 		}
@@ -92,14 +92,14 @@ func TestInitWithoutOutputCreatesNothing(t *testing.T) {
 		}
 	}
 	var out bytes.Buffer
-	if err := runInit(ctx, dir, "Max", &out); err != nil {
+	if err := runInit(ctx, dir, "Someone", &out); err != nil {
 		t.Fatal(err)
 	}
 	if rows, works := storedOperators(t, dir, operatorSecretRE.FindString(out.String())); rows != 4 || !works {
 		t.Fatalf("init after the lost outputs: %d rows, the secret works: %v\n%s", rows, works, out.String())
 	}
 	// Nothing is lost with this output, so nothing is said about it.
-	if err := runInit(ctx, dir, "Max", &cutWriter{}); !errors.Is(err, errCut) || strings.Contains(err.Error(), "not created") {
+	if err := runInit(ctx, dir, "Someone", &cutWriter{}); !errors.Is(err, errCut) || strings.Contains(err.Error(), "not created") {
 		t.Fatalf("lost output of a repeated init: %v", err)
 	}
 }
@@ -109,7 +109,7 @@ func TestInitNotStoredBehindItsOutput(t *testing.T) {
 	defer cancel()
 	dir := t.TempDir()
 	out := &endingWriter{end: cancel}
-	err := runInit(ctx, dir, "Max", out)
+	err := runInit(ctx, dir, "Someone", out)
 	if err == nil || !strings.Contains(err.Error(), "with the same operator peer") {
 		t.Fatalf("init whose commit fails: %v", err)
 	}
