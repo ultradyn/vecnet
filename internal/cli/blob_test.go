@@ -1,6 +1,7 @@
 package cli_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/XertroV/vecnet/internal/cli"
 )
 
 func TestBlobTransfersNetworkErrorExitCode(t *testing.T) {
@@ -252,6 +255,22 @@ func TestBlobGetVerifiedOutputAndNoOverwrite(t *testing.T) {
 			t.Fatal("overwrote output")
 		}
 	}
+	for _, form := range []string{"text", "--json"} {
+		path := filepath.Join(t.TempDir(), "out")
+		args := []string{"blob", "get", sha, "--blob-id", id, "--out", path}
+		if form == "--json" {
+			args = append(args, form)
+		}
+		var disk fullDisk
+		var errb bytes.Buffer
+		code := cli.Run(args, strings.NewReader(""), &disk, &errb, u.getenv)
+		if want := "vecnet: saved " + path + " (3 bytes), but the output could not be written: no space left on device\n"; code != 1 || errb.String() != want {
+			t.Errorf("unwritten output: exit %d, stderr %q, want exit 1 and %q", code, errb.String(), want)
+		}
+		if b, err := os.ReadFile(path); err != nil || string(b) != "abc" {
+			t.Errorf("the file was not saved: %q %v", b, err)
+		}
+	}
 	body = "xyz"
 	badDir := t.TempDir()
 	badPath := filepath.Join(badDir, "bad")
@@ -263,7 +282,7 @@ func TestBlobGetVerifiedOutputAndNoOverwrite(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatal("failed verification left output")
 	}
-	if mints != 4 {
+	if mints != 6 {
 		t.Fatalf("fresh gets=%d", mints)
 	}
 }

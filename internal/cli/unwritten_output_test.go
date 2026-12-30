@@ -3,13 +3,20 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"image/color"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/XertroV/vecnet/internal/cli"
+	"github.com/XertroV/vecnet/internal/envelope"
 	"github.com/XertroV/vecnet/internal/testhub"
 )
 
@@ -594,4 +601,373 @@ func TestAgentAddWriteErrCommandsWorkAsPrinted(t *testing.T) {
 			runCopy(t, cmd, bareGetenv)
 		}
 	})
+}
+
+const (
+	okPeer   = "peer_01JZZZZZZZZZZZZZZZZZZZZZZA"
+	okPrn    = "prn_01JZZZZZZZZZZZZZZZZZZZZZZB"
+	okThread = "thr_01JZZZZZZZZZZZZZZZZZZZZZZC"
+	okGroup  = "grp_01JZZZZZZZZZZZZZZZZZZZZZZD"
+	okDly    = "dly_01JZZZZZZZZZZZZZZZZZZZZZZE"
+	okRoute  = "ntf_01JZZZZZZZZZZZZZZZZZZZZZZF"
+	okSub    = "sub_01JZZZZZZZZZZZZZZZZZZZZZZG"
+	okTeam   = "team_01JZZZZZZZZZZZZZZZZZZZZZZH"
+	okHost   = "host_01JZZZZZZZZZZZZZZZZZZZZZZJ"
+	okNotice = "ntc_01JZZZZZZZZZZZZZZZZZZZZZZK"
+)
+
+// okCommands are the commands that the hub answers without a body: what each prints,
+// and what it says was done when that cannot be written ("" for the same words).
+var okCommands = []struct {
+	args      []string
+	out, done string
+}{
+	{args: []string{"peer", "disable", okPeer}, out: "disabled " + okPeer},
+	{args: []string{"peer", "enable", okPeer}, out: "enabled " + okPeer},
+	{args: []string{"peer", "archive", okPeer}, out: "archived " + okPeer},
+	{args: []string{"peer", "unarchive", okPeer}, out: "unarchived " + okPeer},
+	{args: []string{"peer", "rename", okPeer, "Bob"}, out: "renamed " + okPeer + " to Bob"},
+	{args: []string{"peer", "move", okPeer, "--principal", okPrn}, out: "moved " + okPeer + " to " + okPrn},
+	{args: []string{"peer", "scope", okPeer, "--clear"}, out: "scopes set for " + okPeer + ": allow 0 deny 0: may message everyone"},
+	{args: []string{"peer", "limits", okPeer, "--sends-per-min", "1", "--threads-per-hour", "2"}, out: "limits set for " + okPeer},
+	{args: []string{"peer", "avatar", okPeer, "--clear"}, out: "avatar cleared for " + okPeer},
+	{args: []string{"avatar", "clear"}, out: "avatar cleared"},
+	{args: []string{"principal", "limits", okPrn, "--max-peers", "0", "--creates-per-hour", "0", "--kinds", "openclaw"}, out: "limits set for " + okPrn},
+	{args: []string{"principal", "scope", okPrn, "--clear"}, out: "scopes set for " + okPrn + ": allow 0 deny 0: peers it creates later may message everyone"},
+	{args: []string{"thread", "archive", okThread}, out: "archived " + okThread},
+	{args: []string{"thread", "unarchive", okThread}, out: "unarchived " + okThread},
+	{args: []string{"thread", "budget", okThread, "7"}, out: "budget " + okThread + " 7", done: "the budget of " + okThread + " was set to 7"},
+	{args: []string{"groups", "add", okGroup, okPeer}, out: "ok", done: "the members were added to " + okGroup},
+	{args: []string{"groups", "unarchive", okGroup}, out: "unarchived " + okGroup},
+	{args: []string{"presence", "set", "idle"}, out: "presence idle", done: "the presence was set to idle"},
+	{args: []string{"presence", "subscribe", "teams"}, out: "subscribe_presence teams", done: "the presence subscription was set to teams"},
+	{args: []string{"receipt", okDly, "processed"}, out: "receipt processed " + okDly, done: "the receipt processed was recorded for " + okDly},
+	{args: []string{"route", "update", okRoute, "--url", "https://example.com/hook"}, out: "updated " + okRoute},
+	{args: []string{"route", "remove", okRoute}, out: "removed " + okRoute},
+	{args: []string{"route", "verify", okRoute}, out: "verified " + okRoute},
+	{args: []string{"team", "members", okTeam, "--add", okPeer}, out: "members added to " + okTeam},
+	{args: []string{"dead-letters", "retry", okDly}, out: "retry " + okDly, done: "the delivery " + okDly + " was queued again"},
+	{args: []string{"dead-letters", "discard", okDly}, out: "discard " + okDly, done: "the dead letter " + okDly + " was discarded"},
+	{args: []string{"subscriptions", "pause", okSub}, out: "paused " + okSub},
+	{args: []string{"subscriptions", "resume", okSub}, out: "resumed " + okSub},
+	{args: []string{"host", "revoke", okHost}, out: "revoked " + okHost},
+	{args: []string{"notice", "clear", okNotice}, out: "notice cleared", done: "notice cleared (" + okNotice + ")"},
+	{args: []string{"notice", "clear", "--kind", "restart"}, out: "no active restart notice"},
+	{args: []string{"ack", "e1.5"}, out: "acked e1.5"},
+}
+
+// A command that changed something and cannot write its output says what it did, and
+// ends with 1. The output of one that can write it is what scripts read, and stays.
+func TestUnwrittenOkSaysWhatWasDone(t *testing.T) {
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"notices":[],"principals":[]}`)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer hub.Close()
+	op := profileUser(t, hub.URL, "vn_operator_stub")
+	for _, tc := range okCommands {
+		t.Run(strings.Join(tc.args[:2], " "), func(t *testing.T) {
+			if out := op.mustRun(tc.args...); out != tc.out+"\n" {
+				t.Errorf("stdout = %q, want %q", out, tc.out+"\n")
+			}
+			wantJSON := `{"ok":true}` + "\n"
+			if tc.args[0] == "ack" {
+				wantJSON = `{"acked":"e1.5"}` + "\n"
+			}
+			if out := op.mustRun(append([]string{"--json"}, tc.args...)...); out != wantJSON {
+				t.Errorf("--json stdout = %q, want %q", out, wantJSON)
+			}
+			done := tc.done
+			if done == "" {
+				done = tc.out
+			}
+			want := "vecnet: " + done + ", but the output could not be written: no space left on device\n"
+			for _, args := range [][]string{tc.args, append([]string{"--json"}, tc.args...)} {
+				var disk fullDisk
+				var errb bytes.Buffer
+				code := cli.Run(args, strings.NewReader(""), &disk, &errb, op.getenv)
+				if code != 1 || errb.String() != want {
+					t.Errorf("%q: exit %d, stderr %q, want exit 1 and %q", args, code, errb.String(), want)
+				}
+			}
+		})
+	}
+}
+
+// The same against a real hub: the change is there, and is not made a second time
+// by the command itself.
+func TestUnwrittenOkChangeIsMade(t *testing.T) {
+	env := testhub.Start(t)
+	op := profileUser(t, env.URL, env.OperatorSecret)
+	peer, _ := env.NewPeer("session", "alice")
+	var disk fullDisk
+	var errb bytes.Buffer
+	if code := cli.Run([]string{"peer", "rename", peer, "renamed-one"}, strings.NewReader(""), &disk, &errb, op.getenv); code != 1 {
+		t.Fatalf("exit %d, want 1; stderr %q", code, errb.String())
+	}
+	wantAll(t, "stderr", errb.String(), "renamed "+peer+" to renamed-one", "could not be written")
+	if peers := op.mustRun("peers"); !strings.Contains(peers, "renamed-one") {
+		t.Errorf("the peer has its old name: %q", peers)
+	}
+}
+
+// credentialRE matches what must never be on stderr: a credential of the hub, a link
+// code, or the secret of a source.
+var credentialRE = regexp.MustCompile(`(vn_[a-z]+|whsec)_[A-Za-z0-9+/=_-]{6,}|\b[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}\b|\b[0-9a-f]{64}\b`)
+
+// A command that prints an id or a secret once says, when it cannot, what the hub has
+// done and how to go on. The commands in its words work as printed.
+func TestUnwrittenSecretNamesTheNextStep(t *testing.T) {
+	const cause = ", but the output could not be written: no space left on device; "
+	type fixture struct {
+		env  *testhub.Env
+		peer string // a session that has not enrolled
+		dot  string
+		key  string // a file with a routine key
+	}
+	added := func(kind, id string) string { return "the " + kind + " was added (" + id + ")" }
+	for _, tc := range []struct {
+		name   string
+		args   func(f fixture) []string
+		secret bool                                    // the output holds one
+		want   func(f fixture, out string) string      // the whole of stderr
+		next   *regexp.Regexp                          // what the printed command prints
+		check  func(t *testing.T, f fixture, op *user) // after the printed command
+	}{
+		{name: "principal add", secret: true, next: rotatedSecret,
+			args: func(fixture) []string { return []string{"principal", "add", "--name", "owner"} },
+			want: func(_ fixture, out string) string {
+				id := regexp.MustCompile(`prn_\w+`).FindString(out)
+				return added("principal", id) + cause + "do not add it again: its secret was not written, and `vecnet --net 'p' principal rotate '" + id + "'` makes another one"
+			}},
+		{name: "peer add", secret: true, next: enrolTokRE,
+			args: func(fixture) []string { return []string{"peer", "add", "--kind", "session", "--name", "scout"} },
+			want: func(_ fixture, out string) string {
+				id, prn := peerIDRE.FindString(out), regexp.MustCompile(`prn_\w+`).FindString(out)
+				return added("peer", id+", "+prn) + cause + "do not add it again: its enrolment token was not written, and `vecnet --net 'p' peer invite '" + id + "'` issues a new one"
+			}},
+		{name: "peer add dot", next: linkCodeRE,
+			args: func(fixture) []string { return []string{"peer", "add", "--kind", "dot", "--name", "dot"} },
+			want: func(_ fixture, out string) string {
+				id, prn := peerIDRE.FindString(out), regexp.MustCompile(`prn_\w+`).FindString(out)
+				return added("peer", id+", "+prn) + cause + "do not add it again: `vecnet --net 'p' peer link '" + id + "'` connects it"
+			}},
+		{name: "peer rotate", secret: true, next: peerSecRE,
+			args: func(f fixture) []string { return []string{"peer", "rotate", f.peer} },
+			want: func(f fixture, _ string) string {
+				return "the secret of " + f.peer + " was replaced" + cause + "the old one has already ended, and the new one is lost unless the output holds all of it; `vecnet --net 'p' peer rotate '" + f.peer + "'` makes another one"
+			}},
+		{name: "peer link", secret: true, next: linkCodeRE,
+			args: func(f fixture) []string { return []string{"peer", "link", f.dot} },
+			want: func(f fixture, _ string) string {
+				return "a link code was issued for " + f.dot + cause + "it was not written, issue a new one with `vecnet --net 'p' peer link '" + f.dot + "'`"
+			}},
+		{name: "agent link", secret: true, next: linkCodeRE,
+			args: func(f fixture) []string { return []string{"agent", "link", f.dot} },
+			want: func(f fixture, _ string) string {
+				return "a link code was issued for " + f.dot + cause + "it was not written, issue a new one with `vecnet --net 'p' peer link '" + f.dot + "'`"
+			}},
+		{name: "peer invite", secret: true, next: enrolTokRE,
+			args: func(fixture) []string { return []string{"peer", "invite", "--name", "scout"} },
+			want: func(_ fixture, out string) string {
+				return "the peer was invited (<ids>)" + cause + "the invitation was not written, issue a new one for the same peer with `vecnet --net 'p' peer invite '<peer>'`"
+			}},
+		{name: "peer invite again", secret: true, next: enrolTokRE,
+			args: func(f fixture) []string {
+				return []string{"peer", "invite", f.peer, "--ttl", "1h", "--profile", "other"}
+			},
+			want: func(f fixture, _ string) string {
+				return "a new invitation was issued for " + f.peer + ", which ended the one before it" + cause + "it was not written, issue a new one for the same peer with `vecnet --net 'p' peer invite '" + f.peer + "' --ttl '1h' --profile 'other'`"
+			}},
+		{name: "route add", secret: true,
+			args: func(f fixture) []string {
+				return []string{"route", "add", "--owner", f.peer, "--url", "https://example.com/hook"}
+			},
+			want: func(_ fixture, out string) string {
+				id := regexp.MustCompile(`route_[0-9A-Z]+`).FindString(out)
+				return added("route", id) + cause + "its signing secret was not written, and no command shows it again: remove the route with `vecnet --net 'p' route remove '" + id + "'`, then add it again"
+			},
+			next: regexp.MustCompile(`^removed route_`),
+			check: func(t *testing.T, _ fixture, op *user) {
+				if list := op.mustRun("route", "list"); list != "" {
+					t.Errorf("the route is still there: %q", list)
+				}
+			}},
+		{name: "route add grokbot",
+			args: func(f fixture) []string {
+				return []string{"route", "add", "--owner", f.peer, "--kind", "grokbot", "--url", "https://api2.cursor.sh/automations/webhook/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "--key-file", f.key}
+			},
+			want: func(_ fixture, out string) string {
+				return added("route", regexp.MustCompile(`route_[0-9A-Z]+`).FindString(out)) + cause + "do not add it again"
+			}},
+		{name: "source add", secret: true,
+			args: func(f fixture) []string {
+				return []string{"source", "add", "--kind", "github", "--name", "gh", "--route", f.peer}
+			},
+			want: func(_ fixture, out string) string {
+				return added("source", regexp.MustCompile(`src_[0-9A-Z]+`).FindString(out)) + cause + "its secret was not written, and no command shows it again or replaces it: add another source, and leave this one unused"
+			}},
+		{name: "team add",
+			args: func(fixture) []string { return []string{"team", "add", "--name", "crew"} },
+			want: func(_ fixture, out string) string {
+				return added("team", regexp.MustCompile(`team_[0-9A-Z]+`).FindString(out)) + cause + "do not add it again"
+			}},
+		{name: "host invite", secret: true, next: regexp.MustCompile(`vn_hostinvite_`),
+			args: func(fixture) []string { return []string{"host", "invite", "--ttl", "1h"} },
+			want: func(f fixture, _ string) string {
+				return "a host invite was issued" + cause + "its command was not written; `vecnet --net 'p' host invite --ttl '1h'` makes another one, and the lost one expires " + envelope.FormatTime(f.env.Now.Now().Add(time.Hour))
+			}},
+	} {
+		for _, form := range []string{"text", "--json"} {
+			t.Run(tc.name+" "+form, func(t *testing.T) {
+				f := fixture{env: testhub.Start(t), key: filepath.Join(t.TempDir(), "key")}
+				if err := os.WriteFile(f.key, []byte("crsr_secretkey\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				prn, _ := f.env.NewPrincipal("owner")
+				var err error
+				if f.peer, _, err = f.env.Hub.AddPeer(context.Background(), "session", "waiting", prn); err != nil {
+					t.Fatal(err)
+				}
+				if f.dot, _, err = f.env.Hub.AddPeer(context.Background(), "dot", "a dot", ""); err != nil {
+					t.Fatal(err)
+				}
+				op := profileUser(t, f.env.URL, f.env.OperatorSecret)
+				before := op.mustRun("peers")
+				args := tc.args(f)
+				if form == "--json" {
+					args = append([]string{form}, args...)
+				}
+				var disk fullDisk
+				var errb bytes.Buffer
+				code := cli.Run(args, strings.NewReader(""), &disk, &errb, op.getenv)
+				out, errs := disk.refused.String(), errb.String()
+				if code != 1 || credentialRE.MatchString(out) != tc.secret {
+					t.Fatalf("exit %d, want 1; %d bytes refused; stderr %q", code, len(out), errs)
+				}
+				if got := credentialRE.FindString(errs); got != "" || strings.Contains(errs, "crsr_") {
+					t.Errorf("stderr holds a secret: %q", errs)
+				}
+				want := tc.want(f, out)
+				if strings.Contains(want, "<ids>") { // The text of an invitation holds no id.
+					for _, line := range strings.Split(op.mustRun("peers"), "\n") {
+						if id := peerIDRE.FindString(line); id != "" && !strings.Contains(before, id) {
+							prn, err := f.env.Hub.PeerPrincipal(context.Background(), id)
+							if err != nil {
+								t.Fatal(err)
+							}
+							want = strings.NewReplacer("<ids>", id+", "+prn, "<peer>", id).Replace(want)
+						}
+					}
+				}
+				if errs != "vecnet: "+want+"\n" {
+					t.Errorf("stderr = %q\nwant     %q", errs, "vecnet: "+want+"\n")
+				}
+				printed := backtickVecnetCommands(errs)
+				if tc.next == nil {
+					if len(printed) != 0 {
+						t.Errorf("stderr names a command: %q", printed)
+					}
+					return
+				}
+				if len(printed) != 1 {
+					t.Fatalf("stderr names the commands %q, want one", printed)
+				}
+				if got := op.mustRun(parseShellWords(t, printed[0])[1:]...); !tc.next.MatchString(got) {
+					t.Errorf("%s printed %d bytes without %s", printed[0], len(got), tc.next)
+				}
+				if tc.check != nil {
+					tc.check(t, f, op)
+				}
+			})
+		}
+	}
+}
+
+// What stdout could not take does not go to the clipboard either.
+func TestUnwrittenInviteIsNotCopied(t *testing.T) {
+	env := testhub.Start(t)
+	op := profileUser(t, env.URL, env.OperatorSecret)
+	bin, clip, tool := t.TempDir(), filepath.Join(t.TempDir(), "clip"), "xclip"
+	if runtime.GOOS == "windows" {
+		tool = "clip.exe"
+	}
+	cli.CLIFixtureProgram(t, bin, tool, "#!/bin/sh\ncat > '"+clip+"'\n", cli.CLIFixtureProgramSpec{Kind: "clipboard", Log: clip})
+	op.env["PATH"] = bin
+	for _, args := range [][]string{{"peer", "invite", "--name", "scout", "--copy"}, {"host", "invite", "--copy"}} {
+		var disk fullDisk
+		var errb bytes.Buffer
+		if code := cli.Run(args, strings.NewReader(""), &disk, &errb, op.getenv); code != 1 || strings.Contains(errb.String(), "clipboard") {
+			t.Errorf("%q: exit %d, stderr %q", args, code, errb.String())
+		}
+		if _, err := os.Stat(clip); !os.IsNotExist(err) {
+			t.Errorf("%q used the clipboard: %v", args, err)
+		}
+	}
+}
+
+// Other commands that change something and print more than one word about it.
+func TestUnwrittenChangesSayWhatWasDone(t *testing.T) {
+	const cause = ", but the output could not be written: no space left on device\n"
+	for _, form := range []string{"text", "--json"} {
+		full := func(t *testing.T, u *user, args ...string) string {
+			t.Helper()
+			if form == "--json" {
+				args = append([]string{form}, args...)
+			}
+			var disk fullDisk
+			var errb bytes.Buffer
+			if code := cli.Run(args, strings.NewReader(""), &disk, &errb, u.getenv); code != 1 {
+				t.Errorf("%q: exit %d, want 1; stderr %q", args, code, errb.String())
+			}
+			return errb.String()
+		}
+		t.Run("avatar set "+form, func(t *testing.T) {
+			env := testhub.Start(t)
+			peer, secret := env.NewPeer("session", "alice")
+			file := writeAvatarFile(t, "a.png", color.NRGBA{0, 200, 0, 255})
+			if got := full(t, profileUser(t, env.URL, secret), "avatar", "set", file); got != "vecnet: avatar set"+cause {
+				t.Errorf("stderr = %q", got)
+			}
+			if avatarOf(t, env, peer) == "" {
+				t.Error("no avatar was set")
+			}
+			if got := full(t, profileUser(t, env.URL, env.OperatorSecret), "peer", "avatar", peer, file); got != "vecnet: avatar set for "+peer+cause {
+				t.Errorf("stderr = %q", got)
+			}
+		})
+		t.Run("invite revoke "+form, func(t *testing.T) {
+			env := testhub.Start(t)
+			prn, _ := env.NewPrincipal("owner")
+			peer, _, err := env.Hub.AddPeer(context.Background(), "session", "waiting", prn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			op := profileUser(t, env.URL, env.OperatorSecret)
+			if got := full(t, op, "peer", "invite", "revoke", peer); got != "vecnet: revoked the invite of "+peer+"; its token no longer enrols"+cause {
+				t.Errorf("stderr = %q", got)
+			}
+			if got := full(t, op, "invite", "revoke", peer); got != "vecnet: "+peer+" has no live invite (revoked); nothing to revoke"+cause {
+				t.Errorf("stderr = %q", got)
+			}
+		})
+		t.Run("prefs set "+form, func(t *testing.T) {
+			s := newPrefsScript(t, "vn_operator_prefs")
+			u := prefsUser(t, prefsProfile("p", startPrefs(t, s).URL, "vn_operator_prefs"))
+			if got := full(t, u, "--net", "p", "prefs", "set", "events.refresh_interval", "30m"); got != "vecnet: the preference events.refresh_interval was set to 30m"+cause {
+				t.Errorf("stderr = %q", got)
+			}
+			if got := full(t, u, "--net", "p", "prefs", "set", "--reset", "events.refresh_interval"); got != "vecnet: the preference events.refresh_interval was reset"+cause {
+				t.Errorf("stderr = %q", got)
+			}
+			if _, _, patches := s.counts(); patches != 2 {
+				t.Errorf("%d changes were sent, want 2", patches)
+			}
+		})
+	}
 }

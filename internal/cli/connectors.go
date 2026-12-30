@@ -32,7 +32,9 @@ func (a *app) peerLink(peer string) error {
 	if err := a.call(http.MethodPost, "/v1/admin/dot-links", map[string]string{"peer_id": peer}, &out); err != nil {
 		return err
 	}
-	return a.emitObject(out, "code", "expires_at")
+	command, missing := a.nextCommand("peer link", peer, "PEER", opts{})
+	return a.lostOutput("a link code was issued for "+displayText(peer), a.emitObject(out, "code", "expires_at"),
+		"it was not written, issue a new one with "+command+missing)
 }
 
 // routeAddBody builds the POST /v1/admin/routes body. A grokbot key comes
@@ -150,7 +152,9 @@ func (a *app) cmdSource(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/sources", body, &out); err != nil {
 			return addUnknownKindHint(err, "kind", []string{o.str("kind")}, "allowed source kinds", allowedSourceKinds)
 		}
-		return a.emitObject(out, "source_id", "ingress_url", "secret")
+		id, _ := out["source_id"].(string)
+		return a.lostOutput("the source was added"+inParens(id), a.emitObject(out, "source_id", "ingress_url", "secret"),
+			"its secret was not written, and no command shows it again or replaces it: add another source, and leave this one unused")
 	case sub == "list" && len(o.pos) == 1:
 		items, err := a.getList("/v1/admin/sources", nil, "sources")
 		if err != nil {

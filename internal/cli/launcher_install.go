@@ -797,5 +797,5 @@ func (a *app) launcherInstall(p launcherPaths, o opts) error {
 	if !o.has("start") {
 		a.launcherHintRestart(manifestRoot)
 	}
-	return a.emitValue(plan)
+	return unwritten("the launcher of profile "+p.Name+" was installed as "+p.Unit, a.emitValue(plan))
 }

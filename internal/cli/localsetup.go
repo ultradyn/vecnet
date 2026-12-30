@@ -340,7 +340,7 @@ func (a *app) reconcileLocalEnrollment(r localEnrollment) localSetupResult {
 	deadline := time.Now().Add(25 * time.Second)
 	for {
 		captured.Reset()
-		if err := worker.reportCodexSetup(r.Profile, r.ThreadID, r.CodexHome, r.Config, time.Now()); err != nil {
+		if err := worker.reportCodexSetup(r.Profile, r.ThreadID, r.CodexHome, r.Config, time.Now(), ""); err != nil {
 			return fail(err)
 		}
 		var report codexSetupReport

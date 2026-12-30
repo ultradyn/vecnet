@@ -2578,7 +2578,9 @@ func (a *app) cmdPrincipal(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/principals", map[string]string{"name": o.str("name")}, &out); err != nil {
 			return err
 		}
-		return a.emitObject(out, "principal_id", "secret")
+		id, _ := out["principal_id"].(string)
+		return a.lostOutput("the principal was added"+inParens(id), a.emitObject(out, "principal_id", "secret"),
+			"do not add it again: its secret was not written, and "+a.rotateAgain(id))
 	case "limits":
 		max, errMax := strconv.Atoi(o.str("max-peers"))
 		rate, errRate := strconv.Atoi(o.str("creates-per-hour"))
@@ -2686,9 +2688,49 @@ func (a *app) principalRotate(id string, confirm bool) error {
 
 // rotateAgain says how to replace a secret that is lost.
 func (a *app) rotateAgain(id string) string {
+	command, missing := a.nextCommand("principal rotate", id, "PRINCIPAL", opts{})
+	return command + " makes another one" + missing
+}
+
+// nextCommand is a command to go on with, in backquotes: words, id, and those flags
+// of keep that this run was given. name stands for an id that cannot be quoted, and
+// missing then says what to put there.
+func (a *app) nextCommand(words, id, name string, o opts, keep ...string) (command, missing string) {
 	selection, missing := a.commandSelection()
-	word, instead := commandWord(id, "PRINCIPAL")
-	return fmt.Sprintf("`vecnet%s principal rotate %s` makes another one%s%s", selection, word, instead, missing)
+	command = "vecnet" + selection + " " + words
+	if name != "" {
+		word, instead := commandWord(id, name)
+		command, missing = command+" "+word, instead+missing
+	}
+	for _, flag := range keep {
+		if !o.has(flag) {
+			continue
+		}
+		if word, ok := shellQuote(o.str(flag)); ok {
+			command += " --" + flag + " " + word
+		} else {
+			missing += "; pass the original --" + flag
+		}
+	}
+	return "`" + command + "`", missing
+}
+
+// lostOutput is unwritten for output that cannot be asked for again: next says how
+// to go on. Like done, it holds no secret.
+func (a *app) lostOutput(done string, err error, next string) error {
+	if err = unwritten(done, err); err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w; %s", err, next)
+}
+
+// inParens is the ids that are there, in parentheses after a space, or "".
+func inParens(ids ...string) string {
+	ids = slices.DeleteFunc(ids, func(id string) bool { return id == "" })
+	if len(ids) == 0 {
+		return ""
+	}
+	return " (" + displayText(strings.Join(ids, ", ")) + ")"
 }
 
 // postRotate asks the hub for id's new secret. When no answer says whether it was
@@ -2876,10 +2918,15 @@ func (a *app) cmdPeer(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/peers", body, &out); err != nil {
 			return addUnknownKindHint(err, "kind", []string{o.str("kind")}, "allowed peer kinds", allowedPeerKinds)
 		}
+		id, _ := out["peer_id"].(string)
+		prn, _ := out["principal_id"].(string)
+		done := "the peer was added" + inParens(id, prn)
 		if out["enrol_token"] == "" { // a dot: it holds no vecnet secret
 			delete(out, "enrol_token")
+			command, missing := a.nextCommand("peer link", id, "PEER", opts{})
+			next := "do not add it again: " + command + " connects it" + missing
 			if a.json {
-				return a.emitValue(out)
+				return a.lostOutput(done, a.emitValue(out), next)
 			}
 			var b bytes.Buffer
 			for _, k := range []string{"peer_id", "principal_id"} {
@@ -2888,9 +2935,11 @@ func (a *app) cmdPeer(args []string) error {
 				}
 			}
 			fmt.Fprintf(&b, "dots have no enrolment token; run `vecnet peer link %v` to connect it\n", out["peer_id"])
-			return a.writeStdout(b.Bytes())
+			return a.lostOutput(done, a.writeStdout(b.Bytes()), next)
 		}
-		return a.emitObject(out, "peer_id", "enrol_token", "principal_id")
+		command, missing := a.nextCommand("peer invite", id, "PEER", opts{})
+		return a.lostOutput(done, a.emitObject(out, "peer_id", "enrol_token", "principal_id"),
+			"do not add it again: its enrolment token was not written, and "+command+" issues a new one"+missing)
 	case sub == "move" && len(o.pos) == 2 && o.str("principal") != "":
 		if err := a.call(http.MethodPost, "/v1/admin/peers/"+pathEscape(o.pos[1])+"/move",
 			map[string]string{"principal_id": o.str("principal")}, nil); err != nil {
@@ -2906,7 +2955,9 @@ func (a *app) cmdPeer(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/peers/"+pathEscape(o.pos[1])+"/rotate", nil, &out); err != nil {
 			return err
 		}
-		return a.emitObject(out, "secret")
+		command, missing := a.nextCommand("peer rotate", o.pos[1], "PEER", opts{})
+		return a.lostOutput("the secret of "+displayText(o.pos[1])+" was replaced", a.emitObject(out, "secret"),
+			"the old one has already ended, and the new one is lost unless the output holds all of it; "+command+" makes another one"+missing)
 	case sub == "scope" && len(o.pos) == 2:
 		body, err := scopeLists("peer scope", o)
 		if err != nil {
@@ -2989,7 +3040,13 @@ func (a *app) cmdRoute(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/routes", body, &out); err != nil {
 			return err
 		}
-		return a.emitObject(out, "route_id", "whsec")
+		id, _ := out["route_id"].(string)
+		next := "do not add it again"
+		if _, ok := out["whsec"]; ok {
+			command, missing := a.nextCommand("route remove", id, "ROUTE", opts{})
+			next = "its signing secret was not written, and no command shows it again: remove the route with " + command + ", then add it again" + missing
+		}
+		return a.lostOutput("the route was added"+inParens(id), a.emitObject(out, "route_id", "whsec"), next)
 	case len(o.pos) == 1 && o.pos[0] == "list":
 		items, err := a.getList("/v1/admin/routes", nil, "routes")
 		if err != nil {
@@ -3093,7 +3150,8 @@ func (a *app) cmdTeam(args []string) error {
 		if err := a.call(http.MethodPost, "/v1/admin/teams", body, &out); err != nil {
 			return err
 		}
-		return a.emitObject(out, "team_id")
+		id, _ := out["team_id"].(string)
+		return a.lostOutput("the team was added"+inParens(id), a.emitObject(out, "team_id"), "do not add it again")
 	case "list":
 		if len(o.pos) != 1 || o.has("name") || o.has("members") || o.has("add") {
 			return usageErr(usage)

@@ -44,3 +44,21 @@ func TestUnwrittenOkClosedPipe(t *testing.T) {
 	alice := profileUser(t, env.URL, secret)
 	wantAll(t, "stderr", closedPipe(t, alice, "ack", "e1.0"), "acked e1.0, but the output could not be written: ", "broken pipe")
 }
+
+// An invitation holds a one-time token, so its loss must be told too.
+func TestUnwrittenInviteClosedPipe(t *testing.T) {
+	env := testhub.Start(t)
+	op := profileUser(t, env.URL, env.OperatorSecret)
+	for _, form := range []string{"", "--json"} {
+		for what, args := range map[string][]string{"the peer was invited (peer_": {"peer", "invite", "--name", "scout"}, "a host invite was issued": {"host", "invite"}} {
+			if form != "" {
+				args = append([]string{form}, args...)
+			}
+			errs := closedPipe(t, op, args...)
+			wantAll(t, "stderr", errs, what, ", but the output could not be written: ", "broken pipe", " invite")
+			if credentialRE.MatchString(errs) {
+				t.Errorf("%q: stderr holds a secret: %q", args, errs)
+			}
+		}
+	}
+}
