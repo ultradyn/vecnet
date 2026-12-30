@@ -14,6 +14,8 @@ import { readPrivateFile } from './private-files.ts';
 import { commandInvocation, endInput, terminateProcess } from '../../hub-client/src/platform.ts';
 
 const MAX_EXEC_OUTPUT = 16 * 1024 * 1024;
+/** How long exec waits for the end of a command that it has killed. On Windows taskkill has 30 s (terminateProcess). */
+const KILLED_WAIT_MS = process.platform === 'win32' ? 35_000 : 5_000;
 
 function isPlugin(x: unknown): x is Plugin {
   return !!x && typeof x === 'object' && typeof (x as Plugin).id === 'string' && typeof (x as Plugin).create === 'function';
@@ -81,7 +83,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         const command = commandInvocation(argv, env, opts.cwd);
         const child = spawn(command.file, command.args, { env, ...command, cwd: opts.cwd, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
         const out: Buffer[] = [], err: Buffer[] = [];
-        let size = 0, settled = false, cut = false, drained = false, groupGone = false;
+        let size = 0, settled = false, cut = false, drained = false, groupGone = false, givingUp: { cancel(): void } | undefined;
         const kill = () => {
           // Code 0 means that the whole output was read: callers take an empty "git status" for a clean workspace. Only a worker
           // that outlives its command and has written nothing since is missed: it looks like a helper that only holds the pipes.
@@ -89,6 +91,8 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
           if (!groupGone) terminateProcess(child, 'SIGKILL', true);
           // A process that left the group can still hold these, and 'close' would wait for it.
           child.stdout?.destroy(); child.stderr?.destroy(); // Absent when no file descriptor was left.
+          // Nor does 'close' come for one that hangs in the kernel, as Git does on a dead network drive. It ends as soon as it can go on.
+          if (!settled) givingUp ??= a.clock.timer(KILLED_WAIT_MS, () => { child.stdin?.destroy(); child.unref(); answer(child.exitCode); });
         };
         // A launcher that stood still finds the limit over before it sees what the command did in time, so the loop looks first,
         // and what an ended command has written is read to its end. 30 turns read more than 16 MiB; a helper can write for ever.
@@ -98,7 +102,10 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         opts.signal?.addEventListener('abort', abort, { once: true });
         function finish(fn: () => void) {
           if (settled) return;
-          settled = true; timer.cancel(); opts.signal?.removeEventListener('abort', abort); fn();
+          settled = true; timer.cancel(); givingUp?.cancel(); opts.signal?.removeEventListener('abort', abort); fn();
+        }
+        function answer(code: number | null) {
+          finish(() => resolve({ code: cut ? -1 : code ?? -1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') }));
         }
         function collect(into: Buffer[]) {
           return (chunk: Buffer) => {
@@ -123,9 +130,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         });
         child.stdout.on('data', collect(out));
         child.stderr.on('data', collect(err));
-        child.on('close', code => finish(() => resolve({
-          code: cut ? -1 : code ?? -1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'),
-        })));
+        child.on('close', answer);
         child.stdin.on('error', () => { /* the child may exit before reading stdin */ });
         endInput(child.stdin, opts.stdin);
       });

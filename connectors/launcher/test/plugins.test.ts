@@ -237,8 +237,9 @@ test('exec refuses, and the launcher goes on, when no file descriptor is left fo
 
 // A child whose events the test sends itself. Its output stays open, as when a helper holds it.
 function childLab(t: TestContext) {
-  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null, signalCode: null });
-  let open = 2; for (const s of [child.stdout, child.stderr]) s.once('close', () => { if (!--open) child.emit('close', child.exitCode); });
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null, signalCode: null,
+    hangs: false, held: true, unref() { child.held = false; } });
+  let open = 2; for (const s of [child.stdout, child.stderr]) s.once('close', () => { if (!--open && !child.hangs) child.emit('close', child.exitCode); });
   const mocked = t.mock.method(childProcess, 'spawn', () => child); syncBuiltinESMExports();
   t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
   return { child, exit() { child.exitCode = 0; child.emit('exit', 0, null); } };
@@ -286,6 +287,23 @@ for (const what of ['limit', 'abort', 'end of the worker']) test(`exec gives a g
   if (what === 'end of the worker') { child.stdout.end(); child.stderr.end(); child.stdout.resume(); child.stderr.resume(); }
   const { code, stdout } = await running;
   if (what === 'end of the worker') assert.deepEqual([code, stdout], [0, lines.join('')]); else assert.equal(code, -1);
+});
+
+// SIGKILL does not end a process that hangs in the kernel, such as a Git on a dead network drive, and 'close' waits for its end.
+for (const what of ['limit', 'abort', 'too much output']) test(`exec gives up on a command that does not end when it is killed: ${what}`, async t => {
+  const f = execLab(t), { child } = childLab(t), stop = new AbortController(); child.hangs = true;
+  let answer: Awaited<ReturnType<typeof f.start>> | undefined;
+  const running = f.ctx.exec(['command'], { timeoutMs: 1000, signal: stop.signal }).then(result => { answer = result; });
+  child.stdout.write('begun'); await turn();
+  const settle = async () => { for (let i = 0; i < 40; i++) await turn(); };
+  if (what === 'limit') f.clock.advance(1000); else if (what === 'abort') stop.abort(); else child.stderr.write(Buffer.alloc(16 * 1024 * 1024));
+  await settle(); assert.ok(child.stdout.destroyed);
+  // On Windows taskkill has 30 s, and until then the command can still be at work.
+  const wait = process.platform === 'win32' ? 35_000 : 5_000;
+  f.clock.advance(wait - 1); await settle(); assert.equal(answer, undefined, 'it did not wait for the end');
+  f.clock.advance(1); await settle(); assert.deepEqual(answer, { code: -1, stdout: 'begun', stderr: '' });
+  assert.equal(child.held, false, 'the command keeps the launcher alive'); await running;
+  child.emit('exit', null, 'SIGKILL'); child.emit('close', null); await settle(); // It ends after all.
 });
 
 test('exec fails when what a helper writes after the end of the command goes over 16 MiB', async t => {
