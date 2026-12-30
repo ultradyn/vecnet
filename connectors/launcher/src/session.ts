@@ -1083,7 +1083,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     return false;
   }
   /** Nothing can be stopped yet: the backend has not given the session, or the agent still lacks its launch prompt. */
-  const noTurnYet = () => !handle || promptOpen && !promptHere;
+  const noTurnYet = () => !handle || promptOpen;
   type Stop = { key: string; decision: ControlDecision };
   /** The interrupts that wait for a turn. The one for a requester that is gone has the key `stop` and no delivery. */
   function waitingStops(): Stop[] {
@@ -1091,7 +1091,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       const saved = store.get(key); let decision: ControlDecision;
       if (saved === undefined) return [];
       try { decision = JSON.parse(saved) as ControlDecision; } catch { return []; } // A damaged one must not keep the session from its messages.
-      return decision.waits && decision.state === 'claimed' && (key === 'stop' || !hasReceipt(ledger, key.slice('control:'.length))) ? [{ key, decision }] : [];
+      return decision.waits && (key === 'stop' || !hasReceipt(ledger, key.slice('control:'.length))) ? [{ key, decision }] : [];
     });
   }
   const stopsWait = () => { try { return waitingStops().length > 0; } catch { return true; } };
