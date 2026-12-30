@@ -196,7 +196,7 @@ One URL, two pull styles chosen by `Accept` [T06, SSE]:
 | `Accept` | Mode | Response |
 |---|---|---|
 | `text/event-stream` | SSE | Stream of frames: `id: <cursor>`, `event: <Event.type>`, `data: <Event JSON>` [SCH] |
-| `application/json` | Long-poll | `{events: [Event…], next_cursor}` [EX06]; returns at once when events exist, else holds up to `wait` seconds (research uses `wait=25`, kept under 30 s for proxies; `wait=0` is plain poll) [SSE]. A poll held when the hub begins a restart answers `{events: [], next_cursor: <the request's cursor>, hub_restarting: {retry_after_ms}}`; the field is absent otherwise (§21.3) |
+| `application/json` | Long-poll | `{events: [Event…], next_cursor}` [EX06]; returns at once when events exist, else holds up to `wait` seconds (research uses `wait=25`, kept under 30 s for proxies; `wait=0` is plain poll) [SSE]. Sent with `Cache-Control: no-store` (2026-12-30). A poll held when the hub begins a restart answers `{events: [], next_cursor: <the request's cursor>, hub_restarting: {retry_after_ms}}`; the field is absent otherwise (§21.3) |
 
 Two more query parameters shape a long-poll answer (2026-12-25). A value outside these is refused like a bad `wait`: 422 `invalid_value` with `details.field`. A stream takes neither and refuses both the same way (2026-12-26); before that it ignored them.
 

@@ -457,6 +457,35 @@ func TestLocalRepairBackgroundDoesNotQueue(t *testing.T) {
 		t.Fatal("background worker queued behind in-flight repair")
 	}
 }
+
+// The local hub has to know whether the repair after its update was done, so its pass waits
+// for the one that runs, and fails when that one does not end.
+func TestLocalRepairWaitsForTheHub(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, _, _ := localRegistryFixture(t)
+		if err := a.cmdLocalRepair([]string{"--wait"}); err == nil {
+			t.Errorf("--wait without --background: %v", err)
+		}
+		unlock, err := a.lockLocalState(t.Context(), "repair")
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if err := a.cmdLocalRepair([]string{"--background", "--wait"}); err == nil || time.Since(start) != time.Minute {
+			t.Errorf("behind a repair that does not end: %v after %s", err, time.Since(start))
+		}
+		if last, _ := a.lastLocalRepair(); last.State != "" {
+			t.Errorf("a report without a repair: %+v", last)
+		}
+		time.AfterFunc(30*time.Second, unlock)
+		if err := a.cmdLocalRepair([]string{"--background", "--wait"}); err != nil {
+			t.Errorf("behind a repair that ends: %v", err)
+		}
+		if last, _ := a.lastLocalRepair(); last.State != "ready" {
+			t.Errorf("not done after the wait: %+v", last)
+		}
+	})
+}
 func TestLocalRepairDoesNotAdvanceAppliedVersionOnRuntimeFailure(t *testing.T) {
 	a, root, _ := localRegistryFixture(t)
 	path := filepath.Join(root, "hooks.json")

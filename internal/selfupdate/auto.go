@@ -36,6 +36,9 @@ type AutoOptions struct {
 	SetFailed func(version, reason string)
 	Starting  func(version string) // told right before the hub restarts into version; may be nil
 	Every     time.Duration        // looks at the installed package; 0 means 10 minutes
+	// Between is called every 2 s while no update runs, also while Enabled is false. An
+	// update waits until it returns. It may be nil.
+	Between func(ctx context.Context)
 }
 
 // RunAuto keeps the hub on the current release until ctx ends or the hub
@@ -43,7 +46,7 @@ type AutoOptions struct {
 // newer release from npm. A version that failed is skipped until a newer one
 // appears, and going back from it is tried again until it works. A hub that rolls back
 // runs Detect again before each check while it has found no installation. While Enabled
-// is false it does nothing.
+// is false it does nothing but call Between.
 func (s *Service) RunAuto(ctx context.Context, o AutoOptions) {
 	if s == nil || !s.Checker.Enabled() {
 		return
@@ -62,6 +65,11 @@ func (s *Service) RunAuto(ctx context.Context, o AutoOptions) {
 			s.lastRename(ctx)
 			return
 		case <-t.C:
+		}
+		if o.Between != nil {
+			if o.Between(ctx); ctx.Err() != nil {
+				continue
+			}
 		}
 		if now := time.Now(); o.Enabled() && (!now.Before(look) || s.dueRetry(now) != nil) {
 			look = now.Add(every)

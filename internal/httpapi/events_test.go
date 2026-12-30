@@ -227,6 +227,9 @@ func TestLongPollReturnsImmediatelyAndThenWaits(t *testing.T) {
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		t.Fatalf("Content-Type = %q", ct)
 	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q; a cache could hand out an old page", cc)
+	}
 	var pr pollResp
 	if err := json.Unmarshal(body, &pr); err != nil {
 		t.Fatal(err)
@@ -446,6 +449,9 @@ func TestCursorMismatch400AndPurged409(t *testing.T) {
 	for _, accept := range []string{"application/json", "text/event-stream"} {
 		resp, body, _ = getEvents(t, env, bSec, "?after=e9.1", map[string]string{"Accept": accept})
 		eb := mustErr(t, resp, body, http.StatusConflict, "cursor_purged")
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("Cache-Control = %q", cc)
+		}
 		oldest, _ := eb.Error.Details["oldest_cursor"].(string)
 		c, err := eventlog.ParseCursor(oldest)
 		if err != nil || c.Epoch != env.Hub.Log.Epoch() {
@@ -457,6 +463,9 @@ func TestCursorMismatch400AndPurged409(t *testing.T) {
 	mustErr(t, resp, body, http.StatusUnprocessableEntity, "invalid_value")
 	resp, body, _ = getEvents(t, env, bSec, "?wait=soon", nil)
 	mustErr(t, resp, body, http.StatusUnprocessableEntity, "invalid_value")
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("a refused request: Cache-Control = %q", cc)
+	}
 }
 
 func TestPrincipalStreamAndNarrow(t *testing.T) {
@@ -1050,10 +1059,16 @@ func TestDisabledPeer204(t *testing.T) {
 		if resp.StatusCode != http.StatusNoContent || len(body) != 0 {
 			t.Fatalf("%s: disabled peer GET /v1/events = %d %q, want 204", accept, resp.StatusCode, body)
 		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: Cache-Control = %q; a cache could go on saying that the peer is disabled", accept, cc)
+		}
 	}
 	resp, body, _ := getEvents(t, env, pSec, "?peer="+c, nil)
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("principal ?peer=<disabled> = %d %s, want 204", resp.StatusCode, body)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("principal ?peer=<disabled>: Cache-Control = %q", cc)
 	}
 	// Other endpoints still treat the disabled peer's credential as 401.
 	resp, body = env.Do(bSec, "POST", "/v1/ack", map[string]string{"cursor": zeroCursor(env)})
