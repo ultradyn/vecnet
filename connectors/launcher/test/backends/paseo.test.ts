@@ -6,7 +6,7 @@ import { chmod, cp, mkdtemp, readFile, writeFile, mkdir, rm, access, realpath } 
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { getEventListeners } from 'node:events';
 import { nodeCommand, removeTree, symlink } from '../fixtures/platform.ts';
@@ -232,8 +232,11 @@ test('send is at most once: a recorded batch is not resent after a restart', asy
 });
 test('settle stops, waits for idle, records head sha and commits, reports dirty work, never passes --force, keeps the workspace', async t => {
   const h=await harness(t); h.state.waits=[{agentId:'a1',status:'idle'}]; const b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId);
-  await writeFile(join(ws,'file'),'commit'); await h.git('-C',ws,'add','file'); await h.git('-C',ws,'-c','commit.gpgsign=false','commit','-m','work'); const head=await h.git('-C',ws,'rev-parse','HEAD'); await writeFile(join(ws,'dirty'),'left');
-  const result=await s.settle('requested'); assert.equal(result.branch,'launch/job_test'); assert.equal(result.headSha,head); assert.deepEqual(result.commits,[head]); assert.equal(result.workspaceKept,true); assert.match(result.summary!,/uncommitted changes left in/); await access(ws);
+  // Two lines of work and their merge, without the base: the agent has put its branch on another history.
+  const commit=(ref:string,n:number,more='')=>`commit refs/heads/${ref}\nmark :${n}\ncommitter Test <test@example.invalid> ${n} +0000\ndata 1\nx\n${more}\n`, marks=join(h.root,'marks');
+  execFileSync('git',['-C',ws,'fast-import','--quiet','--force',`--export-marks=${marks}`],{input:commit('launch/job_test',1)+commit('side',2)+commit('launch/job_test',3,'from :1\nmerge :2\n')});
+  const made=new Map((await readFile(marks,'utf8')).trim().split('\n').map(line=>line.split(' ') as [string,string])), [first,second,head]=[':1',':2',':3'].map(mark=>made.get(mark)!); await writeFile(join(ws,'dirty'),'left');
+  const result=await s.settle('requested'); assert.equal(result.branch,'launch/job_test'); assert.equal(result.headSha,head); assert.deepEqual(result.commits,[head,second,first]); assert.equal(result.workspaceKept,true); assert.match(result.summary!,/uncommitted changes left in/); await access(ws);
   const cmds=(await h.entries()).map(x=>x.args[1]); assert.ok(cmds.indexOf('stop')<cmds.indexOf('wait')); assert.ok(cmds.indexOf('wait')<cmds.indexOf('settle')); assert.ok(!(await h.entries()).some(x=>x.args.includes('--force'))); assert.ok(h.calls.find(x=>x.argv.includes('settle'))!.timeoutMs>=300_000);
 });
 test('findByTag/listOwned read name and see only vl- names', async t => {
