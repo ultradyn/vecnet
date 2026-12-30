@@ -211,7 +211,9 @@ export interface PluginContext {
   host: string;
   log: Logger;                                 // redacting logger; bodies and secrets never logged (§12)
   store: KeyValue;                             // namespaced to the plugin, in the ledger
-  exec: (argv: string[], opts: { env?: Record<string, string>; cwd?: string; stdin?: string; timeoutMs: number; signal?: AbortSignal })
+  /** Code -1 when a signal ended the command, when it was cut off, or when it was not started because several of it hang although they
+   * were killed. One more is then tried every hungRetryMs, an hour if left out. */
+  exec: (argv: string[], opts: { env?: Record<string, string>; cwd?: string; stdin?: string; timeoutMs: number; signal?: AbortSignal; hungRetryMs?: number })
           => Promise<{ code: number; stdout: string; stderr: string }>;
   readSecretFile: (path: string) => Promise<string>;
   now: () => Date;

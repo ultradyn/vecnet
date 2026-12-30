@@ -17,6 +17,7 @@ import type { PluginContext } from '../src/backend.ts';
 import { ConfigError } from '../src/config.ts';
 import { openLedger } from '../src/ledger.ts';
 import { loadBackends, pluginContext } from '../src/plugins.ts';
+import { cleanupGit } from '../src/worktrees.ts';
 import { testConfig } from './daemon-harness.ts';
 
 function tmp(t: { after(fn: () => void): void }) {
@@ -120,9 +121,13 @@ test('pluginContext: exec scrubs VECNET_* and *_API_KEY from the child env; reda
 
 // One command that starts a helper outside its process group, which keeps the output open, as a Git filter can.
 function execLab(t: TestContext) {
-  const clock = fakeClock(0), ledger = openLedger(':memory:', clock), dir = tmp(t), pids = join(dir, 'pids');
+  const clock = fakeClock(0), ledger = openLedger(':memory:', clock), dir = tmp(t), pids = join(dir, 'pids'), timers = new Set<object>(), { timer } = clock;
+  clock.timer = (ms, fn) => {
+    const key = {}, running = timer(ms, () => { timers.delete(key); fn(); }); timers.add(key);
+    return { cancel() { timers.delete(key); running.cancel(); } };
+  };
   t.after(() => { clock.advance(1000); ledger.close(); }); // A test that failed half way leaves no command behind.
-  const ctx = pluginContext({ host: 'h', log: memoryLog(), ledger, id: 'fake', clock });
+  const log = memoryLog(), ctx = pluginContext({ host: 'h', log, ledger, id: 'fake', clock });
   const start = (then: string) => ctx.exec([process.execPath, '-e', `const { spawn } = require('node:child_process'), fs = require('node:fs');
     const helper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
     fs.writeSync(1, 'answer'); fs.writeFileSync(${JSON.stringify(pids + '.new')}, process.pid + ' ' + helper.pid); fs.renameSync(${JSON.stringify(pids + '.new')}, ${JSON.stringify(pids)}); ${then}`], { timeoutMs: 1000 });
@@ -132,7 +137,7 @@ function execLab(t: TestContext) {
     t.after(() => { try { process.kill(helper, 'SIGKILL'); } catch { /* has ended */ } });
     return command;
   };
-  return { clock, ctx, dir, pids, start, started };
+  return { clock, ctx, dir, log, pids, start, started, timers };
 }
 // These wait without letting the event loop run: for a file, and for a child that has ended and that Node has not seen yet.
 const until = (done: () => boolean) => { for (let i = 0; !done(); i++) { assert.ok(i < 3000, 'nothing happened'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); } };
@@ -237,8 +242,9 @@ test('exec refuses, and the launcher goes on, when no file descriptor is left fo
 
 // A child whose events the test sends itself. Its output stays open, as when a helper holds it.
 function childLab(t: TestContext) {
-  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null, signalCode: null });
-  let open = 2; for (const s of [child.stdout, child.stderr]) s.once('close', () => { if (!--open) child.emit('close', child.exitCode); });
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null, signalCode: null,
+    hangs: false, held: true, unref() { child.held = false; } });
+  let open = 2; for (const s of [child.stdout, child.stderr]) s.once('close', () => { if (!--open && !child.hangs) child.emit('close', child.exitCode); });
   const mocked = t.mock.method(childProcess, 'spawn', () => child); syncBuiltinESMExports();
   t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
   return { child, exit() { child.exitCode = 0; child.emit('exit', 0, null); } };
@@ -271,6 +277,7 @@ test('exec ends soon after its limit although a helper writes on in every turn o
   exit(); f.clock.advance(1000);
   for (let i = 0; i < 60 && !child.stdout.destroyed; i++) { child.stdout.write('more'); await turn(); }
   assert.ok(child.stdout.destroyed, 'it waits for the helper'); await running; assert.equal(code, -1);
+  assert.equal(f.timers.size, 0, 'a timer keeps the launcher alive');
 });
 
 // The answer comes from a program behind the command, as with a wrapper that starts one and ends.
@@ -286,6 +293,143 @@ for (const what of ['limit', 'abort', 'end of the worker']) test(`exec gives a g
   if (what === 'end of the worker') { child.stdout.end(); child.stderr.end(); child.stdout.resume(); child.stderr.resume(); }
   const { code, stdout } = await running;
   if (what === 'end of the worker') assert.deepEqual([code, stdout], [0, lines.join('')]); else assert.equal(code, -1);
+});
+
+// On Windows taskkill has 30 s, and until then the command can still be at work.
+const KILLED_WAIT = process.platform === 'win32' ? 35_000 : 5_000;
+const someTurns = async () => { for (let i = 0; i < 40; i++) await turn(); };
+
+// SIGKILL does not end a process that hangs in the kernel, such as a Git on a dead network drive, and 'close' waits for its end.
+for (const what of ['limit', 'abort', 'too much output']) test(`exec gives up on a command that does not end when it is killed: ${what}`, async t => {
+  const f = execLab(t), { child } = childLab(t), stop = new AbortController(); child.hangs = true;
+  let answer: Awaited<ReturnType<typeof f.start>> | undefined;
+  const running = f.ctx.exec(['command'], { timeoutMs: 1000, signal: stop.signal }).then(result => { answer = result; });
+  child.stdout.write('begun'); await turn();
+  if (what === 'limit') f.clock.advance(1000); else if (what === 'abort') stop.abort(); else child.stderr.write(Buffer.alloc(16 * 1024 * 1024));
+  await someTurns(); assert.ok(child.stdout.destroyed);
+  f.clock.advance(KILLED_WAIT - 1); await someTurns(); assert.equal(answer, undefined, 'it did not wait for the end');
+  f.clock.advance(1); await someTurns(); assert.deepEqual(answer, { code: -1, stdout: 'begun', stderr: '' });
+  assert.deepEqual([child.held, child.stdin.destroyed, f.timers.size], [false, true, 0], 'something keeps the launcher alive'); await running;
+  child.emit('exit', null, 'SIGKILL'); child.emit('close', null); await someTurns(); // It ends after all.
+});
+
+test('exec keeps the good code of a command that has ended and whose close never comes', async t => {
+  const f = execLab(t), { child, exit } = childLab(t); child.hangs = true;
+  const running = f.ctx.exec(['command'], { timeoutMs: 1000 });
+  child.stdout.write('all of it'); exit(); await someTurns();
+  f.clock.advance(1000); await someTurns(); f.clock.advance(KILLED_WAIT);
+  assert.deepEqual(await running, { code: 0, stdout: 'all of it', stderr: '' });
+});
+
+// Commands that never close: each start has a child of its own.
+function hangingLab(t: TestContext) {
+  const f = execLab(t), children: ReturnType<typeof childLab>['child'][] = [];
+  const mocked = t.mock.method(childProcess, 'spawn', () => {
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null, signalCode: null, hangs: true, held: true, unref() {} });
+    children.push(child); return child;
+  });
+  syncBuiltinESMExports(); t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+  /** Runs one to its end and gives the number of commands that were started until now. "exit" is the code or the signal that ends it. */
+  const run = async (argv: string[], { cwd, exit, hungRetryMs }: { cwd?: string; exit?: number | 'SIGTERM'; hungRetryMs?: number } = {}) => {
+    const running = f.ctx.exec(argv, { timeoutMs: 1000, cwd, hungRetryMs });
+    if (exit !== undefined) {
+      const child: { exitCode: number | null; signalCode: string | null; emit: EventEmitter['emit'] } = children.at(-1)!;
+      if (typeof exit === 'number') child.exitCode = exit; else child.signalCode = exit;
+      child.emit('exit', child.exitCode, child.signalCode);
+    }
+    await someTurns(); f.clock.advance(1000); await someTurns(); f.clock.advance(KILLED_WAIT);
+    assert.deepEqual(await running, { code: typeof exit === 'number' ? exit : -1, stdout: '', stderr: '' }); return children.length;
+  };
+  return { ...f, children, run };
+}
+
+test('exec counts no command as hanging that has ended', async t => {
+  const f = hangingLab(t), started: number[] = [];
+  for (const exit of [0, 0, 0, 0, 'SIGTERM', 'SIGTERM', 'SIGTERM', 'SIGTERM'] as const) started.push(await f.run(['command'], { exit }));
+  assert.deepEqual(started, [1, 2, 3, 4, 5, 6, 7, 8]); assert.doesNotMatch(f.log.text(), /hangs/);
+});
+
+// The old ones can hang for ever although the command works again, as when the drive was replaced.
+test('exec tries a command of which three hang once an hour, and starts it as usual when it ends again', async t => {
+  const f = hangingLab(t), { run } = f, hour = 3_600_000, one = 1000 + KILLED_WAIT;
+  for (let i = 1; i <= 3; i++) assert.equal(await run(['git']), i);
+  f.clock.advance(hour - 4 * one); assert.equal(await run(['git']), 3, 'before the hour was over');
+  f.clock.advance(4 * one); assert.equal(await run(['git']), 4, 'after an hour');
+  assert.equal(await run(['git']), 4, 'only one more');
+  f.clock.advance(hour); assert.equal(await run(['git'], { exit: 0 }), 5);
+  assert.deepEqual([await run(['git'], { exit: 0 }), await run(['git'], { exit: 0 })], [6, 7], 'it works again');
+  // The ends of the old ones do not count for those that hang now.
+  assert.deepEqual([await run(['git']), await run(['git']), await run(['git'])], [8, 9, 10]);
+  for (const child of f.children.slice(0, 4)) child.emit('exit', null, 'SIGKILL');
+  assert.equal(await run(['git']), 10);
+});
+
+test('exec does not forget those that hang because another one ended', async t => {
+  const f = hangingLab(t), { run } = f;
+  for (let i = 0; i < 2; i++) { await run(['git']); await run(['git'], { exit: 0 }); }
+  assert.deepEqual([await run(['git']), await run(['git'])], [5, 5]);
+});
+
+test('exec counts the hour from the last one that hangs, and of several calls at its end starts one', async t => {
+  const f = hangingLab(t), { run } = f, hour = 3_600_000;
+  await run(['git']); await run(['git']); f.clock.advance(2 * hour); await run(['git']);
+  assert.equal(await run(['git']), 3, 'the hour was counted from the first one');
+  f.clock.advance(hour); const calls = [1, 2, 3].map(() => f.ctx.exec(['git'], { timeoutMs: 1000 }));
+  await someTurns(); assert.equal(f.children.length, 4); f.clock.advance(1000); await someTurns(); f.clock.advance(KILLED_WAIT);
+  assert.deepEqual((await Promise.all(calls)).map(answer => answer.code), [-1, -1, -1]);
+});
+
+test('exec starts a command as usual again when its hourly try ends only by the kill', async t => {
+  const f = hangingLab(t), { run } = f; for (let i = 0; i < 3; i++) await run(['git']);
+  f.clock.advance(3_600_000); const slow = f.ctx.exec(['git'], { timeoutMs: 1000 });
+  await someTurns(); f.clock.advance(1000); await someTurns(); f.children[3]!.emit('exit', null, 'SIGKILL'); f.clock.advance(KILLED_WAIT);
+  assert.equal((await slow).code, -1); assert.deepEqual([await run(['git']), await run(['git'])], [5, 6]);
+});
+
+for (const [who, ends] of [['the hourly one', 3], ['an old one', 0]] as const) test(`an hourly try that hangs counts as the others do: ${who} ends first`, async t => {
+  const f = hangingLab(t), { run } = f; for (let i = 0; i < 3; i++) await run(['git']);
+  f.clock.advance(3_600_000); assert.equal(await run(['git']), 4);
+  f.children[ends]!.emit('exit', null, 'SIGKILL'); assert.equal(await run(['git']), 4, 'three still hang');
+  f.children[1]!.emit('exit', null, 'SIGKILL'); assert.equal(await run(['git']), 5);
+});
+
+test('an hourly try that ends late does not clear the count of those that began to hang meanwhile', async t => {
+  const f = hangingLab(t), { run } = f; for (let i = 0; i < 3; i++) await run(['git']);
+  f.clock.advance(3_600_000); const slow = f.ctx.exec(['git'], { timeoutMs: 600_000 }), late = f.children[3]!;
+  for (const child of f.children.slice(0, 3)) child.emit('exit', null, 'SIGKILL');
+  assert.deepEqual([await run(['git']), await run(['git']), await run(['git'])], [5, 6, 7]);
+  late.exitCode = 0; late.emit('exit', 0, null); late.emit('close', 0); assert.equal((await slow).code, 0);
+  assert.equal(await run(['git']), 7);
+});
+
+// The cleanup asks a little more than an hour behind its last end, so an hourly try would let each of its commands through.
+test('a cleanup behind a drive that does not answer tries its Git only once a day', async t => {
+  const f = hangingLab(t), git = cleanupGit(f.ctx, '/worktree'), started: number[] = [];
+  for (let hour = 0; hour < 48; hour++) {
+    const look = assert.rejects(git(['status'], 1000), /workspace git operation failed/);
+    await someTurns(); f.clock.advance(1000); await someTurns(); f.clock.advance(KILLED_WAIT); await look;
+    started.push(f.children.length); f.clock.advance(3_600_000);
+  }
+  assert.deepEqual([started[2], started[25], started[47]], [3, 3, 4]);
+});
+
+test('exec tries a hanging command again also when the clock was set back', async t => {
+  const f = hangingLab(t), { now } = f.clock; for (let i = 0; i < 3; i++) await f.run(['git']);
+  f.clock.now = () => now() - 30 * 24 * 3_600_000;
+  assert.equal(await f.run(['git']), 4);
+});
+
+test('exec does not start a command again while three of it hang', async t => {
+  const f = hangingLab(t), { children, run } = f;
+  const same = ['/usr/bin/git', 'a secret prompt'];
+  assert.deepEqual([await run(same), await run(same)], [1, 2]); assert.doesNotMatch(f.log.text(), /hangs/);
+  assert.equal(await run(same), 3); assert.match(f.log.text(), /hangs.*"git"/s); assert.doesNotMatch(f.log.text(), /secret/);
+  assert.deepEqual([await run(same), await run(same)], [3, 3], 'a fourth one was started');
+  assert.deepEqual([await run(['/usr/bin/git', 'other']), await run(same, { cwd: '/' })], [4, 5], 'another command was not started');
+  children[0]!.emit('exit', null, 'SIGKILL');
+  assert.deepEqual([await run(same), await run(same)], [6, 6], 'one has ended, so one more can start');
+  for (const child of children) child.emit('exit', null, 'SIGKILL');
+  assert.deepEqual([await run(same), await run(same), await run(same), await run(same)], [7, 8, 9, 9]);
 });
 
 test('exec fails when what a helper writes after the end of the command goes over 16 MiB', async t => {
