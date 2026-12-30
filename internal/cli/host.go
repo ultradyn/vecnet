@@ -74,7 +74,7 @@ func (a *app) hostInvite(o opts) error {
 	lost := func(err error) error {
 		again, missing := a.nextCommand("host invite", "", "", o, "ttl")
 		return a.lostOutput("a host invite was issued", err,
-			"its command"+lostSecret+"; "+again+" makes another one"+usableSecret(inv.ExpiresAt)+missing)
+			"its token"+lostSecret+"; "+again+" makes another one"+usableSecret(inv.ExpiresAt)+missing)
 	}
 	if a.json {
 		return lost(a.emitJSON(raw))

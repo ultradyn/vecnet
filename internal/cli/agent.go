@@ -305,8 +305,13 @@ func commandWord(value, name string) (word, missing string) {
 	return name, putInQuotes(value, name)
 }
 
+// putInQuotes says what belongs in the place of name in a command.
 func putInQuotes(value, name string) string {
-	return "; for " + name + " put " + displayText(value) + " in the quotes of your shell"
+	shown := displayText(value)
+	if shown != value {
+		return "; for " + name + " put the original, which has characters that are not shown here: " + shown
+	}
+	return "; for " + name + " put " + shown + " in the quotes of your shell"
 }
 
 // shownWord is shellQuote for a word that a terminal shows as it is. What a terminal
@@ -324,11 +329,10 @@ func pathWord(value, name string) (word, note string) {
 	if shellOS != "windows" && hookShellSafe.MatchString(value) {
 		return value, ""
 	}
-	word, missing := commandWord(value, name)
-	if missing != "" {
-		note = " (" + strings.TrimPrefix(missing, "; ") + ")"
+	if word, ok := shownWord(value); ok {
+		return word, ""
 	}
-	return word, note
+	return name, " (" + strings.TrimPrefix(putInQuotes(value, name), "; ") + ")"
 }
 
 // noteAgentReplay says how to replace the one-time output, which a replay
@@ -725,7 +729,7 @@ func (a *app) agentAddWriteErr(res onboarding.SubmitResult, lostInvite, lostLink
 	switch {
 	case lostInvite:
 		command, missing = a.nextCommand("peer invite", peer, "PEER", opts{})
-		extra += "; the one-time invitation" + lostSecret + "; " + command + " issues a new one" + endedSecret
+		extra += "; its one-time token" + lostSecret + "; " + command + " issues a new one" + endedSecret
 	case lostLink:
 		command, missing = a.nextCommand("peer link", peer, "PEER", opts{})
 		extra += "; the link code" + lostSecret + "; " + command + " issues a new one" + usableSecret(expires)

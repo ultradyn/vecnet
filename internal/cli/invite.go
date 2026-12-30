@@ -251,13 +251,13 @@ func (a *app) peerInvite(o opts) error {
 	}
 	lost := func(err error) error {
 		peer := hubID(ids.Peer, out.PeerID)
-		done, what := "the peer was invited"+inParens(peer, hubID(ids.Prn, out.PrincipalID)), "the invitation"
+		done := "the peer was invited" + inParens(peer, hubID(ids.Prn, out.PrincipalID))
 		if len(o.pos) == 2 {
 			peer = o.pos[1]
-			done, what = "a new invitation was issued for "+peer+", and any earlier one has ended", "it"
+			done = "a new invitation was issued for " + peer + ", and any earlier one has ended"
 		}
 		command, missing := a.nextCommand("peer invite", peer, "PEER", o, "ttl", "profile")
-		return a.lostOutput(done, err, what+lostSecret+"; "+command+" issues a new one for the same peer"+endedSecret+missing)
+		return a.lostOutput(done, err, "its token"+lostSecret+"; "+command+" issues a new one for the same peer"+endedSecret+missing)
 	}
 	if a.json {
 		return lost(a.emitValue(map[string]any{"peer_id": out.PeerID, "principal_id": out.PrincipalID, "name": out.Name, "name_open": out.NameOpen,
@@ -405,7 +405,7 @@ func (a *app) inviteState(verb, peer string) error {
 			return err
 		}
 		if !revoked && st.State == "claimed" {
-			fmt.Fprintf(a.stderr, "it has enrolled: stop it with `vecnet peer disable %s` or replace its secret with `vecnet peer rotate %s`\n", st.PeerID, st.PeerID)
+			fmt.Fprintf(a.stderr, "it has enrolled: stop it with `vecnet peer disable %s` or replace its secret with `vecnet peer rotate %s`\n", displayText(peer), displayText(peer))
 		}
 		return nil
 	}

@@ -258,7 +258,7 @@ func TestUnwrittenOutputExitsOneAndExplainsWorkDone(t *testing.T) {
 					t.Fatalf("agent add (session) exit = %d, want 1 (refused=%q stderr=%q)", code, refused, errs)
 				}
 				wantAll(t, "stderr", errs, reqSession, "no space left on device", "do not add it again", "agent status",
-					"; the one-time invitation is lost unless the output holds all of it; ", " issues a new one, and one in the output then no longer works")
+					"; its one-time token is lost unless the output holds all of it; ", " issues a new one, and one in the output then no longer works")
 				if enrolTokRE.MatchString(errs) {
 					t.Errorf("stderr leaked enrol token: %q", errs)
 				}
@@ -789,14 +789,14 @@ func TestUnwrittenSecretNamesTheNextStep(t *testing.T) {
 		{name: "peer invite", secret: true, next: enrolTokRE,
 			args: func(fixture) []string { return []string{"peer", "invite", "--name", "scout"} },
 			want: func(_ fixture, out string) string {
-				return "the peer was invited (<ids>)" + cause + "the invitation" + lost + "; `vecnet --net 'p' peer invite '<peer>'` issues a new one for the same peer" + ended
+				return "the peer was invited (<ids>)" + cause + "its token" + lost + "; `vecnet --net 'p' peer invite '<peer>'` issues a new one for the same peer" + ended
 			}},
 		{name: "peer invite again", secret: true, next: enrolTokRE,
 			args: func(f fixture) []string {
 				return []string{"peer", "invite", f.peer, "--ttl", "1h", "--profile", "other"}
 			},
 			want: func(f fixture, _ string) string {
-				return "a new invitation was issued for " + f.peer + ", and any earlier one has ended" + cause + "it" + lost + "; `vecnet --net 'p' peer invite '" + f.peer + "' --ttl '1h' --profile 'other'` issues a new one for the same peer" + ended
+				return "a new invitation was issued for " + f.peer + ", and any earlier one has ended" + cause + "its token" + lost + "; `vecnet --net 'p' peer invite '" + f.peer + "' --ttl '1h' --profile 'other'` issues a new one for the same peer" + ended
 			}},
 		{name: "route add", secret: true,
 			args: func(f fixture) []string {
@@ -834,7 +834,7 @@ func TestUnwrittenSecretNamesTheNextStep(t *testing.T) {
 		{name: "host invite", secret: true, next: regexp.MustCompile(`vn_hostinvite_`),
 			args: func(fixture) []string { return []string{"host", "invite", "--ttl", "1h"} },
 			want: func(f fixture, _ string) string {
-				return "a host invite was issued" + cause + "its command" + lost + "; `vecnet --net 'p' host invite --ttl '1h'` makes another one" + usable + envelope.FormatTime(f.env.Now.Now().Add(time.Hour))
+				return "a host invite was issued" + cause + "its token" + lost + "; `vecnet --net 'p' host invite --ttl '1h'` makes another one" + usable + envelope.FormatTime(f.env.Now.Now().Add(time.Hour))
 			}},
 	} {
 		for _, form := range []string{"text", "--json"} {
@@ -1190,7 +1190,7 @@ func TestUnwrittenMessagesAreOneSafeLine(t *testing.T) {
 		want string
 	}{
 		{[]string{"peer", "rename", okPeer, odd}, "renamed " + okPeer + " to " + shown + ", but the output could not be written: no space left on device"},
-		{[]string{"peer", "rotate", "x\u202ey"}, "`vecnet --net 'p' peer rotate PEER` makes another one; for PEER put x y in the quotes of your shell"},
+		{[]string{"peer", "rotate", "x\u202ey"}, "`vecnet --net 'p' peer rotate PEER` makes another one; for PEER put the original, which has characters that are not shown here: x y"},
 	} {
 		var disk fullDisk
 		var errb bytes.Buffer
@@ -1289,6 +1289,10 @@ func TestUnwrittenSecretCanBeInTheOutput(t *testing.T) {
 						t.Fatalf("exit %d, want 1; stderr %q", code, errs)
 					}
 					wantAll(t, "stderr", errs, " is lost unless the output holds all of it")
+					// The text around a token is longer than the token: a piece of it can be enough.
+					if strings.Contains(tc.name, "invite") || tc.name == "agent add session" {
+						wantAll(t, "stderr", errs, " token is lost unless")
+					}
 					if strings.Contains(errs, "not written") || (tc.ended != "") != strings.Contains(errs, "no longer works") && tc.name != "route add" {
 						t.Errorf("stderr = %q", errs)
 					}
@@ -1312,5 +1316,20 @@ func TestUnwrittenSecretCanBeInTheOutput(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// The note for a peer that has enrolled goes to stderr too, and names the peer that the
+// person typed.
+func TestInviteRevokeNoteNamesTheTypedPeer(t *testing.T) {
+	const secret = "vn_peer_Zq8Wv3Lk7Xc5Rt9Yb2Nm4Hd6"
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"peer_id":"`+secret+`","state":"claimed","revoked":false}`)
+	}))
+	defer hub.Close()
+	op := profileUser(t, hub.URL, "vn_operator_stub")
+	want := "it has enrolled: stop it with `vecnet peer disable " + okPeer + "` or replace its secret with `vecnet peer rotate " + okPeer + "`\n"
+	if code, _, errs := op.run("invite", "revoke", okPeer); code != 0 || errs != want {
+		t.Errorf("exit %d, stderr %q, want 0 and %q", code, errs, want)
 	}
 }

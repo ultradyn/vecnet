@@ -221,6 +221,20 @@ func TestCommandsAboutHooksAndCodexAreForTheShellsOfTheSystem(t *testing.T) {
 	}
 }
 
+// A path can hold characters that a terminal hides or obeys. The command does not
+// hold them, and the note does not pretend to show the path as it is.
+func TestCommandsAboutHooksHideNothing(t *testing.T) {
+	for _, goos := range []string{"linux", "windows"} {
+		setShellOS(t, goos)
+		for _, path := range []string{"/a/b\u202ec", "/a/b\u200bc", "/a/b\u009bc", "/a/b\nc"} {
+			word, note := pathWord(path, "FILE")
+			if want := " (for FILE put the original, which has characters that are not shown here: /a/b c)"; word != "FILE" || note != want {
+				t.Errorf("%s: %q: %q %q, want FILE and %q", goos, path, word, note, want)
+			}
+		}
+	}
+}
+
 func TestCodexInboxCommandIsForTheShellsOfTheSystem(t *testing.T) {
 	for _, tc := range []struct{ goos, profile, want string }{
 		{"linux", "p", "`vecnet --net p inbox`"},
