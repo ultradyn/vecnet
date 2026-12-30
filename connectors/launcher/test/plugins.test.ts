@@ -369,6 +369,15 @@ test('exec does not forget those that hang because another one ended', async t =
   assert.deepEqual([await run(['git']), await run(['git'])], [5, 5]);
 });
 
+test('exec counts the hour from the last one that hangs, and of several calls at its end starts one', async t => {
+  const f = hangingLab(t), { run } = f, hour = 3_600_000;
+  await run(['git']); await run(['git']); f.clock.advance(2 * hour); await run(['git']);
+  assert.equal(await run(['git']), 3, 'the hour was counted from the first one');
+  f.clock.advance(hour); const calls = [1, 2, 3].map(() => f.ctx.exec(['git'], { timeoutMs: 1000 }));
+  await someTurns(); assert.equal(f.children.length, 4); f.clock.advance(1000); await someTurns(); f.clock.advance(KILLED_WAIT);
+  assert.deepEqual((await Promise.all(calls)).map(answer => answer.code), [-1, -1, -1]);
+});
+
 test('exec tries a hanging command again also when the clock was set back', async t => {
   const f = hangingLab(t), { now } = f.clock; for (let i = 0; i < 3; i++) await f.run(['git']);
   f.clock.now = () => now() - 30 * 24 * 3_600_000;
