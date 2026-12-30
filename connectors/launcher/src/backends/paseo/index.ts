@@ -186,8 +186,8 @@ class PaseoBackend implements Backend {
       if (!agents) return { removed: false, reason: 'unreachable' };
       if (agents.some(a => live(a) && (ids.includes(a.id) || owns(a.name, tag)))) return { removed: false, reason: 'session_not_settled' };
       const git = cleanupGit(this.ctx, ws);
-      await git(['show-ref', '--verify', `refs/heads/${branch}`]);
       if (await git(['branch', '--show-current']) !== branch) return { removed: false, reason: 'branch_mismatch' };
+      await git(['show-ref', '--verify', `refs/heads/${branch}`]);
       // By their records: "git worktree list" looks into every worktree, and never ends when one lies on a mount that hangs.
       const own = basename(await realpath(resolve(ws, await git(['rev-parse', '--git-dir'])))), names = await readdir(resolve(ws, await git(['rev-parse', '--git-common-dir']), 'worktrees'));
       for (const other of ['main-worktree', ...names.filter(name => name !== own).map(name => `worktrees/${name}`)]) {

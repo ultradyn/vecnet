@@ -362,12 +362,14 @@ test('a removal gets ten minutes, and one that fails is reported with its path',
   await h.git('worktree','unlock',ws); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:true});
 });
 
-test('cleanup tells a workspace that could not be checked from one that is gone or on no branch', async t => {
+test('cleanup tells a workspace that could not be checked from one that is gone, on no branch or on a renamed one', async t => {
   const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=join(h.ws,h.spec.jobId), exec=h.ctx.exec; await h.ended();
   h.ctx.exec=async(argv,opts)=>argv.includes('status')?{code:128,stdout:'',stderr:'fatal'}:exec(argv,opts);
   assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'workspace_unverifiable'});
   const root=h.config.workspace_root; h.config.workspace_root=join(h.root,'gone'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'workspace_unverifiable'}); h.config.workspace_root=root; h.ctx.exec=exec;
   await h.git('-C',ws,'switch','--detach'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'branch_mismatch'});
+  await h.git('-C',ws,'switch','launch/job_test'); await h.git('-C',ws,'branch','-m','better-name'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'branch_mismatch'});
+  await h.git('-C',ws,'symbolic-ref','HEAD','refs/heads/launch/job_test'); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'workspace_unverifiable'},'its branch is gone');
   await h.git('worktree','remove','--force',ws); assert.deepEqual(await b.cleanupWorkspace!(s.ref),{removed:false,reason:'missing_workspace_metadata'});
 });
 
@@ -763,7 +765,7 @@ test('cleanup through a configured root alias still refuses distinct roots, junc
   await writeFile(join(workspace,'dirty'),'owned dirty work');
   assert.deepEqual(await clean(s.ref),{removed:false,reason:'dirty_workspace'});
   assert.equal(await readFile(join(workspace,'dirty'),'utf8'),'owned dirty work'); await rm(join(workspace,'dirty'));
-  assert.deepEqual(await clean({...s.ref,extra:{...s.ref.extra,branch:'launch/missing'}}),{removed:false,reason:'workspace_unverifiable'});
+  assert.deepEqual(await clean({...s.ref,extra:{...s.ref.extra,branch:'launch/missing'}}),{removed:false,reason:'branch_mismatch'});
   const elsewhere=join(h.root,'elsewhere'); await h.git('worktree','add','--force',elsewhere,'launch/job_test');
   assert.deepEqual(await clean(s.ref),{removed:false,reason:'branch_checked_out_elsewhere'});
   await access(workspace); await access(elsewhere);
