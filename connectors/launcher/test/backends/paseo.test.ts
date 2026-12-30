@@ -1376,3 +1376,96 @@ for (const how of ['settle','idle clock','cancel'] as const) for (const restart 
     assertFirstTurnKept(await endBehindFirstTurn(h,'paseo',{make:()=>plugin.create(p.config,p.ctx),input:{backend:'paseo',preset:'sol',permission_mode:'full-access'},turnEnds,how,restart,quiet:p.quiet}),how,'first result');
   });
 }
+
+const gitdir=(repo:string)=>`gitdir: ${join(repo,'.git').replaceAll('\\','/')}\n`;
+// One worktree goes through all of it, because a process that starts Git takes about 0.1 s on Windows.
+test('a session is settled and cancelled also when Git no longer finds its branch or its workspace, and the result says where the work is', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=s.ref.extra!.workspace as string, branch='launch/job_test', dotGit=join(ws,'.git'), link=await readFile(dotGit,'utf8');
+  const git=(...args:string[])=>h.git('-C',ws,...args), both=['requested','cancel'] as const, one=['requested'] as const;
+  const point=async(text:string)=>{ await rm(dotGit,{force:true}); await writeFile(dotGit,text); }; // Git hides this file on Windows, and Node cannot overwrite a hidden one.
+  await writeFile(join(ws,'file'),'work'); await git('-c','commit.gpgsign=false','commit','-am','work'); const head=await git('rev-parse','HEAD'), work={headSha:head,commits:[head],workspaceKept:true};
+  const last=`the branch ${branch} no longer exists; its workspace was last at commit ${head}, `, unread=`Git cannot check the workspace ${ws} for uncommitted changes`, gone=`the workspace ${ws} no longer exists`;
+  const steps:Array<[string,typeof both|typeof one,()=>Promise<unknown>,Record<string,unknown>]>=[
+    ['nothing is missing',one,async()=>{},{branch,...work}],
+    ['the .git of the workspace is damaged',both,()=>point('junk'),{branch,...work,summary:unread}],
+    ['the branch is renamed',both,async()=>{ await point(link); await git('branch','-m','better-name'); await writeFile(join(ws,'new'),'uncommitted'); },
+      {branch:'better-name',...work,summary:`${last}on branch better-name; uncommitted changes left in ${ws}`}],
+    // The workspaces lie in a checkout of the project, which answers for a workspace without a .git.
+    ['the .git of the workspace is gone too',both,async()=>{ await writeFile(join(h.ws,'.git'),gitdir(h.repo)); await rm(dotGit); },
+      {branch:'better-name',...work,summary:`${last}on branch better-name; ${unread}`}],
+    ['the .git of the workspace names another repository',one,async()=>point(gitdir((await made!).repo)),{branch:'better-name',...work,summary:`${last}on branch better-name; ${unread}`}],
+    ['the new name could do harm in a shell',one,async()=>{ await rm(join(h.ws,'.git')); await point(link); await rm(join(ws,'new')); await git('branch','-m',"x;$(id)'"); },
+      {...work,summary:`${last}on a branch with a long or unusual name, which is not given here`}],
+    ['the branch is deleted and HEAD detached, and a tag and a file have the name of the branch',both,async()=>{
+      await git('switch','--detach'); await git('branch','-D',"x;$(id)'"); await git('tag',branch); await mkdir(join(ws,'launch')); await writeFile(join(ws,branch),'');
+    },{...work,summary:`${last}on no branch; uncommitted changes left in ${ws}`}],
+    ['the workspace is gone too',both,()=>removeTree(ws),{...work,workspaceKept:false,summary:`${last}on no branch; ${gone}`}],
+    ['Git has forgotten the workspace',one,()=>h.git('worktree','prune'),{workspaceKept:false,summary:`the branch ${branch} no longer exists, and Git does not know the last commit of its workspace; ${gone}`}],
+    ['only the workspace is gone',one,()=>h.git('branch',branch,head),{branch,...work,workspaceKept:false,summary:gone}],
+    ['the repository of the project is gone too',one,()=>removeTree(h.repo),{workspaceKept:false,summary:`Git cannot read the repository of the project, so the last commit is not known; ${gone}`}],
+  ];
+  for (const [what,modes,change,expected] of steps) {
+    await change();
+    for (const mode of modes) await t.test(`${what}: ${mode}`,async()=>{
+      await h.change(now=>{ Object.assign(now.agents[0],{archived:false,status:'error'}); });
+      assert.deepEqual(JSON.parse(JSON.stringify(await s.settle(mode))),expected);
+      assert.equal((await h.agents())[0].archived,true); assert.equal(s.state().kind,'ended');
+    });
+  }
+  assert.ok(!(await h.entries()).some(x=>x.args.includes('--force')));
+});
+
+test('a settle leaves out what Git answers with an error, and does not end the session while Git gives no answer', async t => {
+  const h=await harness(t), b=await h.create(), s=await b.launch(h.spec,h.hooks), ws=s.ref.extra!.workspace, exec=h.ctx.exec; await h.change(now=>{ now.agents[0].status='error'; });
+  const fails=(command:string,answer:()=>{code:number})=>{ h.ctx.exec=async(argv,opts)=>argv[0]==='git' && argv.includes(command)?{stdout:'',stderr:'',...answer()}:exec(argv,opts); };
+  for (const command of ['rev-parse','status','log']) for (const answer of [()=>({code:-1}),()=>{ throw Error('exec failed'); }]) {
+    fails(command,answer); await assert.rejects(s.settle('requested'),/^Error: paseo_git_unreachable$/); assert.equal((await h.agents())[0].archived,false);
+  }
+  fails('status',()=>{ throw new CommandRefusedError('too_long','refused'); }); await assert.rejects(s.settle('requested'),CommandRefusedError); assert.equal((await h.agents())[0].archived,false);
+  const known={branch:'launch/job_test',headSha:h.base,workspaceKept:true};
+  for (const [command,expected] of [['status',{...known,commits:[],summary:`Git cannot check the workspace ${ws} for uncommitted changes`}],['log',{...known,summary:`Git cannot list the commits up to ${h.base}`}]] as const) {
+    fails(command,()=>({code:128})); await h.change(now=>{ now.agents[0].archived=false; });
+    assert.deepEqual(JSON.parse(JSON.stringify(await s.settle('requested'))),expected); assert.equal((await h.agents())[0].archived,true);
+  }
+  for (const [name,given] of [['a'.repeat(200),true],['a'.repeat(201),false]] as const) {
+    // The branch of the job is gone, and Git answers everything else.
+    h.ctx.exec=async(argv,opts)=>argv[0]!=='git'?exec(argv,opts):argv.includes('refs/heads/launch/job_test')?{code:128,stdout:'',stderr:''}
+      :{code:0,stdout:argv.includes('symbolic-ref')?`refs/heads/${name}\n`:argv.includes('--show-prefix')?`\n${h.base}\n--\n`:argv.includes('--verify')?`${h.base}\n`:'',stderr:''};
+    await h.change(now=>{ now.agents[0].archived=false; });
+    const result=await s.settle('requested'); assert.equal(result.branch,given?name:undefined); assert.equal(result.summary!.includes(name),given); assert.equal(result.headSha,h.base);
+  }
+});
+
+test('Paseo: a job whose agent renamed or deleted its branch, or removed its workspace, ends at once with a settle and with a cancel, says where the work is, and pushes nothing', async t => {
+  const p=await harness(t), origin=join(p.root,'origin'); await p.save(); await p.git('init','--bare',origin); await p.git('remote','add','origin',origin);
+  const h=await daemonHarness(t,{cfg:{backends:[{id:'paseo',module:'unused',config:{}}],projects:{repo:{repo_root:p.repo,base_ref:'main'}},
+    policies:{default:{backends:['paseo'],permission_modes:['full-access'],projects:['repo'],max_sessions:3,max_open_sessions:5,launches_per_hour:30}}}});
+  p.ctx.now=()=>new Date(h.clock.now()); p.ctx.sleep=(ms,signal)=>h.clock.sleep(ms,signal);
+  await h.restart({backends:new Map([['paseo',await plugin.create(p.config,p.ctx)]])});
+  for (const [agent,how,change] of [['a1','settle',['branch','-m','better-1']],['a2','cancel',['branch','-m','better-2']],['a3','settle',['switch','--detach']],['a4','settle',['worktree','remove','--force']]] as const) {
+    await p.change(now=>{ now.launch={agent_id:agent,preset:'sol',mode:'full-access'}; });
+    const d=launchDelivery(h.clock.now(),{backend:'paseo',preset:'sol',permission_mode:'full-access',deliver:{push_branch:true}}), jobId=d.message.metadata['vecnet.job_id'] as string, thread=d.message.thread_id;
+    await h.push('delivery',d); await until(()=>h.statuses(jobId).some(s=>s.state==='running'),'the running job',20_000);
+    const ws=join(p.ws,jobId), git=(...args:string[])=>p.git('-C',ws,...args);
+    await writeFile(join(ws,'file'),agent); await git('-c','commit.gpgsign=false','commit','-am','work'); const head=await git('rev-parse','HEAD');
+    if(agent==='a4') await p.git(...change,ws); else await git(...change);
+    if(agent==='a3') await git('branch','-D',`launch/${jobId}`);
+    await p.change(now=>{ now.agents.find((a:{id:string})=>a.id===agent).status='idle'; now.reads=[['first result']]; });
+    const end=message(thread,REQUESTER,how);
+    if(how==='settle') end.message.metadata={'launch.control':'settle'}; else Object.assign(end.message,{kind:'job_status',job_status:{job_id:jobId,sequence:1,state:'cancelled'}});
+    await h.push('delivery',end);
+    const archived=async()=>(await p.agents()).find(a=>a.id===agent)!.archived;
+    // The clock stands still once the agent has ended: the launcher measures its git push with it.
+    for(const limit=Date.now()+20_000; !await archived() && Date.now()<limit;) { h.clock.advance(250); await p.quiet(5); }
+    assert.equal(await archived(),true,`${how}: the agent has ended`);
+    const over=()=>h.statuses(jobId).filter(s=>['succeeded','failed','cancelled'].includes(s.state)); await until(()=>over().length>0,'the end of the job',20_000);
+    const [{state,output}]=over(), out=output as Record<string,unknown>; assert.equal(out.head_sha,head);
+    if(how==='cancel') { assert.equal(state,'cancelled'); assert.equal(out.branch,change[2]); assert.equal(out.workspace_kept,true); continue; }
+    assert.deepEqual([state,out.ended,out.commits,out.pushed],['succeeded','settled',[head],false]);
+    if(agent==='a1') assert.equal(out.branch,'better-1');
+    if(agent==='a4') assert.equal(out.branch,`launch/${jobId}`);
+    const last=`the branch launch/${jobId} no longer exists; its workspace was last at commit ${head}, `;
+    assert.equal(out.summary,agent==='a1'?`${last}on branch better-1`:agent==='a3'?`${last}on no branch`:`the workspace ${await realpath(p.ws).then(root=>join(root,jobId))} no longer exists`);
+  }
+  assert.equal(await p.git('-C',origin,'for-each-ref'),'');
+});

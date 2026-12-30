@@ -1,8 +1,8 @@
-import { mkdtemp, mkdir, readdir, writeFile, rm, realpath } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve, relative, isAbsolute } from 'node:path';
 import { beforeLaunch, cleanupGit, CommandRefusedError, definePlugin, hasMount, LaunchAborted, LaunchNotStarted, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
-import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec } from '../../backend.ts';
+import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec, SettleResult } from '../../backend.ts';
 import { Bridge, fullAccessModes } from './bridge.ts';
 import type { PaseoConfig, Agent, Preset } from './bridge.ts';
 import { hash, parseCursor, finalBlock } from './transcript.ts';
@@ -374,14 +374,49 @@ class PaseoSession implements SessionHandle {
     }
     const extra = this.ref.extra ?? {};
     if (typeof extra.workspace !== 'string' || typeof extra.branch !== 'string' || typeof extra.base !== 'string') throw new Error('paseo_workspace_metadata_missing');
-    const git = (args: string[]) => this.backend.bridge.git(['-C', extra.workspace as string, ...args]);
-    const headSha = await git(['rev-parse', extra.branch]);
-    const dirty = await git(['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none']);
-    const commits = (await git(['log', '--format=%H', `${extra.base}..${extra.branch}`])).split('\n').filter(Boolean);
+    const work = await this.work(extra.workspace, extra.branch, extra.base);
     await this.backend.bridge.json(['settle', this.ref.id, '--keep-worktree']);
     this.current = { kind: 'ended', reason: 'settled', resumable: true };
-    return { branch: extra.branch, headSha, commits, workspaceKept: true,
-      summary: dirty ? this.backend.ctx.redact(`uncommitted changes left in ${extra.workspace}`) : undefined };
+    return work;
+  }
+  /**
+   * What Git tells about the work. The agent can have renamed or deleted its branch, or removed or damaged its workspace:
+   * what Git then answers with an error is left out, and the summary says so. It throws only when Git gives no answer.
+   */
+  private async work(workspace: string, branch: string, base: string): Promise<SettleResult> {
+    const ask = (dir: string, ...args: string[]) => this.backend.bridge.ask(['-C', dir, ...args]);
+    const notes: string[] = [];
+    let repo = workspace, name: string | undefined = branch, readable = true;
+    // The second name fails when only a tag has the first, and "--" when only a file has it.
+    let head = (await ask(repo, 'rev-parse', branch, `refs/heads/${branch}`, '--'))?.split(/\r?\n/)[0];
+    if (!head) {
+      // The project's repository keeps this record of the worktree also when the workspace is gone.
+      const record = `worktrees/${basename(workspace)}/HEAD`;
+      // A workspace without its .git can lie in another repository or in the project's own checkout, which then answers. At the top of a worktree the prefix is empty.
+      readable = /^\r?\n/.test(await ask(workspace, 'rev-parse', '--show-prefix', record, '--') ?? '');
+      if (!readable) {
+        if (typeof this.ref.extra?.repoRoot === 'string') repo = this.ref.extra.repoRoot;
+        head = await ask(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`);
+      }
+      if (!head) {
+        head = await ask(repo, 'rev-parse', '--verify', '--quiet', record);
+        const on = head && await ask(repo, 'symbolic-ref', '--quiet', record);
+        // The agent chose this name, and somebody can paste it into a shell.
+        name = on ? /^refs\/heads\/([A-Za-z0-9][A-Za-z0-9._/-]{0,199})$/.exec(on)?.[1] : undefined;
+        if (head) notes.push(`the branch ${branch} no longer exists; its workspace was last at commit ${head}, ${name ? `on branch ${name}` : on ? 'on a branch with a long or unusual name, which is not given here' : 'on no branch'}`);
+        else if (await ask(repo, 'rev-parse', '--git-dir')) notes.push(`the branch ${branch} no longer exists, and Git does not know the last commit of its workspace`);
+        else notes.push('Git cannot read the repository of the project, so the last commit is not known');
+      }
+    }
+    const dirty = readable ? await ask(workspace, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none') : undefined;
+    const commits = head ? await ask(repo, 'log', '--format=%H', `${base}..${head}`) : undefined;
+    if (head && commits === undefined) notes.push(`Git cannot list the commits up to ${head}`);
+    const workspaceKept = dirty !== undefined || await lstat(workspace).then(() => true, error => (error as NodeJS.ErrnoException).code !== 'ENOENT');
+    if (!workspaceKept) notes.push(`the workspace ${workspace} no longer exists`);
+    else if (dirty === undefined) notes.push(`Git cannot check the workspace ${workspace} for uncommitted changes`);
+    else if (dirty) notes.push(`uncommitted changes left in ${workspace}`);
+    return { branch: name, headSha: head, commits: commits?.split('\n').filter(Boolean), workspaceKept,
+      summary: notes.length ? this.backend.ctx.redact(notes.join('; ')) : undefined };
   }
 }
 

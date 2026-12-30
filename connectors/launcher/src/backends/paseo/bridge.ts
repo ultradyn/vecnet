@@ -47,14 +47,20 @@ export class Bridge {
     const result = await this.raw(['wait', id, '--timeout', String(seconds)], { timeoutMs: (seconds + 30) * 1000, signal });
     return parseWait(result.stdout, result.stderr, result.code);
   }
-  async git(args: string[], signal?: AbortSignal) {
+  /** What Git answers, or undefined when it ran and exited with an error. */
+  async ask(args: string[], signal?: AbortSignal): Promise<string | undefined> {
     let result;
     try { result = await this.ctx.exec(['git', ...args], { timeoutMs: 90_000, signal }); }
     catch (error) {
       if (error instanceof CommandRefusedError) throw error;
       throw new Error('paseo_git_unreachable');
     }
-    if (result.code !== 0) throw new Error('paseo_git_failed');
-    return result.stdout.replace(/\r?\n$/, ''); // A name can end with a space.
+    if (result.code < 0) throw new Error('paseo_git_unreachable'); // Killed, for example at the time limit.
+    return result.code === 0 ? result.stdout.replace(/\r?\n$/, '') : undefined; // A name can end with a space.
+  }
+  async git(args: string[], signal?: AbortSignal) {
+    const answer = await this.ask(args, signal);
+    if (answer === undefined) throw new Error('paseo_git_failed');
+    return answer;
   }
 }
