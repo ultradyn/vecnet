@@ -2,7 +2,7 @@ import { closeSync, constants, existsSync, openSync, readdirSync, writeSync } fr
 import test, { after } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, cp, mkdtemp, readFile, writeFile, mkdir, rm, access, realpath } from 'node:fs/promises';
+import { chmod, cp, mkdtemp, readFile, rename, writeFile, mkdir, rm, access, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1469,7 +1469,7 @@ async function answeredBy(t:TestContext) {
 }
 
 test('a settle leaves out what Git answers with an error, and does not end the session while Git gives no answer or the bridge refuses', async t => {
-  const {h,s,ws,exec,git,usual,settle,refused,instead}=await answeredBy(t), known={branch:BRANCH,headSha:h.base,workspaceKept:true};
+  const {h,s,ws,dir,exec,git,usual,settle,refused,instead}=await answeredBy(t), known={branch:BRANCH,headSha:h.base,workspaceKept:true};
   for (const command of ['rev-parse','status','rev-list']) for (const answer of [()=>({code:-1}),()=>{ throw Error('exec failed'); }]) { git({...usual,[command]:answer}); await refused(/^Error: paseo_git_unreachable$/); }
   git({...usual,status:()=>{ throw new CommandRefusedError('too_long','refused'); }}); await refused(CommandRefusedError);
   git(usual); const answered=h.ctx.exec; h.ctx.exec=async(argv,opts)=>argv.includes('settle')?{code:1,stdout:'{"ok":false}',stderr:''}:answered(argv,opts); await refused(/^Error: paseo_settle_failed$/);
@@ -1477,6 +1477,8 @@ test('a settle leaves out what Git answers with an error, and does not end the s
   git(usual); assert.deepEqual(await settle(),{...known,commits:[]});
   git({...usual,status:none}); assert.deepEqual(await settle(),{...known,commits:[],summary:`the workspace ${ws} was not checked for uncommitted changes`});
   git({...usual,'rev-list':none}); assert.deepEqual(await settle(),{...known,summary:`Git cannot list the commits up to ${h.base}`});
+  // With core.worktree Git takes another directory for the files of this worktree.
+  git({...usual,'rev-parse':text('false','',dir,h.base,`refs/heads/${BRANCH}`),'show-ref':text(h.base)}); assert.deepEqual(await settle(),{...known,commits:[],summary:`the workspace ${ws} was not checked for uncommitted changes`});
   for (const [on,given] of [['a'.repeat(200),true],['a'.repeat(201),false],['-x',false],['.x',false]] as const) {
     instead(`refs/heads/${on}`); const result=await settle(); assert.equal(result.branch,given?on:undefined); assert.equal(result.headSha,h.base); assert.equal(result.summary.includes(on),given);
   }
@@ -1507,6 +1509,8 @@ test('a settle neither waits for what the agent has put in the place of the note
   await writeFile(note,right.padEnd(65_537)); assert.equal(await head(),undefined,'more than 64 KiB');
   // The agent can name a mount that hangs in it, so the launcher looks up no path that stands there, also when it leads to the workspace.
   const link=join(h.root,'link'); await symlink(h.ws,link); await writeFile(note,`${join(link,'job_test','.git')}\n`); assert.equal(await head(),undefined,'a path through a link');
+  // The operator has moved the directory of all workspaces and left a link, and "git worktree repair" has noted the new place.
+  const moved=join(await realpath(h.root),'moved'); await rename(h.ws,moved); await symlink(moved,h.ws); await writeFile(note,`${join(moved,'job_test','.git')}\n`); assert.equal(await head(),h.base,'the real place');
   if (process.platform==='win32') return; // No user can make such files there.
   const other=join(h.root,'note'); await writeFile(other,right); await rm(note); await symlink(other,note); assert.equal(await head(),undefined,'a link');
   await rm(note); await symlink('/dev/zero',note); assert.equal(await head(),undefined,'a device');
