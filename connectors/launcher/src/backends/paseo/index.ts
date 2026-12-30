@@ -1,8 +1,9 @@
-import { mkdtemp, mkdir, readdir, writeFile, rm, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdtemp, mkdir, open, readdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve, relative, isAbsolute } from 'node:path';
+import { basename, dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { beforeLaunch, cleanupGit, CommandRefusedError, definePlugin, hasMount, LaunchAborted, LaunchNotStarted, localPlatform, removeWorktree, unsavedWork } from '../../backend.ts';
-import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec } from '../../backend.ts';
+import type { Backend, BackendCapabilities, BackendHealth, PluginContext, SessionRef, SessionHooks, SessionHandle, SessionState, TurnEvent, TurnInput, SendMode, LaunchSpec, SettleResult } from '../../backend.ts';
 import { Bridge, fullAccessModes } from './bridge.ts';
 import type { PaseoConfig, Agent, Preset } from './bridge.ts';
 import { hash, parseCursor, finalBlock } from './transcript.ts';
@@ -186,8 +187,8 @@ class PaseoBackend implements Backend {
       if (!agents) return { removed: false, reason: 'unreachable' };
       if (agents.some(a => live(a) && (ids.includes(a.id) || owns(a.name, tag)))) return { removed: false, reason: 'session_not_settled' };
       const git = cleanupGit(this.ctx, ws);
-      await git(['show-ref', '--verify', `refs/heads/${branch}`]);
       if (await git(['branch', '--show-current']) !== branch) return { removed: false, reason: 'branch_mismatch' };
+      await git(['show-ref', '--verify', `refs/heads/${branch}`]);
       // By their records: "git worktree list" looks into every worktree, and never ends when one lies on a mount that hangs.
       const own = basename(await realpath(resolve(ws, await git(['rev-parse', '--git-dir'])))), names = await readdir(resolve(ws, await git(['rev-parse', '--git-common-dir']), 'worktrees'));
       for (const other of ['main-worktree', ...names.filter(name => name !== own).map(name => `worktrees/${name}`)]) {
@@ -357,6 +358,9 @@ class PaseoSession implements SessionHandle {
       backgroundTasks: { known: 0, observable: false }, lastActivityAt: this.lastActivity };
   }
   async settle(_mode: 'wrapup' | 'requested' | 'cancel' | 'lost') {
+    // First: an agent of which this launcher has no record can belong to another one, and is not even stopped.
+    const extra = this.ref.extra ?? {};
+    if (typeof extra.workspace !== 'string' || typeof extra.branch !== 'string' || typeof extra.base !== 'string') throw new Error('paseo_workspace_metadata_missing');
     const row = (await this.backend.bridge.agents(true)).find(a => a.id === this.ref.id);
     if (!row) throw new Error('paseo_session_missing');
     // Paseo stop is a no-op for inactive errors, and wait keeps reporting
@@ -372,17 +376,88 @@ class PaseoSession implements SessionHandle {
         if (failed?.status !== 'error') throw new Error('paseo_settle_not_idle');
       }
     }
-    const extra = this.ref.extra ?? {};
-    if (typeof extra.workspace !== 'string' || typeof extra.branch !== 'string' || typeof extra.base !== 'string') throw new Error('paseo_workspace_metadata_missing');
-    const git = (args: string[]) => this.backend.bridge.git(['-C', extra.workspace as string, ...args]);
-    const headSha = await git(['rev-parse', extra.branch]);
-    const dirty = await git(['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none']);
-    const commits = (await git(['log', '--format=%H', `${extra.base}..${extra.branch}`])).split('\n').filter(Boolean);
+    const work = await this.work(extra.workspace, extra.branch, extra.base);
     await this.backend.bridge.json(['settle', this.ref.id, '--keep-worktree']);
     this.current = { kind: 'ended', reason: 'settled', resumable: true };
-    return { branch: extra.branch, headSha, commits, workspaceKept: true,
-      summary: dirty ? this.backend.ctx.redact(`uncommitted changes left in ${extra.workspace}`) : undefined };
+    return work;
   }
+  /**
+   * What Git tells about the work. The agent can have renamed or deleted its branch, or removed or damaged its workspace:
+   * what Git then answers with an error is left out, and the summary says so. It throws only when Git gives no answer.
+   * The agent can also put a link to a mount that hangs in many places here, and only Git has a time limit: the launcher
+   * itself looks into a directory only when Git has answered from there.
+   */
+  private async work(workspace: string, branch: string, base: string): Promise<SettleResult> {
+    const ask = (dir: string, ...args: string[]) => this.backend.bridge.ask(['-C', dir, ...args]);
+    const commit = async (dir: string, ...args: string[]) => commitId(await ask(dir, ...args));
+    const ref = `refs/heads/${branch}`, notes: string[] = [];
+    let name: string | undefined = branch, repo = workspace;
+    // Without its .git the workspace can lie in another repository, which then answers: only at the top of its files the way up is empty.
+    // No path is asked for here: an agent can put line breaks into one, and what stands behind them would pass for the next answer.
+    const [inside, up, id, full] = (await ask(workspace, 'rev-parse', '--is-inside-work-tree', '--show-cdup', '--revs-only', ref, '--symbolic-full-name', ref))?.split(/\r?\n/) ?? [];
+    const isTop = inside === 'true' && up === '';
+    // The full name is another one when only a tag has this name, or when the branch stands for another. show-ref takes it for nothing but a ref.
+    let head = isTop && id ? full === ref ? commitId(id) : await commit(workspace, 'show-ref', '--verify', '--hash', ref) : undefined;
+    const lastIn = (record: string) => commit(record, '--git-dir=.', 'show-ref', '--verify', '--hash', 'HEAD');
+    const dir = !head && isTop ? await ask(workspace, 'rev-parse', '--absolute-git-dir') : undefined, mine = dir ? await lastIn(dir) : undefined;
+    // Also when HEAD there resolves to nothing: the agent can make the branch stand for HEAD, which in the project is the operator's own commit.
+    const own = !!dir && await isRecordOf(dir, workspace);
+    if (!head && !own) {
+      if (typeof this.ref.extra?.repoRoot === 'string') repo = this.ref.extra.repoRoot;
+      head = await commit(repo, 'show-ref', '--verify', '--hash', ref);
+    }
+    if (!head) {
+      name = undefined;
+      const common = own ? dir : await ask(repo, 'rev-parse', '--git-common-dir');
+      // The project's repository keeps the HEAD of a worktree in this record, also when the workspace is gone. A relative answer begins at the real directory.
+      const record = own ? dir : common && join(resolve(await realpath(repo).catch(() => repo), common), 'worktrees', basename(workspace));
+      const last = own ? mine : record ? await lastIn(record) : undefined;
+      let on: string | undefined;
+      if (record && last && (own || await isRecordOf(record, workspace))) {
+        head = last;
+        on = (await ask(record, '--git-dir=.', 'symbolic-ref', '--quiet', 'HEAD'))?.match(/^refs\/heads\/(.*)$/s)?.[1];
+      }
+      // The agent chose this name, and somebody can paste it into a shell.
+      if (on && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(on)) name = on;
+      if (head) notes.push(`Git does not find the branch ${branch}; its workspace was last at commit ${head}, ${name ? `on branch ${name}` : on ? 'on a branch with a long or unusual name, which is not given here' : 'on no branch'}`);
+      else if (common) notes.push(`Git does not find the branch ${branch} or the last commit of its workspace`);
+      else notes.push('Git cannot read the repository of the project, so the last commit is not known');
+    }
+    const dirty = isTop ? await ask(workspace, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none') : undefined;
+    // Not git log, which runs the gpg.program of the repository when log.showSignature is set. A list of 1000 is already too long for the job's status.
+    const commits = head ? await ask(repo, 'rev-list', '--max-count=1000', `${base}..${head}`, '--') : undefined;
+    if (head && commits === undefined) notes.push(`Git cannot list the commits up to ${head}`);
+    const workspaceKept = dirty !== undefined || await lstat(workspace).then(() => true, error => (error as NodeJS.ErrnoException).code !== 'ENOENT');
+    if (!workspaceKept) notes.push(`the workspace ${workspace} no longer exists`);
+    else if (dirty === undefined) notes.push(`the workspace ${workspace} was not checked for uncommitted changes`);
+    else if (dirty) notes.push(`uncommitted changes left in ${workspace}`);
+    return { branch: name, headSha: head, commits: commits?.split('\n').filter(Boolean), workspaceKept,
+      summary: notes.length ? this.backend.ctx.redact(notes.join('; ')) : undefined };
+  }
+}
+
+const commitId = (text?: string) => text && /^[0-9a-f]{40,64}$/.test(text) ? text : undefined;
+const MAX_NOTE_BYTES = 65_536;
+/** Reads a small file that the agent can replace: a pipe would hold up the launcher, a device or a large file fill its memory, a link lead to a mount that hangs. */
+async function readNote(path: string): Promise<string> {
+  const file = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+  try {
+    if (!(await file.stat()).isFile()) throw new Error('not a file');
+    const bytes = Buffer.alloc(MAX_NOTE_BYTES + 1);
+    let n = 0;
+    while (n < bytes.length) { const { bytesRead } = await file.read(bytes, n, bytes.length - n, null); if (!bytesRead) break; n += bytesRead; }
+    if (n > MAX_NOTE_BYTES) throw new Error('too long');
+    return bytes.subarray(0, n).toString('utf8');
+  } finally { await file.close(); }
+}
+/** Whether this is the Git directory of the worktree at `workspace`. Its name does not tell: when worktrees/<job id> is taken, Git calls the job's own one <job id>1. */
+async function isRecordOf(record: string, workspace: string): Promise<boolean> {
+  const same = (a: string, b: string) => a === b || process.platform === 'win32' && a.toLowerCase() === b.toLowerCase();
+  try {
+    // Only compared, never looked up: the agent can name any place in that file. The launch made the workspace by its real path, and Git writes the real path too.
+    const noted = dirname(resolve(record, (await readNote(join(record, 'gitdir'))).trimEnd()));
+    return same(noted, workspace) || same(noted, join(await realpath(dirname(workspace)), basename(workspace)));
+  } catch { return false; }
 }
 
 export const paseoPlugin = definePlugin<PaseoConfig>({
