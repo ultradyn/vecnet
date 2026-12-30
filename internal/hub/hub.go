@@ -319,7 +319,9 @@ const operatorPeerSQL = `SELECT p.peer_id FROM peers p JOIN credentials c ON c.s
 
 // InitOperator is EnsureOperator on a store alone. Unlike New it runs no startup
 // recovery and records no retention policy, so it is safe beside a serving hub.
-func InitOperator(ctx context.Context, db *store.DB, name string) (peerID, secret string, created bool, err error) {
+// show, when it is not nil, gets the new operator's secret before it is stored,
+// inside the transaction: nothing is created when show returns an error.
+func InitOperator(ctx context.Context, db *store.DB, name string, show func(peerID, secret string) error) (peerID, secret string, created bool, err error) {
 	// Look first: the serving hub's stored preferences may need settings, such
 	// as R2, that this process does not have.
 	err = db.QueryRowContext(ctx, operatorPeerSQL).Scan(&peerID)
@@ -337,7 +339,7 @@ func InitOperator(ctx context.Context, db *store.DB, name string) (peerID, secre
 	if h.Preferences, err = newProductionPreferences(h); err != nil {
 		return "", "", false, err
 	}
-	return h.EnsureOperator(ctx, name)
+	return h.ensureOperator(ctx, name, show)
 }
 
 // EnsureOperator creates the operator principal, its operator peer
@@ -345,6 +347,10 @@ func InitOperator(ctx context.Context, db *store.DB, name string) (peerID, secre
 // operator peer already exists it returns that peer with secret "" and
 // created false; the secret is returned only by the call that created it.
 func (h *Hub) EnsureOperator(ctx context.Context, name string) (peerID, secret string, created bool, err error) {
+	return h.ensureOperator(ctx, name, nil)
+}
+
+func (h *Hub) ensureOperator(ctx context.Context, name string, show func(peerID, secret string) error) (peerID, secret string, created bool, err error) {
 	if name == "" {
 		return "", "", false, E(http.StatusUnprocessableEntity, "invalid_value", "operator name is required")
 	}
@@ -376,13 +382,16 @@ func (h *Hub) EnsureOperator(ctx context.Context, name string) (peerID, secret s
 		if err := h.DirectoryUpdated(ctx, tx, peerID, "enrolled", enrolledFields); err != nil {
 			return err
 		}
-		return audit.Record(ctx, tx, "operator", "operator_init", []string{prn, peerID}, nil)
+		if err := audit.Record(ctx, tx, "operator", "operator_init", []string{prn, peerID}, nil); err != nil || show == nil {
+			return err
+		}
+		return show(peerID, secret)
 	})
 	if err != nil {
 		return "", "", false, err
 	}
 	if created {
-		h.notifyEnabled(ctx)
+		h.notifyEnabled(context.WithoutCancel(ctx)) // it is stored, whatever becomes of ctx
 	}
 	return peerID, secret, created, nil
 }

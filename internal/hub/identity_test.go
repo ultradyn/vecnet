@@ -54,7 +54,7 @@ func TestRotateIdentityEndorses(t *testing.T) {
 		t.Fatal(err)
 	}
 	rotated := e.Now.Now().Add(time.Hour)
-	oldFP, newFP, err := hub.RotateIdentity(ctx, e.Hub.DB, rotated)
+	oldFP, newFP, err := hub.RotateIdentity(ctx, e.Hub.DB, rotated, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

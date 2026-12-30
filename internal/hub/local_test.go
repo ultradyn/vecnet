@@ -219,7 +219,7 @@ func TestCheckMode(t *testing.T) {
 		if err := hub.CheckMode(ctx, db, false); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, err := hub.InitOperator(ctx, db, "operator"); err != nil {
+		if _, _, _, err := hub.InitOperator(ctx, db, "operator", nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := hub.CheckMode(ctx, db, false); err != nil {
@@ -243,7 +243,7 @@ func TestCheckMode(t *testing.T) {
 		if err := hub.CheckMode(ctx, db, false); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, created, err := hub.InitOperator(ctx, db, "operator"); err != nil || !created {
+		if _, _, created, err := hub.InitOperator(ctx, db, "operator", nil); err != nil || !created {
 			t.Fatalf("init after the refused local start: created %v, %v", created, err)
 		}
 	})
@@ -254,7 +254,7 @@ func TestCheckMode(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		_, secret, created, err := hub.InitOperator(ctx, db, "operator")
+		_, secret, created, err := hub.InitOperator(ctx, db, "operator", nil)
 		refused(t, err, "belongs to a local hub")
 		var rows int
 		if err := db.QueryRow(`SELECT (SELECT count(*) FROM principals) + (SELECT count(*) FROM peers) + (SELECT count(*) FROM credentials)`).Scan(&rows); err != nil {
@@ -298,7 +298,7 @@ func TestCheckMode(t *testing.T) {
 
 		mainPath := filepath.Join(t.TempDir(), "main.db")
 		mdb := testhub.FreshStore(t, mainPath)
-		if _, _, _, err := hub.InitOperator(ctx, mdb, "operator"); err != nil {
+		if _, _, _, err := hub.InitOperator(ctx, mdb, "operator", nil); err != nil {
 			t.Fatal(err)
 		}
 		roMain, err := store.OpenReadOnly(mainPath)

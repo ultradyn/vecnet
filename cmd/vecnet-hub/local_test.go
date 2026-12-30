@@ -993,7 +993,7 @@ func TestLocalHubRefusesAMainDatabase(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, err := hub.InitOperator(context.Background(), db, "Someone"); err != nil {
+		if _, _, _, err := hub.InitOperator(context.Background(), db, "Someone", nil); err != nil {
 			db.Close()
 			t.Fatal(err)
 		}

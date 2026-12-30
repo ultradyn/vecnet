@@ -184,7 +184,7 @@ func TestBackfillLimitsRejectBeforeOpeningStore(t *testing.T) {
 func TestInitPrintsSecretOnce(t *testing.T) {
 	dir := t.TempDir()
 	var first, second bytes.Buffer
-	if err := runInit(dir, "Max", &first); err != nil {
+	if err := runInit(context.Background(), dir, "Max", &first); err != nil {
 		t.Fatalf("first runInit: %v", err)
 	}
 	if !strings.Contains(first.String(), "vn_operator_") {
@@ -194,7 +194,7 @@ func TestInitPrintsSecretOnce(t *testing.T) {
 	if peer == "" {
 		t.Fatalf("first output lacks the operator peer id:\n%s", first.String())
 	}
-	if err := runInit(dir, "Max", &second); err != nil {
+	if err := runInit(context.Background(), dir, "Max", &second); err != nil {
 		t.Fatalf("second runInit: %v", err)
 	}
 	if !strings.Contains(second.String(), "already initialised") {
@@ -252,7 +252,7 @@ func TestInitPreservesLiveState(t *testing.T) {
 			}
 		}
 		var out bytes.Buffer
-		if err := runInit(dir, "Someone", &out); err != nil {
+		if err := runInit(context.Background(), dir, "Someone", &out); err != nil {
 			t.Fatal(err)
 		}
 		if !strings.HasPrefix(out.String(), step.want) {
@@ -1451,7 +1451,7 @@ func TestEventsRefreshIntervalFlagAndEnv(t *testing.T) {
 			// runInit still creates the operator through the production command.
 			prepareHubSchema(t, dir)
 			var out bytes.Buffer
-			if err := runInit(dir, "Max", &out); err != nil {
+			if err := runInit(context.Background(), dir, "Max", &out); err != nil {
 				t.Fatal(err)
 			}
 			bearer := regexp.MustCompile(`vn_operator_\S+`).FindString(out.String())
