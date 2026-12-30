@@ -264,7 +264,7 @@ func (a *app) peerInvite(o opts) error {
 	}
 	block := inviteBlock(in)
 	if block == "" {
-		return usageErr("peer invite: the invitation text could not be rendered")
+		return usageErr(displayText(done) + ", but its token is not shown: the hub's answer is incomplete; " + again + missing)
 	}
 	lost := func(err error) error {
 		return a.lostOutput(done, err, "its token"+lostSecret+"; "+again+endedSecret+missing)
@@ -301,10 +301,15 @@ func (a *app) checkInviteURL(c *client) error {
 	if reason == "" {
 		return nil
 	}
-	// A hub that has moved says so here, and the command is repeated at the new one. Nor
-	// does the URL matter to someone whom the hub does not know.
-	if err := c.do(a.ctx, http.MethodGet, "/v1/peers/me", nil, nil, nil); err != nil {
+	// The URL is not what stops someone when the hub has moved, or does not know them.
+	var me struct {
+		Kind string `json:"kind"`
+	}
+	if err := c.do(a.ctx, http.MethodGet, "/v1/peers/me", nil, nil, &me); err != nil {
 		return err
+	}
+	if me.Kind != "operator" {
+		return nil // The hub refuses the invitation itself and says why.
 	}
 	return usageErr("no invitation was made: " + reason)
 }
@@ -317,8 +322,10 @@ func badInviteURL(raw string, allowHTTP bool) string {
 	switch {
 	case checkHubURL(raw, allowHTTP) == nil:
 		return ""
+	case hubid.UnspecifiedHost(raw): // Also with the opt-in no other machine could reach it.
+		return "the hub's public URL is an unspecified address, which agents cannot use; " + fix
 	case errors.Is(err, hubid.ErrPlainHTTP):
-		return "the hub's public URL is plain http with a host outside the local network, which agents refuse because their credential would be sent in the clear; " + fix + ", or set " + insecureEnv + "=1 if you mean it (the agent needs that too)"
+		return "the hub's public URL is plain http with a host outside the local network, which agents refuse because their credential would be sent in the clear; " + fix + ", or set " + insecureEnv + "=1 if you mean it (the agent then needs --allow-insecure-http with enrol)"
 	}
 	return "the hub's public URL is not one that an agent can use; " + fix
 }
