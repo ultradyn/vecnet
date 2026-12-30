@@ -405,8 +405,8 @@ class PaseoSession implements SessionHandle {
     if (!head) {
       name = undefined;
       const common = own ? dir : await ask(repo, 'rev-parse', '--git-common-dir');
-      // The project's repository keeps the HEAD of a worktree in this record, also when the workspace is gone.
-      const record = own ? dir : common && join(resolve(repo, common), 'worktrees', basename(workspace));
+      // The project's repository keeps the HEAD of a worktree in this record, also when the workspace is gone. A relative answer begins at the real directory.
+      const record = own ? dir : common && join(resolve(await realpath(repo).catch(() => repo), common), 'worktrees', basename(workspace));
       const last = record ? await commit(record, '--git-dir=.', 'show-ref', '--verify', '--hash', 'HEAD') : undefined;
       let on: string | undefined;
       if (record && last && (own || await isRecordOf(record, workspace))) {

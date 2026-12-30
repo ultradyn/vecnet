@@ -1429,7 +1429,9 @@ test('a session is settled also when its branch is renamed or gone, and the resu
 });
 
 test('a session is settled also when its workspace is damaged or gone, and the result says where the work is', async t => {
-  const {h,ws,step,head,work}=await settledAfter(t), dotGit=join(ws,'.git'), record=join(await realpath(h.repo),'.git','worktrees','job_test','gitdir');
+  const {h,ws,step,head,work}=await settledAfter(t,async h=>{ // The root of the project is a link, and lies deeper than the project.
+    const far=join(h.root,'far','away'); await mkdir(far,{recursive:true}); await symlink(h.repo,join(far,'project')); h.spec.project.repoRoot=join(far,'project');
+  }), dotGit=join(ws,'.git'), record=join(await realpath(h.repo),'.git','worktrees','job_test','gitdir');
   const better=`${lost}; its workspace was last at commit ${head}, on branch better-name`, unread=`the workspace ${ws} was not checked for uncommitted changes`, gone=`the workspace ${ws} no longer exists`;
   const point=async(text:string)=>{ await rm(dotGit,{force:true}); await writeFile(dotGit,text); }; // Git hides this file on Windows, and Node cannot overwrite a hidden one.
   await step('its .git is damaged',()=>point('junk'),{branch:BRANCH,...work,summary:unread});
