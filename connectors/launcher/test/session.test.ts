@@ -922,15 +922,15 @@ test('an interrupt that waited and was already told as failed stops nothing', as
 test('a stored interrupt that cannot be read does not keep the session from its messages', async t => {
   const s = await early(t, { kind: 'idle' }), go = s.message('go on'); s.ledger.kv('lane:job_one').set('control:dly_damaged', '{"command":"inter'); await s.lane.handleMessage(go); await s.attach(); assert.equal(s.sends.length, 1);
 });
-for (const how of ['arrives', 'is given up'] as const) test(`an interrupt while the launch prompt is open waits until the prompt ${how}`, async t => {
+for (const how of ['arrives', 'is given up', 'is given up, also when a write fails then'] as const) test(`an interrupt while the launch prompt is open waits until the prompt ${how}`, async t => {
   const s = await early(t, { kind: 'idle' }), before = s.stop(); let arrived!: () => void; s.ledger.addInput({ deliveryId: 'dly_launch', jobId: 'job_one', messageId: 'msg_launch', sender: 'req', text: '', priority: 'wake', createdAt: 100 }); s.ledger.markInputs(['dly_launch'], { state: 'sent', mode: 'start', turnSeq: 0 });
-  s.handle.promptArrival = () => new Promise<void>(done => { arrived = done; }); const turns = s.handle.turns.bind(s.handle); if (how === 'is given up') s.handle.turns = (after, signal) => after?.value === '0' ? turns(after, signal) : (async function* () { throw Object.assign(new Error('input_unresolved'), { cursor: '0' }); })();
-  let state: SessionState = { kind: 'idle' } as SessionState; s.handle.state = () => state; await s.lane.handleMessage(before); await s.attach(); const d = s.stop(); await s.lane.handleMessage(d);
+  s.handle.promptArrival = () => new Promise<void>(done => { arrived = done; }); const turns = s.handle.turns.bind(s.handle); if (how !== 'arrives') s.handle.turns = (after, signal) => after?.value === '0' ? turns(after, signal) : (async function* () { throw Object.assign(new Error('input_unresolved'), { cursor: '0' }); })();
+  let state: SessionState = { kind: 'idle' } as SessionState; s.handle.state = () => state; await s.lane.handleMessage(before); await s.attach(); const d = s.stop(), go = s.message('go on'); await s.lane.handleMessage(d); if (how !== 'arrives') await s.lane.handleMessage(go);
   assert.deepEqual(s.calls, []); assert.deepEqual([s.answers(before), s.answers(d)], [[], []]); state = { kind: 'turn_running', turnId: 'one', since: '' } as SessionState;
-  // Until the prompt is given up the agent rests. The first write behind that fails.
-  let refused = 0; if (how === 'arrives') arrived(); else {
-    state = { kind: 'idle' } as SessionState; const heal = gateWrites((run, sql, args) => { if (!refused && sql.startsWith('INSERT INTO kv') && String(args[2]).includes('"tried"')) { refused++; throw new Error('disk full'); } return run(); }); t.after(heal);
-    for (let n = 0; n < 700 && !s.calls.length; n++) { s.clock.advance(1000); await tick(); } assert.equal(refused, 1);
+  // Until the prompt is given up the agent rests. What waited behind the interrupt goes out then.
+  const fails = how.endsWith('then'); let refused = 0; if (how === 'arrives') arrived(); else {
+    state = { kind: 'idle' } as SessionState; const heal = gateWrites((run, sql, args) => { if (fails && !refused && sql.startsWith('INSERT INTO kv') && String(args[2]).includes('"tried"')) { refused++; throw new Error('disk full'); } return run(); }); t.after(heal);
+    for (let n = 0; n < 700 && !s.calls.length; n++) { s.clock.advance(1000); await tick(); } assert.equal(refused, fails ? 1 : 0); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[go.delivery_id]]);
   } await tick();
   assert.ok(s.calls.length >= 1); assert.deepEqual([s.answers(before), s.answers(d)], [['processed'], ['processed']]);
 });
