@@ -17,6 +17,8 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/oklog/ulid/v2"
 
@@ -314,10 +316,18 @@ func putInQuotes(value, name string) string {
 	return "; for " + name + " put " + shown + " in the quotes of your shell"
 }
 
-// shownWord is shellQuote for a word that a terminal shows as it is. What a terminal
-// hides or puts in another order cannot be checked before it is copied.
+// copiesAsShown is false for text with a character that a terminal obeys or that puts
+// others in another order, and for text that is not UTF-8, which is copied as U+FFFD.
+// A joiner or a soft hyphen can belong to a name and is copied with it.
+func copiesAsShown(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool {
+		return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Bidi_Control, r)
+	})
+}
+
+// shownWord is shellQuote for a word that a person copies from a terminal.
 func shownWord(value string) (string, bool) {
-	if displayText(value) != value {
+	if !copiesAsShown(value) {
 		return "", false
 	}
 	return shellQuote(value)

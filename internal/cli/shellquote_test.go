@@ -144,9 +144,12 @@ var pathCommandCases = []struct{ name, goos, dir string }{
 	{"linux", "linux", "plain"},
 	{"linux space", "linux", "a b"},
 	{"linux dollar", "linux", "a$b"},
+	{"linux joiner", "linux", "\u0647\u200c\u0647-\U0001F469\u200d\U0001F4BB"},
+	{"linux soft hyphen", "linux", "a\u00adb"},
 	{"darwin", "darwin", "plain"},
 	{"windows", "windows", "plain"},
 	{"windows space", "windows", "a b"},
+	{"windows joiner", "windows", "a\u200db"},
 	{"windows dollar", "windows", "a$b"}, // No quotes keep it from both shells.
 }
 
@@ -163,7 +166,7 @@ func TestCommandsAboutHooksAndCodexAreForTheShellsOfTheSystem(t *testing.T) {
 				switch {
 				case tc.goos == "windows" && strings.Contains(path, "$"):
 					return name, " (for " + name + " put " + path + " in the quotes of your shell)"
-				case !strings.ContainsAny(path, " $~="): // A temporary directory of Windows can hold a ~.
+				case !strings.ContainsAny(path, " $~=\u00ad\u200c\u200d"): // A temporary directory of Windows can hold a ~.
 					return path, ""
 				case tc.goos == "windows":
 					return `"` + path + `"`, ""
@@ -221,17 +224,60 @@ func TestCommandsAboutHooksAndCodexAreForTheShellsOfTheSystem(t *testing.T) {
 	}
 }
 
-// A path can hold characters that a terminal hides or obeys. The command does not
-// hold them, and the note does not pretend to show the path as it is.
-func TestCommandsAboutHooksHideNothing(t *testing.T) {
+// A terminal obeys some characters, puts others in another order and shows U+FFFD for
+// what is not UTF-8. A command does not hold those, and the note does not pretend to
+// show the path as it is.
+func TestPrintedCommandsHideNothing(t *testing.T) {
+	const refused = "\x00\t\n\x1b\x1f\x7f\u0080\u009b\u009f\u2028\u2029" +
+		"\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+	paths := map[string]string{"/a/b\xffc": "/a/b\ufffdc", "/a/b\xc2": "/a/b\ufffd"}
+	for _, r := range refused {
+		paths["/a/b"+string(r)+"c"] = "/a/b c"
+	}
 	for _, goos := range []string{"linux", "windows"} {
 		setShellOS(t, goos)
-		for _, path := range []string{"/a/b\u202ec", "/a/b\u200bc", "/a/b\u009bc", "/a/b\nc"} {
+		for path, shown := range paths {
 			word, note := pathWord(path, "FILE")
-			if want := " (for FILE put the original, which has characters that are not shown here: /a/b c)"; word != "FILE" || note != want {
+			if want := " (for FILE put the original, which has characters that are not shown here: " + shown + ")"; word != "FILE" || note != want {
 				t.Errorf("%s: %q: %q %q, want FILE and %q", goos, path, word, note, want)
 			}
+			a := &app{net: path, getenv: func(string) string { return "" }}
+			command, missing := a.nextCommand("peer invite", path, "PEER", opts{vals: map[string][]string{"profile": {path}}}, "profile")
+			if want := "; for PEER put the original, which has characters that are not shown here: " + shown + "; pass the original --net selection; pass the original --profile"; command != "`vecnet peer invite PEER`" || missing != want {
+				t.Errorf("%s: %q: %q %q, want %q", goos, path, command, missing, want)
+			}
 		}
+	}
+}
+
+// What a terminal shows as nothing belongs to names in some scripts and to emoji. In the
+// quotes it is copied with the rest.
+func TestPrintedCommandsKeepJoiners(t *testing.T) {
+	for _, r := range "\u00ad\u200b\u200c\u200d\u2060\u206a\ufeff\U000e0061" {
+		value := "a" + string(r) + "b"
+		for goos, quoted := range map[string]string{"linux": hookShellWord(value), "windows": `"` + value + `"`} {
+			setShellOS(t, goos)
+			if word, note := pathWord(value, "FILE"); word != quoted || note != "" {
+				t.Errorf("%s: %q: %q %q, want %q", goos, value, word, note, quoted)
+			}
+			one, _ := shellQuote("e1")
+			var errs bytes.Buffer
+			a := &app{net: value, as: value, stderr: &errs, getenv: func(string) string { return "" }}
+			a.noteNextPage("more", "inbox --since", "e1")
+			if want := "more: vecnet --net " + quoted + " --as " + quoted + " inbox --since " + one + "\n"; errs.String() != want {
+				t.Errorf("%s: %q, want %q", goos, errs.String(), want)
+			}
+			a.as = ""
+			command, missing := a.nextCommand("peer invite", value, "PEER", opts{vals: map[string][]string{"profile": {value}}}, "profile")
+			if want := "`vecnet --net " + quoted + " peer invite " + quoted + " --profile " + quoted + "`"; command != want || missing != "" {
+				t.Errorf("%s: %q %q, want %q", goos, command, missing, want)
+			}
+		}
+	}
+	// A word that is refused for something else says that it holds more than is shown.
+	setShellOS(t, "windows")
+	if word, note := pathWord("a\u200db$c", "FILE"); word != "FILE" || note != " (for FILE put the original, which has characters that are not shown here: a b$c)" {
+		t.Errorf("%q %q", word, note)
 	}
 }
 
