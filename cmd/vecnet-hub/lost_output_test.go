@@ -45,7 +45,7 @@ func (w *endingWriter) Write(p []byte) (int, error) {
 
 var operatorSecretRE = regexp.MustCompile(`vn_operator_\S+`)
 
-// storedOperators counts what init stores, and resolves secret when it is not empty.
+// storedOperators counts what init stores (a principal, a peer, a credential and an audit entry), and resolves secret when it is not empty.
 func storedOperators(t *testing.T, dir, secret string) (rows int, works bool) {
 	t.Helper()
 	db, err := store.Open(filepath.Join(dir, "hub.db"))
@@ -53,7 +53,8 @@ func storedOperators(t *testing.T, dir, secret string) (rows int, works bool) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.QueryRow(`SELECT (SELECT count(*) FROM principals) + (SELECT count(*) FROM peers) + (SELECT count(*) FROM credentials)`).Scan(&rows); err != nil {
+	if err := db.QueryRow(`SELECT (SELECT count(*) FROM principals) + (SELECT count(*) FROM peers) + (SELECT count(*) FROM credentials) +
+		(SELECT count(*) FROM audit WHERE action = 'operator_init')`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
 	if secret != "" {
@@ -94,7 +95,7 @@ func TestInitWithoutOutputCreatesNothing(t *testing.T) {
 	if err := runInit(ctx, dir, "Max", &out); err != nil {
 		t.Fatal(err)
 	}
-	if rows, works := storedOperators(t, dir, operatorSecretRE.FindString(out.String())); rows != 3 || !works {
+	if rows, works := storedOperators(t, dir, operatorSecretRE.FindString(out.String())); rows != 4 || !works {
 		t.Fatalf("init after the lost outputs: %d rows, the secret works: %v\n%s", rows, works, out.String())
 	}
 	// Nothing is lost with this output, so nothing is said about it.
@@ -109,7 +110,7 @@ func TestInitNotStoredBehindItsOutput(t *testing.T) {
 	dir := t.TempDir()
 	out := &endingWriter{end: cancel}
 	err := runInit(ctx, dir, "Max", out)
-	if err == nil || !strings.Contains(err.Error(), "the secret in the output works only if") {
+	if err == nil || !strings.Contains(err.Error(), "with the same operator peer") {
 		t.Fatalf("init whose commit fails: %v", err)
 	}
 	secret := operatorSecretRE.FindString(out.String())

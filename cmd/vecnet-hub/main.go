@@ -491,7 +491,7 @@ func runInit(ctx context.Context, dataDir, name string, w io.Writer) error {
 		return fmt.Errorf("init: the operator's secret could not be written (%w), so the operator was not created, and a secret in the output does not work; run init again", lost)
 	}
 	if err != nil && printed {
-		return fmt.Errorf("init: the operator could not be stored (%w); run init again: the secret in the output works only if it then says \"already initialised\"", err)
+		return fmt.Errorf("init: the operator could not be stored (%w); run init again: the secret in the output works only if it then says \"already initialised\" with the same operator peer", err)
 	}
 	if err != nil || created {
 		return err

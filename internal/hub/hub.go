@@ -391,7 +391,7 @@ func (h *Hub) ensureOperator(ctx context.Context, name string, show func(peerID,
 		return "", "", false, err
 	}
 	if created {
-		h.notifyEnabled(ctx)
+		h.notifyEnabled(context.WithoutCancel(ctx)) // it is stored, whatever becomes of ctx
 	}
 	return peerID, secret, created, nil
 }
