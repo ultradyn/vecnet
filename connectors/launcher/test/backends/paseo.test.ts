@@ -31,6 +31,7 @@ async function run(argv: string[], env?: Record<string, string>, signal?: AbortS
     child.on('error', reject); child.on('close', code => resolve({code:code ?? 1, stdout, stderr}));
   });
 }
+process.env.GIT_DEFAULT_REF_FORMAT = 'files'; // writeRef() writes them.
 // Git makes the repository once and each test gets a copy: a process that starts Git takes about 0.1 s on Windows.
 let made: ReturnType<typeof makeRepo> | undefined;
 after(async () => { if (made) await removeTree((await made).repo); });
@@ -1451,6 +1452,8 @@ test('a settle never reports the work of another worktree that has the name of t
   let other=''; // Git calls the record of this one worktrees/job_test, and that of the job worktrees/job_test1.
   const {h,ws,git,step,head,work}=await settledAfter(t,async h=>{ other=join(h.root,'elsewhere','job_test'); await h.git('worktree','add','-b','somebody-else',other); });
   const nothing=`${lost} or the last commit of its workspace`;
+  await step('the branch stands for HEAD, which is a circle here and the last commit of the operator in the project',()=>writeRef(h.repo,`heads/${BRANCH}`,'ref: HEAD'),{workspaceKept:true,summary:`${nothing}; uncommitted changes left in ${ws}`});
+  await writeRef(h.repo,`heads/${BRANCH}`,head);
   await step('the workspace can be read',()=>git('branch','-m','mine'),{branch:'mine',...work,summary:`${lost}; its workspace was last at commit ${head}, on branch mine`});
   await step('the workspace is gone',()=>removeTree(ws),{workspaceKept:false,summary:`${nothing}; the workspace ${ws} no longer exists`});
   await step('a link to the other one is in its place',()=>symlink(other,ws),{workspaceKept:true,summary:nothing});

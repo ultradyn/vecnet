@@ -400,7 +400,8 @@ class PaseoSession implements SessionHandle {
     let head = isTop && id ? full === ref ? commitId(id) : await commit(workspace, 'show-ref', '--verify', '--hash', ref) : undefined;
     const lastIn = (record: string) => commit(record, '--git-dir=.', 'show-ref', '--verify', '--hash', 'HEAD');
     const dir = !head && isTop ? await ask(workspace, 'rev-parse', '--absolute-git-dir') : undefined, mine = dir ? await lastIn(dir) : undefined;
-    const own = !!dir && !!mine && await isRecordOf(dir, workspace);
+    // Also when HEAD there resolves to nothing: the agent can make the branch stand for HEAD, which in the project is the operator's own commit.
+    const own = !!dir && await isRecordOf(dir, workspace);
     if (!head && !own) {
       if (typeof this.ref.extra?.repoRoot === 'string') repo = this.ref.extra.repoRoot;
       head = await commit(repo, 'show-ref', '--verify', '--hash', ref);
