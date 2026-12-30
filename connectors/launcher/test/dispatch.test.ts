@@ -817,9 +817,9 @@ for (const what of ['that runs', 'that runs, behind a second restart', 'whose me
 });
 for (const who of ['the requester', 'the operator', 'the operator, whose name is read later'] as const) test(`an interrupt of ${who} that comes before the backend gives the session back stops the turn that runs, and is answered then`, async t => {
   const h = await harness(t), { jobId, thread } = await launched(h), stop = message(thread, who === 'the requester' ? REQUESTER : OPERATOR, 'stop'), session = () => h.backend.sessions()[0], answers = () => h.receipts().filter(r => r.delivery_id === stop.delivery_id).map(r => `${r.state} ${r.note}`);
-  stop.message.metadata = { 'launch.control': 'interrupt' }; h.daemon.crash(); h.backend.failReattach(Infinity); if (who.endsWith('later')) for (let n = 0; n < 3; n++) h.hub.failNext('/v1/peers', 503); const pass = async (s: number) => { for (let n = 0; n < s; n++) { h.clock.advance(1000); await settle(2); } };
+  stop.message.metadata = { 'launch.control': 'interrupt' }; h.daemon.crash(); h.backend.failReattach(Infinity); if (who.endsWith('later')) for (let n = 0; n < 3; n++) h.hub.failNext('/v1/peers', 503); const pass = async (s: number) => { for (let n = 0; n < s; n += 5) { h.clock.advance(5000); await settle(2); } };
   await h.restart(); await settle(20); await h.push('delivery', stop); await pass(60); assert.deepEqual(answers(), []); assert.equal(session().interrupts, 0); h.backend.failReattach(0);
-  for (let n = 0; n < 700 && !session().interrupts; n++) await pass(1); assert.equal(session().interrupts, 1); await until(() => answers().length > 0, 'the receipt'); assert.deepEqual(answers(), ['processed undefined']); assert.deepEqual(h.inspect(l => l.job(jobId)!.state), 'running');
+  for (let n = 0; n < 140 && !session().interrupts; n++) await pass(5); assert.equal(session().interrupts, 1); await until(() => answers().length > 0, 'the receipt'); assert.deepEqual(answers(), ['processed undefined']); assert.deepEqual(h.inspect(l => l.job(jobId)!.state), 'running');
 });
 test('an interrupt while the session is still being started stops its first turn', async t => {
   const h = await harness(t), start = h.backend.launch.bind(h.backend), d = launch(h.clock.now()); let go!: () => void; const gate = new Promise<void>(done => { go = done; }); t.after(() => go()); h.backend.launch = async (...a) => { await gate; return start(...a); };
@@ -834,7 +834,7 @@ for (const late of [false, true]) test(`an interrupt that waited for the peers s
   for (let n = 0; n < 60 && !session().interrupts; n++) { h.clock.advance(1000); await settle(5); } assert.equal(session().interrupts, 1); await until(() => h.receipts().some(r => r.delivery_id === stop.delivery_id && r.state === 'processed'), 'the receipt');
 });
 for (const then of ['the peers are read', 'the launcher starts again'] as const) test(`a message that waited too long, whose refusal the ledger takes only in part, is not refused and passed on as well when ${then}`, async t => {
-  const s = await unreadDirectory(t, 22), go = s.from(OPERATOR, 'go on'), end = s.from(OPERATOR, 'settle', { 'launch.control': 'settle' }), refused = (d: { delivery_id: string }) => s.h.inspect(l => l.enqueued(`vl.rc.${d.delivery_id}.failed`)); await s.send(go, end); await s.pass(590_000, 10_000);
+  const s = await unreadDirectory(t, 22), go = s.from(OPERATOR, 'go on'), end = s.from(OPERATOR, 'settle', { 'launch.control': 'settle' }), refused = (d: { delivery_id: string }) => s.h.inspect(l => l.enqueued(`vl.rc.${d.delivery_id}.failed`)); await s.send(go, end); await s.pass(590_000, 30_000);
   const heal = failWrites(s.h, 'UPDATE ON ingress', `NEW.id IN ('${go.delivery_id}', '${end.delivery_id}')`), tried = () => s.h.log.entries.some(e => e.msg === 'messages refused: peer directory unavailable'); for (let n = 0; n < 30 && !tried(); n++) await s.pass(1000, 1000);
   assert.ok(tried()); assert.deepEqual([refused(go), refused(end)], [false, false]); if (then === 'the launcher starts again') s.h.daemon.crash(); heal(); if (then === 'the launcher starts again') await s.h.restart();
   await s.pass(60_000); for (const d of [go, end]) assert.ok(s.answer(d).length <= 1, s.answer(d).join()); assert.equal(refused(go) && s.reached(go), false); assert.deepEqual(s.answer(end), refused(end) ? ['failed directory_unavailable'] : ['processed undefined']);
@@ -844,7 +844,7 @@ test('when the commit that refuses the messages which waited too long fails, the
   const s = await unreadDirectory(t, 200), all = [1, 2, 3].map(n => s.from(STRANGER, `m${n}`)), said = () => s.h.log.entries.filter(e => e.msg === 'messages refused: peer directory unavailable').map(e => e.meta); await s.send(...all);
   const exec = DatabaseSync.prototype.exec; let left = 1; t.after(() => { DatabaseSync.prototype.exec = exec; });
   DatabaseSync.prototype.exec = function (sql) { if (left > 0 && sql === 'COMMIT' && /refuseLate/.test(new Error().stack!)) { left--; throw new Error('injected'); } return exec.call(this, sql); };
-  await s.pass(660_000, 10_000); assert.equal(left, 0); assert.deepEqual(said(), [{ messages: 0, not_recorded: 3 }, { messages: 3 }]); assert.deepEqual(all.map(s.answer), all.map(() => ['failed directory_unavailable']));
+  await s.pass(660_000, 30_000); assert.equal(left, 0); assert.deepEqual(said(), [{ messages: 0, not_recorded: 3 }, { messages: 3 }]); assert.deepEqual(all.map(s.answer), all.map(() => ['failed directory_unavailable']));
 });
 test('many messages whose wait for the peers ends together are refused in a few looks at the queue, and one that cannot be answered does not keep the others', async t => {
   const h = await harness(t), a = await launched(h); h.backend.finishTurn(a.jobId, 'the result'); await until(() => h.replies(a.thread).length === 1, 'the reply'); h.daemon.crash(); const all = Array.from({ length: 300 }, (_, n) => message(a.thread, STRANGER, `m${n}`));
