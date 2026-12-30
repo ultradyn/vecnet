@@ -893,8 +893,8 @@ for (const from of ['req', 'op']) test(`an interrupt of ${from === 'op' ? 'the o
 test('an interrupt that waits for the session is kept over a restart, also when the operator is not known then', async t => {
   const s = await early(t, { from: 'op' }), d = s.stop(); await s.lane.handleMessage(d); s.deps.dir = { ...s.deps.dir, isOperator: () => false }; await s.next(); assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(s.answers(d), ['processed']);
 });
-for (const [name, first, then, same, answer] of [['stops its turn again', 'one', 'one', true, /^processed$/], ['does not stop another turn', 'one', 'two', false, /^processed$/], ['does not stop a turn without a name, and says so', '', '', false, /^failed .*cannot tell whether.*send it again/]] as const) test(`an interrupt that waited, and whose launcher died before the answer, ${name}`, async t => {
-  const s = await early(t), d = s.stop(); let turnId: string = first; s.handle.state = () => ({ kind: 'turn_running', turnId, since: '' }) as SessionState; await s.lane.handleMessage(d);
+for (const [name, first, then, same, answer] of [['stops its turn again', 'one', 'one', true, /^processed$/], ['does not stop another turn', 'one', 'two', false, /^processed$/], ['does not stop a turn without a name, and says so', '', '', false, /^failed .*cannot tell whether.*send it again/], ['says so when only the turn that runs now has a name', '', 'two', false, /^failed .*cannot tell/], ['says so when only the turn that ran then has a name', 'one', '', false, /^failed .*cannot tell/], ['says so when the agent waits for an approval now', 'one', 'approval', false, /^failed .*cannot tell/]] as const) test(`an interrupt that waited, and whose launcher died before the answer, ${name}`, async t => {
+  const s = await early(t), d = s.stop(); let turnId: string = first; s.handle.state = () => (turnId === 'approval' ? { kind: 'waiting_approval', requestIds: ['r'] } : { kind: 'turn_running', turnId, since: '' }) as SessionState; await s.lane.handleMessage(d);
   let died!: () => void; const dead = new Promise<void>(done => { died = done; }); s.handle.interrupt = async () => { s.calls.push(turnId); died(); await new Promise(() => {}); }; s.lane.attach(s.handle); await dead;
   turnId = then; s.handle.interrupt = async () => { s.calls.push(`again ${turnId}`); }; const lane = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => lane.stop()); s.lane.stop = async () => {};
   lane.attach(s.handle); await tick(); assert.deepEqual(s.calls, same ? [first, 'again one'] : [first]); assert.equal(s.answers(d).length, 1); assert.match(s.answers(d)[0], answer);
@@ -927,7 +927,11 @@ for (const how of ['arrives', 'is given up'] as const) test(`an interrupt while 
   s.handle.promptArrival = () => new Promise<void>(done => { arrived = done; }); const turns = s.handle.turns.bind(s.handle); if (how === 'is given up') s.handle.turns = (after, signal) => after?.value === '0' ? turns(after, signal) : (async function* () { throw Object.assign(new Error('input_unresolved'), { cursor: '0' }); })();
   let state: SessionState = { kind: 'idle' } as SessionState; s.handle.state = () => state; await s.lane.handleMessage(before); await s.attach(); const d = s.stop(); await s.lane.handleMessage(d);
   assert.deepEqual(s.calls, []); assert.deepEqual([s.answers(before), s.answers(d)], [[], []]); state = { kind: 'turn_running', turnId: 'one', since: '' } as SessionState;
-  if (how === 'arrives') arrived(); else for (let n = 0; n < 700 && !s.calls.length; n++) { s.clock.advance(1000); await tick(); } await tick();
+  // Until the prompt is given up the agent rests. The first write behind that fails.
+  let refused = 0; if (how === 'arrives') arrived(); else {
+    state = { kind: 'idle' } as SessionState; const heal = gateWrites((run, sql, args) => { if (!refused && sql.startsWith('INSERT INTO kv') && String(args[2]).includes('"tried"')) { refused++; throw new Error('disk full'); } return run(); }); t.after(heal);
+    for (let n = 0; n < 700 && !s.calls.length; n++) { s.clock.advance(1000); await tick(); } assert.equal(refused, 1);
+  } await tick();
   assert.ok(s.calls.length >= 1); assert.deepEqual([s.answers(before), s.answers(d)], [['processed'], ['processed']]);
 });
 for (const restart of [false, true]) test(`the interrupt for a retired requester waits for the session as well${restart ? ', also over a restart' : ''}, and stops one turn`, async t => {
@@ -958,6 +962,14 @@ for (const [name, kind] of [['a turn runs', 'turn_running'], ['the agent rests',
     assert.deepEqual([s.calls, before, s.answers(d)], [['interrupt'], 0, ['processed']], `write ${n}`); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[go.delivery_id]], `write ${n}`); await s.lane.stop();
   }
 });
+test('several interrupts that waited are one for the backend, and each has its receipt', async t => {
+  const s = await early(t), all = [s.stop(), s.stop('op')]; for (const d of all) await s.lane.handleMessage(d); await s.attach(); assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(all.map(s.answers), [['processed'], ['processed']]);
+});
+test('a turn that ends while the ledger refuses an interrupt that waited sends no message ahead of it', async t => {
+  const s = await beforePrompt(t), go = s.message('go on'); await s.lane.handleMessage(go); let failed = 0; const heal = gateWrites((run, sql, args) => { if (args.some(a => typeof a === 'string' && a.includes('"tried":true'))) { failed++; throw new Error('injected'); } return run(); }); t.after(heal);
+  await s.arrive(); assert.equal(failed, 1); await s.emit(finished('one', '')); assert.deepEqual([s.calls, s.sends.length], [[], 0]); heal(); await seconds(s, 5);
+  assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(s.answers(s.d), ['processed']); assert.deepEqual(s.sends.map(x => x.input.items.map(i => i.deliveryId)), [[go.delivery_id]]);
+});
 test('several interrupts that waited are one for the backend, and each is told why it was refused', async t => {
   const s = await early(t), all = [s.stop(), s.stop('op')]; for (const d of all) await s.lane.handleMessage(d); s.handle.interrupt = async () => { s.calls.push('interrupt'); throw new CommandRefusedError('too_long', 'too long for the batch file'); };
   await s.attach(); assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(all.map(s.answers), [['failed too long for the batch file'], ['failed too long for the batch file']]);
@@ -967,11 +979,23 @@ test('an interrupt and a settle that wait for a session which does not come back
   await s.lane.handleMessage(d); await s.lane.handleMessage(end); assert.deepEqual([s.answers(d), s.answers(end)], [[], []]); await s.lane.refuse(); assert.deepEqual([s.answers(d), s.answers(end)], [['processed'], ['processed']]); assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']);
 });
 test('a stored control that cannot be read does not keep a settle from ending the job, and is answered', async t => {
-  const s = await setup(t), end = s.message('settle'); end.message.metadata['launch.control'] = 'settle'; s.ledger.kv('lane:job_one').set('control:dly_damaged', '{"command":"inter'); await s.lane.handleMessage(end);
-  assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']); assert.deepEqual(s.receipts().map(r => [r.delivery_id, r.state]).sort(), [[end.delivery_id, 'processed'], ['dly_damaged', 'processed']].sort());
+  const s = await setup(t), end = s.message('settle'); end.message.metadata['launch.control'] = 'settle'; for (const id of ['damaged', 'told']) s.ledger.kv('lane:job_one').set(`control:dly_${id}`, '{"command":"inter'); s.deps.outbox.enqueue('receipt', 'vl.rc.dly_told.failed', { delivery_id: 'dly_told', state: 'failed', note: 'internal_error' }, 'ingress'); await s.lane.handleMessage(end);
+  assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']); assert.deepEqual(s.receipts().map(r => [r.delivery_id, r.state]).sort(), [[end.delivery_id, 'processed'], ['dly_damaged', 'processed'], ['dly_told', 'failed']].sort());
 });
-test('an interrupt goes out at once when a turn runs although the launch prompt is open', async t => {
-  const s = await beforePrompt(t), d = s.stop(); s.handle.state = () => ({ kind: 'turn_running', turnId: 'one', since: '' }) as SessionState; await s.lane.handleMessage(d); assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(s.answers(d), ['processed']);
+test('a stored control that cannot be read does not keep a settle from before a restart from ending the job', async t => {
+  const s = await setup(t, { attach: false }), kv = s.ledger.kv('lane:job_one'); await s.lane.stop(); kv.set('control:dly_!damaged', '{"command":"inter'); kv.set('control:dly_end', JSON.stringify({ command: 'settle', state: 'claimed', turnSeq: 0 }));
+  const lane = createLane(s.ledger.job('job_one')!, s.deps); t.after(() => lane.stop()); lane.attach(s.handle); await tick(); await seconds(s, 15); assert.deepEqual(s.statuses().map(x => x.state), ['succeeded']); assert.deepEqual(s.receipts().filter(r => r.delivery_id === 'dly_end').map(r => r.state), ['processed']);
+});
+test('an interrupt that waits for the launch prompt goes out when the backend says later that a turn runs, and is asked for once', async t => {
+  const s = await beforePrompt(t); await seconds(s, 5); assert.deepEqual([s.calls, s.answers(s.d)], [[], []]); s.handle.state = () => ({ kind: 'turn_running', turnId: 'one', since: '' }) as SessionState;
+  await seconds(s, 2); assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(s.answers(s.d), ['processed']); await seconds(s, 5); assert.deepEqual(s.calls, ['interrupt']);
+});
+test('an interrupt for a requester who is gone is dropped when the session comes and the requester is back', async t => {
+  const s = await early(t); let back = false; s.deps.dir.get = id => back && id === 'req' ? { peer_id: id, name: id, kind: 'session' } as ReturnType<NonNullable<typeof s.deps.dir.get>> : undefined;
+  await s.lane.control('interrupt', 'self'); assert.notEqual(s.ledger.kv('lane:job_one').get('stop'), undefined); back = true; await s.attach(); assert.deepEqual(s.calls, []); assert.equal(s.ledger.kv('lane:job_one').get('stop'), undefined);
+});
+for (const kind of ['turn_running', 'waiting_approval'] as const) test(`an interrupt goes out at once when ${kind === 'turn_running' ? 'a turn runs' : 'the agent waits for an approval'} although the launch prompt is open`, async t => {
+  const s = await beforePrompt(t), d = s.stop(); s.handle.state = () => (kind === 'turn_running' ? { kind, turnId: 'one', since: '' } : { kind, requestIds: ['r'] }) as SessionState; await s.lane.handleMessage(d); assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(s.answers(d), ['processed']);
 });
 test('an interrupt that waited goes out when a cancel that is queued behind it is refused after all', async t => {
   const s = await early(t), d = s.stop(), heal = refuseCancel(t); await s.lane.handleMessage(d); const cancel = queueCancel(s); await s.attach(); assert.deepEqual([s.calls, s.answers(d)], [[], []]);

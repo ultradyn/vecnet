@@ -5,7 +5,7 @@ import type { Clock, HubApi, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, SendRequest } from '../../hub-client/src/wire.ts';
 import { CommandRefusedError } from '../../hub-client/src/platform.ts';
 import { MAX_TURN_INPUT_BYTES, SessionKept, SessionRefused, SettleUnfinished } from './backend.ts';
-import type { ActivityReport, BackendCapabilities, SessionHandle, SettleMode, SettleResult, SendMode, SendResult, TurnEvent, TurnInput } from './backend.ts';
+import type { ActivityReport, BackendCapabilities, SessionHandle, SessionState, SettleMode, SettleResult, SendMode, SendResult, TurnEvent, TurnInput } from './backend.ts';
 import type { Directory } from './directory.ts';
 import type { Ledger, JobRow, InputRow } from './ledger.ts';
 import type { Outbox } from './outbox.ts';
@@ -19,7 +19,7 @@ import { prefix, REPLY_CAP, shortened } from './turn-text.ts';
 
 export type EndReason = 'idle_wrapup' | 'settled' | 'deadline' | 'requester_retired' | 'expired';
 export interface LaneDeps {
-  ledger: Ledger; outbox: Outbox; jobs: JobReporter; dir: Pick<Directory, 'name' | 'isOperator' | 'operatorPeerId'>;
+  ledger: Ledger; outbox: Outbox; jobs: JobReporter; dir: Pick<Directory, 'name' | 'isOperator' | 'operatorPeerId'> & Partial<Pick<Directory, 'get'>>;
   hub: Pick<HubApi, 'fetchBlob' | 'putBlob'>; uploads: UploadGate; clock: Clock; log: Log; self: string; caps: BackendCapabilities;
   /** How long before its deadline a job is settled. */
   deadlineMarginMs?: number;
@@ -89,6 +89,11 @@ export function storedEnd(ledger: Pick<Ledger, 'kv'>, jobId: string): 'begun' | 
 }
 /** Whether a delivery has its receipt, sent or waiting. A settle that has one, also `not_relayed`, ends no job later. */
 const hasReceipt = (ledger: Pick<Ledger, 'enqueued'>, id: string) => ['processed', 'failed'].some(state => ledger.enqueued(`vl.rc.${id}.${state}`));
+/** The deliveries of the settles that were taken on and have no answer. A control that cannot be read is none of them. */
+const openSettles = (ledger: Pick<Ledger, 'enqueued'>, store: ReturnType<typeof laneStore>) => store.keys('control:').flatMap(key => {
+  const id = key.slice('control:'.length);
+  try { const c = JSON.parse(store.get(key)!) as ControlDecision; return c.command === 'settle' && c.state === 'claimed' && !hasReceipt(ledger, id) ? [id] : []; } catch { return []; }
+});
 /** At the start: takes each stored end that cannot be read out of the way, because every look at such a job would throw. A settle
  * that the lane has taken on and not answered is stored beside it: that end begins again. Without one the job goes on as if no end had begun. */
 export function setUnreadableEndsAside(ledger: Ledger, log: Pick<Log, 'warn'>): void {
@@ -99,7 +104,7 @@ export function setUnreadableEndsAside(ledger: Ledger, log: Pick<Log, 'warn'>): 
     ledger.tx(() => {
       ledger.kv('ending:unreadable').set(job.jobId, saved); store.delete('ending');
       // A settle that was taken on and has no answer: its end is known, also when the session is over already.
-      if (store.keys('control:').some(key => { try { const c = JSON.parse(store.get(key)!) as ControlDecision; return c.command === 'settle' && c.state === 'claimed' && !hasReceipt(ledger, key.slice('control:'.length)); } catch { return false; } }))
+      if (openSettles(ledger, store).length)
         store.set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {} } satisfies Ending));
       else if (job.state === 'settling' && job.sessionRef) ledger.updateJob(job.jobId, { state: 'running' });
     });
@@ -302,6 +307,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     cancelRetry?.cancel(); cancelRetry = undefined;
     streamRetry?.cancel(); streamRetry = undefined;
     owedTimer?.cancel(); owedTimer = undefined;
+    stopLook?.cancel(); stopLook = undefined;
   }
   function scheduleRecovery() {
     if (recovery || stopped || !handle || known()?.state === 'ended') return;
@@ -1084,7 +1090,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     return false;
   }
   /** Nothing can be stopped yet: the backend has not given the session, or the agent still lacks its launch prompt. When a turn runs all the same, only the answer to the prompt was lost. */
-  const noTurnYet = () => !handle || promptOpen && !['turn_running', 'waiting_approval'].includes(handle.state().kind);
+  const runs = (state: SessionState) => ['turn_running', 'waiting_approval'].includes(state.kind);
+  const noTurnYet = () => !handle || promptOpen && !runs(handle.state());
   type Stop = { key: string; decision: ControlDecision };
   /** The interrupts that wait for a turn. The one for a requester that is gone has the key `stop` and no delivery. */
   function waitingStops(): Stop[] {
@@ -1109,17 +1116,24 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   function stopLater(key: string, decision: ControlDecision) {
     if (!handle && kept) refuseStops([{ key, decision }]);
-    else store.set(key, JSON.stringify({ ...decision, waits: true }));
+    else { store.set(key, JSON.stringify({ ...decision, waits: true })); lookLater(); }
+  }
+  let stopLook: ReturnType<Clock['timer']> | undefined;
+  /** While the launch prompt is open the backend can say later that a turn runs, and nothing else tells the lane. */
+  function lookLater() {
+    if (handle && !stopped) stopLook ??= clock.timer(1000, () => { stopLook = undefined; void serial(stopWaiting).catch(scheduleRecovery); });
   }
   /** Runs the interrupts that waited, before anything is sent to the agent: they are not meant for a turn that begins with that. One call is enough for all of them. */
   async function stopWaiting() {
-    if (stopped || noTurnYet()) return;
+    if (stopped || !waitingStops().length) return;
+    if (noTurnYet()) { lookLater(); return; }
+    if (store.get('stop') !== undefined && deps.dir.get?.(job().requester)) store.delete('stop'); // The requester is back.
     const stops = waitingStops();
     if (!stops.length || heldBack()) return; // The end of the job answers them. When it is withdrawn, the lane comes here again.
     const state = handle!.state(), turnSeq = job().turns, turnId = state.kind === 'turn_running' ? state.turnId : undefined;
     // One that may have gone out before the launcher died is only for the same turn, as in deliveryControl.
     const due = stops.filter(({ decision: d }) => !d.tried || !!d.turnId && d.turnId === turnId && d.turnSeq === turnSeq); // Codex names no turn at first behind a restart.
-    const lost = stops.filter(s => !due.includes(s)), unsure = lost.filter(({ decision: d }) => state.kind === 'turn_running' && !(d.turnId && turnId)); // Nobody can tell whether this is the turn.
+    const lost = stops.filter(s => !due.includes(s)), unsure = lost.filter(({ decision: d }) => runs(state) && !(d.turnId && turnId)); // Nobody can tell whether this is the turn.
     let failure: string | undefined;
     if (due.length) {
       ledger.tx(() => { for (const { key, decision } of due) store.set(key, JSON.stringify({ ...decision, tried: true, turnSeq, turnId })); });
@@ -1404,7 +1418,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
           remaining = `> ${remaining.slice(chunk.length)}`;
         }
         if (chunks.length) chunks.push(remaining);
-        const ready = handle && adopted && !recovering && !owed && !held && !promptOpen && !uncertain() && !wrapupUnsure() && !waitingStops().length;
+        const ready = handle && adopted && !recovering && !owed && !held && !promptOpen && !uncertain() && !wrapupUnsure();
         // While a long text waits, the stored kind is still that of its turn.
         const planned = planInput(m.priority, ready ? (upload ? handle!.state().kind : job().sessionKind) ?? 'starting' : 'launching', deps.caps);
         // No backend seam can amend an already queued batch. Keep next-turn
@@ -1461,10 +1475,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   };
   /** Whether a settle was taken on and has no answer, and its delivery is done. Its end has begun then: one that the backend refused
    * has its receipt. One that is still queued comes again, behind what the stream gives first. */
-  const openSettle = () => store.keys('control:').some(key => {
-    const { command, state } = JSON.parse(store.get(key)!) as ControlDecision, id = key.slice('control:'.length);
-    return command === 'settle' && state === 'claimed' && !hasReceipt(ledger, id) && !ledger.isQueued(id);
-  });
+  const openSettle = () => openSettles(ledger, store).some(id => !ledger.isQueued(id));
   // After a restart no handle comes for a session that is over.
   const resume = () => {
     try {

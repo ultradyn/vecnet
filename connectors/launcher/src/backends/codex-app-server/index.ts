@@ -20,7 +20,7 @@ class EffectivePolicyRefusal extends SessionRefused {}
 /** Codex never took a launch prompt that got no answer: it has no record of the thread, or no turn in it. The message is for the requester. */
 class PromptNeverTaken extends Error {}
 /** An interrupt looks so often for a turn that Codex has announced and does not show yet: for 2 s. It took up to 33 ms with 0.180.0. */
-const SHOWN_LOOKS = 40, SHOWN_LOOK_MS = 50;
+const SHOWN_LOOKS = 40, SHOWN_LOOK_MS = 50, SHOWN_MS = SHOWN_LOOKS * SHOWN_LOOK_MS;
 const noRollout = (e: unknown, id: string) => e instanceof CodexRpcError && !e.ambiguous && e.code === -32600 && e.message === `no rollout found for thread id ${id}`;
 /** The two refusals that Codex has for an archived thread, one for each request. It gives the first also for a thread that it does not
  * have, and somebody else can archive one. So they say that a settle has succeeded only when thread/archive was sent before. */
@@ -651,7 +651,7 @@ export default definePlugin<CodexConfig>({
         let wait = new AbortController(), news = false, lost = false;
         const row = (turn: ReturnType<typeof finishedTurn>): { cursor: TurnCursor; event: TurnEvent } => {
           if (!['completed', 'interrupted', 'failed'].includes(turn.status)) throw new Error('Codex returned unknown turn status');
-          last = turn.id; this.forgetChanges(id => id === turn.id);
+          last = turn.id; this.forgetChanges(id => id === turn.id); if (this.begun === turn.id) this.begun = undefined; // Its notice may never have come.
           return { cursor: { value: JSON.stringify({ last }) }, event: { type: 'turn_finished', turnId: turn.id,
             at: typeof turn.completedAt === 'number' ? new Date(turn.completedAt * 1000).toISOString() : ctx.now().toISOString(),
             outcome: turn.status, textBytes: turn.text.length, get finalText() { return turn.text.toString(); },
@@ -699,16 +699,17 @@ export default definePlugin<CodexConfig>({
         // For some ms Codex shows a turn that has only begun not at all or as interrupted, and says that none is active. So it is asked again
         // while the turn that it announced can still come. A settle does not wait: it archives the thread behind this.
         const own = reason === 'settle' ? undefined : this.begun;
-        let active: { id: string } | undefined, stopped = false, shown = false;
+        let active: { id: string } | undefined, stopped = false, shown = false, over: string | undefined, until = 0;
         for (let looks = 1; ; looks++) {
           const turns = await turnsNow(this.ref.id), mine = own && turns.find(t => t.id === own);
           active = turns.find(t => t.status === 'inProgress'); shown ||= !!mine;
-          if (active && (stopped = await stopTurn(this.ref.id, active.id))) break;
+          if (active) { stopped = await stopTurn(this.ref.id, active.id); if (stopped) break; over = active.id; }
           if (!own || this.begun !== own || mine && ['completed', 'failed'].includes(mine.status as string)) break;
-          if (looks > SHOWN_LOOKS) { if (!shown && reason === 'requested') throw new Error('Codex does not show the turn that is to be interrupted'); break; }
+          const now = ctx.now().getTime(); if (looks === 1) until = now + SHOWN_MS; // Slow answers do not make it longer, and a clock that is set back does not either.
+          if (looks > SHOWN_LOOKS || now >= until) { if (!shown && reason === 'requested') throw new Error('Codex does not show the turn that is to be interrupted'); break; }
           await ctx.sleep(SHOWN_LOOK_MS);
         }
-        if (!active) { if (reason !== 'settle') this.looked = undefined; return; } // A cancel does not wait for a result.
+        if (!active) { if (reason !== 'settle') this.looked = over; return; } // A cancel waits for no result but that of a turn which was over when it came.
         this.interrupted = active.id;
         this.looked = stopped ? undefined : active.id;
       }

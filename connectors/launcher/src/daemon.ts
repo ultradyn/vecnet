@@ -600,9 +600,12 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
         const job = ledger.job(jobId), open = !!job && job.state !== 'ended';
         // Nobody knows yet whether the requester is back. When the peers stay unread, it counts as gone.
         if (open && !dir.loaded() && clock.now() < until) { armRetire(jobId, clock.now() + PEERS_AGAIN_MS, until); return; }
-        daemonKv.delete(`retire:${jobId}`);
+        const back = open && !!dir.get(job.requester);
+        // Its interrupt can still wait for the session, so the two go together. When the ledger refuses, all of this is tried again.
+        try { ledger.tx(() => { daemonKv.delete(`retire:${jobId}`); if (back) ledger.kv(`lane:${jobId}`).delete('stop'); }); }
+        catch { armRetire(jobId, clock.now() + PEERS_AGAIN_MS, until); return; }
         if (!open) return;
-        if (dir.get(job.requester)) { ledger.kv(`lane:${jobId}`).delete('stop'); log.info('requester returned within the grace; session kept', { jobId }); return; } // Its interrupt can still wait for the session.
+        if (back) { log.info('requester returned within the grace; session kept', { jobId }); return; }
         const lane = laneFor(jobId);
         if (lane) detach(lane.settle('cancel', 'requester_retired'), 'requester_retired settle', jobId);
       }));
