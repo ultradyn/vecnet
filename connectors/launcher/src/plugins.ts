@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { isAbsolute } from 'node:path';
+import { basename, isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Clock, Log } from '../../hub-client/src/ports.ts';
 import type { Backend, Plugin, PluginContext } from './backend.ts';
@@ -16,6 +16,8 @@ import { commandInvocation, endInput, terminateProcess } from '../../hub-client/
 const MAX_EXEC_OUTPUT = 16 * 1024 * 1024;
 /** How long exec waits for the end of a command that it has killed. On Windows taskkill has 30 s (terminateProcess). */
 const KILLED_WAIT_MS = process.platform === 'win32' ? 35_000 : 5_000;
+/** So many of one command can hang at a time. Callers try again for hours, and each try would leave one more process that nobody can end. */
+const MAX_HUNG = 3;
 
 function isPlugin(x: unknown): x is Plugin {
   return !!x && typeof x === 'object' && typeof (x as Plugin).id === 'string' && typeof (x as Plugin).create === 'function';
@@ -69,6 +71,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
     error: (msg, meta) => inner.error(msg, { ...meta, plugin: a.id }),
   };
   const store = { ...a.ledger.kv(`plugin:${a.id}`), tx: <T>(fn: () => T) => a.ledger.tx(fn) };
+  const hung = new Map<string, number>(); // Commands that exec gave up on and that have not ended yet.
   return {
     host: a.host, log, store, readSecretFile,
     now: () => new Date(a.clock.now()),
@@ -79,6 +82,8 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
       return new Promise((resolve, reject) => {
         if (!argv.length || !argv[0]) { reject(new Error('exec needs a command')); return; }
         if (opts.signal?.aborted) { reject(new Error('exec aborted')); return; }
+        const key = JSON.stringify([opts.cwd, argv]);
+        if ((hung.get(key) ?? 0) >= MAX_HUNG) { resolve({ code: -1, stdout: '', stderr: '' }); return; } // As for one that was cut off.
         const env = scrubEnv({ ...process.env, ...opts.env }, []);
         const command = commandInvocation(argv, env, opts.cwd);
         const child = spawn(command.file, command.args, { env, ...command, cwd: opts.cwd, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
@@ -92,7 +97,16 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
           // A process that left the group can still hold these, and 'close' would wait for it.
           child.stdout?.destroy(); child.stderr?.destroy(); // Absent when no file descriptor was left.
           // Nor does 'close' come for one that hangs in the kernel, as Git does on a dead network drive. It ends as soon as it can go on.
-          if (!settled) givingUp ??= a.clock.timer(KILLED_WAIT_MS, () => { child.stdin?.destroy(); child.unref(); answer(child.exitCode); });
+          if (!settled) givingUp ??= a.clock.timer(KILLED_WAIT_MS, () => {
+            child.stdin?.destroy(); child.unref();
+            if (child.exitCode === null && child.signalCode === null) {
+              const count = (hung.get(key) ?? 0) + 1; hung.set(key, count);
+              child.once('exit', () => { const left = hung.get(key)! - 1; if (left) hung.set(key, left); else hung.delete(key); });
+              // The arguments can hold a prompt.
+              if (count === MAX_HUNG) log.warn('a command hangs although it was killed, and is not started again until one of them has ended', { command: basename(argv[0]!), hanging: count });
+            }
+            answer(child.exitCode);
+          });
         };
         // A launcher that stood still finds the limit over before it sees what the command did in time, so the loop looks first,
         // and what an ended command has written is read to its end. 30 turns read more than 16 MiB; a helper can write for ever.
@@ -106,6 +120,7 @@ export function pluginContext(a: { host: string; log: Log; ledger: Ledger; id: s
         }
         function answer(code: number | null) {
           finish(() => resolve({ code: cut ? -1 : code ?? -1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') }));
+          out.length = err.length = 0; // A command that hangs keeps these alive.
         }
         function collect(into: Buffer[]) {
           return (chunk: Buffer) => {

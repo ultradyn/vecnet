@@ -126,7 +126,7 @@ function execLab(t: TestContext) {
     return { cancel() { timers.delete(key); running.cancel(); } };
   };
   t.after(() => { clock.advance(1000); ledger.close(); }); // A test that failed half way leaves no command behind.
-  const ctx = pluginContext({ host: 'h', log: memoryLog(), ledger, id: 'fake', clock });
+  const log = memoryLog(), ctx = pluginContext({ host: 'h', log, ledger, id: 'fake', clock });
   const start = (then: string) => ctx.exec([process.execPath, '-e', `const { spawn } = require('node:child_process'), fs = require('node:fs');
     const helper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
     fs.writeSync(1, 'answer'); fs.writeFileSync(${JSON.stringify(pids + '.new')}, process.pid + ' ' + helper.pid); fs.renameSync(${JSON.stringify(pids + '.new')}, ${JSON.stringify(pids)}); ${then}`], { timeoutMs: 1000 });
@@ -136,7 +136,7 @@ function execLab(t: TestContext) {
     t.after(() => { try { process.kill(helper, 'SIGKILL'); } catch { /* has ended */ } });
     return command;
   };
-  return { clock, ctx, dir, pids, start, started, timers };
+  return { clock, ctx, dir, log, pids, start, started, timers };
 }
 // These wait without letting the event loop run: for a file, and for a child that has ended and that Node has not seen yet.
 const until = (done: () => boolean) => { for (let i = 0; !done(); i++) { assert.ok(i < 3000, 'nothing happened'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); } };
@@ -294,21 +294,52 @@ for (const what of ['limit', 'abort', 'end of the worker']) test(`exec gives a g
   if (what === 'end of the worker') assert.deepEqual([code, stdout], [0, lines.join('')]); else assert.equal(code, -1);
 });
 
+// On Windows taskkill has 30 s, and until then the command can still be at work.
+const KILLED_WAIT = process.platform === 'win32' ? 35_000 : 5_000;
+const someTurns = async () => { for (let i = 0; i < 40; i++) await turn(); };
+
 // SIGKILL does not end a process that hangs in the kernel, such as a Git on a dead network drive, and 'close' waits for its end.
 for (const what of ['limit', 'abort', 'too much output']) test(`exec gives up on a command that does not end when it is killed: ${what}`, async t => {
   const f = execLab(t), { child } = childLab(t), stop = new AbortController(); child.hangs = true;
   let answer: Awaited<ReturnType<typeof f.start>> | undefined;
   const running = f.ctx.exec(['command'], { timeoutMs: 1000, signal: stop.signal }).then(result => { answer = result; });
   child.stdout.write('begun'); await turn();
-  const settle = async () => { for (let i = 0; i < 40; i++) await turn(); };
   if (what === 'limit') f.clock.advance(1000); else if (what === 'abort') stop.abort(); else child.stderr.write(Buffer.alloc(16 * 1024 * 1024));
-  await settle(); assert.ok(child.stdout.destroyed);
-  // On Windows taskkill has 30 s, and until then the command can still be at work.
-  const wait = process.platform === 'win32' ? 35_000 : 5_000;
-  f.clock.advance(wait - 1); await settle(); assert.equal(answer, undefined, 'it did not wait for the end');
-  f.clock.advance(1); await settle(); assert.deepEqual(answer, { code: -1, stdout: 'begun', stderr: '' });
+  await someTurns(); assert.ok(child.stdout.destroyed);
+  f.clock.advance(KILLED_WAIT - 1); await someTurns(); assert.equal(answer, undefined, 'it did not wait for the end');
+  f.clock.advance(1); await someTurns(); assert.deepEqual(answer, { code: -1, stdout: 'begun', stderr: '' });
   assert.deepEqual([child.held, child.stdin.destroyed, f.timers.size], [false, true, 0], 'something keeps the launcher alive'); await running;
-  child.emit('exit', null, 'SIGKILL'); child.emit('close', null); await settle(); // It ends after all.
+  child.emit('exit', null, 'SIGKILL'); child.emit('close', null); await someTurns(); // It ends after all.
+});
+
+test('exec keeps the good code of a command that has ended and whose close never comes', async t => {
+  const f = execLab(t), { child, exit } = childLab(t); child.hangs = true;
+  const running = f.ctx.exec(['command'], { timeoutMs: 1000 });
+  child.stdout.write('all of it'); exit(); await someTurns();
+  f.clock.advance(1000); await someTurns(); f.clock.advance(KILLED_WAIT);
+  assert.deepEqual(await running, { code: 0, stdout: 'all of it', stderr: '' });
+});
+
+test('exec does not start a command again while three of it hang', async t => {
+  const f = execLab(t), children: ReturnType<typeof childLab>['child'][] = [];
+  const mocked = t.mock.method(childProcess, 'spawn', () => {
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null, signalCode: null, hangs: true, held: true, unref() {} });
+    children.push(child); return child;
+  });
+  syncBuiltinESMExports(); t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+  const run = async (argv: string[], cwd?: string) => {
+    const running = f.ctx.exec(argv, { timeoutMs: 1000, cwd }); await someTurns(); f.clock.advance(1000); await someTurns(); f.clock.advance(KILLED_WAIT);
+    assert.deepEqual(await running, { code: -1, stdout: '', stderr: '' }); return children.length;
+  };
+  const same = ['/usr/bin/git', 'a secret prompt'];
+  assert.deepEqual([await run(same), await run(same)], [1, 2]); assert.doesNotMatch(f.log.text(), /hangs/);
+  assert.equal(await run(same), 3); assert.match(f.log.text(), /hangs.*"git"/s); assert.doesNotMatch(f.log.text(), /secret/);
+  assert.deepEqual([await run(same), await run(same)], [3, 3], 'a fourth one was started');
+  assert.deepEqual([await run(['/usr/bin/git', 'other']), await run(same, '/')], [4, 5], 'another command was not started');
+  children[0]!.emit('exit', null, 'SIGKILL');
+  assert.deepEqual([await run(same), await run(same)], [6, 6], 'one has ended, so one more can start');
+  for (const child of children) child.emit('exit', null, 'SIGKILL');
+  assert.deepEqual([await run(same), await run(same), await run(same), await run(same)], [7, 8, 9, 9]);
 });
 
 test('exec fails when what a helper writes after the end of the command goes over 16 MiB', async t => {
