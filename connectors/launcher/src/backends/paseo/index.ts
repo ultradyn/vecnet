@@ -357,6 +357,9 @@ class PaseoSession implements SessionHandle {
       backgroundTasks: { known: 0, observable: false }, lastActivityAt: this.lastActivity };
   }
   async settle(_mode: 'wrapup' | 'requested' | 'cancel' | 'lost') {
+    // First: an agent of which this launcher has no record can belong to another one, and is not even stopped.
+    const extra = this.ref.extra ?? {};
+    if (typeof extra.workspace !== 'string' || typeof extra.branch !== 'string' || typeof extra.base !== 'string') throw new Error('paseo_workspace_metadata_missing');
     const row = (await this.backend.bridge.agents(true)).find(a => a.id === this.ref.id);
     if (!row) throw new Error('paseo_session_missing');
     // Paseo stop is a no-op for inactive errors, and wait keeps reporting
@@ -372,8 +375,6 @@ class PaseoSession implements SessionHandle {
         if (failed?.status !== 'error') throw new Error('paseo_settle_not_idle');
       }
     }
-    const extra = this.ref.extra ?? {};
-    if (typeof extra.workspace !== 'string' || typeof extra.branch !== 'string' || typeof extra.base !== 'string') throw new Error('paseo_workspace_metadata_missing');
     const work = await this.work(extra.workspace, extra.branch, extra.base);
     await this.backend.bridge.json(['settle', this.ref.id, '--keep-worktree']);
     this.current = { kind: 'ended', reason: 'settled', resumable: true };

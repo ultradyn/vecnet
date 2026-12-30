@@ -14,6 +14,7 @@ import { standInMounts } from '../fixtures/mounts.ts';
 import { commandInvocation, CommandRefusedError, envValue } from '../../../hub-client/src/platform.ts';
 import { fakeClock, memoryLog } from '../../../hub-client/testing/fixtures.ts';
 import { openLedger } from '../../src/ledger.ts';
+import { sweep } from '../../src/sweep.ts';
 import { pluginContext } from '../../src/plugins.ts';
 import plugin from '../../src/backends/paseo/index.ts';
 import { validateSchema } from '../../src/contract/metadata.ts';
@@ -1498,4 +1499,12 @@ test('Paseo: a job whose agent renamed its branch or removed its workspace ends 
       summary:removed?`the workspace ${ws} no longer exists`:`Git does not find the branch launch/${jobId}; its workspace was last at commit ${head}, on branch ${better}`}]);
   }
   assert.equal(await p.git('-C',origin,'for-each-ref'),'');
+});
+
+test('the sweep sends nothing to an agent of which this launcher has no record, also after the grace time', async t => {
+  const h=await harness(t), {agents,sent}=bridgeHere(h), clock=fakeClock(100), ledger=openLedger(':memory:',clock); t.after(()=>ledger.close());
+  agents.push({id:'a1',name:'vl-job_foreign its title',cwd:join(h.ws,'job_foreign'),status:'running',archived:false});
+  const deps={ledger,clock,log:memoryLog(),host:'test-host',backends:new Map([['paseo',await h.create()]]),graceMs:86_400_000,retentionMs:604_800_000,firstSeen:ledger.kv('sweep')} as unknown as Parameters<typeof sweep>[0];
+  for (const reason of ['grace','unreachable','unreachable']) { assert.deepEqual((await sweep(deps)).skipped.map(s=>[s.ref?.id,s.reason]),[['a1',reason]]); clock.advance(86_400_000); }
+  assert.deepEqual(sent,[]); assert.deepEqual([agents[0].status,agents[0].archived],['running',false]);
 });
