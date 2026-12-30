@@ -62,6 +62,10 @@ interface Ending { mode: SettleMode; ended: Ended; extra: Record<string, unknown
 const laneStore = (ledger: Pick<Ledger, 'kv'>, jobId: string) => ledger.kv(`lane:${jobId}`);
 /** waits: an interrupt that came before a turn could be stopped. tried: it has gone out once, for the turn that is named. */
 type ControlDecision = { command: 'interrupt' | 'settle' | 'extend'; state: 'claimed' | 'done'; turnSeq: number; turnId?: string; waits?: true; tried?: true };
+/** A stored control, or nothing when it is damaged. */
+function readControl(saved: string): ControlDecision | undefined {
+  try { const c: unknown = JSON.parse(saved); return c && typeof c === 'object' ? c as ControlDecision : undefined; } catch { return undefined; }
+}
 /** Whether the lane has taken the cancel of this job: it goes on until the job has ended, also after a restart. */
 export const storedCancel = (ledger: Pick<Ledger, 'kv'>, jobId: string) => laneStore(ledger, jobId).get('cancel') !== undefined;
 /** Whether a cancel for this job is stored in the lane or already queued in ingress. */
@@ -72,8 +76,7 @@ export const hasCancelFor = (ledger: Pick<Ledger, 'kv' | 'queuedStatuses'>, job:
 export function answeredByEnd(ledger: Ledger, job: JobRow): string[] {
   const store = laneStore(ledger, job.jobId), ids: string[] = [];
   for (const key of store.keys('control:')) {
-    let decision: Partial<ControlDecision> = {}; const id = key.slice('control:'.length);
-    try { decision = JSON.parse(store.get(key)!) as ControlDecision; } catch { /* Damaged: it is answered, and must not keep the job from ending. */ }
+    const id = key.slice('control:'.length), decision: Partial<ControlDecision> = readControl(store.get(key)!) ?? {}; // A damaged one is answered, and must not keep the job from ending.
     if (decision.state === 'done' || ledger.enqueued(`vl.rc.${id}.failed`)) continue;
     store.set(key, JSON.stringify({ ...decision, state: 'done' })); ids.push(id);
   }
@@ -91,8 +94,7 @@ export function storedEnd(ledger: Pick<Ledger, 'kv'>, jobId: string): 'begun' | 
 const hasReceipt = (ledger: Pick<Ledger, 'enqueued'>, id: string) => ['processed', 'failed'].some(state => ledger.enqueued(`vl.rc.${id}.${state}`));
 /** The deliveries of the settles that were taken on and have no answer. A control that cannot be read is none of them. Throws when the ledger fails: nobody would ask again. */
 const openSettles = (ledger: Pick<Ledger, 'enqueued'>, store: ReturnType<typeof laneStore>) => store.keys('control:').flatMap(key => {
-  const id = key.slice('control:'.length), saved = store.get(key)!; let c: ControlDecision | null;
-  try { c = JSON.parse(saved) as ControlDecision | null; } catch { return []; }
+  const id = key.slice('control:'.length), c = readControl(store.get(key)!);
   return c?.command === 'settle' && c.state === 'claimed' && !hasReceipt(ledger, id) ? [id] : [];
 });
 /** At the start: takes each stored end that cannot be read out of the way, because every look at such a job would throw. A settle
@@ -118,8 +120,8 @@ export const sessionOver = (ledger: Pick<Ledger, 'kv'>, jobId: string) => { try 
 export function settleStands(ledger: Pick<Ledger, 'kv'>, jobId: string, deliveryId: string): boolean {
   const saved = laneStore(ledger, jobId).get(`control:${deliveryId}`);
   if (saved === undefined) return false;
-  let control: ControlDecision;
-  try { control = JSON.parse(saved) as ControlDecision; } catch { return false; } // Damaged: its delivery gets a receipt, and no longer holds up what is behind it.
+  const control = readControl(saved);
+  if (!control) return false; // Its delivery gets a receipt, and no longer holds up what is behind it.
   const { command, state } = control, raw = laneStore(ledger, jobId).get('ending'), e = raw === undefined ? undefined : JSON.parse(raw) as Ending;
   // An idle end can still give way to its wrap-up turn, and the session then goes on.
   return command === 'settle' && state === 'claimed' && (storedCancel(ledger, jobId) || !!e && (e.ended !== 'idle_wrapup' || e.result !== undefined));
@@ -1099,10 +1101,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   /** The interrupts that wait for a turn. The one for a requester that is gone has the key `stop` and no delivery. */
   function waitingStops(): Stop[] {
     return ['stop', ...store.keys('control:')].flatMap(key => {
-      const saved = store.get(key); let decision: ControlDecision;
-      if (saved === undefined) return [];
-      try { decision = JSON.parse(saved) as ControlDecision; } catch { return []; } // A damaged one must not keep the session from its messages.
-      return decision.waits && (key === 'stop' || !hasReceipt(ledger, key.slice('control:'.length))) ? [{ key, decision }] : [];
+      const saved = store.get(key), decision = saved === undefined ? undefined : readControl(saved);
+      return decision?.waits && (key === 'stop' || !hasReceipt(ledger, key.slice('control:'.length))) ? [{ key, decision }] : [];
     });
   }
   function answerStops(stops: Stop[], failure?: string) {
