@@ -584,6 +584,12 @@ for (const [by, damaged] of [['cancel', '{"command":"inter'], ['settle', 'null']
   h.daemon.crash(); h.inspect(l => l.kv(`lane:${jobId}`).set(`control:${stop.delivery_id}`, damaged)); await h.restart({ waiting: [stop] }); await settle(20); await h.push('delivery', end);
   for (let n = 0; n < 60 && answers(end).length === 0; n++) { h.clock.advance(1000); await settle(2); } assert.deepEqual([answers(stop), answers(end)], [['failed'], ['processed']]); assert.equal(h.statuses(jobId).at(-1)!.state, by === 'cancel' ? 'cancelled' : 'succeeded');
 });
+test('a settle that cannot be read, whose end is stored and whose delivery is still queued, is answered once, by that end', async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h), end = message(thread, REQUESTER, 'end'); end.message.metadata = { 'launch.control': 'settle' }; h.daemon.crash();
+  h.inspect(l => { const kv = l.kv(`lane:${jobId}`); kv.set(`control:${end.delivery_id}`, '{"command":"set'); kv.set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {} })); l.updateJob(jobId, { state: 'settling' }); });
+  h.backend.failReattach(2); await h.restart({ waiting: [end] }); await settle(20); for (let n = 0; n < 60 && h.statuses(jobId).at(-1)!.state === 'running'; n++) { h.clock.advance(5000); await settle(2); }
+  assert.equal(h.statuses(jobId).at(-1)!.state, 'succeeded'); assert.deepEqual(h.receipts().filter(r => r.delivery_id === end.delivery_id).map(r => r.state), ['processed']);
+});
 test('requester message relays to the agent; a stranger gets not_relayed', async t => {
   const h = await harness(t);
   const { jobId, thread } = await launched(h);

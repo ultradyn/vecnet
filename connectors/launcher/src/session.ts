@@ -120,9 +120,8 @@ export const sessionOver = (ledger: Pick<Ledger, 'kv'>, jobId: string) => { try 
 export function settleStands(ledger: Pick<Ledger, 'kv'>, jobId: string, deliveryId: string): boolean {
   const saved = laneStore(ledger, jobId).get(`control:${deliveryId}`);
   if (saved === undefined) return false;
-  const control = readControl(saved);
-  if (!control) return false; // Its delivery gets a receipt, and no longer holds up what is behind it.
-  const { command, state } = control, raw = laneStore(ledger, jobId).get('ending'), e = raw === undefined ? undefined : JSON.parse(raw) as Ending;
+  // One that cannot be read can be the settle of an end that is stored, which then answers it. Without such an end its delivery gets a receipt here, and no longer holds up what is behind it.
+  const { command, state } = readControl(saved) ?? { command: 'settle', state: 'claimed' }, raw = laneStore(ledger, jobId).get('ending'), e = raw === undefined ? undefined : JSON.parse(raw) as Ending;
   // An idle end can still give way to its wrap-up turn, and the session then goes on.
   return command === 'settle' && state === 'claimed' && (storedCancel(ledger, jobId) || !!e && (e.ended !== 'idle_wrapup' || e.result !== undefined));
 }
