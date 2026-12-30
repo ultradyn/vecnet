@@ -180,7 +180,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, getenv func(strin
 		if *name == "" {
 			return errors.New("init: --operator-name is required")
 		}
-		return runInit(*dir, *name, stdout)
+		return runInit(ctx, *dir, *name, stdout)
 	}
 	if fs.Arg(0) == "identity" {
 		return runIdentity(ctx, fs.Args()[1:], *dataDir, stdout)
@@ -283,11 +283,22 @@ func runIdentity(ctx context.Context, args []string, defaultDir string, stdout i
 		return err
 	}
 	if args[0] == "rotate" {
-		oldFP, newFP, err := hub.RotateIdentity(ctx, db, time.Now())
-		if err != nil {
-			return err
+		defer catchSIGPIPE()()
+		// Printed before it is stored: whoever sees an error repeats the command, and
+		// a second rotation cuts off the clients that hold the first key.
+		var printed bool
+		var lost error
+		_, _, err := hub.RotateIdentity(ctx, db, time.Now(), func(oldFP, newFP string) error {
+			_, lost = fmt.Fprintf(stdout, "old %s\nnew %s\n", oldFP, newFP)
+			printed = lost == nil
+			return lost
+		})
+		if lost != nil {
+			return fmt.Errorf("identity rotate: the fingerprints could not be written (%w), so the identity was not rotated; run the command again", lost)
 		}
-		_, err = fmt.Fprintf(stdout, "old %s\nnew %s\n", oldFP, newFP)
+		if err != nil && printed {
+			return fmt.Errorf("identity rotate: the new identity could not be stored (%w); 'vecnet-hub identity show' prints the one that the hub has", err)
+		}
 		return err
 	}
 	doc, err := readIdentityMetadata(ctx, db)
@@ -445,10 +456,19 @@ func openHub(dataDir, publicURL string, allowPrivateEgress bool, bootstrap ...hu
 	return h, db, nil
 }
 
+// catchSIGPIPE makes a write to a closed standard output fail until its result is
+// called. Without it Go ends the process there, before it can say what happened.
+func catchSIGPIPE() (stop func()) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGPIPE)
+	return func() { signal.Stop(ch) }
+}
+
 // runInit creates the operator once and prints its peer id and secret; a
 // later run prints "already initialised" and the existing peer id, never a
-// secret.
-func runInit(dataDir, name string, w io.Writer) error {
+// secret. No command makes a new secret without the old one, so the operator is
+// stored only after its secret was written.
+func runInit(ctx context.Context, dataDir, name string, w io.Writer) error {
 	// Do not call openHub here: as in runIdentity, startup recovery would reset
 	// the live state of a hub that is serving this directory.
 	db, err := openStore(dataDir)
@@ -456,18 +476,27 @@ func runInit(dataDir, name string, w io.Writer) error {
 		return err
 	}
 	defer db.Close()
-	if err := hub.CheckMode(context.Background(), db, false); err != nil {
+	if err := hub.CheckMode(ctx, db, false); err != nil {
 		return err
 	}
-	peer, secret, created, err := hub.InitOperator(context.Background(), db, name)
-	if err != nil {
+	defer catchSIGPIPE()()
+	var printed bool
+	var lost error
+	peer, _, created, err := hub.InitOperator(ctx, db, name, func(peer, secret string) error {
+		_, lost = fmt.Fprintf(w, "operator peer:   %s\noperator secret: %s\n\nThe secret is shown once. Store it now.\n", peer, secret)
+		printed = lost == nil
+		return lost
+	})
+	if lost != nil {
+		return fmt.Errorf("init: the operator's secret could not be written (%w), so the operator was not created, and a secret in the output does not work; run init again", lost)
+	}
+	if err != nil && printed {
+		return fmt.Errorf("init: the operator could not be stored (%w); run init again: the secret in the output works only if it then says \"already initialised\"", err)
+	}
+	if err != nil || created {
 		return err
 	}
-	if !created {
-		_, err = fmt.Fprintf(w, "already initialised: operator peer %s (rotate the credential to get a new secret)\n", peer)
-		return err
-	}
-	_, err = fmt.Fprintf(w, "operator peer:   %s\noperator secret: %s\n\nThe secret is shown once. Store it now.\n", peer, secret)
+	_, err = fmt.Fprintf(w, "already initialised: operator peer %s (its secret was shown when it was created; rotating it needs that secret)\n", peer)
 	return err
 }
 

@@ -287,7 +287,7 @@ func TestEnsureMovingNoticeResignsAfterRotation(t *testing.T) {
 	ctx := context.Background()
 	stored := postNotice(t, e, hub.NoticeRequest{Kind: "moving", Message: "Operator move", NewURL: "https://next.example",
 		At: envelope.FormatTime(e.Now.Now().Add(time.Hour))})
-	if _, _, err := hub.RotateIdentity(ctx, e.Hub.DB, e.Now.Now()); err != nil {
+	if _, _, err := hub.RotateIdentity(ctx, e.Hub.DB, e.Now.Now(), nil); err != nil {
 		t.Fatal(err)
 	}
 	next, err := hub.New(e.Hub.DB, e.Hub.Cfg, e.Now.Now)

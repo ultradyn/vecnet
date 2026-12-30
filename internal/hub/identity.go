@@ -85,7 +85,9 @@ func invalidIdentityChallenge() *APIError {
 // RotateIdentity replaces the identity seed and records one previous key's
 // endorsement atomically. Call with the hub stopped. The symmetric hub_key,
 // which seals route/source secrets and signs blob tokens, is never changed.
-func RotateIdentity(ctx context.Context, db *store.DB, now time.Time) (oldFP, newFP string, err error) {
+// show, when it is not nil, gets both fingerprints inside the transaction:
+// nothing is rotated when it returns an error.
+func RotateIdentity(ctx context.Context, db *store.DB, now time.Time, show func(oldFP, newFP string) error) (oldFP, newFP string, err error) {
 	seed := make([]byte, 32)
 	if _, err := rand.Read(seed); err != nil {
 		return "", "", fmt.Errorf("hub: identity randomness: %w", err)
@@ -93,6 +95,9 @@ func RotateIdentity(ctx context.Context, db *store.DB, now time.Time) (oldFP, ne
 	seedHex := hex.EncodeToString(seed)
 	next, err := hubid.KeyFromSeedHex(seedHex)
 	if err != nil {
+		return "", "", err
+	}
+	if newFP, err = hubid.Fingerprint(next.Pubkey()); err != nil {
 		return "", "", err
 	}
 	at := envelope.FormatTime(now)
@@ -118,12 +123,13 @@ func RotateIdentity(ctx context.Context, db *store.DB, now time.Time) (oldFP, ne
 			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, seedHex, at, string(raw)); err != nil {
 			return fmt.Errorf("hub: write rotated identity: %w", err)
 		}
-		oldFP, err = hubid.Fingerprint(old.Pubkey())
-		return err
+		if oldFP, err = hubid.Fingerprint(old.Pubkey()); err != nil || show == nil {
+			return err
+		}
+		return show(oldFP, newFP)
 	})
 	if err != nil {
 		return "", "", err
 	}
-	newFP, err = hubid.Fingerprint(next.Pubkey())
-	return oldFP, newFP, err
+	return oldFP, newFP, nil
 }
