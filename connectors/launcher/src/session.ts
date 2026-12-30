@@ -5,7 +5,7 @@ import type { Clock, HubApi, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, SendRequest } from '../../hub-client/src/wire.ts';
 import { CommandRefusedError } from '../../hub-client/src/platform.ts';
 import { MAX_TURN_INPUT_BYTES, SessionKept, SessionRefused, SettleUnfinished } from './backend.ts';
-import type { ActivityReport, BackendCapabilities, SessionHandle, SettleMode, SettleResult, SendMode, SendResult, TurnEvent, TurnInput } from './backend.ts';
+import type { ActivityReport, BackendCapabilities, SessionHandle, SessionState, SettleMode, SettleResult, SendMode, SendResult, TurnEvent, TurnInput } from './backend.ts';
 import type { Directory } from './directory.ts';
 import type { Ledger, JobRow, InputRow } from './ledger.ts';
 import type { Outbox } from './outbox.ts';
@@ -19,12 +19,16 @@ import { prefix, REPLY_CAP, shortened } from './turn-text.ts';
 
 export type EndReason = 'idle_wrapup' | 'settled' | 'deadline' | 'requester_retired' | 'expired';
 export interface LaneDeps {
-  ledger: Ledger; outbox: Outbox; jobs: JobReporter; dir: Pick<Directory, 'name' | 'isOperator' | 'operatorPeerId'>;
+  ledger: Ledger; outbox: Outbox; jobs: JobReporter; dir: Pick<Directory, 'name' | 'isOperator' | 'operatorPeerId'> & Partial<Pick<Directory, 'get'>>;
   hub: Pick<HubApi, 'fetchBlob' | 'putBlob'>; uploads: UploadGate; clock: Clock; log: Log; self: string; caps: BackendCapabilities;
   /** How long before its deadline a job is settled. */
   deadlineMarginMs?: number;
   /** The daemon stops. It waits for the work in its lanes before it stops them, and an upload can hold that work. */
   stopping?: AbortSignal;
+  /** For a job from before the start of the launcher: ends when that has read what waited at the hub. Absent = it has. Until then a cancel can still lie there. */
+  hubUnread?: () => Promise<void> | undefined;
+  /** When the launcher started, for a job from before that. A clock that was ahead then and is set right later must not hold back the push of a newer one. */
+  startedAt?: number;
   /** Whether the launch prompt has already gone out to the backend for this job. */
   launchPrompted?: () => boolean;
   deliver(job: JobRow, r: SettleResult, opts?: { signal?: AbortSignal; checkRemote?: boolean; checkOnly?: boolean }): Promise<{ pushed: boolean; started?: boolean }>;
@@ -56,7 +60,12 @@ type Ended = EndReason | 'cancel' | 'session_exited';
 /** An end of the job that has begun. With a result the backend session is over. neverRan: the agent did not get its launch prompt. launching: ended without a handle while the launch was in flight. */
 interface Ending { mode: SettleMode; ended: Ended; extra: Record<string, unknown>; result?: SettleResult; pushed?: boolean; neverRan?: true; launching?: true; accepted?: true }
 const laneStore = (ledger: Pick<Ledger, 'kv'>, jobId: string) => ledger.kv(`lane:${jobId}`);
-type ControlDecision = { command: 'interrupt' | 'settle' | 'extend'; state: 'claimed' | 'done'; turnSeq: number; turnId?: string };
+/** waits: an interrupt that came before a turn could be stopped. tried: it has gone out once, for the turn that is named. */
+type ControlDecision = { command: 'interrupt' | 'settle' | 'extend'; state: 'claimed' | 'done'; turnSeq: number; turnId?: string; waits?: true; tried?: true };
+/** A stored control, or nothing when it is damaged. */
+function readControl(saved: string): ControlDecision | undefined {
+  try { const c: unknown = JSON.parse(saved); return c && typeof c === 'object' ? c as ControlDecision : undefined; } catch { return undefined; }
+}
 /** Whether the lane has taken the cancel of this job: it goes on until the job has ended, also after a restart. */
 export const storedCancel = (ledger: Pick<Ledger, 'kv'>, jobId: string) => laneStore(ledger, jobId).get('cancel') !== undefined;
 /** Whether a cancel for this job is stored in the lane or already queued in ingress. */
@@ -67,7 +76,7 @@ export const hasCancelFor = (ledger: Pick<Ledger, 'kv' | 'queuedStatuses'>, job:
 export function answeredByEnd(ledger: Ledger, job: JobRow): string[] {
   const store = laneStore(ledger, job.jobId), ids: string[] = [];
   for (const key of store.keys('control:')) {
-    const decision = JSON.parse(store.get(key)!) as ControlDecision, id = key.slice('control:'.length);
+    const id = key.slice('control:'.length), decision: Partial<ControlDecision> = readControl(store.get(key)!) ?? {}; // A damaged one is answered, and must not keep the job from ending.
     if (decision.state === 'done' || ledger.enqueued(`vl.rc.${id}.failed`)) continue;
     store.set(key, JSON.stringify({ ...decision, state: 'done' })); ids.push(id);
   }
@@ -80,6 +89,41 @@ export function answeredByEnd(ledger: Ledger, job: JobRow): string[] {
 export function storedEnd(ledger: Pick<Ledger, 'kv'>, jobId: string): 'begun' | 'over' | undefined {
   const saved = laneStore(ledger, jobId).get('ending');
   return saved === undefined ? undefined : (JSON.parse(saved) as Ending).result ? 'over' : 'begun';
+}
+/** Whether a delivery has its receipt, sent or waiting. A settle that has one, also `not_relayed`, ends no job later. */
+const hasReceipt = (ledger: Pick<Ledger, 'enqueued'>, id: string) => ['processed', 'failed'].some(state => ledger.enqueued(`vl.rc.${id}.${state}`));
+/** The deliveries of the settles that were taken on and have no answer. A control that cannot be read is none of them. Throws when the ledger fails: nobody would ask again. */
+const openSettles = (ledger: Pick<Ledger, 'enqueued'>, store: ReturnType<typeof laneStore>) => store.keys('control:').flatMap(key => {
+  const id = key.slice('control:'.length), c = readControl(store.get(key)!);
+  return c?.command === 'settle' && c.state === 'claimed' && !hasReceipt(ledger, id) ? [id] : [];
+});
+/** At the start: takes each stored end that cannot be read out of the way, because every look at such a job would throw. A settle
+ * that the lane has taken on and not answered is stored beside it: that end begins again. Without one the job goes on as if no end had begun. */
+export function setUnreadableEndsAside(ledger: Ledger, log: Pick<Log, 'warn'>): void {
+  for (const job of ledger.openJobs()) {
+    const store = laneStore(ledger, job.jobId), saved = store.get('ending');
+    if (saved === undefined) continue;
+    try { if (typeof (JSON.parse(saved) as Ending).ended === 'string') continue; } catch { /* Damaged. */ }
+    ledger.tx(() => {
+      ledger.kv('ending:unreadable').set(job.jobId, saved); store.delete('ending');
+      // A settle that was taken on and has no answer: its end is known, also when the session is over already.
+      if (openSettles(ledger, store).length)
+        store.set('ending', JSON.stringify({ mode: 'requested', ended: 'settled', extra: {} } satisfies Ending));
+      else if (job.state === 'settling' && job.sessionRef) ledger.updateJob(job.jobId, { state: 'running' });
+    });
+    log.warn('took a stored end that cannot be read out of the way; the ledger keeps it under kv ending:unreadable', { jobId: job.jobId });
+  }
+}
+/** Whether the session of an open job is over, for those who count sessions. An end that cannot be read says no: one such job must not stop the count. */
+export const sessionOver = (ledger: Pick<Ledger, 'kv'>, jobId: string) => { try { return storedEnd(ledger, jobId) === 'over'; } catch { return false; } };
+/** Whether the end of the job answers this settle: the lane has taken it on, and that end, or a cancel, is stored, so it goes on also after a restart. */
+export function settleStands(ledger: Pick<Ledger, 'kv'>, jobId: string, deliveryId: string): boolean {
+  const saved = laneStore(ledger, jobId).get(`control:${deliveryId}`);
+  if (saved === undefined) return false;
+  // One that cannot be read can be the settle of an end that is stored, which then answers it. Without such an end its delivery gets a receipt here, and no longer holds up what is behind it.
+  const { command, state } = readControl(saved) ?? { command: 'settle', state: 'claimed' }, raw = laneStore(ledger, jobId).get('ending'), e = raw === undefined ? undefined : JSON.parse(raw) as Ending;
+  // An idle end can still give way to its wrap-up turn, and the session then goes on.
+  return command === 'settle' && state === 'claimed' && (storedCancel(ledger, jobId) || !!e && (e.ended !== 'idle_wrapup' || e.result !== undefined));
 }
 /** Plugins report an approval that only their own UI can answer as this progress summary. */
 export const APPROVAL_WAIT = /^waiting for (?:approval|permission) in \S/i;
@@ -191,6 +235,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   type Upload = { ev: Finished; cursor: string; place?: UploadPlace; signal: AbortSignal; end(): void; endsIn(ms: number): void; close(): void };
   let upload: Upload | undefined, deliverStop: AbortController | undefined, cancelling = 0; // And the cancels in the chain.
   let recoveredDeliver = false;
+  let heldPush: Promise<void> | undefined; // The push waits for the hub.
   let fence: { promise: Promise<void>; release(): void } | undefined;
   // The finished turn that the stream gave last, until it is recorded. A backend does not give it again once its session is over.
   let unrecorded: { ev: Finished; cursor: string } | undefined, missed = false; // Missed: the stream has to give it again.
@@ -231,7 +276,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   /** Whether the turn that runs behind a waiting text can be steered: only when the backend
    * names it, because its input must not be credited to the turn of the text. */
   const steersBehind = () => { const s = handle?.state(); return s?.kind === 'turn_running' && !!s.turnId && s.turnId !== upload?.ev.turnId; };
-  const blocked = (mode?: SendMode) => !adopted || held || promptOpen || uncertain() || wrapupUnsure() || upload !== undefined && !(mode === 'steer' && steersBehind());
+  const blocked = (mode?: SendMode) => !adopted || held || promptOpen || uncertain() || wrapupUnsure() || waitingStops().length > 0 || upload !== undefined && !(mode === 'steer' && steersBehind());
   /** The end that has begun and is not recorded, also from before a restart. One whose session is over goes first. */
   function begun(): Ending | undefined {
     const saved = ending?.result ? undefined : store.get('ending');
@@ -266,6 +311,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     cancelRetry?.cancel(); cancelRetry = undefined;
     streamRetry?.cancel(); streamRetry = undefined;
     owedTimer?.cancel(); owedTimer = undefined;
+    stopLook?.cancel(); stopLook = undefined;
   }
   function scheduleRecovery() {
     if (recovery || stopped || !handle || known()?.state === 'ended') return;
@@ -624,9 +670,9 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (!e) return;
     const { mode, ended, extra } = e;
     const asks = !e.result && mode === 'wrapup' && ended === 'idle_wrapup' && job().input.idle?.wrapup_turn === true, w = asks ? wrapup() : undefined;
-    const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); if (!wrapupSure) scheduleRecovery(); };
+    const running = () => { if (again) store.delete('ending'); ending = undefined; startPump(); scheduleRecovery(); };
     if (w?.state === 'sent' && handle) { running(); return; } // the wrap-up turn is still running
-    const cut = await endWait(again);
+    await endWait(again);
     const asked = !jobOver && asks && !w && !hasCancel() && !(stopped && deps.caps.resume === 'none') && await startWrapup(extra);
     if (isOver()) return; // Its deadline came meanwhile, and nothing opens it again.
     if (asked) { running(); return; }
@@ -652,7 +698,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         if (goesOn) {
           ending = undefined;
           startPump(); // It may have the launch prompt to send.
-          if (cut) scheduleRecovery(); // Input that waited behind the text is sent after all.
+          scheduleRecovery(); // Input that waited behind the text is sent after all, and an interrupt that the end was to answer goes out.
         }
         throw error;
       }
@@ -671,15 +717,21 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     let final = hasCancel() && e.ended !== 'cancel' && !e.pushed && !checkRemote ? { ...e, mode: 'cancel' as const, ended: 'cancel' as const, extra: {} } : e;
     if (final.pushed === undefined) {
       if (job().input.deliver?.push_branch && !['cancel', 'expired', 'requester_retired', 'session_exited'].includes(final.ended)) {
+        // Nobody takes a push back. So it waits for a cancel that was sent while no launcher ran, and a launcher that started behind the
+        // deadline pushes nothing: the hub may take no post about it any more. Whether the killed launcher has pushed is asked all the same.
+        const late = (deps.startedAt ?? 0) >= job().deadlineAt, hold = late ? undefined : deps.hubUnread?.();
         const ac = deliverStop = new AbortController();
         if (hasCancel()) ac.abort();
-        let res: { pushed: boolean; started?: boolean };
+        let res: { pushed: boolean; started?: boolean } = { pushed: false };
         try {
-          res = await deps.deliver(job(), result, { signal: ac.signal, ...(checkRemote ? { checkRemote: true, checkOnly: hasCancel() } : {}) });
+          if (checkRemote || !late && !hold) res = await deps.deliver(job(), result, { signal: ac.signal, ...(checkRemote ? { checkRemote: true, checkOnly: late || !!hold || hasCancel() } : {}) });
         } finally {
           if (deliverStop === ac) deliverStop = undefined;
         }
         if (jobOver) return;
+        if (late && !res.pushed && !hasCancel()) log.warn('launch branch not pushed', { jobId, reason: 'the launcher started after the deadline' });
+        // The end is stored, and the lane is free for that cancel meanwhile.
+        if (hold && !res.pushed && !hasCancel()) { heldPush ??= hold.then(() => serial(endNow)).catch(() => {}); return; }
         recoveredDeliver = false;
         // Only a cancel outweighs a push that failed. When it stopped the push before that started, e does not say so: the cancel can
         // still be refused, and then the branch is pushed after all.
@@ -731,6 +783,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     try { await endWait(true); } catch (error) { if (expiries++ < 3) throw error; }
     if (jobOver) return;
     const e = begun();
+    if (heldPush && deps.hubUnread?.() && !hasCancel()) log.warn('launch branch not pushed', { jobId, reason: 'the hub could not be read before the deadline' });
     if (e?.result) recordEnd(hasCancel() && !e.pushed ? { ...e, mode: 'cancel', ended: 'cancel', extra: {} } : e, e.result); // The session is over, so its end is known.
     else {
       ledger.tx(() => {
@@ -749,7 +802,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   }
   async function control(c: 'interrupt' | 'settle' | 'extend', from: string) {
     if (!authorized(from) || stopped || job().state === 'ended') return;
-    if (c === 'interrupt') await handle?.interrupt('requested');
+    if (c === 'interrupt') { if (noTurnYet()) stopLater('stop', { command: c, state: 'claimed', turnSeq: job().turns }); else await handle!.interrupt('requested'); }
     else if (c === 'settle') await end('requested', 'settled');
     else activity();
   }
@@ -949,6 +1002,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       store.set('awaitingTurn', awaitingNow());
     });
     recovering = promptOpen = false;
+    await stopWaiting().catch(scheduleRecovery); // Until then nothing is sent.
     if (!busy) await drive();
   }
   /** The launch prompt has arrived. Its turn sends what waited when it ends. It can have ended already: until the stream gives it, an end waits for it. */
@@ -1039,6 +1093,64 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (job().state !== 'ended') throw new Error('settle not begun');
     return false;
   }
+  /** Nothing can be stopped yet: the backend has not given the session, or the agent still lacks its launch prompt. When a turn runs all the same, only the answer to the prompt was lost. */
+  const runs = (state: SessionState) => ['turn_running', 'waiting_approval'].includes(state.kind);
+  const noTurnYet = () => !handle || promptOpen && !runs(handle.state());
+  type Stop = { key: string; decision: ControlDecision };
+  /** The interrupts that wait for a turn. The one for a requester that is gone has the key `stop` and no delivery. */
+  function waitingStops(): Stop[] {
+    return ['stop', ...store.keys('control:')].flatMap(key => {
+      const saved = store.get(key), decision = saved === undefined ? undefined : readControl(saved);
+      return decision?.waits && (key === 'stop' || !hasReceipt(ledger, key.slice('control:'.length))) ? [{ key, decision }] : [];
+    });
+  }
+  function answerStops(stops: Stop[], failure?: string) {
+    if (stops.length) ledger.tx(() => {
+      for (const { key, decision } of stops) {
+        if (key === 'stop') { store.delete(key); continue; }
+        store.set(key, JSON.stringify({ ...decision, state: 'done' }));
+        receipt(key.slice('control:'.length), failure === undefined ? 'processed' : 'failed', failure);
+      }
+    });
+  }
+  function refuseStops(stops: Stop[]) {
+    answerStops(stops, `${refused === undefined ? 'the backend does not give the session back' : `the session no longer has the permissions of its job (${refused})`}, so nothing was interrupted; settle or cancel the job to end it`);
+  }
+  function stopLater(key: string, decision: ControlDecision) {
+    if (!handle && kept) refuseStops([{ key, decision }]);
+    else { store.set(key, JSON.stringify({ ...decision, waits: true })); lookLater(); }
+  }
+  let stopLook: ReturnType<Clock['timer']> | undefined;
+  /** While the launch prompt is open the backend can say later that a turn runs, and nothing else tells the lane. */
+  function lookLater() {
+    if (handle && !stopped) stopLook ??= clock.timer(1000, () => { stopLook = undefined; void serial(stopWaiting).catch(scheduleRecovery); });
+  }
+  /** Runs the interrupts that waited, before anything is sent to the agent: they are not meant for a turn that begins with that. One call is enough for all of them. */
+  async function stopWaiting() {
+    if (stopped || !waitingStops().length) return;
+    if (noTurnYet()) { lookLater(); return; }
+    if (store.get('stop') !== undefined && deps.dir.get?.(job().requester)) store.delete('stop'); // The requester is back.
+    const stops = waitingStops();
+    if (!stops.length || heldBack()) return; // The end of the job answers them. When it is withdrawn, the lane comes here again.
+    const state = handle!.state(), turnSeq = job().turns, turnId = state.kind === 'turn_running' ? state.turnId : undefined;
+    // One that may have gone out before the launcher died is only for the same turn, as in deliveryControl.
+    const due = stops.filter(({ decision: d }) => !d.tried || !!d.turnId && d.turnId === turnId && d.turnSeq === turnSeq); // Codex names no turn at first behind a restart.
+    const lost = stops.filter(s => !due.includes(s)), unsure = lost.filter(({ decision: d }) => runs(state) && !(d.turnId && turnId)); // Nobody can tell whether this is the turn.
+    let failure: string | undefined;
+    if (due.length) {
+      ledger.tx(() => { for (const { key, decision } of due) store.set(key, JSON.stringify({ ...decision, tried: true, turnSeq, turnId })); });
+      try { await handle!.interrupt('requested'); }
+      catch (error) {
+        failure = error instanceof CommandRefusedError ? error.message : 'internal_error';
+        log.warn('session control refused', { jobId, command: 'interrupt', detail: failure });
+      }
+      if (isOver()) return; // The end has answered them.
+    }
+    ledger.tx(() => {
+      answerStops(due, failure); answerStops(lost.filter(s => !unsure.includes(s)));
+      answerStops(unsure, 'the launcher stopped while it sent this interrupt, and cannot tell whether the turn that runs is the one it was for; send it again if that turn is to stop');
+    });
+  }
   async function deliveryControl(id: string, command: ControlDecision['command'], from: string) {
     const key = `control:${id}`, saved = store.get(key);
     const runInterrupt = async (decision: ControlDecision): Promise<boolean> => {
@@ -1057,6 +1169,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (saved) {
       const decision = JSON.parse(saved) as ControlDecision;
       if (decision.state === 'done') return;
+      if (decision.waits) { await stopWaiting(); return; }
+      if (decision.command === 'interrupt' && noTurnYet()) { stopLater(key, { ...decision, tried: true }); return; }
       // Interrupt has no backend idempotency token. Fence an uncertain retry
       // to the same positively identified turn, never to whichever turn is
       // running after restart. Without that identity prefer at-most-once.
@@ -1084,6 +1198,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       deps.onActivity(jobId);
       return;
     }
+    if (command === 'interrupt' && noTurnYet()) { stopLater(key, decision); return; }
     store.set(key, JSON.stringify(decision));
     if (command === 'settle') await control('settle', from);
     else if (!await runInterrupt(decision)) return;
@@ -1170,6 +1285,8 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
     if (!handle || stopped || job().state === 'ended') return;
     adopt();
     if (promptHere) promptArrived();
+    await stopWaiting();
+    if (isOver()) return;
     const batches = sendingBatches();
     for (const rows of batches.values()) if (!heldBack() && !exited()) await sendBatch(rows, rows[0].mode!, true);
     const later = await wrapupAgain(handle);
@@ -1201,7 +1318,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
       launchWaitUntil = undefined;
       if (arrival) {
         promptOpen = true;
-        void arrival.then(() => { promptHere = true; return serial(promptArrived); }).catch(scheduleRecovery);
+        void arrival.then(() => { promptHere = true; return serial(async () => { promptArrived(); await stopWaiting(); }); }).catch(scheduleRecovery);
       }
       ledger.updateJob(jobId, { state: 'running', sessionKind: state.kind === 'ended' && state.resumable ? 'parked' : state.kind });
     }
@@ -1245,6 +1362,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
         refuseInputs(reason);
       }
       if (closing()) await endNow(); // An end that was stored has nothing to wait for.
+      else refuseStops(waitingStops());
     }),
     unanswered: () => serial(async () => { if (!handle && hasCancel()) await endNow(); }),
     handleMessage(d) {
@@ -1359,10 +1477,7 @@ export function createLane(initial: JobRow, deps: LaneDeps): SessionLane {
   };
   /** Whether a settle was taken on and has no answer, and its delivery is done. Its end has begun then: one that the backend refused
    * has its receipt. One that is still queued comes again, behind what the stream gives first. */
-  const openSettle = () => store.keys('control:').some(key => {
-    const { command, state } = JSON.parse(store.get(key)!) as ControlDecision, id = key.slice('control:'.length);
-    return command === 'settle' && state === 'claimed' && !ledger.enqueued(`vl.rc.${id}.failed`) && !ledger.isQueued(id);
-  });
+  const openSettle = () => openSettles(ledger, store).some(id => !ledger.isQueued(id));
   // After a restart no handle comes for a session that is over.
   const resume = () => {
     try {

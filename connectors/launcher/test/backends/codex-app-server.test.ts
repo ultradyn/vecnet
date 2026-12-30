@@ -1441,9 +1441,47 @@ test('only the refusal of Codex for a turn that is over counts as an interrupt t
     f.daemon.failNext('turn/interrupt', error); await assert.rejects(handle.interrupt('requested'), { message: error.message }); f.daemon.failNext('turn/interrupt', error); await assert.rejects(handle.settle('requested'), e => !(e instanceof SettleUnfinished));
   }
   f.daemon.failNext('turn/interrupt', 'drop'); await assert.rejects(handle.settle('requested'), SettleUnfinished); const over = { code: -32600, message: 'no active turn to interrupt' };
-  f.daemon.failNext('turn/interrupt', over); await handle.interrupt('requested'); assert.equal(f.methods('thread/archive').length, 0);
+  const before = f.methods('turn/interrupt').length; f.daemon.failNext('turn/interrupt', over); const again = handle.interrupt('requested'); await until(() => f.methods('turn/interrupt').length === before + 1, 'the refusal'); await settle(20); f.clock.advance(50); await again;
+  assert.equal(f.methods('turn/interrupt').length, before + 2); assert.equal(f.methods('thread/archive').length, 0); f.daemon.threads.get(handle.ref.id)!.turns[0].status = 'inProgress'; // Codex said so of a turn that it had only just begun.
   // Nobody reads the turns of a session that is ended by its id.
   f.daemon.failNext('turn/interrupt', over); await backend.settleOwned!(handle.ref, 'lost'); assert.equal(f.owned().settled, true);
+});
+for (const [shown, times, answer] of [['no turn', 3, 'processed'], ['the turn as interrupted', 3, 'processed'], ['no turn at all', 60, 'failed'], ['the turn as interrupted once and then no turn', 60, 'over']] as const) test(`an interrupt that waited for the launch stops the first turn although Codex shows ${shown}${times < 40 ? ' at first' : answer === 'over' ? ', or takes it as over' : ', or says that it failed'}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, d = launch(h.clock.now(), s.input), hold = f.daemon.holdNextResponse('turn/start'); await h.push('delivery', d); await hold.received; const stop = message(d.message.thread_id, REQUESTER, 'stop'); stop.message.metadata = { 'launch.control': 'interrupt' }; await h.push('delivery', stop); await settle(20); assert.deepEqual(s.receipts(stop.delivery_id), []);
+  for (let n = 0; n < times; n++) f.daemon.nextResponse('thread/turns/list', r => ({ ...r, data: shown.startsWith('no') || n && answer === 'over' ? [] : r.data.map((x: object) => ({ ...x, status: 'interrupted' })) })); hold.release();
+  await until(() => { h.clock.advance(50); return s.receipts(stop.delivery_id).length > 0; }, 'the receipt'); assert.deepEqual(s.receipts(stop.delivery_id).map(r => r.state), [answer === 'over' ? 'processed' : answer]); assert.deepEqual([f.methods('turn/interrupt').length, s.thread().turns[0].status], answer === 'processed' ? [1, 'interrupted'] : [0, 'inProgress']);
+});
+test('an interrupt still finds a turn that has only begun when the launcher asked for the activity meanwhile, and does not wait for one that is over', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), none = () => f.daemon.nextResponse('thread/turns/list', r => ({ ...r, data: [] })); none(); assert.equal((await handle.activity()).turnRunning, false); none();
+  const stop = handle.interrupt('requested'); await until(() => { f.clock.advance(50); return f.methods('turn/interrupt').length > 0; }, 'the interrupt'); await stop; await handle.interrupt('requested'); assert.equal(f.methods('turn/interrupt').length, 1);
+});
+for (const read of [false, true]) test(`an interrupt behind a message finds the turn of that message before Codex has announced it${read ? ', also when the turn before it is read meanwhile' : ''}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), turns = f.daemon.threads.get(handle.ref.id)!.turns; f.daemon.complete(turns[0].id, [final('x')]); await settle(20); f.daemon.mute('turn/started');
+  const sent = await handle.send(input(), 'start'); if (read) assert.deepEqual((await take(handle, 1)).map(x => (x.event as { turnId?: string }).turnId), [turns[0].id]); f.daemon.nextResponse('thread/turns/list', r => ({ ...r, data: [] })); const stop = handle.interrupt('requested'); await until(() => { f.clock.advance(50); return f.methods('turn/interrupt').length > 0; }, 'the interrupt'); await stop;
+  assert.deepEqual(turns.map(x => [x.id === sent.turnId, x.status]), [[false, 'completed'], [true, 'interrupted']]);
+});
+test('an interrupt waits for the turn that has begun, also behind the end of another one, and not for one that has ended without a word', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), threadId = handle.ref.id, turn = f.daemon.threads.get(threadId)!.turns[0]; let hidden = 0;
+  for (const status of ['completed', 'failed'] as const) { turn.status = status; await handle.interrupt('requested'); } turn.status = 'inProgress'; assert.equal(f.methods('turn/interrupt').length, 0);
+  for (let n = 0; n < 60; n++) f.daemon.nextResponse('thread/turns/list', r => hidden > 0 && hidden-- ? { ...r, data: [] } : r);
+  // A cancel does not fail when Codex never shows the turn. The search ends after 41 looks or 2 s, whichever comes first.
+  const looks = f.methods('thread/turns/list').length; hidden = Infinity; let done = false; const cancel = handle.interrupt('cancel').then(() => { done = true; }); await until(() => { f.clock.advance(50); return done; }, 'the cancel'); await cancel; const looked = f.methods('thread/turns/list').length - looks; assert.ok(looked > 1 && looked <= 41, `${looked} looks`);
+  f.daemon.notify('turn/completed', { threadId, turn: { id: 'theirs', status: 'completed' } }); await settle(20); hidden = 1; const stop = handle.interrupt('requested'); await until(() => { f.clock.advance(50); return f.methods('turn/interrupt').length > 0; }, 'the interrupt'); await stop; assert.equal(turn.status, 'interrupted');
+});
+for (const back of [false, true]) test(`an interrupt looks for a turn that has begun for about 2 seconds, ${back ? 'also when the clock is set back meanwhile' : 'however slow Codex answers'}`, { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), looks = f.methods('thread/turns/list').length; let off = 0, asked = 0; f.ctx.now = () => new Date(f.clock.now() + off); for (let n = 0; n < (back ? 60 : 41); n++) f.daemon.nextResponse('thread/turns/list', r => { if (!back) f.clock.advance(1000); else if (++asked === 2) off = -3_600_000; return { ...r, data: [] }; }); // Set back behind the first look, which sets the limit.
+  let failed = ''; const stop = handle.interrupt('requested').catch((e: Error) => { failed = e.message; }); await until(() => { f.clock.advance(50); return failed !== ''; }, 'the end of the search'); await stop; assert.match(failed, /does not show the turn/); assert.ok(f.methods('thread/turns/list').length - looks <= (back ? 42 : 4));
+});
+test('an interrupt is answered at once when the turn was read although Codex, which started again, never announced its end', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input); f.daemon.startAgain(); await s.pass(() => h.replies(job.thread).length > 0, 'the reply'); await settle(20);
+  const stop = message(job.thread, REQUESTER, 'stop'), from = f.methods('thread/turns/list').length; stop.message.metadata = { 'launch.control': 'interrupt' }; await h.push('delivery', stop); await until(() => { h.clock.advance(50); return s.receipts(stop.delivery_id).length > 0; }, 'the receipt');
+  assert.deepEqual(s.receipts(stop.delivery_id).map(r => r.state), ['processed']); const looks = f.methods('thread/turns/list').length - from; assert.ok(looks <= 4, `${looks} looks`);
+});
+test('a cancel that comes just as the turn ends, so that Codex refuses the interrupt, still posts the result', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input), thread = s.thread(), turn = thread.turns[0], refused = f.daemon.holdNextResponse('turn/interrupt'); f.daemon.failNext('turn/interrupt', { code: -32600, message: 'no active turn to interrupt' });
+  const cancel = message(job.thread, REQUESTER, 'c'); Object.assign(cancel.message, { kind: 'job_status', job_status: { job_id: job.jobId, sequence: 1, state: 'cancelled' } });
+  await h.push('delivery', cancel); await refused.received; turn.items.push(final('the result')); turn.status = 'completed'; turn.completedAt = 1794096000; thread.status = { type: 'idle' }; refused.release();
+  await until(() => { h.clock.advance(50); return h.statuses(job.jobId).at(-1)!.state === 'cancelled'; }, 'the end'); assert.deepEqual(h.replies(job.thread).map(r => r.content.text), ['the result']);
 });
 test('a second settle while the first waits for Codex joins it, and each has one receipt', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const s = await daemonHarness(t), { f, h } = s, job = await launched(h, s.input); f.daemon.complete(s.thread().turns[0].id, [final('initial')]); await until(() => h.replies(job.thread).length === 1, 'the reply');
@@ -2229,7 +2267,7 @@ async function nativeRoutingHarness(t: TestContext, config: { presets?: Array<'o
   const outbox: Outbox = { enqueue: (...args) => { h.deps.ledger.enqueue(...args); }, kick() {}, async run() {},
     onSent(fn) { callbacks.push(fn); }, onRejected() {} };
   const dir: Directory = { operatorPeerId: () => 'peer_operator', isOperator: id => id === 'peer_operator', name: id => id,
-    createdBy: () => undefined, get: () => undefined, kindOf: () => undefined, async refresh() {}, async ensureKnown() { return false; },
+    createdBy: () => undefined, get: () => undefined, kindOf: () => undefined, loaded: () => true, async refresh() {}, async ensureKnown() { return false; },
     async onDirectoryUpdated() {}, onRemoved() {} };
   const canonical: LaunchPermission[] = [];
   const bridge = createParentBridge({ ledger: h.deps.ledger, cfg: h.deps.cfg, outbox, clock: f.clock, log: f.log,

@@ -35,7 +35,7 @@ import { redactingLog } from './redact.ts';
 import { createRestartFiles, STATUS_EVERY_MS } from './restart-files.ts';
 import { userHome } from '../../hub-client/src/platform.ts';
 import { localPlatform, readPrivateFile } from './private-files.ts';
-import { createLane, hasCancelFor, storedEnd } from './session.ts';
+import { createLane, hasCancelFor, sessionOver, setUnreadableEndsAside, storedEnd } from './session.ts';
 import type { SessionLane } from './session.ts';
 import { sweep } from './sweep.ts';
 import { createUploadGate } from './uploads.ts';
@@ -71,6 +71,8 @@ export function cursorPurgedHook(kv: { set(k: string, v: string): void }, log: L
 }
 
 const HOURLY_MS = 3_600_000;
+/** The peers are asked for again so long after the first read failed, then after twice that each time, up to the second value. */
+const PEERS_AGAIN_MS = 5_000, PEERS_AGAIN_MAX_MS = 30_000;
 const RETIRE_GRACE_MS = 600_000;
 const SWEEP_GRACE_MS = 86_400_000;
 const PUSH_TIMEOUT_MS = 300_000;
@@ -220,6 +222,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       });
       log.warn('operator accepted the event cursor gap; resuming from the oldest retained cursor');
     }
+    setUnreadableEndsAside(ledger, log);
 
     // 3. Backends and their health.
     const backends = o.backends ?? await loadBackends(cfg, id => pluginContext({ host: cfg.host, log, ledger, id, clock }));
@@ -246,8 +249,9 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     // The checks that outlast the start. When one ends, the pending jobs of its backend are due at once.
     let first: ReadonlyMap<string, unknown> = new Map(), look = () => {};
     const due = new Set<string>();
-    let hubRead = false; // What waited at the hub at the start is in the ledger.
-    const startedAt = clock.now();
+    let hubRead = false, tellRead!: () => void; // What waited at the hub at the start is in the ledger.
+    const untilRead = new Promise<void>(resolve => { tellRead = resolve; });
+    const startedAt = clock.now(), before = new Set(ledger.openJobs().map(j => j.jobId)); // And: the jobs from before the start.
     function check(id: string, backend: Backend): void {
       const entry = { began: clock.now(), done: Promise.resolve() };
       checks.set(id, entry);
@@ -281,8 +285,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
 
     // 4. Directory, outbox, reports, parent bridge.
     const dir = createDirectory({ hub, log, clock });
-    let directoryLoaded = false;
-    try { await dir.refresh(); directoryLoaded = true; } catch { log.warn('directory unavailable at startup; refreshing on demand'); }
+    try { await dir.refresh(); } catch { log.warn('directory unavailable at startup; asking again'); }
     const outbox = createOutbox({ ledger, hub, clock, log });
     const jobs = createJobReporter({ ledger, outbox });
     const home = (userHome(o.env ?? process.env) ?? homedir());
@@ -307,8 +310,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const started = new Set<string>(); // The jobs that this process launched. Until its session is recorded, such a job can be marked as pending.
     let up = false; // The jobs from before the start are sorted out, so the number is right.
     const restartFiles = createRestartFiles({ dir: cfg.state_dir, clock, log, ends: endsWithLauncher,
-      // Any other pending job has lost its session already, or was not started yet.
-      sessions: () => ledger.openJobs().filter(j => endsWithLauncher(j.backend) && (!j.reattachPending || started.has(j.jobId))).map(j => j.jobId) });
+      // Any other pending job has lost its session already, or was not started yet. One whose session is over has none that a restart could end.
+      sessions: () => ledger.openJobs().filter(j => endsWithLauncher(j.backend) && (!j.reattachPending || started.has(j.jobId)) && !sessionOver(ledger, j.jobId)).map(j => j.jobId) });
     /** The number goes out before the look at the drain file, as in accept. A job that is not pending is counted since it was accepted. */
     function mayLaunch(job: JobRow): boolean {
       started.add(job.jobId);
@@ -467,7 +470,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       if (!job || job.state === 'ended' || dead) return undefined;
       const lane = createLane(job, {
         ledger, outbox, jobs, dir, hub, uploads, clock, log, self, caps: info.get(job.backend)?.caps ?? noCaps, deliver, deadlineMarginMs: cfg.idle.deadline_margin_ms, stopping: signal,
-        launchPrompted: () => launchPrompted.has(jobId),
+        launchPrompted: () => launchPrompted.has(jobId), hubUnread: () => hubRead || !before.has(jobId) ? undefined : untilRead, ...(before.has(jobId) ? { startedAt } : {}),
         onActivity: id => idle.touch(id),
         onEnded(id) {
           ended(id);
@@ -590,14 +593,22 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
 
     // 8. Retired requesters (F5 backstop): interrupt, note, cancel after a grace.
     const retireTimers = new Map<string, { cancel(): void }>();
-    function armRetire(jobId: string, at: number) {
+    function armRetire(jobId: string, at: number, until = Math.max(at, clock.now()) + RETIRE_GRACE_MS) {
       retireTimers.get(jobId)?.cancel();
       retireTimers.set(jobId, clock.timer(Math.max(0, at - clock.now()), () => {
         retireTimers.delete(jobId);
-        const job = ledger.job(jobId);
-        daemonKv.delete(`retire:${jobId}`);
-        if (!job || job.state === 'ended') return;
-        if (dir.get(job.requester)) { log.info('requester returned within the grace; session kept', { jobId }); return; }
+        const again = () => armRetire(jobId, clock.now() + PEERS_AGAIN_MS, until);
+        let open = false, back = false;
+        try {
+          const job = ledger.job(jobId); open = !!job && job.state !== 'ended';
+          // Nobody knows yet whether the requester is back. When the peers stay unread, it counts as gone.
+          if (open && !dir.loaded() && clock.now() < until) { again(); return; }
+          back = open && !!dir.get(job!.requester);
+          // Its interrupt can still wait for the session, so the two go together.
+          ledger.tx(() => { daemonKv.delete(`retire:${jobId}`); if (back) ledger.kv(`lane:${jobId}`).delete('stop'); });
+        } catch { again(); return; } // The ledger failed: all of this is tried again.
+        if (!open) return;
+        if (back) { log.info('requester returned within the grace; session kept', { jobId }); return; }
         const lane = laneFor(jobId);
         if (lane) detach(lane.settle('cancel', 'requester_retired'), 'requester_retired settle', jobId);
       }));
@@ -631,7 +642,8 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       else {
         laneFor(job.jobId); armLastCall(job.jobId);
         // Left to retryPending, unless the backend is ready before its turn below.
-        if (checks.has(job.backend)) { markPending(job.jobId, launchDeps); noAnswer(job.jobId); }
+        // Not a job whose session is over: its lane needs no backend, and nobody is to be told that it waits for one.
+        if (checks.has(job.backend) && !sessionOver(ledger, job.jobId)) { markPending(job.jobId, launchDeps); noAnswer(job.jobId); }
       }
     }
     pass.began = clock.now();
@@ -647,7 +659,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
       retiredChecked = true;
       for (const peer of new Set(ledger.openJobs().map(j => j.requester))) if (!dir.get(peer)) retire(peer);
     };
-    if (directoryLoaded) checkRetired();
+    if (dir.loaded()) checkRetired();
     dir.onRefreshed?.(checkRetired);
 
     // 10. Outbox, idle clock (tracked on attach), presence, stream, dispatcher.
@@ -709,7 +721,7 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     const stopped = new Promise<void>(resolve => { markStopped = resolve; });
     const read = () => {
       if (hubRead) return;
-      hubRead = true;
+      hubRead = true; tellRead();
       for (const id of backends.keys()) if (endsWithLauncher(id)) due.add(id); // Their stored ends go on.
       if (due.size) look();
     };
@@ -749,6 +761,13 @@ export async function startDaemon(o: { cfg: LauncherConfig; hub?: HubApi; stream
     if (due.size) look();
     // A reattach that hangs must not hold up a deadline.
     every(RETRY_EVERY_MS, () => { if (pass.running) endUnattached(); });
+    // Until the peers are read the launcher does not know its operator, whose messages wait for that.
+    if (!dir.loaded()) detach((async () => {
+      for (let wait = PEERS_AGAIN_MS, least = 0; !dir.loaded(); wait = Math.min(2 * wait, PEERS_AGAIN_MAX_MS)) {
+        try { await clock.sleep(Math.min(HOURLY_MS, Math.max(wait, least)), signal); } catch { return; }
+        try { if (!dir.loaded()) await dir.refresh(signal); } catch (err) { least = err instanceof HubError ? err.retryAfterMs ?? 0 : 0; }
+      }
+    })(), 'directory read');
     every(HOURLY_MS, async () => {
       try { await dir.refresh(); } catch { /* logged by the directory */ }
       const report = await sweep({ ...launchDeps, graceMs: SWEEP_GRACE_MS, retentionMs: cfg.limits.workspace_retention_ms, firstSeen: ledger.kv('sweep:first-seen') });

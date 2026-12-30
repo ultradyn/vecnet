@@ -19,6 +19,8 @@ const modes: PermissionMode[] = ['read-only', 'ask', 'auto', 'full-access'];
 class EffectivePolicyRefusal extends SessionRefused {}
 /** Codex never took a launch prompt that got no answer: it has no record of the thread, or no turn in it. The message is for the requester. */
 class PromptNeverTaken extends Error {}
+/** An interrupt looks so often for a turn that Codex has announced and does not show yet: for 2 s. It took up to 33 ms with 0.180.0. */
+const SHOWN_LOOKS = 40, SHOWN_LOOK_MS = 50, SHOWN_MS = SHOWN_LOOKS * SHOWN_LOOK_MS;
 const noRollout = (e: unknown, id: string) => e instanceof CodexRpcError && !e.ambiguous && e.code === -32600 && e.message === `no rollout found for thread id ${id}`;
 /** The two refusals that Codex has for an archived thread, one for each request. It gives the first also for a thread that it does not
  * have, and somebody else can archive one. So they say that a settle has succeeded only when thread/archive was sent before. */
@@ -178,10 +180,11 @@ export default definePlugin<CodexConfig>({
       const { status } = obj((await call('thread/read', { threadId: id, includeTurns: false })).thread), recent = await recentTurns(id);
       return ['idle', 'notLoaded'].includes(obj(status).type) && !recent.turns.length && !recent.next;
     }
-    const activeTurn = async (id: string) => {
-      try { return (await recentTurns(id)).turns.find(t => t.status === 'inProgress'); }
-      catch (e) { if (!(e instanceof CodexRpcError) || !e.message.startsWith(`thread ${id} is not materialized yet`)) throw e; } // No turn yet.
+    const turnsNow = async (id: string) => {
+      try { return (await recentTurns(id)).turns; }
+      catch (e) { if (!(e instanceof CodexRpcError) || !e.message.startsWith(`thread ${id} is not materialized yet`)) throw e; return []; } // No turn yet.
     };
+    const activeTurn = async (id: string) => (await turnsNow(id)).find(t => t.status === 'inProgress');
     /** False: the turn had ended by itself before Codex got the request. */
     async function stopTurn(threadId: string, turnId: string): Promise<boolean> {
       try { await call('turn/interrupt', { threadId, turnId }); return true; }
@@ -325,6 +328,8 @@ export default definePlugin<CodexConfig>({
       o: Owned;
       private current: SessionState = { kind: 'starting' };
       private activeTurn?: string;
+      /** The last turn that Codex announced or gave as an answer, until it says that it is over. The history can lack it for a moment. */
+      private begun?: string;
       /** The last turn that this session interrupted, or that Codex announced as interrupted. */
       private interrupted?: string;
       /** The turn that ran at the last look, until its result is handed on or it is interrupted. */
@@ -389,8 +394,8 @@ export default definePlugin<CodexConfig>({
         const item = obj(p.item);
         if (method === 'item/started' && item.type === 'fileChange' && typeof item.id === 'string' && Array.isArray(item.changes)) this.changes.set(String(p.turnId) + ':' + item.id, item.changes);
         if (method === 'thread/status/changed') this.update({ status: p.status });
-        if (method === 'turn/started') { this.activeTurn = obj(p.turn).id; this.forgetChanges(id => id !== this.activeTurn); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'turn_running', turnId: this.activeTurn ?? '', since: this.lastActivity }; }
-        if (method === 'turn/completed') { this.activeTurn = undefined; if (obj(p.turn).status === 'interrupted') this.interrupted = obj(p.turn).id; this.forgetChanges(id => id === obj(p.turn).id); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'idle', since: this.lastActivity }; this.wake('news'); }
+        if (method === 'turn/started') { this.activeTurn = this.begun = obj(p.turn).id; this.forgetChanges(id => id !== this.activeTurn); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'turn_running', turnId: this.activeTurn ?? '', since: this.lastActivity }; }
+        if (method === 'turn/completed') { this.activeTurn = undefined; if (this.begun === obj(p.turn).id) this.begun = undefined; if (obj(p.turn).status === 'interrupted') this.interrupted = obj(p.turn).id; this.forgetChanges(id => id === obj(p.turn).id); this.lastActivity = ctx.now().toISOString(); this.current = { kind: 'idle', since: this.lastActivity }; this.wake('news'); }
       }
       private async ensure(): Promise<CodexRpc>;
       private async ensure(unpark: boolean): Promise<CodexRpc | undefined>;
@@ -623,7 +628,7 @@ export default definePlugin<CodexConfig>({
         const turnId = obj(result.turn).id ?? result.turnId;
         if (typeof turnId !== 'string') throw new Error('Codex returned no turn id');
         ctx.store.set('sent:' + clientId, turnId); ctx.store.delete('sending:' + clientId); unanswered.delete(clientId);
-        this.activeTurn = turnId; return { mode, backendInputId: clientId, turnId };
+        this.activeTurn = this.begun = turnId; return { mode, backendInputId: clientId, turnId };
       }
       async *turns(after?: TurnCursor, signal?: AbortSignal): AsyncIterable<{ cursor: TurnCursor; event: TurnEvent }> {
         const from: { last?: string; withoutPrompt?: true } = after ? JSON.parse(after.value) : {};
@@ -646,7 +651,7 @@ export default definePlugin<CodexConfig>({
         let wait = new AbortController(), news = false, lost = false;
         const row = (turn: ReturnType<typeof finishedTurn>): { cursor: TurnCursor; event: TurnEvent } => {
           if (!['completed', 'interrupted', 'failed'].includes(turn.status)) throw new Error('Codex returned unknown turn status');
-          last = turn.id; this.forgetChanges(id => id === turn.id);
+          last = turn.id; this.forgetChanges(id => id === turn.id); if (this.begun === turn.id) this.begun = undefined; // Its notice may never have come.
           return { cursor: { value: JSON.stringify({ last }) }, event: { type: 'turn_finished', turnId: turn.id,
             at: typeof turn.completedAt === 'number' ? new Date(turn.completedAt * 1000).toISOString() : ctx.now().toISOString(),
             outcome: turn.status, textBytes: turn.text.length, get finalText() { return turn.text.toString(); },
@@ -691,10 +696,22 @@ export default definePlugin<CodexConfig>({
         } finally { this.wakes.delete(wake); stop.removeEventListener('abort', end); }
       }
       async interrupt(reason: string) {
-        const active = await activeTurn(this.ref.id);
-        if (!active) { if (reason !== 'settle') this.looked = undefined; return; } // A cancel does not wait for a result.
+        // For some ms Codex shows a turn that has only begun not at all or as interrupted, and says that none is active. So it is asked again
+        // while the turn that it announced can still come. A settle does not wait: it archives the thread behind this.
+        const own = reason === 'settle' ? undefined : this.begun;
+        let active: { id: string } | undefined, stopped = false, shown = false, over: string | undefined, until = 0;
+        for (let looks = 1; ; looks++) {
+          const turns = await turnsNow(this.ref.id), mine = own && turns.find(t => t.id === own);
+          active = turns.find(t => t.status === 'inProgress'); shown ||= !!mine;
+          if (active) { stopped = await stopTurn(this.ref.id, active.id); if (stopped) break; over = active.id; }
+          if (!own || this.begun !== own || mine && ['completed', 'failed'].includes(mine.status as string)) break;
+          const now = ctx.now().getTime(); if (looks === 1) until = now + SHOWN_MS; // Slow answers do not make it longer, and a clock that is set back does not either.
+          if (looks > SHOWN_LOOKS || now >= until) { if (!shown && reason === 'requested') throw new Error('Codex does not show the turn that is to be interrupted'); break; }
+          await ctx.sleep(SHOWN_LOOK_MS);
+        }
+        if (!active) { if (reason !== 'settle') this.looked = over; return; } // A cancel waits for no result but that of a turn which was over when it came.
         this.interrupted = active.id;
-        this.looked = await stopTurn(this.ref.id, active.id) ? undefined : active.id;
+        this.looked = stopped ? undefined : active.id;
       }
       async activity() {
         await this.refresh().catch(e => { throw keeps(e, this.o) ? sessionKept(e, this.o) : e; }); const active = await activeTurn(this.ref.id);

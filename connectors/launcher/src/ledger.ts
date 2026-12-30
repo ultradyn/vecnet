@@ -4,6 +4,7 @@ import type { Clock, Log } from '../../hub-client/src/ports.ts';
 import type { Delivery, Priority, SendRequest, ReceiptBody } from '../../hub-client/src/wire.ts';
 import type { PermissionMode, SessionRef, SessionState, SendMode, Grant, LaunchPermission, AgentQuestion, QuestionAnswer, KeyValue } from './backend.ts';
 import type { LaunchInput } from './contract/launch-input.ts';
+import { sessionOver } from './session.ts';
 
 export type JobState = "accepted" | "launching" | "running" | "settling" | "ended";
 export type Terminal = "succeeded" | "failed" | "cancelled";
@@ -65,7 +66,7 @@ export interface Ledger {
   openQuestions(jobId?: string): QuestionRow[];
   questionPostedAt(jobId: string): number | undefined;                      // when the newest one, open or closed, that the hub has not answered went out, or will again
   escalationThread(jobId: string): string | null; setEscalationThread(jobId: string, threadId: string): void;
-  counts(): { unparked: number; open: number; byKey: Record<string, { unparked: number; open: number }> }; // over openJobs; parked = sessionKind "parked"
+  counts(): { unparked: number; open: number; byKey: Record<string, { unparked: number; open: number }> }; // over openJobs; parked = sessionKind "parked", or the session is over and only the end of the job is left
   noteLaunch(policyKey: string, at: number): void; launchesSince(policyKey: string, since: number): number;
   enqueue(kind: OutboxKind, key: string, payload: SendRequest | ReceiptBody, tag: string): number; // unique key: a second enqueue of a key is a no-op returning the first id
   enqueued(key: string): boolean;                                           // in any state: sent rows stay
@@ -259,7 +260,7 @@ export function openLedger(path: string, clock: Clock, log?: Pick<Log, 'warn'>):
       for (const r of ledger.openJobs()) {
         if (!Object.hasOwn(byKey, r.policyKey)) Object.defineProperty(byKey, r.policyKey, { value: { unparked: 0, open: 0 }, enumerable: true });
         open++; byKey[r.policyKey].open++;
-        if (r.sessionKind !== 'parked') { unparked++; byKey[r.policyKey].unparked++; }
+        if (r.sessionKind !== 'parked' && !sessionOver(ledger, r.jobId)) { unparked++; byKey[r.policyKey].unparked++; }
       }
       return { open, unparked, byKey };
     },

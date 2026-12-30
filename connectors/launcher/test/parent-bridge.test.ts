@@ -38,7 +38,7 @@ function setup(t: TestContext, config: Record<string, unknown> = {}) {
   const outbox: Outbox = { enqueue:(...args) => { ledger.enqueue(...args); },kick(){},async run(){},onSent(fn){sent.push(fn);},onRejected(fn){rejected.push(fn);} };
   const cfg = parseConfig({host:'test-machine',hub:{url:'http://localhost',credential_file:'/fake'},state_dir:'/fake',backends:[],projects:{},...config});
   const dir: Directory = {operatorPeerId:()=> 'peer_operator',isOperator:(id:string)=>id==='peer_operator',name:(id:string)=>id,createdBy:()=>undefined,
-    get:()=>undefined,kindOf:()=>undefined,async refresh(){},async ensureKnown(){return false;},async onDirectoryUpdated(){},onRemoved(){}};
+    get:()=>undefined,kindOf:()=>undefined, loaded: () => true,async refresh(){},async ensureKnown(){return false;},async onDirectoryUpdated(){},onRemoved(){}};
   ledger.createJob({jobId:'job_00000000000000000000000000',threadId:'thr_job',launchMessageId:'msg_launch',requester:'peer_parent',policyKey:'default',backend:'fake',preset:'test',permissionMode:'ask',project:'repo',title:'A job',input:{backend:'fake',project:'repo',preset:'test',permission_mode:'ask',relay_from:['peer_relay']},tag:'vl-test',state:'running',sessionRef:null,sessionKind:'idle',turnCursor:null,branch:null,workspace:'/workspace',lastActivityAt:clock.now(),parkedAt:null,deadlineAt:999999999,createdAt:clock.now()});
   const job = ledger.openJobs()[0];
   const bridge = createParentBridge({ledger,outbox,clock,log,cfg,self:'peer_launcher',home:'/home/test',dir,route:(p,j)=>routeApproval(p,j,dir,cfg,'/home/test')});
@@ -1235,4 +1235,100 @@ test('the posts of the outbox are looked through only while a question waits for
 });
 test('a stop ends the wait of an answer without a decision', async t => {
   const s = earlyAnswer(t), stop = new AbortController(); s.go(stop.signal); await s.tick(); stop.abort(); await s.tick(); assert.equal(s.result(), 'stopped'); assert.equal(s.receipt(s.d), undefined);
+});
+
+for (const how of ['are read after 7 s', 'cannot be read for ten minutes', 'are not read before the turn ends'] as const) test(`a permission request waits for the peers of the launcher, which ${how}`, async t => {
+  const s = setup(t, { approvals: { to_operator: { categories: ['edit'] } } }); let known = false; s.dir.loaded = () => known; const operator = s.dir.operatorPeerId; s.dir.operatorPeerId = () => known ? operator() : undefined;
+  const turn = new AbortController(), settle = async () => { for (let n = 0; n < 5; n++) await new Promise(setImmediate); }, pass = async (seconds: number) => { for (let n = 0; n < seconds; n++) { s.clock.advance(1000); await settle(); } };
+  let answer: unknown; void s.hooks.onPermissionRequest(permission(), turn.signal).then(a => { answer = a; }); await settle(); assert.deepEqual([s.prompts().length, answer], [0, undefined]);
+  if (how === 'are read after 7 s') {
+    await pass(7); known = true; await pass(1); assert.deepEqual(s.prompts().map(p => p.recipients), [['peer_operator']]); assert.equal(answer, undefined);
+    const prompt = s.prompts()[0]; s.deliverSend(prompt); assert.equal(await s.bridge.handleApprovalResponse(s.response(prompt, 'Allow once', 'peer_operator')), 'consumed'); await settle(); assert.deepEqual(answer, { optionId: 'allow-once', decidedBy: 'peer_operator' });
+  } else {
+    if (how === 'cannot be read for ten minutes') { await pass(595); assert.equal(answer, undefined); await pass(10); } else { await pass(3); turn.abort(); await settle(); }
+    assert.deepEqual(answer, { optionId: 'deny', decidedBy: 'expired' }); known = true; await pass(5); assert.equal(s.prompts().length, 0);
+  }
+});
+test('a permission request is asked at once when the peers were read', t => {
+  const s = setup(t, { approvals: { to_operator: { categories: ['edit'] } } }); void s.hooks.onPermissionRequest(permission(), signal()); assert.equal(s.prompts().length, 1);
+});
+test('a permission request that goes to the requester whatever the peers say does not wait for them', async t => {
+  const s = setup(t); s.dir.loaded = () => false; s.dir.operatorPeerId = () => undefined; void s.hooks.onPermissionRequest(permission(), signal()); assert.deepEqual(s.prompts().map(p => p.thread_id), ['thr_job']);
+});
+for (const [what, config] of [['a relay for a principal', { relays: { all: { principals: ['prn_someone'], peers: [], parent_expires_ms: 60_000, escalate_option: false, escalate_to_operator: false } } }], ['a requester whose requests go to the operator', { approvals: { to_operator: { requesters: ['prn_someone'] } } }]] as Array<[string, Record<string, unknown>]>)
+  test(`a permission request waits for the peers when the config names ${what}, because they say who created the requester`, async t => {
+    const s = setup(t, config); let known = false; s.dir.loaded = () => known; void s.hooks.onPermissionRequest(permission(), signal()); for (let n = 0; n < 3; n++) { s.clock.advance(1000); await new Promise(setImmediate); } assert.equal(s.prompts().length, 0);
+    known = true; for (let n = 0; n < 3; n++) { s.clock.advance(1000); await new Promise(setImmediate); } assert.equal(s.prompts().length, 1);
+  });
+test('a permission request that waits for the peers is denied when its job ends, although its turn is not over for the backend', async t => {
+  const s = setup(t, { approvals: { to_operator: { categories: ['edit'] } } }); let known = false; s.dir.loaded = () => known; let answer: unknown; void s.hooks.onPermissionRequest(permission(), signal()).then(a => { answer = a; });
+  s.ledger.updateJob(s.job.jobId, { state: 'ended' }); for (let n = 0; n < 3; n++) { s.clock.advance(1000); await new Promise(setImmediate); } assert.deepEqual(answer, { optionId: 'deny', decidedBy: 'expired' });
+  known = true; for (let n = 0; n < 3; n++) { s.clock.advance(1000); await new Promise(setImmediate); } assert.equal(s.prompts().length, 0);
+});
+/** The peers can be unread: then nobody is the operator. pass() goes on by seconds. */
+function unreadBridge(t: TestContext, config: Record<string, unknown> = {}, known = true) {
+  const s = setup(t, config), operator = s.dir.operatorPeerId; s.dir.loaded = () => known; s.dir.operatorPeerId = () => known ? operator() : undefined;
+  const pass = async (seconds: number) => { for (let n = 0; n < seconds; n++) { s.clock.advance(1000); for (let k = 0; k < 3; k++) await new Promise(setImmediate); } };
+  const ask = (signal?: AbortSignal) => { const got: { answer?: unknown } = {}; void s.hooks.onPermissionRequest(permission(), signal ?? new AbortController().signal).then(a => { got.answer = a; }); return got; };
+  const to = () => s.prompts().map(p => p.recipients?.[0]); return { ...s, pass, ask, to, read(now: boolean) { known = now; } };
+}
+for (const how of ['the requester hands it on', 'the time of the requester runs out'] as const) for (const then of ['the operator answers', 'the operator does not answer', 'the requester answers after all', 'the peers stay unread', 'the turn ends'] as const) test(`a permission request goes on to the operator once the peers are read: ${how}, and ${then}`, async t => {
+  const s = unreadBridge(t, how.startsWith('the time') ? { approvals: { on_parent_expiry: 'escalate', parent_expires_ms: 60_000 } } : {}, false), turn = new AbortController(), got = s.ask(turn.signal); await s.pass(1); assert.deepEqual(s.to(), ['peer_parent']); const first = s.prompts()[0]; s.deliverSend(first);
+  if (how.startsWith('the time')) await s.pass(61); else { const d = s.response(first, 'escalate'); assert.equal(await s.bridge.handleApprovalResponse(d), 'consumed'); assert.deepEqual(s.receipt(d), { delivery_id: d.delivery_id, state: 'processed' }); }
+  await s.bridge.handleApprovalResponse(s.response(first, 'expired', 'hub')); await s.pass(2); assert.equal(got.answer, undefined);
+  if (then === 'the operator does not answer') { s.read(true); await s.pass(2); s.deliverSend(s.prompts().find(p => p.recipients?.[0] === 'peer_operator')!); s.clock.advance(7 * 86_400_000); await s.pass(1); assert.deepEqual(got.answer, { optionId: 'deny', decidedBy: 'expired' }); return; }
+  if (then === 'the operator answers') { s.read(true); await s.pass(2); const card = s.prompts().find(p => p.recipients?.[0] === 'peer_operator')!; s.deliverSend(card); await s.bridge.handleApprovalResponse(s.response(card, 'Allow once', 'peer_operator')); await s.pass(1); assert.deepEqual(got.answer, { optionId: 'allow-once', decidedBy: 'peer_operator' }); return; }
+  if (then === 'the requester answers after all') await s.bridge.handleApprovalResponse(s.response(first, 'Allow once')); else if (then === 'the turn ends') turn.abort(); else { await s.pass(590); assert.equal(got.answer, undefined); await s.pass(12); }
+  await s.pass(1); assert.deepEqual(got.answer, then === 'the requester answers after all' ? { optionId: 'allow-once', decidedBy: 'peer_parent' } : { optionId: 'deny', decidedBy: 'expired' }); s.read(true); await s.pass(3); assert.equal(s.prompts().some(p => p.recipients?.[0] === 'peer_operator'), false); assert.equal(s.ledger.openApprovals().length, 0);
+});
+for (const before of ['denied by the operator', 'open at the operator', 'denied by the requester', 'open at the requester'] as const) test(`a permission request from before a restart, ${before}, is not asked anew while the peers are unread`, async t => {
+  const s = unreadBridge(t); s.ask(); await s.pass(1); const first = s.prompts()[0]; s.deliverSend(first);
+  if (before.endsWith('operator')) { await s.bridge.handleApprovalResponse(s.response(first, 'escalate')); await s.pass(1); const card = s.prompts().find(p => p.recipients?.[0] === 'peer_operator')!; s.deliverSend(card); if (before.startsWith('denied')) await s.bridge.handleApprovalResponse(s.response(card, 'Deny', 'peer_operator')); }
+  else if (before.startsWith('denied')) await s.bridge.handleApprovalResponse(s.response(first, 'Deny'));
+  s.bridge.abandonAll(s.job.jobId, 'restart'); s.read(false); const cards = s.prompts().length, again = s.ask(); await s.pass(5); assert.deepEqual([again.answer, s.prompts().length], [undefined, cards]); s.read(true); await s.pass(2);
+  if (before.startsWith('denied')) { assert.deepEqual(again.answer, { optionId: 'deny', decidedBy: before.endsWith('operator') ? 'peer_operator' : 'peer_parent' }); assert.equal(s.prompts().length, cards); }
+  else { assert.equal(again.answer, undefined); assert.equal(s.to().at(-1), before.endsWith('operator') ? 'peer_operator' : 'peer_parent'); assert.equal(s.prompts().length, cards + 1); }
+});
+test('a permission request that is asked before and after the peers are read has one card and one answer', async t => {
+  const s = unreadBridge(t, {}, false), one = s.ask(), two = s.ask(); await s.pass(1); s.read(true); const three = s.ask(); await s.pass(1); assert.equal(s.prompts().length, 1); const card = s.prompts()[0]; s.deliverSend(card);
+  await s.bridge.handleApprovalResponse(s.response(card, 'Allow once')); await s.pass(1); for (const got of [one, two, three]) assert.deepEqual(got.answer, { optionId: 'allow-once', decidedBy: 'peer_parent' });
+});
+test('a permission request that a launcher without its peers asked and the operator got is not denied by the next launcher without them', async t => {
+  const s = unreadBridge(t, {}, false); s.ask(); await s.pass(1); const first = s.prompts()[0]; s.deliverSend(first); await s.bridge.handleApprovalResponse(s.response(first, 'escalate')); s.read(true); await s.pass(2); assert.deepEqual(s.to(), ['peer_operator']); s.deliverSend(s.prompts()[0]);
+  s.bridge.abandonAll(s.job.jobId, 'restart'); s.read(false); const again = s.ask(); await s.pass(5); assert.deepEqual([again.answer, s.prompts().length], [undefined, 0]); s.read(true); await s.pass(2); assert.deepEqual(s.to(), ['peer_operator']); assert.equal(again.answer, undefined);
+});
+for (const how of ['on his card', 'in words, on the card of the requester'] as const) for (const then of ['is another one', 'is the same'] as const) test(`the answer of an operator, ${how}, to a request first asked without the peers counts behind a restart only while the operator ${then}`, async t => {
+  const s = unreadBridge(t, {}, false); s.ask(); await s.pass(1); const first = s.prompts()[0], words = how === 'on his card' ? undefined : s.reply(first, '', 'peer_operator', { 'launch.decision': 'Allow once' }); if (!words) { s.deliverSend(first); await s.bridge.handleApprovalResponse(s.response(first, 'escalate')); } s.read(true); await s.pass(2);
+  if (words) assert.equal(await s.bridge.handleThreadReply(words), 'consumed'); else { const card = s.prompts()[0]; s.deliverSend(card); await s.bridge.handleApprovalResponse(s.response(card, 'Allow once', 'peer_operator')); }
+  assert.equal(s.ledger.approval(first.approval_request!.approval_id)!.state, words ? 'superseded' : 'escalated'); s.bridge.abandonAll(s.job.jobId, 'restart');
+  s.read(false); if (then === 'is another one') { const before = s.dir.operatorPeerId; s.dir.operatorPeerId = () => before() && 'peer_other'; } const cards = s.prompts().length, again = s.ask(); await s.pass(3); assert.deepEqual([again.answer, s.prompts().length], [undefined, cards]); s.read(true); await s.pass(2);
+  if (then === 'is the same') { assert.deepEqual(again.answer, { optionId: 'allow-once', decidedBy: 'peer_operator' }); assert.equal(s.prompts().length, cards); } else { assert.equal(again.answer, undefined); assert.equal(s.prompts().length, cards + 1); assert.equal(s.to().at(-1), 'peer_parent'); }
+});
+test('a permission request first asked without the peers, which an operator got and did not answer, goes to the requester again behind a restart when the operator is another one', async t => {
+  const s = unreadBridge(t, {}, false); s.ask(); await s.pass(1); const first = s.prompts()[0]; s.deliverSend(first); await s.bridge.handleApprovalResponse(s.response(first, 'escalate')); s.read(true); await s.pass(2); assert.deepEqual(s.to(), ['peer_operator']); s.deliverSend(s.prompts()[0]);
+  s.bridge.abandonAll(s.job.jobId, 'restart'); const before = s.dir.operatorPeerId; s.dir.operatorPeerId = () => before() && 'peer_other'; const cards = s.prompts().length, again = s.ask(); await s.pass(2); assert.equal(again.answer, undefined); assert.deepEqual(s.to().slice(cards), ['peer_parent']);
+});
+test('a permission request that its requester handed on to himself as the operator is not denied by the next launcher without its peers', async t => {
+  const s = unreadBridge(t, {}, false), operator = s.dir.operatorPeerId; s.dir.operatorPeerId = () => operator() && 'peer_parent'; s.ask(); await s.pass(1); const first = s.prompts()[0]; s.deliverSend(first); await s.bridge.handleApprovalResponse(s.response(first, 'escalate')); s.read(true); await s.pass(2);
+  assert.equal(s.ledger.approval(first.approval_request!.approval_id)!.state, 'escalated'); assert.deepEqual(s.to(), ['peer_parent']); s.deliverSend(s.prompts()[0]); s.bridge.abandonAll(s.job.jobId, 'restart'); s.read(false); const cards = s.prompts().length, again = s.ask(); await s.pass(5); assert.deepEqual([again.answer, s.prompts().length], [undefined, cards]);
+  s.read(true); await s.pass(2); assert.equal(again.answer, undefined); assert.deepEqual(s.to().slice(cards), ['peer_parent']);
+});
+for (const denied of [false, true]) test(`a permission request that a launcher without its peers asked the requester${denied ? ', who denied it,' : ''} does not wait for them at the next launcher without them`, async t => {
+  const s = unreadBridge(t, {}, false); s.ask(); await s.pass(1); const first = s.prompts()[0]; if (denied) { s.deliverSend(first); await s.bridge.handleApprovalResponse(s.response(first, 'Deny')); } s.bridge.abandonAll(s.job.jobId, 'restart');
+  const cards = s.prompts().length, again = s.ask(); await s.pass(1); assert.deepEqual(again.answer, denied ? { optionId: 'deny', decidedBy: 'peer_parent' } : undefined); assert.deepEqual(s.to().slice(cards), denied ? [] : ['peer_parent']);
+});
+test('a permission request does not wait for the peers because of another one from before a restart', async t => {
+  const s = unreadBridge(t); s.ask(); await s.pass(1); s.bridge.abandonAll(s.job.jobId, 'restart'); s.read(false); void s.hooks.onPermissionRequest({ ...permission(), requestId: 'another' }, signal()); await s.pass(1); assert.deepEqual(s.to(), ['peer_parent', 'peer_parent']);
+});
+for (const what of ['handed on', 'not asked yet'] as const) test(`a read of the ledger that fails once does not deny a permission request that waits for the peers, ${what}`, async t => {
+  const s = unreadBridge(t, what === 'handed on' ? {} : { approvals: { to_operator: { categories: ['edit'] } } }, false), got = s.ask(); await s.pass(1); if (what === 'handed on') { const first = s.prompts()[0]; s.deliverSend(first); await s.bridge.handleApprovalResponse(s.response(first, 'escalate')); }
+  const job = s.ledger.job; let failed = 0; s.ledger.job = id => { if (!failed++) throw new Error('injected'); return job(id); }; await s.pass(2); s.ledger.job = job; assert.ok(failed > 0); assert.equal(got.answer, undefined); s.read(true); await s.pass(2); assert.equal(s.to().at(-1), 'peer_operator'); assert.equal(got.answer, undefined);
+});
+for (const where of ['the new card', 'the post of the new card', 'the new card, and the end of the old one'] as const) test(`a permission request that is handed on is answered once when the ledger fails: ${where}`, async t => {
+  const s = unreadBridge(t, {}, false), turn = new AbortController(); let answers = 0, answer: unknown; void s.hooks.onPermissionRequest(permission(), turn.signal).then(a => { answers++; answer = a; }); await s.pass(1); const first = s.prompts()[0]; s.deliverSend(first); await s.bridge.handleApprovalResponse(s.response(first, 'escalate'));
+  const fail = (): never => { throw new Error('injected'); }, { putApproval, enqueue, updateApproval } = s.ledger; if (where === 'the post of the new card') s.ledger.enqueue = fail; else s.ledger.putApproval = fail; if (where.endsWith('old one')) s.ledger.updateApproval = fail;
+  s.read(true); await s.pass(2); Object.assign(s.ledger, { putApproval, enqueue, updateApproval }); assert.deepEqual(answer, { optionId: 'deny', decidedBy: 'expired' }); turn.abort(); await s.pass(3700); assert.equal(answers, 1); assert.equal(s.to().includes('peer_operator'), false);
+});
+test('a change whose files are unknown is refused at once, with the note, also while the peers are unread', async t => {
+  const s = unreadBridge(t, { approvals: { to_operator: { categories: ['edit'] } } }, false), r = permission(); r.permission.paths = []; await assert.rejects(async () => s.hooks.onPermissionRequest(r, signal()), /files unknown/); assert.equal(s.sends().filter(x => /which files/.test(x.content.text)).length, 1);
 });

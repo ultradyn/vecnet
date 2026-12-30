@@ -9,6 +9,8 @@ export interface Directory {
   createdBy(peerId: string): string | undefined;
   operatorPeerId(): string | undefined;
   isOperator(peerId: string): boolean;
+  /** Whether the peers were read at least once. Before that nobody is known, the operator neither. */
+  loaded(): boolean;
   refresh(signal?: AbortSignal): Promise<void>;
   ensureKnown(peerId: string, signal?: AbortSignal): Promise<boolean>;
   onDirectoryUpdated(data: unknown): Promise<void>;
@@ -21,7 +23,7 @@ export interface Directory {
 const AGAIN_MS = 5_000;
 
 export function createDirectory(deps: { hub: Pick<HubApi, 'peers'>; log: Log; clock: Pick<Clock, 'timer'> }): Directory {
-  let entries = new Map<string, DirectoryEntry>();
+  let entries = new Map<string, DirectoryEntry>(), loaded = false;
   const listeners = new Set<(peerId: string) => void>();
   const refreshed = new Set<() => void>();
   // Serialize snapshots so a slow, older response cannot undo a retirement.
@@ -44,7 +46,7 @@ export function createDirectory(deps: { hub: Pick<HubApi, 'peers'>; log: Log; cl
         .filter(p => (p as DirectoryEntry & { disabled?: boolean }).disabled !== true)
         .map(p => [p.peer_id, structuredClone(p)]));
       const removed = [...entries.keys()].filter(id => !next.has(id));
-      entries = next;
+      entries = next; loaded = true;
       again?.cancel();
       for (const id of removed) for (const fn of listeners) {
         try { fn(id); }
@@ -73,6 +75,7 @@ export function createDirectory(deps: { hub: Pick<HubApi, 'peers'>; log: Log; cl
     createdBy: id => entries.get(id)?.created_by,
     operatorPeerId: () => [...entries.values()].find(p => p.kind === 'operator')?.peer_id,
     isOperator: id => entries.get(id)?.kind === 'operator',
+    loaded: () => loaded,
     refresh: signal => refresh(signal),
     async ensureKnown(id, signal) {
       if (!entries.has(id)) await refresh(signal);
