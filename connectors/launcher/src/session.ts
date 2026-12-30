@@ -89,10 +89,11 @@ export function storedEnd(ledger: Pick<Ledger, 'kv'>, jobId: string): 'begun' | 
 }
 /** Whether a delivery has its receipt, sent or waiting. A settle that has one, also `not_relayed`, ends no job later. */
 const hasReceipt = (ledger: Pick<Ledger, 'enqueued'>, id: string) => ['processed', 'failed'].some(state => ledger.enqueued(`vl.rc.${id}.${state}`));
-/** The deliveries of the settles that were taken on and have no answer. A control that cannot be read is none of them. */
+/** The deliveries of the settles that were taken on and have no answer. A control that cannot be read is none of them. Throws when the ledger fails: nobody would ask again. */
 const openSettles = (ledger: Pick<Ledger, 'enqueued'>, store: ReturnType<typeof laneStore>) => store.keys('control:').flatMap(key => {
-  const id = key.slice('control:'.length);
-  try { const c = JSON.parse(store.get(key)!) as ControlDecision; return c.command === 'settle' && c.state === 'claimed' && !hasReceipt(ledger, id) ? [id] : []; } catch { return []; }
+  const id = key.slice('control:'.length), saved = store.get(key)!; let c: ControlDecision | null;
+  try { c = JSON.parse(saved) as ControlDecision | null; } catch { return []; }
+  return c?.command === 'settle' && c.state === 'claimed' && !hasReceipt(ledger, id) ? [id] : [];
 });
 /** At the start: takes each stored end that cannot be read out of the way, because every look at such a job would throw. A settle
  * that the lane has taken on and not answered is stored beside it: that end begins again. Without one the job goes on as if no end had begun. */
@@ -117,7 +118,9 @@ export const sessionOver = (ledger: Pick<Ledger, 'kv'>, jobId: string) => { try 
 export function settleStands(ledger: Pick<Ledger, 'kv'>, jobId: string, deliveryId: string): boolean {
   const saved = laneStore(ledger, jobId).get(`control:${deliveryId}`);
   if (saved === undefined) return false;
-  const { command, state } = JSON.parse(saved) as ControlDecision, raw = laneStore(ledger, jobId).get('ending'), e = raw === undefined ? undefined : JSON.parse(raw) as Ending;
+  let control: ControlDecision;
+  try { control = JSON.parse(saved) as ControlDecision; } catch { return false; } // Damaged: its delivery gets a receipt, and no longer holds up what is behind it.
+  const { command, state } = control, raw = laneStore(ledger, jobId).get('ending'), e = raw === undefined ? undefined : JSON.parse(raw) as Ending;
   // An idle end can still give way to its wrap-up turn, and the session then goes on.
   return command === 'settle' && state === 'claimed' && (storedCancel(ledger, jobId) || !!e && (e.ended !== 'idle_wrapup' || e.result !== undefined));
 }

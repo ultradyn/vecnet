@@ -572,10 +572,17 @@ for (const back of ['later', 'first', undefined] as const) test(`the interrupt f
   const h = await harness(t), { jobId } = await launched(h), peers = (...more: ReturnType<typeof directoryEntry>[]) => h.hub.setPeers([directoryEntry({ peer_id: LAUNCHER, name: 'launcher-test', kind: 'launcher' }), directoryEntry({ peer_id: OPERATOR, name: 'operator', kind: 'operator' }), ...more]), stored = () => h.inspect(l => l.kv(`lane:${jobId}`).get('stop')) !== undefined;
   const pass = async (s: number) => { for (let n = 0; n < s; n += 30) { h.clock.advance(30_000); await settle(2); } }; h.daemon.crash(); h.backend.failReattach(Infinity); peers(); await h.restart(); await until(stored, 'the stored interrupt');
   if (back) { peers(directoryEntry({ peer_id: REQUESTER, name: 'requester', kind: 'session' })); await h.push('directory_updated', { change: 'added', peer_id: REQUESTER }); } await pass(back === 'first' ? 120 : 540);
-  if (back === 'later') { // The ledger refuses to forget it, and is asked again.
-    const heal = failWrites(h, 'DELETE ON kv', "OLD.key = 'stop'"), armed = () => h.inspect(l => l.kv('daemon').get(`retire:${jobId}`)) !== undefined; await pass(120); assert.deepEqual([stored(), armed()], [true, true]); heal(); await pass(30); assert.deepEqual([stored(), armed()], [false, false]);
+  if (back === 'later') { // The ledger cannot be read, then it refuses to forget it, and each time it is asked again.
+    const armed = () => h.inspect(l => l.kv('daemon').get(`retire:${jobId}`)) !== undefined, readable = failReads(/FROM jobs WHERE/); t.after(readable); await pass(90); readable(); assert.deepEqual([stored(), armed()], [true, true]);
+    const heal = failWrites(h, 'DELETE ON kv', "OLD.key = 'stop'"); await pass(60); assert.deepEqual([stored(), armed()], [true, true]); heal(); await pass(30); assert.deepEqual([stored(), armed()], [false, false]);
   } else if (!back) await pass(120); h.backend.failReattach(0); await pass(900);
   assert.equal(h.inspect(l => l.job(jobId)!.state), back ? 'running' : 'ended'); if (back) assert.equal(h.backend.sessions()[0].interrupts, 0); else assert.deepEqual(h.statuses(jobId).at(-1)!.state, 'cancelled');
+});
+for (const by of ['cancel', 'settle'] as const) test(`a control that cannot be read, whose delivery is still queued, is answered and does not hold up a ${by} of its job`, async t => {
+  const h = await harness(t), { jobId, thread } = await launched(h), stop = message(thread, REQUESTER, 'stop'), end = message(thread, REQUESTER, 'end'), answers = (d: Delivery) => h.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state);
+  stop.message.metadata = { 'launch.control': 'interrupt' }; if (by === 'settle') end.message.metadata = { 'launch.control': 'settle' }; else Object.assign(end.message, { kind: 'job_status', job_status: { job_id: jobId, sequence: 1, state: 'cancelled' } });
+  h.daemon.crash(); h.inspect(l => l.kv(`lane:${jobId}`).set(`control:${stop.delivery_id}`, '{"command":"inter')); await h.restart({ waiting: [stop] }); await settle(20); await h.push('delivery', end);
+  for (let n = 0; n < 60 && answers(end).length === 0; n++) { h.clock.advance(1000); await settle(2); } assert.deepEqual([answers(stop), answers(end)], [['failed'], ['processed']]); assert.equal(h.statuses(jobId).at(-1)!.state, by === 'cancel' ? 'cancelled' : 'succeeded');
 });
 test('requester message relays to the agent; a stranger gets not_relayed', async t => {
   const h = await harness(t);
