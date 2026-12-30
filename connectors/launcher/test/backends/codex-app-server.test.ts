@@ -1455,6 +1455,11 @@ test('an interrupt still finds a turn that has only begun when the launcher aske
   const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), none = () => f.daemon.nextResponse('thread/turns/list', r => ({ ...r, data: [] })); none(); assert.equal((await handle.activity()).turnRunning, false); none();
   const stop = handle.interrupt('requested'); await until(() => { f.clock.advance(50); return f.methods('turn/interrupt').length > 0; }, 'the interrupt'); await stop; await handle.interrupt('requested'); assert.equal(f.methods('turn/interrupt').length, 1);
 });
+test('an interrupt behind a message finds the turn of that message before Codex has announced it', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
+  const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), turns = f.daemon.threads.get(handle.ref.id)!.turns; f.daemon.complete(turns[0].id, [final('x')]); await settle(20); f.daemon.mute('turn/started');
+  const sent = await handle.send(input(), 'start'); f.daemon.nextResponse('thread/turns/list', r => ({ ...r, data: [] })); const stop = handle.interrupt('requested'); await until(() => { f.clock.advance(50); return f.methods('turn/interrupt').length > 0; }, 'the interrupt'); await stop;
+  assert.deepEqual(turns.map(x => [x.id === sent.turnId, x.status]), [[false, 'completed'], [true, 'interrupted']]);
+});
 test('an interrupt waits for the turn that has begun, also behind the end of another one, and not for one that has ended without a word', { ...timeout, skip: process.platform === 'win32' && 'Unix socket/mode fixture; native Windows proxy covered in windows-platform.test.ts' }, async t => {
   const f = await fixture(t), handle = await (await f.create()).launch(f.spec(), f.hooks), threadId = handle.ref.id, turn = f.daemon.threads.get(threadId)!.turns[0], hide = (n: number) => { for (let i = 0; i < n; i++) f.daemon.nextResponse('thread/turns/list', r => ({ ...r, data: [] })); };
   for (const status of ['completed', 'failed'] as const) { turn.status = status; await handle.interrupt('requested'); } turn.status = 'inProgress'; assert.equal(f.methods('turn/interrupt').length, 0);

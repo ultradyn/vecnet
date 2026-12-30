@@ -80,8 +80,9 @@ export async function startFakeNativeCodex(dir: string) {
     peer.socket.write(Buffer.concat([header, start]));
     for (let left = bytes - start.length; left > 0; left -= part.length) peer.socket.write(part.subarray(0, Math.min(left, part.length)));
   }
+  const muted = new Set<string>();
   function notice(method: string, params: Params) {
-    for (const peer of peers) peer.send({ method, params });
+    if (!muted.has(method)) for (const peer of peers) peer.send({ method, params });
   }
   function rpc(peer: Peer, message: Params) {
     if (typeof message.method !== 'string') {
@@ -262,6 +263,8 @@ export async function startFakeNativeCodex(dir: string) {
       return snapshot(thread, false);
     },
     notify: notice,
+    /** From now on Codex does not announce this, as before a notice that comes late. */
+    mute(method: string) { muted.add(method); },
     nextResponse(method: string, transform: (result: Params) => Params) {
       responses.set(method, [...(responses.get(method) ?? []), transform]);
     },

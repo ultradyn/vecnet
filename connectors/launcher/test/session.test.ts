@@ -1001,6 +1001,10 @@ test('an interrupt that waited goes out when a cancel that is queued behind it i
   const s = await early(t), d = s.stop(), heal = refuseCancel(t); await s.lane.handleMessage(d); const cancel = queueCancel(s); await s.attach(); assert.deepEqual([s.calls, s.answers(d)], [[], []]);
   heal(); cancel.refuse(); for (let n = 0; n < 40 && !s.answers(d).length; n++) { s.clock.advance(1000); await tick(); } assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(s.answers(d), ['processed']);
 });
+test('an interrupt that waited for the launch prompt goes out when the idle end that found the prompt taken begins the wrap-up turn', async t => {
+  const s = await promptUnsure(t, async () => true, { idle: { wrapup_turn: true } }), d = s.message('stop'); d.message.metadata['launch.control'] = 'interrupt'; await s.lane.handleMessage(d); await s.lane.settle('wrapup', 'idle_wrapup'); await seconds(s, 5);
+  assert.deepEqual([s.sends.length, s.calls], [0, []]); await seconds(s, 25); assert.equal(s.sends.length, 1); assert.deepEqual(s.calls, ['interrupt']); assert.deepEqual(s.receipts().filter(r => r.delivery_id === d.delivery_id).map(r => r.state), ['processed']); assert.deepEqual(s.statuses(), []);
+});
 test('an interrupt that waited for the launch prompt goes out when the backend refuses the end that found the prompt taken', async t => {
   const s = await promptUnsure(t, async () => true), d = s.message('stop'), activity = s.handle.activity.bind(s.handle); d.message.metadata['launch.control'] = 'interrupt'; s.handle.activity = async () => ({ ...await activity(), turnRunning: true });
   await s.lane.handleMessage(d); assert.deepEqual(s.calls, []); s.handle.settle = async () => { throw new Error('still running'); }; await assert.rejects(s.lane.settle('requested', 'settled')); await seconds(s, 40);
@@ -2374,8 +2378,8 @@ for (const [state, goes] of [[{ kind: 'ended', reason: 'exited', resumable: fals
 }
 const NEVER_RAN = 'the launch instructions never ran';
 /** A lane whose agent may still lack its launch prompt. `asked` answers whether it has it. */
-async function promptUnsure(t: TestContext, asked?: () => Promise<boolean>) {
-  const s = await setup(t, { attach: false }); s.ledger.addInput({ deliveryId: 'dly_launch', jobId: 'job_one', messageId: 'msg_launch', sender: 'req', text: '', priority: 'wake', createdAt: 100 }); s.ledger.markInputs(['dly_launch'], { state: 'sent', mode: 'start', turnSeq: 0 });
+async function promptUnsure(t: TestContext, asked?: () => Promise<boolean>, input: Partial<JobRow['input']> = {}) {
+  const s = await setup(t, { attach: false, input }); s.ledger.addInput({ deliveryId: 'dly_launch', jobId: 'job_one', messageId: 'msg_launch', sender: 'req', text: '', priority: 'wake', createdAt: 100 }); s.ledger.markInputs(['dly_launch'], { state: 'sent', mode: 'start', turnSeq: 0 });
   const turns = s.handle.turns.bind(s.handle); let sent = 0; s.handle.promptArrival = () => new Promise(() => {}); if (asked) s.handle.promptTaken = asked;
   s.handle.turns = async function* (after, signal) { if (!s.handle.promptTaken || !await s.handle.promptTaken().catch(() => false)) { await s.clock.sleep(5000, signal); sent++; } yield* turns(after, signal); };
   s.lane.attach(s.handle); await tick(); return { ...s, sent: () => sent, note: () => s.receipts().map(r => [r.delivery_id, r.state, r.note]) };
